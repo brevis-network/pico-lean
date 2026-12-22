@@ -212,7 +212,10 @@ Verify times assume the public environment is cached. The first run for a projec
 cache: 17–47 s and about 1 GB for Lean core only; about 2–2.5 minutes and 5 GB more for each EthLib
 example (about 310,000 public leaves: EthLib plus the Mathlib modules its Challenge imports).
 
-On a 24 GB Apple Silicon Mac, prove with `--concurrency 1`. Even `quick` may swap; times are TBD.
+On a 24 GB Apple Silicon Mac, use `--execute-only` and `verify` only. A full proof needs a Linux
+host with about 96 GB of RAM or more, or a Linux host with an NVIDIA GPU: proving one chunk takes
+25–37 GB on top of what is already resident, even at `--concurrency 1`, so a 24 GB machine swaps
+heavily.
 
 ## Prover
 
