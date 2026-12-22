@@ -384,6 +384,8 @@ enum ExportJsonVal<'a> {
     },
 }
 
+pub mod binary;
+
 pub fn parse_export_file<'p, R: BufRead>(
     buf_reader: R,
     config: Config,
@@ -401,7 +403,13 @@ pub fn parse_export_file<'p, R: BufRead>(
         parser.line_num += 1;
         line_buffer.clear();
     }
-    
+    parser.finish()
+}
+
+impl<'a, R: BufRead> Parser<'a, R> {
+    /// Everything `parse_export_file` does after the last record; shared with the binary parser.
+    fn finish(self) -> Result<(crate::util::ExportFile<'a>, Vec<String>), Box<dyn Error>> {
+        let parser = self;
     // If the execution config has `unknown_pp_declar_hard_error: true`, and a `pp_declars` 
     // that includes `foo`, then we return early with an error if no `foo` declaration is present 
     // in the export file.
@@ -453,6 +461,7 @@ pub fn parse_export_file<'p, R: BufRead>(
         ind_name_to_recursor_names,
     };
     Ok((export_file, parser.skipped))
+    }
 }
 
 impl<'a, R: BufRead> Parser<'a, R> {
@@ -614,8 +623,14 @@ impl<'a, R: BufRead> Parser<'a, R> {
     }
 
     fn go1(&mut self, line: &str) -> Result<(), Box<dyn Error>> {
-        use ExportJsonVal::*;
         let ExportJsonObject {val, i: assigned_idx} = serde_json::from_str::<ExportJsonObject>(line)?;
+        self.apply(val, assigned_idx)
+    }
+
+    /// Insert one decoded record. The JSON and binary front ends both end here, so every
+    /// validation (back-ref continuity, duplicates, bounds, policy) is the same code.
+    fn apply(&mut self, val: ExportJsonVal<'_>, assigned_idx: Option<BackRef>) -> Result<(), Box<dyn Error>> {
+        use ExportJsonVal::*;
         match val {
             Metadata(json_val) => {
                 let _ = check_semver(&json_val)?;
@@ -645,7 +660,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
             NatLit(big_uint) => {
                 if !self.config.nat_extension {
                     return Err(Box::<dyn Error>::from(
-                        format!("Nat lit extension disallowed by checker execution config, but export file contains a nat literal {:?}", line)
+                        format!("Nat lit extension disallowed by checker execution config, but export file contains a nat literal at record {}", self.line_num + 1)
                     ))
                 }
                 let num_ptr = BigUintPtr::from(DagMarker::ExportFile, self.dag.bignums.as_mut().unwrap().insert_full(big_uint).0);
@@ -655,7 +670,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 };
                 if !self.config.nat_extension {
                     return Err(Box::<dyn Error>::from(
-                        format!("Nat lit extension disallowed by checker execution config, found {:?}", line)
+                        format!("Nat lit extension disallowed by checker execution config, found at record {}", self.line_num + 1)
                     ))
                 }
                 assigned_idx.unwrap().assert_ie(insert_result);
@@ -663,7 +678,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
             StrLit(cow_str) => {
                 if !self.config.string_extension {
                     return Err(Box::<dyn Error>::from(
-                        format!("String lit extension disallowed by checker execution config, but export file contains a string literal {:?}", line)
+                        format!("String lit extension disallowed by checker execution config, but export file contains a string literal at record {}", self.line_num + 1)
                     ))
                 }
                 let s = cow_str.to_string();

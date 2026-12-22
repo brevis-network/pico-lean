@@ -14,3 +14,15 @@ The guest never calls `check_all_declars` (it spawns a thread even with `num_thr
 calls `ExportFile::check_declar` per declaration on the calling thread.
 
 - `src/env.rs` uses `std::collections::HashSet` (RandomState) in a few places. Not patched: iteration order there does not reach any output, and the guest ran the T1/T2 test fixtures correctly on the pico target.
+
+A second change adds a binary front end to the parser, so the guest does not parse JSON:
+
+- `src/parser.rs`: `go1` is split into JSON decoding and `Parser::apply`, which inserts one decoded
+  record; the post-processing at the end of `parse_export_file` moves into `Parser::finish`. Three
+  error messages name the record number instead of printing the JSON line.
+- `src/parser/binary.rs` (new): `ndjson_to_binary` (host-side encoder, untrusted) and
+  `parse_export_binary`, which decodes each record into the same `ExportJsonVal` and hands it to
+  the same `apply` and `finish`, so every check of the JSON path runs. It also refuses unsafe or
+  partial records before `apply` (which would exit the process) and returns the format version
+  of the leading metadata record. `same_export` compares two parsed exports field by field for
+  tests.
