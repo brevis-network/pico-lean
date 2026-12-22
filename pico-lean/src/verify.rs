@@ -177,9 +177,34 @@ pub fn judge(expected: &PublicStatement, committed: &[u8]) -> Result<(), Failure
     Err(Failure::StatementMismatch(diffs))
 }
 
+/// Upper bound on any file read from the prover's `public/` (a COMPRESS proof is about 250 KB).
+const MAX_PUBLIC_FILE: u64 = 256 << 20;
+
+/// Reads a prover-supplied file: a regular file (a link to one is fine) of bounded size, so a link
+/// to a device or a FIFO cannot hang or exhaust the verifier.
 fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
     let p = dir.join(name);
-    std::fs::read(&p).with_context(|| format!("missing `{}`", p.display()))
+    let meta = std::fs::metadata(&p).with_context(|| format!("missing `{}`", p.display()))?;
+    anyhow::ensure!(meta.is_file(), "`{}` is not a regular file", p.display());
+    let too_big = || {
+        anyhow::anyhow!(
+            "`{}` is larger than {} MiB",
+            p.display(),
+            MAX_PUBLIC_FILE >> 20
+        )
+    };
+    if meta.len() > MAX_PUBLIC_FILE {
+        return Err(too_big());
+    }
+    let mut b = Vec::new();
+    std::fs::File::open(&p)
+        .and_then(|f| f.take(MAX_PUBLIC_FILE + 1).read_to_end(&mut b))
+        .with_context(|| format!("cannot read `{}`", p.display()))?;
+    if b.len() as u64 > MAX_PUBLIC_FILE {
+        return Err(too_big());
+    }
+    Ok(b)
 }
 
 fn verify_compress(dir: &Path, expected_vkey: String, committed: &[u8]) -> Result<(), Failure> {
@@ -311,6 +336,23 @@ mod tests {
             Failure::StatementMismatch(vec![]).exit_code(),
         ];
         assert_eq!(codes, [1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn public_files_must_be_bounded_regular_files() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        assert!(read(d.path(), "dir").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/zero", d.path().join("zero")).unwrap();
+            assert!(read(d.path(), "zero").is_err());
+        }
+        let big = std::fs::File::create(d.path().join("big")).unwrap();
+        big.set_len(MAX_PUBLIC_FILE + 1).unwrap();
+        assert!(read(d.path(), "big").is_err());
+        std::fs::write(d.path().join("ok"), b"x").unwrap();
+        assert_eq!(read(d.path(), "ok").unwrap(), b"x");
     }
 
     #[test]

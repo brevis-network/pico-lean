@@ -442,7 +442,7 @@ Exit codes:
 | Exit | Meaning |
 |---|---|
 | 0 | `VERIFIED` |
-| 1 | cannot verify: a file is missing, an argument value is malformed (such as `--vkey` or a challenge that is not 32 bytes of hex), the local Lean build/export failed, `--theorem` is not in your Challenge, or the Groth16 backend could not run or read its key |
+| 1 | cannot verify: a file is missing (or is not a regular file, or is over 256 MiB), an argument value is malformed (such as `--vkey` or a challenge that is not 32 bytes of hex), the local Lean build/export failed, `--theorem` is not in your Challenge, or the Groth16 backend could not run or read its key |
 | 2 | a missing or unknown command-line argument (from the argument parser) |
 | 3 | the COMPRESS bundle names a different guest program |
 | 4 | proof verification failed, including a Groth16 public input mismatch |
