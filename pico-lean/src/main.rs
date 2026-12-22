@@ -12,6 +12,7 @@ mod public;
 mod safety;
 mod stmt;
 mod verify;
+mod vkey;
 mod witness;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -31,8 +32,9 @@ struct Cli {
 }
 
 /// The verifier's challenge, committed in the proof so it cannot be presented to anyone else.
+/// Required by `prove` and `verify`; `statement` defaults to zeros.
 #[derive(clap::Args, Debug)]
-#[group(required = true, multiple = false)]
+#[group(id = "verifier-challenge", multiple = false)]
 struct ChallengeArg {
     /// 32 bytes of hex chosen by the verifier (e.g. `openssl rand -hex 32`).
     #[arg(long, value_name = "HEX32")]
@@ -55,6 +57,7 @@ impl ChallengeArg {
 enum Cmd {
     /// Check natively, then prove to COMPRESS (default, not zero-knowledge) or Groth16. Writes
     /// <out>/public (hand to the verifier) and <out>/private (never share).
+    #[command(mut_group("verifier-challenge", |g| g.required(true)))]
     Prove {
         /// The Lean file holding the proof (inside a lake project).
         #[arg(required_unless_present = "export")]
@@ -113,6 +116,7 @@ enum Cmd {
         emulation_workers: Option<std::num::NonZeroUsize>,
     },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
+    #[command(mut_group("verifier-challenge", |g| g.required(true)))]
     Verify {
         public_dir: PathBuf,
         #[arg(long)]
@@ -136,18 +140,18 @@ enum Cmd {
         #[command(flatten)]
         challenge_arg: ChallengeArg,
     },
-    /// Print the PublicStatement a correct proof of the theorem commits.
+    /// Print the PublicStatement a correct proof of the theorem commits (with an all-zero
+    /// verifier challenge unless --verifier-challenge is given).
     Statement {
         challenge: PathBuf,
         #[arg(long)]
         theorem: String,
-        /// The verifier challenge to put in the statement [default: zeros].
-        #[arg(long, value_name = "HEX32")]
-        verifier_challenge: Option<String>,
         #[arg(long)]
         project: Option<PathBuf>,
         #[command(flatten)]
         env_args: public::EnvArgs,
+        #[command(flatten)]
+        challenge_arg: ChallengeArg,
     },
     /// Print the public environment root: the closure of the Challenge's imports (plus any
     /// --public-module).
@@ -173,76 +177,42 @@ enum Cmd {
     },
 }
 
-/// A fresh private scratch directory (unpredictable name, owner-only), removed on drop.
-fn scratch_dir() -> Result<tempfile::TempDir> {
-    Ok(tempfile::Builder::new().prefix("pico-lean-").tempdir()?)
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     safety::raise_open_file_limit();
-    if let Cmd::Verify {
-        public_dir,
-        challenge,
-        theorem,
-        project,
-        vkey,
-        groth16: _,
-        groth16_vk,
-        env_args,
-        challenge_arg,
-    } = cli.cmd
-    {
-        let verifier_challenge = match challenge_arg.resolve() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("error: {e:#}");
-                return ExitCode::FAILURE;
-            }
-        };
-        if verifier_challenge.is_none() {
-            eprintln!("warning: expecting a zero verifier challenge: this proof may be a replay");
-        }
-        return match verify::run(verify::VerifyArgs {
-            public_dir,
-            challenge,
-            project,
-            vkey,
-            groth16_vk,
-            theorem,
-            env_args,
-            verifier_challenge,
-        }) {
-            Ok(v) => {
-                println!("theorem {} : {}", v.statement.target, v.target_type);
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&prove::statement_json(&v.statement, None))
-                        .unwrap()
-                );
-                println!(
-                    "VERIFIED: `{}` has a proof accepted by the pinned checker",
-                    v.statement.target
-                );
-                ExitCode::SUCCESS
-            }
-            Err(f) => {
-                eprintln!("{f}");
-                ExitCode::from(f.exit_code())
-            }
-        };
-    }
-    match run(cli.cmd) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            ExitCode::FAILURE
-        }
-    }
+    run(cli.cmd)
 }
 
-fn run(cmd: Cmd) -> Result<()> {
-    match cmd {
+/// Runs a command and maps the outcome to the process exit code: `verify` has its own codes
+/// (see [`verify::Failure`]), every other failure is 1.
+fn run(cmd: Cmd) -> ExitCode {
+    let r = match cmd {
+        Cmd::Verify {
+            public_dir,
+            challenge,
+            theorem,
+            project,
+            vkey,
+            groth16: _,
+            groth16_vk,
+            env_args,
+            challenge_arg,
+        } => {
+            let verifier_challenge = match challenge_arg.resolve() {
+                Ok(c) => c,
+                Err(e) => return failure(e),
+            };
+            return verify_cmd(verify::VerifyArgs {
+                public_dir,
+                challenge,
+                project,
+                vkey,
+                groth16_vk,
+                theorem,
+                env_args,
+                verifier_challenge,
+            });
+        }
         Cmd::Prove {
             file,
             theorem,
@@ -263,64 +233,49 @@ fn run(cmd: Cmd) -> Result<()> {
             concurrency,
             threads,
             emulation_workers,
-        } => prove::run(prove::ProveArgs {
-            verifier_challenge: challenge_arg.resolve()?,
-            concurrency,
-            threads,
-            emulation_workers,
-            file,
-            theorem,
-            challenge,
-            project,
-            out,
-            gpu,
-            elf,
-            env_args,
-            execute_only,
-            groth16: keys.map(|keys| groth16::Options { keys, setup }),
-            export,
-            skip_precheck,
-            faults,
+        } => challenge_arg.resolve().and_then(|verifier_challenge| {
+            prove::run(prove::ProveArgs {
+                verifier_challenge,
+                concurrency,
+                threads,
+                emulation_workers,
+                file,
+                theorem,
+                challenge,
+                project,
+                out,
+                gpu,
+                elf,
+                env_args,
+                execute_only,
+                groth16: keys.map(|keys| groth16::Options { keys, setup }),
+                export,
+                skip_precheck,
+                faults,
+            })
         }),
         Cmd::Statement {
             challenge,
             theorem,
-            verifier_challenge,
             project,
             env_args,
-        } => {
-            let project = lean::find_project(&challenge, project.as_deref())?;
-            let tc = lean::Toolchain::locate(&project)?;
-            let scratch = scratch_dir()?;
-            let scratch = scratch.path();
-            let r = (|| {
-                let c = public::export_challenge(
-                    &project,
-                    &tc,
-                    &challenge,
-                    &theorem,
-                    &scratch.join("challenge.ndjson"),
-                    &public::challenge_log()?,
-                )?;
-                let env = public::public_env(&project, &tc, &challenge, &env_args)?;
-                let ch = verifier_challenge
-                    .as_deref()
-                    .map(public::decode32)
-                    .transpose()?
-                    .unwrap_or_default();
-                public::expected_statement(&c, &theorem, &env, ch)
-            })();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&prove::statement_json(&r?, None))?
-            );
-            Ok(())
-        }
+            challenge_arg,
+        } => (|| {
+            let verifier_challenge = challenge_arg.resolve()?.unwrap_or_default();
+            let e = public::expectation(
+                &challenge,
+                project.as_deref(),
+                &theorem,
+                &env_args,
+                verifier_challenge,
+            )?;
+            print_statement(&e.statement)
+        })(),
         Cmd::EnvRoot {
             challenge,
             project,
             env_args,
-        } => {
+        } => (|| {
             let project = lean::find_project(&challenge, project.as_deref())?;
             let tc = lean::Toolchain::locate(&project)?;
             let env = public::public_env(&project, &tc, &challenge, &env_args)?;
@@ -336,29 +291,64 @@ fn run(cmd: Cmd) -> Result<()> {
                     .join(", ")
             );
             Ok(())
-        }
-        Cmd::Vkey { elf } => {
+        })(),
+        Cmd::Vkey { elf } => (|| {
             let elf = prove::load_elf(elf.as_deref())?;
-            let vkey = prove::vkey_of_elf(&elf)?;
+            let vkey = vkey::vkey_of_elf(&elf)?;
             println!("{vkey}");
-            eprintln!("(BN254 form: {})", prove::vkey_hash_bn254(&vkey)?);
+            eprintln!("(BN254 form: {})", vkey::vkey_hash_bn254(&vkey)?);
             Ok(())
-        }
-        Cmd::Decode { committed } => {
+        })(),
+        Cmd::Decode { committed } => (|| {
             let b = std::fs::read(&committed)?;
-            let st = stmt::PublicStatement::decode(&b)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&prove::statement_json(&st, None))?
-            );
-            Ok(())
-        }
+            print_statement(&stmt::PublicStatement::decode(&b)?)
+        })(),
         Cmd::Precheck {
             export,
             request,
             witness,
         } => precheck::check_in_process(&export, &request, &witness),
-        Cmd::Verify { .. } => unreachable!("handled in main"),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => failure(e),
+    }
+}
+
+fn failure(e: anyhow::Error) -> ExitCode {
+    eprintln!("error: {e:#}");
+    ExitCode::FAILURE
+}
+
+fn print_statement(s: &stmt::PublicStatement) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&vkey::statement_json(s, None))?
+    );
+    Ok(())
+}
+
+fn verify_cmd(args: verify::VerifyArgs) -> ExitCode {
+    if args.verifier_challenge.is_none() {
+        eprintln!("warning: expecting a zero verifier challenge: this proof may be a replay");
+    }
+    match verify::run(args) {
+        Ok(v) => {
+            println!("theorem {} : {}", v.statement.target, v.target_type);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&vkey::statement_json(&v.statement, None)).unwrap()
+            );
+            println!(
+                "VERIFIED: `{}` has a proof accepted by the pinned checker",
+                v.statement.target
+            );
+            ExitCode::SUCCESS
+        }
+        Err(f) => {
+            eprintln!("{f}");
+            ExitCode::from(f.exit_code())
+        }
     }
 }
 
@@ -554,6 +544,24 @@ mod tests {
     #[test]
     fn other_subcommands() {
         parse(&["statement", "C.lean", "--theorem", "T"]).unwrap();
+        parse(&[
+            "statement",
+            "C.lean",
+            "--theorem",
+            "T",
+            "--no-verifier-challenge",
+        ])
+        .unwrap();
+        assert!(parse(&[
+            "statement",
+            "C.lean",
+            "--theorem",
+            "T",
+            "--verifier-challenge",
+            CH,
+            "--no-verifier-challenge"
+        ])
+        .is_err());
         parse(&[
             "statement",
             "C.lean",

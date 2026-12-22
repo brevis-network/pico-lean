@@ -7,10 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::{
-    groth16, layout,
-    lean::{self, Toolchain},
-    prove, public,
+    groth16, layout, public,
     stmt::{self, PublicStatement},
+    vkey::{normalize_vkey, vkey_of_bundle},
 };
 
 pub struct VerifyArgs {
@@ -94,17 +93,6 @@ impl<E: Into<anyhow::Error>> From<E> for Failure {
     fn from(e: E) -> Self {
         Failure::Input(e.into())
     }
-}
-
-/// `0x`-optional, case-insensitive, 32 bytes.
-pub fn normalize_vkey(s: &str) -> Result<String> {
-    let t = s.trim();
-    let h = t.strip_prefix("0x").unwrap_or(t).to_ascii_lowercase();
-    anyhow::ensure!(
-        h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()),
-        "--vkey must be 32 bytes of hex (as `pico-lean vkey` prints), got `{s}`"
-    );
-    Ok(format!("0x{h}"))
 }
 
 /// Field-by-field differences, for the error message only: acceptance is byte equality.
@@ -198,8 +186,7 @@ fn verify_compress(dir: &Path, expected_vkey: String, committed: &[u8]) -> Resul
     let envelope = read(dir, layout::PROOF)?;
     let bundle = read(dir, layout::BUNDLE)?;
     // The bundle's vm_vk is the prover's, so it is held to --vkey here.
-    let found_vkey =
-        prove::vkey_of_bundle(&bundle).map_err(|e| Failure::ProofRejected(e.to_string()))?;
+    let found_vkey = vkey_of_bundle(&bundle).map_err(|e| Failure::ProofRejected(e.to_string()))?;
     if found_vkey != expected_vkey {
         return Err(Failure::VkeyMismatch {
             expected: expected_vkey,
@@ -222,26 +209,17 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
 
     // The target is the verifier's choice, never the prover's.
     let target = a.theorem;
-
-    let project = lean::find_project(&a.challenge, a.project.as_deref())?;
-    let tc = Toolchain::locate(&project)?;
-    let scratch = crate::scratch_dir()?;
-    let scratch = scratch.path();
     let expected = (|| {
-        let challenge = public::export_challenge(
-            &project,
-            &tc,
+        let e = public::expectation(
             &a.challenge,
+            a.project.as_deref(),
             &target,
-            &scratch.join("challenge.ndjson"),
-            &public::challenge_log()?,
+            &a.env_args,
+            a.verifier_challenge.unwrap_or_default(),
         )?;
-        let env = public::public_env(&project, &tc, &a.challenge, &a.env_args)?;
-        let challenge_bytes = a.verifier_challenge.unwrap_or_default();
-        let expected = public::expected_statement(&challenge, &target, &env, challenge_bytes)?;
-        let target_type = crate::pretty::target_type(&challenge, &target)?;
+        let target_type = crate::pretty::target_type(&e.challenge_export, &target)?;
         Ok::<_, anyhow::Error>(Verified {
-            statement: expected,
+            statement: e.statement,
             target_type,
         })
     })();
@@ -265,18 +243,6 @@ mod tests {
             axiom_whitelist_digest: [4; 32],
             verifier_challenge: [5; 32],
         }
-    }
-
-    #[test]
-    fn vkey_spellings() {
-        let h = "ab".repeat(32);
-        assert_eq!(normalize_vkey(&h).unwrap(), format!("0x{h}"));
-        assert_eq!(
-            normalize_vkey(&format!("0x{}", h.to_uppercase())).unwrap(),
-            format!("0x{h}")
-        );
-        assert!(normalize_vkey("0x1234").is_err());
-        assert!(normalize_vkey(&"zz".repeat(32)).is_err());
     }
 
     #[test]

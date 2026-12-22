@@ -13,8 +13,8 @@ use pico_prover::{EvmBundle, WRAP_CONSTRAINTS_FILE, WRAP_WITNESS_FILE};
 
 use crate::{
     layout::{Layout, GROTH16_PROOF},
-    prove::vkey_hash_bn254,
     verify::Failure,
+    vkey::vkey_hash_bn254,
 };
 
 pub struct Options {
@@ -232,7 +232,7 @@ impl Runner {
     }
 
     fn verify(&self, vk: &Path, proof: &[u8], vkey: &str, committed: &[u8]) -> Result<(), Failure> {
-        let scratch = crate::scratch_dir()?;
+        let scratch = crate::public::scratch_dir()?;
         let dir = scratch.path().canonicalize()?;
         fs::copy(vk, dir.join("vk")).context("reading the trusted Groth16 verifying key")?;
         fs::write(dir.join(GROTH16_PROOF), proof)?;

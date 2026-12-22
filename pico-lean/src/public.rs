@@ -384,6 +384,45 @@ pub fn export_challenge(
     Ok(std::fs::read(out)?)
 }
 
+/// A fresh private scratch directory (unpredictable name, owner-only), removed on drop.
+pub fn scratch_dir() -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new().prefix("pico-lean-").tempdir()?)
+}
+
+/// What a verifier expects for `target`: its own Challenge export and the statement it implies.
+pub struct Expectation {
+    pub challenge_export: Vec<u8>,
+    pub statement: PublicStatement,
+}
+
+/// The verifier-side sequence shared by `statement` and `verify`: build and export the Challenge,
+/// load the public environment, and compute the expected statement.
+pub fn expectation(
+    challenge: &Path,
+    project: Option<&Path>,
+    target: &str,
+    env_args: &EnvArgs,
+    verifier_challenge: [u8; 32],
+) -> Result<Expectation> {
+    let project = lean::find_project(challenge, project)?;
+    let tc = Toolchain::locate(&project)?;
+    let scratch = scratch_dir()?;
+    let challenge_export = export_challenge(
+        &project,
+        &tc,
+        challenge,
+        target,
+        &scratch.path().join("challenge.ndjson"),
+        &challenge_log()?,
+    )?;
+    let env = public_env(&project, &tc, challenge, env_args)?;
+    let statement = expected_statement(&challenge_export, target, &env, verifier_challenge)?;
+    Ok(Expectation {
+        challenge_export,
+        statement,
+    })
+}
+
 /// Units of `export` that use a public name but are not exactly the published unit: some member
 /// names missing from the tree, or a different unit digest. Returns their first member names.
 pub fn mismatched_public_units(tree: &PublicEnvTree, export: &[u8]) -> Result<Vec<String>> {
