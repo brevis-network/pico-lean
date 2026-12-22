@@ -352,10 +352,7 @@ fn verify_cmd(args: verify::VerifyArgs) -> ExitCode {
     match verify::run(args) {
         Ok(v) => {
             println!("theorem {} : {}", v.statement.target, v.target_type);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&vkey::statement_json(&v.statement, None)).unwrap()
-            );
+            print_statement(&v.statement).unwrap();
             println!(
                 "VERIFIED: `{}` has a proof accepted by the pinned checker",
                 v.statement.target

@@ -209,21 +209,18 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
 
     // The target is the verifier's choice, never the prover's.
     let target = a.theorem;
-    let expected = (|| {
-        let e = public::expectation(
-            &a.challenge,
-            a.project.as_deref(),
-            &target,
-            &a.env_args,
-            a.verifier_challenge.unwrap_or_default(),
-        )?;
-        let target_type = crate::pretty::target_type(&e.challenge_export, &target)?;
-        Ok::<_, anyhow::Error>(Verified {
-            statement: e.statement,
-            target_type,
-        })
-    })();
-    let expected = expected?;
+    let e = public::expectation(
+        &a.challenge,
+        a.project.as_deref(),
+        &target,
+        &a.env_args,
+        a.verifier_challenge.unwrap_or_default(),
+    )?;
+    let target_type = crate::pretty::target_type(&e.challenge_export, &target)?;
+    let expected = Verified {
+        statement: e.statement,
+        target_type,
+    };
     judge(&expected.statement, &committed)?;
     Ok(expected)
 }
