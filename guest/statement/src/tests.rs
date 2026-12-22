@@ -3,7 +3,7 @@
 //! skip when it is unset.
 
 use super::*;
-use crate::canon::{name_key_of_str, parse_export, Analysis, Kind};
+use crate::canon::{encode_export, name_key_of_str, parse_export, parse_export_binary, Analysis, Kind};
 use crate::merkle::{verify_non_membership, EnvLeaf, PublicEnvTree};
 
 fn exports_dir() -> Option<std::path::PathBuf> {
@@ -237,10 +237,124 @@ fn public_statement_round_trips_and_rejects_trailing_bytes() {
 fn guest_input_round_trips() {
     let req = GuestRequest { target: "A.b".into(), axiom_whitelist: vec![], public_env_root: [9; 32], verifier_challenge: [8; 32] };
     let w = PublicWitness::default();
-    let els = guest_input_elements(&[7; 32], &req, b"{}", &w);
+    let els = guest_input_elements(&[7; 32], &req, META, &w).unwrap();
     assert_eq!(els.len(), 4);
     assert_eq!(decode_request(&els[1]).unwrap(), req);
+    assert_eq!(els[2], encode_export(META).unwrap());
     assert_eq!(decode_witness(&els[3]).unwrap(), w);
+    assert!(guest_input_elements(&[7; 32], &req, b"{}", &w).is_err());
+}
+
+/// The witness encoding round-trips a real witness and refuses trailing, truncated and
+/// out-of-range input.
+#[test]
+fn witness_encoding_round_trips() {
+    use crate::merkle::{MembershipProof, NeighborProof, NonMembershipProof};
+    let p = |i| MembershipProof { index: i, siblings: vec![[i as u8; 32]; 3] };
+    let nb = |i| Some(NeighborProof { key: vec![1, 2, i as u8], digest: [9; 32], axioms_ok: i % 2 == 0, proof: p(i) });
+    let w = PublicWitness {
+        leaf_count: 5,
+        public: vec![(vec![1, 0, 0, 0, 1, b'a'], p(0)), (vec![], p(1))],
+        private: vec![
+            (vec![3], NonMembershipProof { left: nb(1), right: nb(2) }),
+            (vec![4], NonMembershipProof { left: None, right: nb(3) }),
+            (vec![5], NonMembershipProof { left: None, right: None }),
+        ],
+    };
+    let b = encode_witness(&w);
+    assert_eq!(decode_witness(&b).unwrap(), w);
+    assert_eq!(decode_witness(&encode_witness(&PublicWitness::default())).unwrap(), PublicWitness::default());
+    for cut in 0..b.len() {
+        assert!(decode_witness(&b[..cut]).is_err(), "prefix {cut}");
+    }
+    let mut t = b.clone();
+    t.push(0);
+    assert!(decode_witness(&t).is_err());
+    // A flag byte other than 0/1 (the first private entry's `left` flag).
+    let at = b.len() - encode_witness(&PublicWitness { private: w.private.clone(), ..Default::default() }).len() + 4 + 8 + 4 + 4 + 4 + 1;
+    let mut f = b.clone();
+    assert_eq!(f[at], 1);
+    f[at] = 2;
+    assert!(decode_witness(&f).is_err());
+    if let Some(fx) = fixture("T1") {
+        let w = build_witness(&fx.tree, &load("T1-solution").unwrap()).unwrap();
+        assert_eq!(decode_witness(&encode_witness(&w)).unwrap(), w);
+    }
+}
+
+const META: &[u8] = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+"#;
+
+/// The binary front end builds the same `ExportFile` as the NDJSON one, field by field, and the
+/// statement digests agree, on every sample export.
+#[test]
+fn binary_export_parses_to_the_same_export_file() {
+    let mut dirs: Vec<std::path::PathBuf> = exports_dir().into_iter().collect();
+    dirs.extend(std::env::var_os("PICO_LEAN_ETHLIB_EXPORTS").map(std::path::PathBuf::from));
+    let mut checked = 0;
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            // The C-* corpus holds records nanoda's NDJSON parser exits the process on.
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".ndjson") || name.starts_with("C-") {
+                continue;
+            }
+            let text = std::fs::read(e.path()).unwrap();
+            let bin = encode_export(&text).unwrap();
+            if crate::canon::has_unsafe_marker(&text) {
+                // nanoda would exit the process on these; the binary decoder refuses them.
+                assert!(matches!(parse_export_binary(&bin), Err(Error::Policy(_))), "{:?}", e.path());
+                continue;
+            }
+            let Ok(json) = std::panic::catch_unwind(|| parse_export(&text)) else { continue };
+            match (json, parse_export_binary(&bin)) {
+                (Ok(j), Ok((b, format))) => {
+                    nanoda_lib::parser::binary::same_export(&j, &b).unwrap_or_else(|m| panic!("{:?}: {m}", e.path()));
+                    assert_eq!(format, export_format_version(&text).unwrap());
+                }
+                (Err(_), Err(_)) => {}
+                (j, b) => panic!("{:?}: NDJSON {:?}, binary {:?}", e.path(), j.is_ok(), b.is_ok()),
+            }
+            checked += 1;
+        }
+    }
+    eprintln!("compared on {checked} exports");
+}
+
+#[test]
+fn binary_decoder_refuses_malformed_input() {
+    let bin = encode_export(META).unwrap();
+    assert!(parse_export_binary(&bin).is_ok());
+    assert!(parse_export_binary(&bin[..bin.len() - 1]).is_err(), "truncated");
+    assert!(parse_export_binary(&bin[1..]).is_err(), "bad magic");
+    assert!(parse_export_binary(&bin[..5]).is_err(), "no records");
+    let mut trailing = bin.clone();
+    trailing.push(0xff);
+    assert!(parse_export_binary(&trailing).is_err(), "unknown tag");
+    // A name record first: the format version must come from a leading metadata record.
+    let name_first = br#"{"in":1,"str":{"pre":0,"str":"x"}}
+"#;
+    let b = encode_export(name_first).unwrap();
+    assert!(matches!(parse_export_binary(&b), Err(Error::Parse(_))));
+    // `i` must be the next index of its table; the encoder refuses to renumber.
+    let skipped = [META, br#"{"in":2,"str":{"pre":0,"str":"x"}}
+"#]
+    .concat();
+    assert!(encode_export(&skipped).is_err());
+    // A non-minimal varint (a name's prefix 0 written as 0x80 0x00).
+    let ok = encode_export(&[META, br#"{"in":1,"str":{"pre":0,"str":"x"}}
+"#]
+    .concat())
+    .unwrap();
+    assert!(parse_export_binary(&ok).is_ok());
+    let at = ok.len() - 3; // tag, pre, len, 'x'
+    let mut long = ok[..at].to_vec();
+    long.extend_from_slice(&[0x80, 0x00]);
+    long.extend_from_slice(&ok[at + 1..]);
+    assert!(parse_export_binary(&long).is_err());
+    // Blank lines are refused, as the NDJSON parser refuses them.
+    assert!(encode_export(&[META, b"\n"].concat()).is_err());
 }
 
 /// Stack-depth probe: `PROBE_STACK=<bytes> cargo test --release stack_probe -- --ignored`.
@@ -286,6 +400,15 @@ fn unsafe_marker_is_rejected() {
 "#;
     let r = check_export(&req, export, &PublicWitness::default());
     assert!(matches!(r, Err(Error::Policy(_))), "{r:?}");
+    // The binary decoder refuses each unsafe flag before nanoda sees the record.
+    for rec in [
+        &br#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":true}}"#[..],
+        br#"{"opaque":{"name":1,"levelParams":[],"type":0,"value":0,"isUnsafe":true}}"#,
+        br#"{"def":{"name":1,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"partial"}}"#,
+    ] {
+        let r = parse_export_binary(&encode_export(&[META, rec, b"\n"].concat()).unwrap());
+        assert!(matches!(r, Err(Error::Policy(_))), "{}: {:?}", String::from_utf8_lossy(rec), r.map(|_| ()));
+    }
 }
 
 /// The single-pass unsafe scan flags exactly what the three-pass one did, on every sample export

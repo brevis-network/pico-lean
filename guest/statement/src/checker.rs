@@ -10,10 +10,10 @@ use nanoda_lib::expr::Expr;
 use nanoda_lib::level::Level;
 use nanoda_lib::util::{ExportFile, ExprPtr, NamePtr};
 
-use crate::canon::{has_unsafe_marker, name_key_of_str, parse_export, Analysis, Kind};
+use crate::canon::{encode_export, name_key_of_str, parse_export, parse_export_binary, Analysis, Kind};
 use crate::merkle::{verify_membership, verify_non_membership, PublicEnvTree};
 use crate::{
-    axiom_whitelist_digest, checker_id, export_format_version, DetMap, DetSet, Error, GuestRequest,
+    axiom_whitelist_digest, checker_id, DetMap, DetSet, Error, GuestRequest,
     PublicStatement, PublicWitness, FORMAT_VERSION, KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED,
 };
 
@@ -41,19 +41,27 @@ pub fn build_witness(tree: &PublicEnvTree, export_ndjson: &[u8]) -> Result<Publi
     Ok(w)
 }
 
-/// Check an export against the request and witness; on success, the statement to commit.
+/// [`check_export_binary`] on the binary encoding of an NDJSON export.
 pub fn check_export(
     request: &GuestRequest,
     export_ndjson: &[u8],
     witness: &PublicWitness,
 ) -> Result<PublicStatement, Error> {
-    if export_format_version(export_ndjson)? != LEAN_EXPORT_FORMAT {
+    check_export_binary(request, &encode_export(export_ndjson)?, witness)
+}
+
+/// Check a binary export against the request and witness; on success, the statement to commit.
+/// This is what the guest runs.
+pub fn check_export_binary(
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness: &PublicWitness,
+) -> Result<PublicStatement, Error> {
+    // An unsafe or partial record is refused while decoding, before nanoda would exit on it.
+    let (mut ef, format) = parse_export_binary(export_bin)?;
+    if format != LEAN_EXPORT_FORMAT {
         return Err(Error::Policy("unsupported export format".into()));
     }
-    if has_unsafe_marker(export_ndjson) {
-        return Err(Error::Policy("unsafe or partial declaration in the export".into()));
-    }
-    let mut ef = parse_export(export_ndjson)?;
     let a = Analysis::new(&ef)?;
     let root = &request.public_env_root;
     let n = witness.leaf_count;

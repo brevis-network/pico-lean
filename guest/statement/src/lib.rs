@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use canon::{
-    axiom_whitelist_digest, axiom_whitelist_from, default_axiom_whitelist, export_format_version,
-    name_key_of_str, parse_export, statement_digest,
+    axiom_whitelist_digest, axiom_whitelist_from, default_axiom_whitelist, encode_export, export_format_version,
+    name_key_of_str, parse_export, parse_export_binary, statement_digest,
 };
-pub use checker::{build_witness, check_export};
+pub use checker::{build_witness, check_export, check_export_binary};
 pub use merkle::{EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof, PublicEnvTree};
 
 /// Deterministic hash collections (no `RandomState`, which needs an entropy source the guest
@@ -28,8 +28,8 @@ pub const FORMAT_VERSION: u32 = 1;
 /// The checker the guest runs: nanoda_lib at this commit, with `vendor/PATCHES.md` applied, and
 /// this guest version. Changing either changes `checker_id`.
 pub const NANODA_COMMIT: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
-pub const NANODA_PATCH: &str = "pub-inductive-fields-v1";
-pub const GUEST_VERSION: &str = "pico-lean-guest 0.1.1";
+pub const NANODA_PATCH: &str = "pub-inductive-fields-v1+binary-export-v1";
+pub const GUEST_VERSION: &str = "pico-lean-guest 0.2.0";
 
 /// The axioms admitted by default; `sorryAx` is never admitted, whatever the whitelist says.
 pub const DEFAULT_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -238,6 +238,23 @@ impl<'a> Reader<'a> {
     fn digest(&mut self) -> Result<Digest32, Error> {
         Ok(self.take(32)?.try_into().unwrap())
     }
+    fn u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, Error> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn flag(&mut self) -> Result<bool, Error> {
+        match self.take(1)?[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Decode("bad flag byte".into())),
+        }
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>, Error> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
     fn string(&mut self) -> Result<String, Error> {
         let n = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| Error::Decode("non-utf8 string".into()))
@@ -245,27 +262,108 @@ impl<'a> Reader<'a> {
 }
 
 /// The guest input as the four elements the guest reads with `read_vec`, in order: salt, request,
-/// export, witness. The host pushes each with `Stdin::write_bytes`.
+/// export (binary, see [`encode_export`]), witness (see [`encode_witness`]). The host pushes each with `Stdin::write_bytes`.
 pub fn guest_input_elements(
     salt: &[u8; 32],
     request: &GuestRequest,
     export_ndjson: &[u8],
     witness: &PublicWitness,
-) -> Vec<Vec<u8>> {
-    vec![
+) -> Result<Vec<Vec<u8>>, Error> {
+    Ok(vec![
         salt.to_vec(),
         bincode::serialize(request).expect("request serializes"),
-        export_ndjson.to_vec(),
-        bincode::serialize(witness).expect("witness serializes"),
-    ]
+        encode_export(export_ndjson)?,
+        encode_witness(witness),
+    ])
 }
 
 pub fn decode_request(b: &[u8]) -> Result<GuestRequest, Error> {
     bincode::deserialize(b).map_err(|e| Error::Decode(format!("request: {e}")))
 }
 
+const WITNESS_MAGIC: &[u8; 4] = b"PLW\x01";
+
+/// The witness as the guest reads it: little-endian integers, `u32` lengths, digests as raw bytes.
+/// Far cheaper to decode in the guest than bincode, which reads a digest byte by byte.
+pub fn encode_witness(w: &PublicWitness) -> Vec<u8> {
+    fn bytes(out: &mut Vec<u8>, b: &[u8]) {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    fn path(out: &mut Vec<u8>, p: &MembershipProof) {
+        out.extend_from_slice(&p.index.to_le_bytes());
+        out.extend_from_slice(&(p.siblings.len() as u32).to_le_bytes());
+        p.siblings.iter().for_each(|s| out.extend_from_slice(s));
+    }
+    fn neighbor(out: &mut Vec<u8>, n: &Option<NeighborProof>) {
+        let Some(n) = n else { return out.push(0) };
+        out.push(1);
+        bytes(out, &n.key);
+        out.extend_from_slice(&n.digest);
+        out.push(n.axioms_ok as u8);
+        path(out, &n.proof);
+    }
+    let mut out = WITNESS_MAGIC.to_vec();
+    out.extend_from_slice(&w.leaf_count.to_le_bytes());
+    out.extend_from_slice(&(w.public.len() as u32).to_le_bytes());
+    for (k, p) in &w.public {
+        bytes(&mut out, k);
+        path(&mut out, p);
+    }
+    out.extend_from_slice(&(w.private.len() as u32).to_le_bytes());
+    for (k, p) in &w.private {
+        bytes(&mut out, k);
+        neighbor(&mut out, &p.left);
+        neighbor(&mut out, &p.right);
+    }
+    out
+}
+
 pub fn decode_witness(b: &[u8]) -> Result<PublicWitness, Error> {
-    bincode::deserialize(b).map_err(|e| Error::Decode(format!("witness: {e}")))
+    let mut r = Reader { b, pos: 0 };
+    if r.take(4)? != WITNESS_MAGIC {
+        return Err(Error::Decode("witness: bad magic".into()));
+    }
+    // Every entry takes at least one byte, so a count past the remaining input is refused before
+    // anything is allocated for it.
+    fn count(r: &mut Reader<'_>) -> Result<usize, Error> {
+        let n = r.u32()? as usize;
+        if n > r.b.len() - r.pos {
+            return Err(Error::Decode("witness: count past end".into()));
+        }
+        Ok(n)
+    }
+    fn path(r: &mut Reader<'_>) -> Result<MembershipProof, Error> {
+        let index = r.u64()?;
+        let n = count(r)?;
+        let siblings = (0..n).map(|_| r.digest()).collect::<Result<_, _>>()?;
+        Ok(MembershipProof { index, siblings })
+    }
+    fn neighbor(r: &mut Reader<'_>) -> Result<Option<NeighborProof>, Error> {
+        if !r.flag()? {
+            return Ok(None);
+        }
+        let key = r.bytes()?;
+        let digest = r.digest()?;
+        let axioms_ok = r.flag()?;
+        Ok(Some(NeighborProof { key, digest, axioms_ok, proof: path(r)? }))
+    }
+    let leaf_count = r.u64()?;
+    let n = count(&mut r)?;
+    let mut public = Vec::with_capacity(n);
+    for _ in 0..n {
+        public.push((r.bytes()?, path(&mut r)?));
+    }
+    let n = count(&mut r)?;
+    let mut private = Vec::with_capacity(n);
+    for _ in 0..n {
+        let key = r.bytes()?;
+        private.push((key, NonMembershipProof { left: neighbor(&mut r)?, right: neighbor(&mut r)? }));
+    }
+    if r.pos != b.len() {
+        return Err(Error::Decode("witness: trailing bytes".into()));
+    }
+    Ok(PublicWitness { leaf_count, public, private })
 }
 
 #[cfg(test)]

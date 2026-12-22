@@ -2,7 +2,7 @@
 //! bytes, and run the same check natively for comparison.
 //!
 //! mkinput <pub.ndjson> <challenge.ndjson> <private.ndjson> <target> <out-dir>
-//! writes out-dir/{salt.bin,request.bin,witness.bin,expected.bin} and prints timings.
+//! writes out-dir/{salt.bin,request.bin,export.bin,witness.bin,expected.bin} and prints timings.
 use pico_lean_statement::*;
 use std::time::Instant;
 
@@ -47,9 +47,10 @@ fn main() {
     };
     eprintln!("witness: {} public, {} private names", witness.public.len(), witness.private.len());
     let req = GuestRequest { target: target.clone(), axiom_whitelist: w, public_env_root: tree.root(), verifier_challenge: vc };
-    let els = guest_input_elements(&[0x5a; 32], &req, &export, &witness);
+    let els = guest_input_elements(&[0x5a; 32], &req, &export, &witness).unwrap();
     std::fs::write(out.join("salt.bin"), &els[0]).unwrap();
     std::fs::write(out.join("request.bin"), &els[1]).unwrap();
+    std::fs::write(out.join("export.bin"), &els[2]).unwrap();
     std::fs::write(out.join("witness.bin"), &els[3]).unwrap();
     let t = Instant::now();
     let r = std::thread::Builder::new()

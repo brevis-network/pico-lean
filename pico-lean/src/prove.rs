@@ -201,9 +201,21 @@ pub fn run(a: ProveArgs) -> Result<()> {
     // guessed proof.
     let mut salt = [0u8; 32];
     getrandom::getrandom(&mut salt).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
-    let elements = stmt::guest_input_elements(&salt, &request, &guest_export, &witness);
-    let (request_path, witness_path) = (out.private("request.bin"), out.private("witness.bin"));
+    let elements =
+        stmt::guest_input_elements(&salt, &request, &guest_export, &witness).map_err(|e| {
+            private_error(
+                "the guest export cannot be encoded",
+                e,
+                &out.private("encode.log"),
+            )
+        })?;
+    let (request_path, guest_bin_path, witness_path) = (
+        out.private("request.bin"),
+        out.private("guest-export.bin"),
+        out.private("witness.bin"),
+    );
     std::fs::write(&request_path, &elements[1])?;
+    std::fs::write(&guest_bin_path, &elements[2])?;
     std::fs::write(&witness_path, &elements[3])?;
 
     let elf = load_elf(a.elf.as_deref())?;
@@ -214,7 +226,7 @@ pub fn run(a: ProveArgs) -> Result<()> {
         let heap = heapsim::guest_heap_bytes(&elf)?;
         let expected = expected.as_ref().context("no expected statement")?;
         let estimate = precheck::run(
-            &guest_export_path,
+            &guest_bin_path,
             &request_path,
             &witness_path,
             expected,

@@ -1,5 +1,5 @@
-//! Native fast-fail before proving: the statement crate's `check_export`, the same code the guest
-//! runs, over the exact guest input. Nobody trusts its result; it only saves a long proof the
+//! Native fast-fail before proving: the statement crate's `check_export_binary`, the same code the
+//! guest runs, over the exact guest input. Nobody trusts its result; it only saves a long proof the
 //! guest would reject.
 //!
 //! nanoda panics on ill-typed input and exits the process on some records (unsafe/partial
@@ -166,7 +166,7 @@ pub fn check_in_process(
     let export = std::fs::read(export)?;
     let request = stmt::decode_request(&std::fs::read(request)?)?;
     let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
-    let statement = stmt::check_export(&request, &export, &witness)?;
+    let statement = stmt::check_export_binary(&request, &export, &witness)?;
     eprintln!("precheck passed");
     // Stop the model before the output below allocates.
     let stats = heapsim::stop();

@@ -27,11 +27,11 @@ const DOMAIN_BLOCK: &[u8] = b"pico-lean/block/v1\0";
 const DOMAIN_STATEMENT: &[u8] = b"pico-lean/statement/v1\0";
 const DOMAIN_AXIOMS: &[u8] = b"pico-lean/axioms/v1\0";
 
-/// Parse an export with the checker's own parser. Every safe axiom is admitted by the parser
-/// (no name-string whitelist); the axiom policy is enforced afterwards on structured names and
-/// digests. The parser itself rejects unsafe and partial records (exit 2 / panic).
-pub fn parse_export(export_ndjson: &[u8]) -> Result<ExportFile<'static>, Error> {
-    let config: Config = serde_json::from_value(serde_json::json!({
+/// The checker's parser configuration. Every safe axiom is admitted by the parser (no
+/// name-string whitelist); the axiom policy is enforced afterwards on structured names and
+/// digests.
+fn checker_config() -> Result<Config, Error> {
+    serde_json::from_value(serde_json::json!({
         "export_file_path": null,
         "permitted_axioms": null,
         "unpermitted_axiom_hard_error": false,
@@ -43,13 +43,41 @@ pub fn parse_export(export_ndjson: &[u8]) -> Result<ExportFile<'static>, Error> 
         "pp_output_path": null,
         "print_axioms": false,
     }))
-    .map_err(|e| Error::Parse(format!("config: {e}")))?;
-    let (ef, skipped) = nanoda_lib::parser::parse_export_file(export_ndjson, config)
+    .map_err(|e| Error::Parse(format!("config: {e}")))
+}
+
+/// Parse an NDJSON export with the checker's own parser. The parser itself rejects unsafe and
+/// partial records (exit 2 / panic).
+pub fn parse_export(export_ndjson: &[u8]) -> Result<ExportFile<'static>, Error> {
+    let (ef, skipped) = nanoda_lib::parser::parse_export_file(export_ndjson, checker_config()?)
         .map_err(|e| Error::Parse(e.to_string()))?;
     if !skipped.is_empty() {
         return Err(Error::Parse("parser skipped axioms".into()));
     }
     Ok(ef)
+}
+
+/// The guest's form of an export: nanoda's binary encoding of the same records (host side,
+/// untrusted; the guest's decoder runs every check of the NDJSON parser).
+pub fn encode_export(export_ndjson: &[u8]) -> Result<Vec<u8>, Error> {
+    nanoda_lib::parser::binary::ndjson_to_binary(export_ndjson).map_err(|e| Error::Parse(format!("encoding the export: {e}")))
+}
+
+/// Parse a binary export (see [`encode_export`]); also returns its format version. Builds the same
+/// `ExportFile` as [`parse_export`] on the NDJSON it was encoded from.
+pub fn parse_export_binary(export_bin: &[u8]) -> Result<(ExportFile<'static>, String), Error> {
+    use nanoda_lib::parser::binary::{parse_export_binary, UnsafeRecord};
+    let (ef, skipped, format) = parse_export_binary(export_bin, checker_config()?).map_err(|e| {
+        if e.is::<UnsafeRecord>() {
+            Error::Policy("unsafe or partial declaration in the export".into())
+        } else {
+            Error::Parse(e.to_string())
+        }
+    })?;
+    if !skipped.is_empty() {
+        return Err(Error::Parse("parser skipped axioms".into()));
+    }
+    Ok((ef, format))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> bool {
@@ -60,7 +88,8 @@ const UNSAFE_MARKERS: [&[u8]; 3] = [b"\"isUnsafe\":true", b"\"safety\":\"unsafe\
 
 /// Whether the export carries an unsafe or partial record, as the Lean exporter writes them.
 /// (Other spellings still reach nanoda's parser, which exits non-zero on them.) One pass: every
-/// marker starts with a quote, so only quote positions are compared.
+/// marker starts with a quote, so only quote positions are compared. Host side; the guest reads
+/// the flags from the binary records instead.
 pub fn has_unsafe_marker(export_ndjson: &[u8]) -> bool {
     let mut rest = export_ndjson;
     while let Some(i) = rest.iter().position(|&c| c == b'"') {
