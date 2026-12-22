@@ -97,7 +97,8 @@ separate crate built with `cargo pico build`.
    public name and a non-membership proof for every private one.
 6. **Native precheck** (`precheck::run`). Runs the same `check_export` natively in a child process
    (nanoda can panic or exit on bad input), with a model of the guest's allocator
-   (`heapsim`) that stops the child with exit 75 if the guest would run out of heap. It must
+   (`heapsim`) that stops the child with exit 75 if the guest would run out of heap. A child still
+   running at `--precheck-timeout` (default 30 minutes) is killed and `prove` fails. It must
    produce exactly the expected statement. Its output is a cycle and chunk estimate. It is only a
    time saver: the prover controls it, so nothing relies on it.
 7. **Prove** with a fresh 32-byte salt from the OS RNG, in Pico whitelist mode
@@ -322,6 +323,7 @@ the feature, `--fault` is hidden and refused. The kinds (`witness.rs`):
 | `dup-member:<name>` | duplicate a public entry |
 | `forge-env:<ndjson>` | build a consistent forged public environment (the real leaves with their own flags, plus every declaration of the given export marked axiom-clean) before pruning |
 | `force-private:<name>` / `force-public:<name>` | skip pruning and host policy; send the whole export with the named declarations forced private (empty proof) or public (real path) |
+| `precheck-hang:` | make the precheck child echo its input to its log and never return, to exercise `--precheck-timeout` |
 
 Combined with `--export <ndjson> --skip-precheck --execute-only`, these drive the "B" and "G" cases
 of the matrix.
