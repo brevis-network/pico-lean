@@ -14,7 +14,7 @@ use nanoda_lib::level::Level;
 use nanoda_lib::name::Name;
 use nanoda_lib::util::{Config, ExportFile, ExprPtr, LevelPtr, LevelsPtr, NamePtr, TcCtx};
 
-use crate::{sha256, AxiomSpec, DetMap, DetSet, Digest32, Error, DEFAULT_AXIOMS, NEVER_ADMITTED};
+use crate::{sha256, AxiomSpec, DetMap, DetSet, Digest32, Error, NEVER_ADMITTED};
 
 const DOMAIN_EXPR: &[u8] = b"pico-lean/expr/v1\0";
 const DOMAIN_DECL: &[u8] = b"pico-lean/decl/v1\0";
@@ -43,6 +43,7 @@ fn checker_config() -> Result<Config, Error> {
 
 /// Parse an NDJSON export with the checker's own parser. The parser itself rejects unsafe and
 /// partial records (exit 2 / panic).
+#[cfg(feature = "host")]
 pub fn parse_export(export_ndjson: &[u8]) -> Result<ExportFile<'static>, Error> {
     let (ef, skipped) = nanoda_lib::parser::parse_export_file(export_ndjson, checker_config()?)
         .map_err(|e| Error::Parse(e.to_string()))?;
@@ -54,6 +55,7 @@ pub fn parse_export(export_ndjson: &[u8]) -> Result<ExportFile<'static>, Error> 
 
 /// The guest's form of an export: nanoda's binary encoding of the same records (host side,
 /// untrusted; the guest's decoder runs every check of the NDJSON parser).
+#[cfg(feature = "host")]
 pub fn encode_export(export_ndjson: &[u8]) -> Result<Vec<u8>, Error> {
     nanoda_lib::parser::binary::ndjson_to_binary(export_ndjson).map_err(|e| Error::Parse(format!("encoding the export: {e}")))
 }
@@ -75,16 +77,19 @@ pub fn parse_export_binary(export_bin: &[u8]) -> Result<(ExportFile<'static>, St
     Ok((ef, format))
 }
 
+#[cfg(feature = "host")]
 fn find(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
+#[cfg(feature = "host")]
 const UNSAFE_MARKERS: [&[u8]; 3] = [b"\"isUnsafe\":true", b"\"safety\":\"unsafe\"", b"\"safety\":\"partial\""];
 
 /// Whether the export carries an unsafe or partial record, as the Lean exporter writes them.
 /// (Other spellings still reach nanoda's parser, which exits non-zero on them.) One pass: every
 /// marker starts with a quote, so only quote positions are compared. Host side; the guest reads
 /// the flags from the binary records instead.
+#[cfg(feature = "host")]
 pub fn has_unsafe_marker(export_ndjson: &[u8]) -> bool {
     let mut rest = export_ndjson;
     while let Some(i) = rest.iter().position(|&c| c == b'"') {
@@ -98,7 +103,7 @@ pub fn has_unsafe_marker(export_ndjson: &[u8]) -> bool {
 }
 
 /// The three-pass search `has_unsafe_marker` replaced; kept to test that both agree.
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 pub(crate) fn has_unsafe_marker_reference(export_ndjson: &[u8]) -> bool {
     UNSAFE_MARKERS.iter().any(|m| find(export_ndjson, m))
 }
@@ -107,6 +112,7 @@ pub(crate) fn has_unsafe_marker_reference(export_ndjson: &[u8]) -> bool {
 /// unsafe). Declarations referring to a dropped one are left dangling, which
 /// [`Analysis::axiom_clean_units`] counts as unclean. For building the public environment only.
 /// Returns the filtered export and the number of records dropped.
+#[cfg(feature = "host")]
 pub fn strip_unsafe(export_ndjson: &[u8]) -> Result<(Vec<u8>, usize), Error> {
     let mut out = Vec::with_capacity(export_ndjson.len());
     let mut dropped = 0;
@@ -128,6 +134,7 @@ pub fn strip_unsafe(export_ndjson: &[u8]) -> Result<(Vec<u8>, usize), Error> {
     Ok((out, dropped))
 }
 
+#[cfg(feature = "host")]
 fn record_unsafe(v: &serde_json::Value) -> bool {
     match v {
         serde_json::Value::Object(m) => m.iter().any(|(k, x)| {
@@ -141,6 +148,7 @@ fn record_unsafe(v: &serde_json::Value) -> bool {
 }
 
 /// `format.version` from the export's `meta` line.
+#[cfg(feature = "host")]
 pub fn export_format_version(export_ndjson: &[u8]) -> Result<String, Error> {
     let first = export_ndjson.split(|&b| b == b'\n').next().unwrap_or(&[]);
     let v: serde_json::Value =
@@ -437,14 +445,6 @@ fn kind(d: &Declar) -> Kind {
     }
 }
 
-/// The digest of the target theorem's statement: its key and type, and every unit its type
-/// reaches (definitions with values, theorems by type only, inductive blocks whole, projection
-/// structure names included).
-pub fn statement_digest(export_ndjson: &[u8], target: &str) -> Result<Digest32, Error> {
-    let ef = parse_export(export_ndjson)?;
-    Ok(Analysis::new(&ef)?.statement(target)?.0)
-}
-
 pub fn axiom_whitelist_digest(w: &[AxiomSpec]) -> Digest32 {
     let mut specs: Vec<&AxiomSpec> = w.iter().collect();
     specs.sort_by(|a, b| (a.name.as_bytes(), a.digest).cmp(&(b.name.as_bytes(), b.digest)));
@@ -460,27 +460,27 @@ pub fn axiom_whitelist_digest(w: &[AxiomSpec]) -> Digest32 {
 
 /// The specs of the named axioms, as declared in the given export. Every name must be present
 /// and be an axiom there; `sorryAx` is refused.
+#[cfg(feature = "host")]
 pub fn axiom_whitelist_from(export_ndjson: &[u8], names: &[&str]) -> Result<Vec<AxiomSpec>, Error> {
-    let ef = parse_export(export_ndjson)?;
-    let a = Analysis::new(&ef)?;
+    whitelist_of(&Analysis::new(&parse_export(export_ndjson)?)?, names)
+}
+
+/// [`axiom_whitelist_from`] on an analysed export.
+#[cfg(feature = "host")]
+pub fn whitelist_of(a: &Analysis, names: &[&str]) -> Result<Vec<AxiomSpec>, Error> {
     names
         .iter()
         .map(|name| {
             if *name == NEVER_ADMITTED {
                 return Err(Error::Policy("sorryAx cannot be whitelisted".into()));
             }
-            let i = a.find_key(&name_key_of_str(name)).ok_or_else(|| Error::Policy(format!("{name} not found")))?;
+            let i = a.find_key(&name_key_of_str(name)).ok_or_else(|| Error::Policy(format!("axiom {name} not in export")))?;
             if a.kinds[i] != Kind::Axiom {
                 return Err(Error::Policy(format!("{name} is not an axiom")));
             }
             Ok(AxiomSpec { name: name.to_string(), digest: a.decl_digests[i] })
         })
         .collect()
-}
-
-/// propext, Classical.choice and Quot.sound, from an export that declares all three.
-pub fn default_axiom_whitelist(export_ndjson_containing_them: &[u8]) -> Result<Vec<AxiomSpec>, Error> {
-    axiom_whitelist_from(export_ndjson_containing_them, &DEFAULT_AXIOMS)
 }
 
 fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {

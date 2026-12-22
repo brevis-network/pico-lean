@@ -6,16 +6,18 @@
 pub mod canon;
 pub mod checker;
 pub mod merkle;
+#[cfg(feature = "host")]
 pub mod pubenv;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use canon::{
-    axiom_whitelist_digest, axiom_whitelist_from, default_axiom_whitelist, encode_export, export_format_version,
-    name_key_of_str, parse_export, parse_export_binary, statement_digest,
-};
-pub use checker::{build_witness, check_export, check_export_binary};
+pub use canon::{axiom_whitelist_digest, name_key_of_str, parse_export_binary};
+#[cfg(feature = "host")]
+pub use canon::{axiom_whitelist_from, encode_export, export_format_version, parse_export};
+pub use checker::check_export_binary;
+#[cfg(feature = "host")]
+pub use checker::{build_witness, check_export};
 pub use merkle::{EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof, PublicEnvTree};
 
 /// Deterministic hash collections (no `RandomState`, which needs an entropy source the guest
@@ -137,6 +139,7 @@ impl PublicStatement {
     /// The statement a verifier expects, from the Challenge export alone. The verifier compares
     /// `expected(..).encode()` with the committed bytes for equality. Refuses a Challenge whose
     /// statement closure uses an axiom outside the whitelist.
+    #[cfg(feature = "host")]
     pub fn expected(
         challenge_export: &[u8],
         target: &str,
@@ -263,6 +266,7 @@ impl<'a> Reader<'a> {
 
 /// The guest input as the four elements the guest reads with `read_vec`, in order: salt, request,
 /// export (binary, see [`encode_export`]), witness (see [`encode_witness`]). The host pushes each with `Stdin::write_bytes`.
+#[cfg(feature = "host")]
 pub fn guest_input_elements(
     salt: &[u8; 32],
     request: &GuestRequest,
@@ -285,6 +289,7 @@ const WITNESS_MAGIC: &[u8; 4] = b"PLW\x01";
 
 /// The witness as the guest reads it: little-endian integers, `u32` lengths, digests as raw bytes.
 /// Far cheaper to decode in the guest than bincode, which reads a digest byte by byte.
+#[cfg(feature = "host")]
 pub fn encode_witness(w: &PublicWitness) -> Vec<u8> {
     fn bytes(out: &mut Vec<u8>, b: &[u8]) {
         out.extend_from_slice(&(b.len() as u32).to_le_bytes());

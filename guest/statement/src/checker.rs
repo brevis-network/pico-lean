@@ -10,8 +10,12 @@ use nanoda_lib::expr::Expr;
 use nanoda_lib::level::Level;
 use nanoda_lib::util::{ExportFile, ExprPtr, NamePtr};
 
-use crate::canon::{encode_export, name_key_of_str, parse_export, parse_export_binary, Analysis, Kind};
-use crate::merkle::{verify_membership, verify_non_membership, PublicEnvTree};
+use crate::canon::{name_key_of_str, parse_export_binary, Analysis, Kind};
+#[cfg(feature = "host")]
+use crate::canon::{encode_export, parse_export};
+#[cfg(feature = "host")]
+use crate::merkle::PublicEnvTree;
+use crate::merkle::{verify_membership, verify_non_membership};
 use crate::{
     axiom_whitelist_digest, checker_id, DetMap, DetSet, Error, GuestRequest,
     PublicStatement, PublicWitness, FORMAT_VERSION, KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED,
@@ -20,6 +24,7 @@ use crate::{
 /// Build the witness the guest needs (host side). A unit is public when every member name is in
 /// the tree with this unit's digest and a clean axiom closure; otherwise all its names must be
 /// absent from the tree.
+#[cfg(feature = "host")]
 pub fn build_witness(tree: &PublicEnvTree, export_ndjson: &[u8]) -> Result<PublicWitness, Error> {
     let ef = parse_export(export_ndjson)?;
     let a = Analysis::new(&ef)?;
@@ -42,6 +47,7 @@ pub fn build_witness(tree: &PublicEnvTree, export_ndjson: &[u8]) -> Result<Publi
 }
 
 /// [`check_export_binary`] on the binary encoding of an NDJSON export.
+#[cfg(feature = "host")]
 pub fn check_export(
     request: &GuestRequest,
     export_ndjson: &[u8],

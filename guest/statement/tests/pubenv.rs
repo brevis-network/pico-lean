@@ -10,7 +10,7 @@ use pico_lean_statement::checker::check_export;
 use pico_lean_statement::pubenv::{
     build_public_env_with, prune_for_guest, verify_membership, verify_non_membership, EnvLeaf, PublicEnvTree,
 };
-use pico_lean_statement::{name_key_of_str, GuestRequest};
+use pico_lean_statement::{canon::Analysis, name_key_of_str, parse_export, GuestRequest};
 
 fn export(name: &str) -> Option<Vec<u8>> {
     let dir = PathBuf::from(std::env::var_os("PICO_LEAN_EXPORTS")?);
@@ -34,7 +34,9 @@ fn root_is_deterministic_and_blocks_share_one_digest() {
     let a = build_public_env_with(&e, None, false).unwrap();
     let b = build_public_env_with(&e, None, false).unwrap();
     assert_eq!(a.tree.root(), b.tree.root());
-    assert_eq!(a.stats.leaves as usize, a.stats.decls);
+    // One leaf per declaration.
+    let decls = Analysis::new(&parse_export(&e).unwrap()).unwrap().keys.len();
+    assert_eq!(a.tree.len() as usize, decls);
     // Nat's block: the type, both constructors and the recursor carry the same unit digest.
     let get = |n: &str| a.tree.get(&name_key_of_str(n)).unwrap().clone();
     let nat = get("Nat");
@@ -105,10 +107,10 @@ fn prune_and_check(sample: &str, ns: &str, target: &str) {
     let Some(sol) = export(&format!("{sample}-solution.ndjson")) else { return };
     let (tree, whitelist) = library(&sol, ns);
     let pruned = prune_for_guest(&sol, &tree).unwrap();
-    let s = &pruned.stats;
-    eprintln!("{sample}: {} -> {} bytes, {:?}", s.input_bytes, s.output_bytes, s);
-    assert!(s.output_bytes < s.input_bytes);
-    assert!(s.private_decls > 0 && s.public_decls > 0);
+    let (w, n) = (&pruned.witness, pruned.export.len());
+    eprintln!("{sample}: {} -> {n} bytes, {} public and {} private names", sol.len(), w.public.len(), w.private.len());
+    assert!(n < sol.len());
+    assert!(!w.private.is_empty() && !w.public.is_empty());
     let req = GuestRequest { target: target.into(), axiom_whitelist: whitelist, public_env_root: tree.root(), verifier_challenge: [7; 32] };
     let st = check_export(&req, &pruned.export, &pruned.witness).unwrap();
     assert_eq!(st.public_env_root, tree.root());

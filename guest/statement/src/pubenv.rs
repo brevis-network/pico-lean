@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::canon::{name_key_of_str, parse_export, strip_unsafe, Analysis, Kind};
+use crate::canon::{name_key_of_str, parse_export, strip_unsafe, whitelist_of, Analysis, Kind};
 pub use crate::merkle::{
     verify_membership, verify_non_membership, EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof,
     PublicEnvTree,
@@ -24,14 +24,9 @@ use crate::{AxiomSpec, Error, PublicWitness, DEFAULT_AXIOMS, KERNEL_NAMES, NEVER
 
 #[derive(Debug, Clone, Default)]
 pub struct BuildStats {
-    pub decls: usize,
-    pub units: usize,
-    pub inductive_units: usize,
-    pub leaves: u64,
     pub unsafe_records_dropped: usize,
     /// Units whose closure leaves the whitelist: (member names, offending axioms / missing names).
     pub unclean_units: Vec<(Vec<String>, Vec<String>)>,
-    pub unclean_decls: usize,
     /// Kernel-special names that are absent or unclean.
     pub missing_kernel_names: Vec<String>,
 }
@@ -40,12 +35,6 @@ pub struct PublicEnv {
     pub tree: PublicEnvTree,
     pub whitelist: Vec<AxiomSpec>,
     pub stats: BuildStats,
-}
-
-/// The public environment of a full export (with bodies), default whitelist taken from the
-/// export itself. Fails unless every kernel-special name is a clean leaf.
-pub fn build_public_env(export_ndjson_with_bodies: &[u8]) -> Result<PublicEnvTree, Error> {
-    Ok(build_public_env_with(export_ndjson_with_bodies, None, true)?.tree)
 }
 
 /// `whitelist = None`: `DEFAULT_AXIOMS` as declared in the export. `strict`: require every
@@ -71,17 +60,10 @@ pub fn build_public_env_with(
         }
     };
     let clean = a.axiom_clean_units(&whitelist);
-    let mut stats = BuildStats {
-        decls: a.keys.len(),
-        units: a.units.len(),
-        inductive_units: a.units.iter().filter(|u| u.1 - u.0 > 1 || a.kinds[u.0] == Kind::Inductive).count(),
-        unsafe_records_dropped,
-        ..Default::default()
-    };
+    let mut stats = BuildStats { unsafe_records_dropped, ..Default::default() };
     let mut leaves = Vec::with_capacity(a.keys.len());
     for (u, &(s, e, digest)) in a.units.iter().enumerate() {
         if !clean[u] {
-            stats.unclean_decls += e - s;
             stats.unclean_units.push((a.names[s..e].to_vec(), bad_roots(&a, &whitelist, u)));
         }
         for i in s..e {
@@ -100,22 +82,7 @@ pub fn build_public_env_with(
         )));
     }
     let tree = PublicEnvTree::new(leaves)?;
-    stats.leaves = tree.len();
     Ok(PublicEnv { tree, whitelist, stats })
-}
-
-/// AxiomSpecs of the named axioms as declared in an analysed export.
-pub fn whitelist_of(a: &Analysis, names: &[&str]) -> Result<Vec<AxiomSpec>, Error> {
-    names
-        .iter()
-        .map(|n| {
-            let i = a.find_key(&name_key_of_str(n)).ok_or_else(|| Error::Policy(format!("axiom {n} not in export")))?;
-            if a.kinds[i] != Kind::Axiom {
-                return Err(Error::Policy(format!("{n} is not an axiom")));
-            }
-            Ok(AxiomSpec { name: n.to_string(), digest: a.decl_digests[i] })
-        })
-        .collect()
 }
 
 fn unit_deps(a: &Analysis, u: usize, with_proofs: bool) -> (Vec<usize>, bool) {
@@ -172,22 +139,9 @@ fn bad_roots(a: &Analysis, whitelist: &[AxiomSpec], u: usize) -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 // Pruning a full-closure export for the guest (untrusted host code; the guest re-verifies).
 
-#[derive(Debug, Clone, Default)]
-pub struct PruneStats {
-    pub input_bytes: usize,
-    pub output_bytes: usize,
-    pub input_decls: usize,
-    pub private_units: usize,
-    pub private_decls: usize,
-    pub public_units: usize,
-    pub public_decls: usize,
-    pub public_theorems_stripped: usize,
-}
-
 pub struct Pruned {
     pub export: Vec<u8>,
     pub witness: PublicWitness,
-    pub stats: PruneStats,
 }
 
 /// Keep every private unit with everything checking it needs; of the public units keep only what
@@ -243,18 +197,10 @@ pub fn prune_for_guest(full_closure_export: &[u8], tree: &PublicEnvTree) -> Resu
         stack.extend(deps.into_iter().filter(|&d| !keep[d]));
     }
 
-    let mut stats = PruneStats { input_bytes: full_closure_export.len(), input_decls: a.keys.len(), ..Default::default() };
     let mut witness = PublicWitness { leaf_count: tree.len(), ..Default::default() };
     let mut keep_key: HashMap<Vec<u8>, bool> = HashMap::new();
     for u in (0..n).filter(|&u| keep[u]) {
         let (s, e, _) = a.units[u];
-        if public[u] {
-            stats.public_units += 1;
-            stats.public_decls += e - s;
-        } else {
-            stats.private_units += 1;
-            stats.private_decls += e - s;
-        }
         for i in s..e {
             let key = &a.keys[i];
             if public[u] {
@@ -270,10 +216,8 @@ pub fn prune_for_guest(full_closure_export: &[u8], tree: &PublicEnvTree) -> Resu
     }
     drop(a);
 
-    let (export, stripped) = rewrite(full_closure_export, &keep_key)?;
-    stats.public_theorems_stripped = stripped;
-    stats.output_bytes = export.len();
-    Ok(Pruned { export, witness, stats })
+    let export = rewrite(full_closure_export, &keep_key)?;
+    Ok(Pruned { export, witness })
 }
 
 // NDJSON names, enough to recompute structured keys of declaration records.
@@ -525,14 +469,13 @@ fn remap_decl(b: &mut Value, map: &dyn Fn(Tab, u64) -> u64) {
 }
 
 /// Keep the decl lines whose (first) name key is in `keep_key`, everything they reference, and
-/// renumber. Public theorems get `value := type`. Returns the export and the stripped count.
-fn rewrite(clean: &[u8], keep_key: &HashMap<Vec<u8>, bool>) -> Result<(Vec<u8>, usize), Error> {
+/// renumber. Public theorems get `value := type`.
+fn rewrite(clean: &[u8], keep_key: &HashMap<Vec<u8>, bool>) -> Result<Vec<u8>, Error> {
     let lines: Vec<&[u8]> = clean.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
     // Pass 1: tables of references, names for keys, kept decl lines.
     let mut names: HashMap<u64, (u64, NamePart)> = HashMap::new();
     let mut refs: [HashMap<u64, Vec<(Tab, u64)>>; 3] = Default::default();
     let mut kept_decls: Vec<(usize, Value)> = Vec::new();
-    let mut stripped = 0;
     let tab_ix = |t: Tab| t as usize;
     for (li, line) in lines.iter().enumerate() {
         if li == 0 {
@@ -548,7 +491,6 @@ fn rewrite(clean: &[u8], keep_key: &HashMap<Vec<u8>, bool>) -> Result<(Vec<u8>, 
                     if let Some(b) = v.get_mut("thm") {
                         let ty = b.get("type").cloned().unwrap_or(Value::Null);
                         b["value"] = ty;
-                        stripped += 1;
                     }
                 }
                 kept_decls.push((li, v));
@@ -625,7 +567,7 @@ fn rewrite(clean: &[u8], keep_key: &HashMap<Vec<u8>, bool>) -> Result<(Vec<u8>, 
         serde_json::to_writer(&mut out, &v).map_err(|e| Error::Encoding(e.to_string()))?;
         out.push(b'\n');
     }
-    Ok((out, stripped))
+    Ok(out)
 }
 
 /// The table and id of a name/level/expr line, without a full parse.

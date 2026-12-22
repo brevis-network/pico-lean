@@ -11,3 +11,9 @@ sha2 = "0.10.8"
 serde = { version = "1.0.205", features = ["derive"] }
 serde_json = "1"
 bincode = "=1.3.3"
+
+[features]
+default = ["host"]
+# Host-side code: NDJSON parsing and encoding, the public-environment builder and pruner, witness
+# building, the expected statement. The guest builds without it, so none of it is guest code.
+host = []

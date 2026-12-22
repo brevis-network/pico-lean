@@ -15,6 +15,12 @@ fn load(name: &str) -> Option<Vec<u8>> {
     exports_dir().map(|d| std::fs::read(d.join(format!("{name}.ndjson"))).unwrap())
 }
 
+/// The digest of `target`'s statement in an NDJSON export.
+fn statement_digest(export_ndjson: &[u8], target: &str) -> Result<Digest32, Error> {
+    let ef = parse_export(export_ndjson)?;
+    Ok(Analysis::new(&ef)?.statement(target)?.0)
+}
+
 /// nanoda recurses deeply; run on a big stack, as the guest does.
 fn big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(256 << 20).spawn(f).unwrap().join().unwrap()
