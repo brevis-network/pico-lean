@@ -40,10 +40,12 @@ pub struct ProveArgs {
     pub threads: Option<std::num::NonZeroUsize>,
     /// Emulation replay workers; `None` = 2 below 32 GB, else Pico's default.
     pub emulation_workers: Option<std::num::NonZeroUsize>,
+    /// log2 of the instructions per chunk (22 or 23); `None` = 23.
+    pub chunk_size_log2: Option<u8>,
 }
 
-/// Host memory in GB as Pico reads it (total, or the cgroup limit); 0 when unreadable.
-fn host_mem_gb() -> u64 {
+/// Host memory in GiB as Pico reads it (total, or the cgroup limit); 0 when unreadable.
+fn host_mem_gib() -> u64 {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     let total = sys.total_memory();
@@ -56,10 +58,10 @@ fn host_mem_gb() -> u64 {
     bytes >> 30
 }
 
-/// Default chunk concurrency for `mem_gb`: all chunk records stay resident during the RISC-V
+/// Default chunk concurrency for `mem_gib`: all chunk records stay resident during the RISC-V
 /// phase, so each extra chunk in flight costs tens of GB.
-fn default_concurrency(mem_gb: u64) -> usize {
-    (mem_gb.saturating_sub(30) / 35).clamp(1, 4) as usize
+fn default_concurrency(mem_gib: u64) -> usize {
+    (mem_gib.saturating_sub(30) / 35).clamp(1, 4) as usize
 }
 
 pub fn run(a: ProveArgs) -> Result<()> {
@@ -219,6 +221,8 @@ pub fn run(a: ProveArgs) -> Result<()> {
     std::fs::write(&witness_path, &elements[3])?;
 
     let elf = load_elf(a.elf.as_deref())?;
+    let mem_gib = host_mem_gib();
+    let chunk_log2 = a.chunk_size_log2.unwrap_or(23);
     if a.skip_precheck {
         eprintln!("warning: --skip-precheck: going to the guest without the native check");
     } else {
@@ -238,6 +242,7 @@ pub fn run(a: ProveArgs) -> Result<()> {
             &estimate,
             elements[2].len() as u64,
             heap,
+            chunk_log2,
             !a.execute_only,
             wrap.is_some(),
         );
@@ -249,38 +254,38 @@ pub fn run(a: ProveArgs) -> Result<()> {
     }
     // Whitelist mode is mandatory: only its proofs verify outside this process. It also fixes the
     // stacked height, so concurrency and threads are the only memory knobs.
-    let mut builder = Prover::builder(&elf).shipped_whitelist();
-    let mem_gb = host_mem_gb();
-    let concurrency = match (a.concurrency, std::env::var("PROVE_CONCURRENCY")) {
-        (Some(n), _) => {
-            builder = builder.concurrency(n);
-            n.to_string()
-        }
+    let mut builder = Prover::builder(&elf)
+        .shipped_whitelist()
+        .chunk_size(1 << chunk_log2);
+    let (concurrency, origin) = match (a.concurrency, std::env::var("PROVE_CONCURRENCY")) {
+        (Some(n), _) => (n, String::new()),
         // The SDK always passes its own concurrency down, so the variable is applied here.
         (None, Ok(v)) => {
             let n: std::num::NonZeroUsize = v
                 .trim()
                 .parse()
                 .with_context(|| format!("PROVE_CONCURRENCY=`{v}` is not a positive integer"))?;
-            builder = builder.concurrency(n);
-            format!("{n} (PROVE_CONCURRENCY)")
+            (n, " (PROVE_CONCURRENCY)".to_string())
         }
         (None, Err(_)) => {
-            let n = default_concurrency(mem_gb);
-            builder = builder.concurrency(std::num::NonZeroUsize::new(n).unwrap());
-            format!("{n} (for {mem_gb} GB RAM)")
+            let n = default_concurrency(mem_gib);
+            (
+                std::num::NonZeroUsize::new(n).unwrap(),
+                format!(" (for {mem_gib} GiB RAM)"),
+            )
         }
     };
+    builder = builder.concurrency(concurrency);
     let workers = match a.emulation_workers {
         Some(n) => Some(n),
-        None if mem_gb < 32 => std::num::NonZeroUsize::new(2),
+        None if mem_gib < 32 => std::num::NonZeroUsize::new(2),
         None => None,
     };
     if let Some(n) = workers {
         builder = builder.emulation_workers(n);
     }
     eprintln!(
-        "settings: concurrency {concurrency}, threads {}, emulation workers {}",
+        "settings: concurrency {concurrency}{origin}, chunk size 2^{chunk_log2}, threads {}, emulation workers {}",
         rayon::current_num_threads(),
         workers.map_or("Pico default".to_string(), |n| n.to_string())
     );
@@ -382,11 +387,12 @@ fn report_estimate(
     e: &precheck::Estimate,
     export_bytes: u64,
     heap: u64,
+    chunk_log2: u8,
     proving: bool,
     groth16: bool,
 ) {
     let cycles = predicted_cycles(e, export_bytes);
-    let chunks = cycles.div_ceil(CYCLES_PER_CHUNK).max(1);
+    let chunks = cycles.div_ceil(cycles_per_chunk(chunk_log2)).max(1);
     eprintln!(
         "estimate: guest heap {} of {} MiB; about {} cycles, {chunks} chunk(s)",
         e.heap_peak.div_ceil(1 << 20),
@@ -415,8 +421,11 @@ fn report_estimate(
 /// is what gates proving.
 const CYCLES_PER_ALLOC_BYTE: f64 = 10.3;
 const CYCLES_PER_EXPORT_BYTE: f64 = 310.0;
-/// A chunk, as `executed: ... chunk(s)` counts them, ends after about this many cycles.
-const CYCLES_PER_CHUNK: u64 = 8_000_000;
+/// A chunk, as `executed: ... chunk(s)` counts them, ends after about this many cycles: a little
+/// under its instruction count (8M at 2^23).
+fn cycles_per_chunk(chunk_log2: u8) -> u64 {
+    8_000_000 >> (23 - chunk_log2.min(23))
+}
 /// Rough proving times, fitted to the README's cost table: one RTX 5090 32 GB, and a 124-core
 /// CPU host at the default concurrency.
 const GPU_SETUP_MS: u64 = 30_000;

@@ -125,6 +125,10 @@ enum Cmd {
         /// Emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
         #[arg(long, value_name = "N")]
         emulation_workers: Option<std::num::NonZeroUsize>,
+        /// Instructions per chunk, as a power of two: 23 or 22 (less memory, more chunks); the
+        /// program id is the same for both [default: 23].
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
+        chunk_size_log2: Option<u8>,
     },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
     #[command(mut_group("verifier-challenge", |g| g.required(true)))]
@@ -248,12 +252,14 @@ fn run(cmd: Cmd) -> ExitCode {
             concurrency,
             threads,
             emulation_workers,
+            chunk_size_log2,
         } => challenge_arg.resolve().and_then(|verifier_challenge| {
             prove::run(prove::ProveArgs {
                 verifier_challenge,
                 concurrency,
                 threads,
                 emulation_workers,
+                chunk_size_log2,
                 file,
                 theorem,
                 challenge,
@@ -430,6 +436,15 @@ mod tests {
             .concat()
         )
         .is_err());
+        // Only the two chunk sizes the whitelist ladder fits.
+        for (k, ok) in [("21", false), ("22", true), ("23", true), ("24", false)] {
+            let args = [
+                &base[..],
+                &["--no-verifier-challenge", "--chunk-size-log2", k],
+            ]
+            .concat();
+            assert_eq!(parse(&args).is_ok(), ok, "--chunk-size-log2 {k}");
+        }
         let Cmd::Prove { challenge_arg, .. } = c.cmd else {
             panic!()
         };
