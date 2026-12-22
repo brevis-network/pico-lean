@@ -112,7 +112,7 @@ same check natively; `diffdecl` lists declarations whose canonical digests diffe
 | N22 | witness-dumping env var set | each var in `safety.rs` + any `*DUMP*` | refused before any work | — |
 | V1 | committed verifier challenge ≠ the verifier's (fast: execute with nonce A, statement with nonce B) | T1/MyProof.lean | — | **L4** |
 | V2 | verify S-P1 with another `--challenge` | S-P1 | — | **L4** (exit 5) |
-| V3 | `prove --no-challenge` | T1/MyProof.lean, slow | — | warning mentions replay; committed `verifier_challenge` = 32 zero bytes; verifies only against zeros (nonzero → exit 5) |
+| V3 | `prove --no-verifier-challenge` | T1/MyProof.lean, slow | — | warning mentions replay; committed `verifier_challenge` = 32 zero bytes; verifies only against zeros (nonzero → exit 5) |
 | N24 | a run whose check fails (`--skip-precheck`, full prove) | T1/NegSorryHelper.lean | — | no `proof.bin` |
 
 Bundle offsets: bundle = magic(8) ‖ version(4) ‖ zstd(bincode fixint `MleVkBundleV3`); body = vm_vk
@@ -124,11 +124,13 @@ Bundle offsets: bundle = magic(8) ‖ version(4) ‖ zstd(bincode fixint `MleVkB
 Mathlib's `WeierstrassCurve.Affine (ZMod p)`; the proof uses EthLib's public `card_point` plus two private
 helpers (`decide`, `decide +kernel`). Public env = core + Mathlib + EthLib + lake deps (~1,658 public units in
 the pruned closure, 4 private; full closure 26,555 decls). The test sources are not committed (they need a
-Mathlib-sized build); `examples/ethlib-smart-mov` holds the honest proof. Runner: `ETH_PROJ=<lake project with EthLib and EcSample/>`.
+Mathlib-sized build); `examples/ethlib-smart-mov` holds the honest proof. Runner: `ETH_PROJ=<built copy of
+examples/ethlib-smart-mov>`, with the negative sources added next to `SmartMov/MyProof.lean`; a case whose file
+is missing is reported SKIP.
 
 | ID | Input | Expected (cli first / trusted) | Note |
 |---|---|---|---|
-| E1 | Solution.lean | ACCEPT (fast + slow) | measures real-dependency cost |
+| E1 | MyProof.lean | ACCEPT (fast + slow) | measures real-dependency cost |
 | E2 | NegWrongStmt.lean (same name, only the first conjunct) | L1 / **L4** | bare nanoda accepts it (27,052 decls) |
 | E3 | NegSorryHelper.lean | L1 / **L2** | `sorryAx` |
 | E4 | NegAxiom.lean | L1 / **L2** | private axiom |
@@ -136,7 +138,11 @@ Mathlib-sized build); `examples/ethlib-smart-mov` holds the honest proof. Runner
 
 ## U. Upstream nanoda issues, through the guest
 
-Driven with `--skip-precheck` and the raw export, so only the guest decides. Expected guest result after the
+Driven with `--skip-precheck` and the raw export, so only the guest decides. These exports are hand-built,
+not produced by `scripts/`: #100 and #101 are the issues' own NDJSON reproducers, #95 is a Lean v4.36.0 export
+of a small inductive with its constructor's result universe rewritten to `imax 0 u`, and the others are T1's
+solution export with hand-written declarations appended. They are not committed; without `$EXP/U/` the runner
+reports these cases SKIP. Expected guest result after the
 block-staging policy (guest 0.1.1, ELF `81e18787…`):
 
 | id | fixture | issue | expected |
