@@ -141,7 +141,8 @@ VC=0x$(openssl rand -hex 32)   # the verifier's challenge; here you play both si
 #    time (the public environment is exported and cached), a few seconds afterwards.
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
   --verifier-challenge $VC --out out --execute-only
-#    expect "executed: 2442315 cycle(s) in 1 chunk(s)" and "matches the challenge's: true"
+#    expect "executed: 2442315 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+#    after the precheck's "estimate: guest heap 1 of 1909 MiB; about 2.6M cycles, 1 chunk(s)"
 
 # 2. Full proof to COMPRESS (see Expected cost).
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
@@ -241,7 +242,13 @@ Steps, in order:
    `$PICO_LEAN_CACHE`, keyed by toolchain, `lake-manifest.json`, module list and the compiled
    modules of the project and its path dependencies). Edits inside `.lake/packages` are not
    tracked: after changing them, pass `--refresh-env`.
-4. Split the closure for the guest and run the native precheck.
+4. Split the closure for the guest and run the native precheck. It replays the check's memory
+   requests through a model of the guest's allocator; if the guest would run out of heap, it
+   stops before the guest runs, and nothing is proved (`--ignore-heap-estimate` runs the guest
+   anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
+   time. Only the heap limit gates proving; the cycle estimate is a guide, within about 10% on
+   the examples, but large literals can be underestimated by up to about 30%. `--execute-only`
+   prints no proving time, and `--skip-precheck` no estimate.
 5. Draw a fresh 32-byte salt from the OS RNG and prove in Pico whitelist mode. By default,
    stop at COMPRESS and check the result with `verify_compress`. With `--groth16`, continue
    through wrap and check the final gnark proof. Both modes check the committed statement
@@ -517,9 +524,9 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   show it to the verifier who chose that challenge, and a proof made with `--no-verifier-challenge`
   can be shown to anyone.
 - The guest has about 1.9 GiB of memory: very large proof closures cannot be checked.
-- Heavy computation must go through public lemmas: a native precheck that passes does not mean the
-  run fits in guest memory (a direct kernel evaluation of a curve multiplication ran out of guest
-  heap after about 30 minutes).
+- Heavy computation must go through public lemmas. A direct kernel evaluation of a curve
+  multiplication needs over 5 GiB under the guest's allocator; the precheck now rejects it in
+  seconds (in the guest it ran out of heap after about 30 minutes).
 - Pin the exact Pico revision. COMPRESS verification checks the whitelist shipped with the
   verifier. Groth16 verification uses the whitelist bound into the circuit behind the trusted
   `--groth16-vk`. The verifier must independently select the key for the intended circuit.
@@ -531,8 +538,6 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   multi-party setup. Local setup keys are test-only.
 - [ ] Lower prover memory: stream emulation into proving so a 24 GB laptop can prove without swap,
   and validate the `--concurrency` defaults.
-- [ ] Have the native precheck estimate guest memory and cycles, so a proof that cannot fit fails
-  early.
 - [ ] Add a timeout to the native precheck (a pathological input can make it loop).
 - [ ] Binary input encoding for the guest, which cuts parsing cycles by about 5x.
 - [ ] Validate the GPU path on more card types and CUDA versions.
