@@ -194,7 +194,7 @@ reductions with k ≤ 100 only.
 
 Reference values measured on a shared machine; expect them to vary. TBD means not measured yet.
 
-| Example | Guest cycles (chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
+| Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
 | `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
 | `sum-list-reverse` | 133M (17) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
@@ -214,9 +214,9 @@ cache: 17–47 s and about 1 GB for Lean core only; about 2–2.5 minutes and 5 
 example (about 310,000 public leaves: EthLib plus the Mathlib modules its Challenge imports).
 
 On a 24 GB Apple Silicon Mac, use `--execute-only` and `verify` only. A full proof needs a Linux
-host with about 96 GB of RAM or more, or a Linux host with an NVIDIA GPU: proving one chunk takes
-25–37 GB on top of what is already resident, even at `--concurrency 1`, so a 24 GB machine swaps
-heavily. See [Memory](#memory).
+host with about 72 GB of RAM or more (below 95 GiB `prove` picks 2^22 chunks, which peak at about
+61 GiB at `--concurrency 1`), or a Linux host with an NVIDIA GPU; a 24 GB machine swaps heavily.
+See [Memory](#memory).
 
 ## Prover
 
