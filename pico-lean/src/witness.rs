@@ -70,6 +70,9 @@ pub mod faults {
     /// and send the whole export, with each declaration classified by the tree except the forced
     /// ones: forced-private gets an empty non-membership proof, forced-public the published
     /// leaf's real membership path. So the guest's own checks are what decide.
+    ///
+    /// `raw-export:<ndjson>`: the same, but the guest gets that file's bytes unparsed (say, a
+    /// mutated copy of `--export`); the witness still comes from `--export`.
     pub fn bypass_prune(
         faults: &[String],
         export: &[u8],
@@ -79,7 +82,12 @@ pub mod faults {
             faults.iter().filter_map(|f| f.strip_prefix(kind)).collect()
         };
         let (fpriv, fpub) = (forced("force-private:"), forced("force-public:"));
-        if fpriv.is_empty() && fpub.is_empty() {
+        let raw = match forced("raw-export:").as_slice() {
+            [] => None,
+            [path] => Some(std::fs::read(path).with_context(|| format!("raw-export: `{path}`"))?),
+            _ => bail!("raw-export: give it once"),
+        };
+        if fpriv.is_empty() && fpub.is_empty() && raw.is_none() {
             return Ok(None);
         }
         let ef = stmt::parse_export(export).map_err(|e| anyhow::anyhow!("force-*: {e}"))?;
@@ -115,7 +123,7 @@ pub mod faults {
                 w.private.push((key.clone(), p));
             }
         }
-        Ok(Some((export.to_vec(), w)))
+        Ok(Some((raw.unwrap_or_else(|| export.to_vec()), w)))
     }
 
     fn neighbor(tree: &PublicEnvTree, i: usize) -> NeighborProof {
@@ -151,7 +159,7 @@ pub mod faults {
         };
         match kind {
             // applied before/instead of pruning, or to the expected statement
-            "forge-env" | "force-private" | "force-public" | "no-expect" => {}
+            "forge-env" | "force-private" | "force-public" | "raw-export" | "no-expect" => {}
             "env-root" => req.public_env_root = crate::public::decode32(arg)?,
             "whitelist-add" => {
                 let mut extra = stmt::axiom_whitelist_from(export, &[arg])?;

@@ -200,6 +200,7 @@ byp G21  L2 "$T1" $A1 T1-forgedenv     --fault force-public:sorryAx
 byp G15a L2 "$T1" $A1 T1-solution      --fault "raw-export:$EXP/M-T1-format32.ndjson"
 byp G15b L2 "$T1" $A1 T1-solution      --fault "raw-export:$EXP/M-T1-format309.ndjson"
 byp G20  L2 "$T1" $A1 T1-solution      --fault "raw-export:$EXP/M-T1-dupdecl.ndjson"
+byp G15c ACCEPT "$T1" $A1 T1-solution  --fault "raw-export:$EXP/T1-solution.ndjson"   # control: unchanged copy
 # Priority (official kernel accepts these too): private redefinitions of kernel-primitive names must die IN THE GUEST.
 byp GC09 L2 "$C/primitive_issue" boom C-primitive_issue-solution --fault force-private:Nat.gcd   # the only redefined kernel name
 byp GC01 L2 "$C/char_ofnat_issue" boom C-char_ofnat_issue-solution \

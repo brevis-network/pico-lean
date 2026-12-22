@@ -219,6 +219,10 @@ untested) are re-run with the test-only `--fault force-private:<name>`, `force-p
 | G17a/b | B17a/b (extra rec / ctor in public `Nat` block) | `force-public:Nat` |
 | G18a | B18a (unsafe `unsafeCast`) | `force-private:unsafeCast` |
 | G15a/b, G20 | B15a/b (format version), B20 (duplicate decl; the host panics in nanoda's parser) | `raw-export:<file>` |
+| G15c | control: `raw-export` of the unchanged `T1-solution` (expected **ACCEPT**) | `raw-export:<file>` |
+
+`raw-export:<ndjson>` sends that file to the guest byte for byte; the witness is still built from `--export`
+(`T1-solution`, of which the G15/G20 files are mutated copies), so the host never parses the raw file.
 
 ## Leak checks
 
