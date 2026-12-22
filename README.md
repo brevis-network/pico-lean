@@ -426,7 +426,8 @@ Exit codes:
 | Exit | Meaning |
 |---|---|
 | 0 | `VERIFIED` |
-| 1 | cannot verify: a file is missing, the local Lean build/export failed, or `--theorem` is not in your Challenge |
+| 1 | cannot verify: a file is missing, an argument value is malformed (such as `--vkey` or a challenge that is not 32 bytes of hex), the local Lean build/export failed, `--theorem` is not in your Challenge, or the Groth16 backend could not run or read its key |
+| 2 | a missing or unknown command-line argument (from the argument parser) |
 | 3 | the COMPRESS bundle names a different guest program |
 | 4 | proof verification failed, including a Groth16 public input mismatch |
 | 5 | the proof is valid but proves another statement (theorem, statement digest, public-environment root, axiom whitelist, verifier challenge, checker or format differ) |

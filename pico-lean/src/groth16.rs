@@ -255,17 +255,42 @@ impl Runner {
             ])
             .output()
             .context("running gnark verify")?;
-        if !output.status.success()
-            || !String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.trim() == "proof verified")
+        verify_outcome(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stdout),
+        )
+    }
+}
+
+/// What a `pico-gnark -cmd verify` run means for the verifier. The CLI prints "proof verified" on
+/// success; a failed verify is one line "failed to koalabear: fail to verify: <error>" and exit 1.
+/// Only an error about the proof itself (its encoding, its public inputs, the pairing check) rejects the
+/// proof (exit 4); a key or inputs file it cannot read, or a backend that did not run (Docker's
+/// 125-127, a missing binary, a crash), means it could not verify (exit 1).
+fn verify_outcome(code: Option<i32>, stdout: &str) -> Result<(), Failure> {
+    const PREFIX: &str = "failed to koalabear: fail to verify: ";
+    if code == Some(0) && stdout.lines().any(|l| l.trim() == "proof verified") {
+        return Ok(());
+    }
+    let reported = stdout.lines().find_map(|l| l.trim().strip_prefix(PREFIX));
+    match (code, reported) {
+        (Some(1), Some(e))
+            if ![
+                "failed to read the verifying key",
+                "failed to read the inputs",
+                "verify needs -inputs",
+            ]
+            .iter()
+            .any(|p| e.starts_with(p))
+                && !e.contains("is not an inputs.json") =>
         {
-            return Err(Failure::ProofRejected(format!(
-                "gnark verify failed ({})",
-                output.status
-            )));
+            Err(Failure::ProofRejected(format!("gnark verify: {e}")))
         }
-        Ok(())
+        (_, Some(e)) => Err(anyhow::anyhow!("gnark verify could not run: {e}").into()),
+        (Some(c), None) => {
+            Err(anyhow::anyhow!("gnark verify could not run (exit code {c})").into())
+        }
+        (None, None) => Err(anyhow::anyhow!("gnark verify was killed by a signal").into()),
     }
 }
 
@@ -337,6 +362,45 @@ mod tests {
             err.to_string().contains("outside the proof directory"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn only_a_proof_gnark_rejects_is_exit_4() {
+        let code = |c: Option<i32>, out: &str| match verify_outcome(c, out) {
+            Ok(()) => 0,
+            Err(f) => f.exit_code(),
+        };
+        // Real `pico-gnark -cmd verify` output (stdout, exit code).
+        let ok = "\x1b[90m02:22:32\x1b[0m DBG verifier done backend=groth16 curve=bn254\nproof verified\n";
+        assert_eq!(code(Some(0), ok), 0);
+        for out in [
+            // A verifying key of another circuit: the pairing check fails.
+            "failed to koalabear: fail to verify: proof rejected\n",
+            // A tampered proof file.
+            "failed to koalabear: fail to verify: field 6: \"0x0af1-0x030e\" is not a 0x-prefixed 32-byte word\n",
+            // A proof for another program.
+            "failed to koalabear: fail to verify: the proof file's public input 0 (the program vkey) is not the one computed from the inputs\n",
+        ] {
+            assert_eq!(code(Some(1), out), 4, "{out}");
+        }
+        for (c, out) in [
+            // A corrupt verifying key file.
+            (
+                Some(1),
+                "failed to koalabear: fail to verify: failed to read the verifying key: read field 0: invalid fp.Element encoding\n",
+            ),
+            (
+                Some(1),
+                "failed to koalabear: fail to verify: failed to read the inputs: no such file\n",
+            ),
+            (Some(125), "docker: Error response from daemon\n"),
+            (Some(127), ""),
+            (Some(2), "failed to koalabear: fail to verify: proof rejected\n"),
+            (None, ""),
+            (Some(0), ""),
+        ] {
+            assert_eq!(code(c, out), 1, "{c:?} {out}");
+        }
     }
 
     #[test]
