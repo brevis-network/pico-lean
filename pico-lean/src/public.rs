@@ -76,6 +76,14 @@ fn cache_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".cache/pico-lean"))
 }
 
+/// Where the verifier side keeps the log of building the Challenge (public sources only), so the
+/// path an error names still exists afterwards.
+pub fn challenge_log() -> Result<PathBuf> {
+    let dir = cache_dir()?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create `{}`", dir.display()))?;
+    Ok(dir.join("lake-challenge.log"))
+}
+
 /// Identifies the leaf encoding this binary computes: the hash of the running executable, so a
 /// rebuilt `pico-lean` (possibly with another statement crate) never reads an older cache.
 fn binary_id() -> Result<String> {

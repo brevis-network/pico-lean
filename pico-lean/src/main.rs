@@ -300,7 +300,7 @@ fn run(cmd: Cmd) -> Result<()> {
                     &challenge,
                     &theorem,
                     &scratch.join("challenge.ndjson"),
-                    &scratch.join("lake.log"),
+                    &public::challenge_log()?,
                 )?;
                 let env = public::public_env(&project, &tc, &challenge, &env_args)?;
                 let ch = verifier_challenge

@@ -234,7 +234,7 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
             &a.challenge,
             &target,
             &scratch.join("challenge.ndjson"),
-            &scratch.join("lake.log"),
+            &public::challenge_log()?,
         )?;
         let env = public::public_env(&project, &tc, &a.challenge, &a.env_args)?;
         let challenge_bytes = a.verifier_challenge.unwrap_or_default();
