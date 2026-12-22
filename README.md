@@ -548,10 +548,8 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 
 ## Roadmap / TODO
 
-- [x] Optional Groth16 wrap and verification with gnark. See [usage](#optional-groth16-wrap).
-- [ ] Publish independently verifiable production keys for the pinned wrap circuit from a
-  multi-party setup. Local setup keys are test-only.
-- [ ] Lower prover memory: stream emulation into proving so a 24 GB laptop can prove without swap,
-  and validate the `--concurrency` defaults.
-- [ ] Binary input encoding for the guest, which cuts parsing cycles by about 5x.
-- [ ] Validate the GPU path on more card types and CUDA versions.
+- [ ] Test the Groth16 wrap with the Docker gnark backend.
+- [ ] Lower prover memory: tune the chunk size, the `--concurrency` default or the allocator.
+  Streaming emulation into proving barely helps.
+- [ ] Binary input encoding for the guest, plus guest cleanup: measured 32–42% fewer total guest
+  cycles (6% on `ethlib-ecdsa`).
