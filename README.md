@@ -232,6 +232,13 @@ pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lea
   --verifier-challenge 0x<32 bytes from the verifier> --out out
 ```
 
+Building the Challenge runs its code on your machine: Lean executes `#eval`, `initialize`, custom
+`elab`/macros and the lakefile, which can read `MyProof.lean` or `out/private/`. Read a challenge
+you did not write (and the local modules it imports) as code before building it. Never pass a
+`--public-module` that is one of your private modules: its declarations would be hashed, unsalted,
+into the public-environment root. Prove only with the embedded guest or an `--elf` whose
+`pico-lean vkey` you checked.
+
 Steps, in order:
 
 1. Refuse to start if any Pico debug variable that dumps witness data is set
