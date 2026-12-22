@@ -1,14 +1,10 @@
 //! The public environment (host side): building the Merkle tree from a full export, and pruning a
 //! prover's full-closure export down to what the guest needs.
 //!
-//! A unit is one declaration or one whole inductive record ([`Analysis`]); every member name is a
-//! leaf carrying the unit digest and `axioms_ok`, so a block loads only whole and exactly as
-//! published, and non-membership of any member name is two path-adjacent leaves.
-//! `axioms_ok` is the unit's transitive closure, proofs included, computed here with full bodies;
-//! whitelist entries match on the axiom's declaration digest, which binds its structured
-//! name and type. Unclean leaves stay in the tree so their names cannot be redefined
-//! privately, but the guest never loads them. Unsafe and partial records never enter.
-//! Theorem leaves bind the type only.
+//! Every member name of a unit ([`Analysis`]) is a leaf carrying the unit digest and `axioms_ok`
+//! (whitelisted axioms only, transitively, proofs included). Unclean leaves stay in the tree so
+//! their names cannot be redefined privately, but the guest never loads them; unsafe and partial
+//! records never enter.
 //!
 //! The guest-side checks are [`verify_membership`] / [`verify_non_membership`] (sha2 only).
 

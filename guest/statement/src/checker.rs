@@ -130,8 +130,8 @@ pub fn check_export_binary(
     }
 
     // nanoda checks a block's types and constructors with the whole block (constructors and
-    // recursors included) in scope, and accepts shapes Lean's kernel refuses (upstream #100, #95,
-    // #101). Hold private blocks to Lean's staging before nanoda sees them.
+    // recursors included) in scope, and accepts shapes Lean's kernel refuses (nanoda_lib#100,
+    // nanoda_lib#95, nanoda_lib#101). Hold private blocks to Lean's staging before nanoda sees them.
     check_block_staging(&ef, &a, &public)?;
 
     // Target: a private theorem, type-checked; its digest is computed before anything changes.
@@ -175,20 +175,13 @@ pub fn check_export_binary(
     })
 }
 
-
-/// Lean's kernel checks an inductive block's types in the environment before the block, and its
-/// constructors in that environment plus the block's types, each applied with exactly the block's
-/// universe parameters. Refuse private blocks that need more: a type mentioning the block, a
-/// constructor mentioning a constructor or recursor of the block or projecting out of a block
-/// type, a block type at other levels than the declared parameters (#95), a block type inside
-/// the arguments of a block type (#101, which nanoda would otherwise loop on), or members whose
-/// universe parameters differ from the block's. In types and constructors, a `let` value or a
-/// β-redex argument may not mention the block: substituting it could build the #101 shape that
-/// this syntactic check would miss. (Lean's own structures use block-free `let`s.)
+/// Hold a private inductive block to Lean's staging: types checked before the block, constructors
+/// with only the block's types in scope, each at exactly the block's universe parameters. Also
+/// refuses a block type inside a block type's arguments (nanoda_lib#101 loops on it), including
+/// through a `let` value or β-redex argument that mentions the block.
 ///
-/// Names are compared as parser pointers. That is sound only because the parser refuses
-/// duplicate name objects and duplicate declarations, so equal pointers are equal names and a
-/// missed match cannot skip a rule.
+/// Names are compared as parser pointers, which is sound because the parser refuses duplicate
+/// names and declarations.
 pub fn check_block_staging(ef: &ExportFile<'_>, a: &Analysis, public: &[bool]) -> Result<(), Error> {
     let err = |m: &str| Err(Error::Policy(format!("inductive block not in Lean's staged form: {m}")));
     for &(s, e, _) in &a.units {

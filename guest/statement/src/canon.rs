@@ -1,15 +1,10 @@
 //! Canonical encoding of parsed Lean declarations.
 //!
-//! Expressions hash bottom-up (one SHA-256 per distinct node), so shared sub-terms cost once.
-//! Binder names and binder info are left out (the kernel ignores both, and the exporter
-//! hash-conses expressions up to both, so they vary between exports); universe parameter names
-//! are kept. Every encoding
-//! is tag-prefixed and length-prefixed, so it is injective. Names are encoded structurally
-//! (component list, Str/Num tagged), never as dotted strings.
-//!
-//! The unit of trust is a *unit*: a single declaration, or a whole inductive block (types,
-//! constructors, recursors), since nanoda validates constructors and recursors only while
-//! checking their inductive.
+//! Expressions hash bottom-up, one SHA-256 per distinct node. Binder names and binder info are
+//! left out (the kernel ignores both and the exporter merges expressions that differ only in
+//! them); universe parameter names are kept. Encodings are tag- and length-prefixed, and names
+//! are structural, never dotted strings. The unit of trust is one declaration or a whole
+//! inductive block.
 
 use std::collections::BTreeMap;
 

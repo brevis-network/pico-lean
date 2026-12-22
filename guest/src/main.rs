@@ -1,5 +1,6 @@
 //! Reads (salt, request, binary export, witness), checks the export, and commits the PublicStatement
-//! once, only on success. Any failure panics, so the run has a non-zero exit and no proof.
+//! once, only on success. A failure panics (non-zero exit), or aborts where nanoda calls
+//! `process::exit`; either way the run fails and there is no proof.
 //! Nothing private is printed by this code.
 #![no_main]
 

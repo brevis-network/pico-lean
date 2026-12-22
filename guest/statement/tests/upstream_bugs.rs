@@ -1,5 +1,5 @@
 //! Open issues of nanoda_lib (github.com/ammkrn/nanoda_lib) that accept inductive blocks Lean's
-//! kernel refuses (#100, #95) or loop on them (#101). Every declaration is private here, so each
+//! kernel refuses (nanoda_lib#100, nanoda_lib#95) or loop on them (nanoda_lib#101). Every declaration is private here, so each
 //! block reaches the guest policy.
 
 use pico_lean_statement::{build_witness, check_export, Error, GuestRequest, PublicEnvTree};
@@ -115,7 +115,7 @@ fn swapping_in_the_original_constructor_type_still_passes() {
     run_bytes(with_ctor_type(&[], 8), "Evil.t95").unwrap();
 }
 
-/// R2 N2: the #101 shape hidden in a β-redex or a `let` is refused before nanoda; block-free
+/// The nanoda_lib#101 shape hidden in a β-redex or a `let` is refused before nanoda; block-free
 /// ones (Lean's `Std.Packages.*Args` structures have such `let`s) pass the staging check.
 #[test]
 fn constructor_type_with_a_beta_redex_is_refused() {
