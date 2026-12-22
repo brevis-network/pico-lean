@@ -47,6 +47,12 @@ pub mod faults {
         ))
     }
 
+    /// `no-expect:`: the target need not be in the Challenge. `prove` skips the expected statement
+    /// and reports what the guest committed (`--execute-only --skip-precheck` only).
+    pub fn no_expect(faults: &[String]) -> bool {
+        faults.iter().any(|f| f.starts_with("no-expect:"))
+    }
+
     /// A declaration's structured key, looked up by its display name in `export` (so numeric
     /// components such as `_private.M.0.f` resolve); falls back to the all-string spelling.
     fn key_of(export: &[u8], name: &str) -> Vec<u8> {
@@ -144,7 +150,8 @@ pub mod faults {
                 .with_context(|| format!("`{arg}` is not a private entry"))
         };
         match kind {
-            "forge-env" | "force-private" | "force-public" => {} // applied before/instead of pruning
+            // applied before/instead of pruning, or to the expected statement
+            "forge-env" | "force-private" | "force-public" | "no-expect" => {}
             "env-root" => req.public_env_root = crate::public::decode32(arg)?,
             "whitelist-add" => {
                 let mut extra = stmt::axiom_whitelist_from(export, &[arg])?;

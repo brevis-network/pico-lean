@@ -77,6 +77,15 @@ pub fn run(a: ProveArgs) -> Result<()> {
         a.faults.is_empty(),
         "--fault needs a build with the `test-faults` feature"
     );
+    #[cfg(feature = "test-faults")]
+    let no_expect = crate::witness::faults::no_expect(&a.faults);
+    #[cfg(not(feature = "test-faults"))]
+    let no_expect = false;
+    // Without an expected statement there is nothing for the precheck or a proof to match.
+    ensure!(
+        !no_expect || (a.execute_only && a.skip_precheck),
+        "--fault no-expect: needs --execute-only and --skip-precheck"
+    );
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
@@ -120,14 +129,18 @@ pub fn run(a: ProveArgs) -> Result<()> {
     }
     let export = std::fs::read(&export_path)?;
 
-    let challenge = public::export_challenge(
-        &project,
-        &tc,
-        &a.challenge,
-        &a.theorem,
-        &out.private("challenge.ndjson"),
-        &out.private("lake-challenge.log"),
-    )?;
+    let challenge = (!no_expect)
+        .then(|| {
+            public::export_challenge(
+                &project,
+                &tc,
+                &a.challenge,
+                &a.theorem,
+                &out.private("challenge.ndjson"),
+                &out.private("lake-challenge.log"),
+            )
+        })
+        .transpose()?;
     let env = public::public_env(&project, &tc, &a.challenge, &a.env_args)?;
     let verifier_challenge = a.verifier_challenge.unwrap_or_else(|| {
         eprintln!(
@@ -136,7 +149,9 @@ pub fn run(a: ProveArgs) -> Result<()> {
         );
         [0; 32]
     });
-    let expected = public::expected_statement(&challenge, &a.theorem, &env, verifier_challenge)?;
+    let expected = challenge
+        .map(|c| public::expected_statement(&c, &a.theorem, &env, verifier_challenge))
+        .transpose()?;
 
     // The full closure is pruned to what the guest needs: public declarations become Merkle
     // members, private ones keep their records (host side, untrusted).
@@ -197,11 +212,12 @@ pub fn run(a: ProveArgs) -> Result<()> {
     } else {
         eprintln!("native precheck (nanoda, same checker as the guest)");
         let heap = heapsim::guest_heap_bytes(&elf)?;
+        let expected = expected.as_ref().context("no expected statement")?;
         let estimate = precheck::run(
             &guest_export_path,
             &request_path,
             &witness_path,
-            &expected,
+            expected,
             if a.ignore_heap_estimate { 0 } else { heap },
             &out.private("precheck.log"),
             std::time::Duration::from_secs(a.precheck_timeout.get()),
@@ -273,13 +289,16 @@ pub fn run(a: ProveArgs) -> Result<()> {
         std::fs::write(out.public(layout::COMMITTED), &execution.committed_bytes)?;
         let found = PublicStatement::decode(&execution.committed_bytes)?;
         write_statement_json(&out, &found, None)?;
-        let matches = execution.committed_bytes == expected.encode();
+        let matches = expected.map_or("no challenge statement".to_string(), |e| {
+            (execution.committed_bytes == e.encode()).to_string()
+        });
         println!(
             "executed: the guest committed a statement for `{}`; matches the challenge's: {matches}",
             found.target
         );
         return Ok(());
     }
+    let expected = expected.context("no expected statement")?;
 
     let phase = if wrap.is_some() { "wrap" } else { "compress" };
     eprintln!(

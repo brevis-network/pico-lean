@@ -169,9 +169,14 @@ target, and forces every declaration whose name is also in our Lean-core public 
 Expected: `reject` → L2, `accept` → COMMIT, `either` → anything except a crash. Without a theorem the target is
 the export's last declaration (a rejection then may be the shallow "target must be a private theorem").
 
-Through `prove` these need a `--fault no-expect` test hook (the Challenge has no such target). Until then they run
-natively on the guest's own code (`build_witness` + `check_export`, in a small native harness built against this tree):
-any `reject` case accepted there is a BLOCKER. Same for section U.
+A forced name is in the public tree, so the guest's witness check ("a private declaration's name is in the public
+environment") rejects such a case before the kernel runs: the L2 of a forced `reject` case is shallow, and only
+the cases without forced names exercise the kernel. For the same reason the arena's `accept`, a bare kernel's
+verdict, becomes L2 for a case that forces a name (`bugs/nat-log2-not-native` brings its own prelude) or has no
+theorem (`other/proof-param-ok`); neither outcome depends on the kernel.
+
+The Challenge has no such target, so these run with the test-only `--fault no-expect:`: `prove` skips the
+expected statement and the guest alone decides (`--execute-only --skip-precheck`). Same for section U.
 
 ## C. Comparator corpus (leanprover/comparator @ 865edc1 `tests/projects`, toolchain set to v4.36.0)
 

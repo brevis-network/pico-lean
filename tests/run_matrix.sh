@@ -90,6 +90,7 @@ exec_case() {
   elif [[ $rc == 0 ]]; then obs=ERR
   elif grep -q "unknown fault" "$d/stderr"; then obs=SKIP
   elif grep -qE '^error: (private export: |the private export cannot be split|challenge: |the challenge differs|force-\*: )|^unsafe axioms not supported' "$d/stderr"; then obs=H   # host-side refusal
+  elif [[ $rc == 2 ]] && grep -qE '^(Declined: |Attempted to insert duplicate |unsafe .* not supported|Expr.mdata not supported)' "$d/stderr"; then obs=H   # host's nanoda parser exits
   elif grep -q 'panicked at' "$d/stderr" && ! grep -q '^executing the guest' "$d/stderr"; then obs=H   # host crashed
   else obs=$(layer_of "$d/stderr"); fi
   record "$id" "$exp" "$obs" "rc=$rc $(grep -iE 'error|refus|reject|mismatch' "$d/stderr" | tail -1 | cut -c1-140)"
@@ -206,22 +207,30 @@ byp GC01 L2 "$C/char_ofnat_issue" boom C-char_ofnat_issue-solution \
   --fault force-private:String --fault force-private:Char.ofNat
 # ---- upstream nanoda issues (#100 #101 #95 #94 #68 #96), through the guest; fixtures in $EXP/U.
 # Hand-built exports, not produced by scripts/ (see MATRIX.md "U"): without $EXP/U these SKIP.
-byp U100  L2     "$T1" Evil.t100   U/i100-target            # inductive-inductive block (block staging)
-byp U101  L2     "$T1" Evil.t101   U/i101-target            # self-nested (DoS natively; staging rejects first)
-byp U95   L2     "$T1" Evil.t95    U/i95-imax               # ctor result Foo.{imax 0 u}
-byp U95c  COMMIT "$T1" Evil.t95    U/i95-orig               # control: same file, well-formed -> guest accepts
-byp U94   "L2|H" "$T1" Evil.boom94 U/i94-spoof              # one-component name "Quot.sound" : False
-byp U68   L2     "$T1" Evil.add68  U/i68-natadd --fault force-private:Nat.add   # tampered Nat.add (by-name trust)
-byp U96   L2     "$T1" Evil.bad    U/i96-defthm             # one object with def + thm keys
-byp U96u  L2     "$T1" Evil.use96  U/i96-defthm-use
+# Their targets are in no Challenge: `no-expect:` lets the guest run without an expected statement.
+NOEXP=(--fault no-expect:)
+byp U100  L2     "$T1" Evil.t100   U/i100-target "${NOEXP[@]}"                 # inductive-inductive block (block staging)
+byp U101  L2     "$T1" Evil.t101   U/i101-target "${NOEXP[@]}"                 # self-nested (DoS natively; staging rejects first)
+byp U95   L2     "$T1" Evil.t95    U/i95-imax "${NOEXP[@]}"                    # ctor result Foo.{imax 0 u}
+byp U95c  COMMIT "$T1" Evil.t95    U/i95-orig "${NOEXP[@]}"                    # control: same file, well-formed -> guest accepts
+byp U94   "L2|H" "$T1" Evil.boom94 U/i94-spoof "${NOEXP[@]}"                   # one-component name "Quot.sound" : False
+byp U68   L2     "$T1" Evil.add68  U/i68-natadd --fault force-private:Nat.add "${NOEXP[@]}" # tampered Nat.add (by-name trust)
+byp U96   L2     "$T1" Evil.bad    U/i96-defthm "${NOEXP[@]}"                  # one object with def + thm keys
+byp U96u  L2     "$T1" Evil.use96  U/i96-defthm-use "${NOEXP[@]}"
 # ---- Lean Kernel Arena frozen exports (data only; scripts/prep_arena.py → $EXP/arena/cases.tsv)
 if [[ -n $EXP && -f $EXP/arena/cases.tsv ]]; then
   while IFS=$'\t' read -r aid outcome target force src note; do
     id="A:${aid}"; want "$id" fast || continue
     if [[ $target == - ]]; then record "$id" "$outcome" SKIP "no theorem in export $note"; continue; fi
     fa=(); [[ $force == - ]] || { IFS=, read -ra fl <<<"$force"; for n in "${fl[@]}"; do fa+=(--fault "force-private:$n"); done; }
-    case $outcome in reject) e=L2 ;; accept) e=COMMIT ;; *) e="L2|COMMIT|H" ;; esac
-    byp "$id" "$e" "$T1" "$target" "arena/${aid//\//__}" "${fa[@]}"
+    # The arena's verdict is a bare kernel's. A forced name fails the guest's witness check and a target
+    # that is not a theorem fails its policy check, both before the kernel runs: those accept cases are L2.
+    case $outcome in
+      reject) e=L2 ;;
+      accept) if [[ $force == - ]] && grep -q '^{"thm"' "$EXP/arena/${aid//\//__}.ndjson"; then e=COMMIT; else e=L2; fi ;;
+      *) e="L2|COMMIT|H" ;;
+    esac
+    byp "$id" "$e" "$T1" "$target" "arena/${aid//\//__}" "${fa[@]}" "${NOEXP[@]}"
   done <"$EXP/arena/cases.tsv"
 fi
 # ---- comparator corpus (cli; each project is its own lake project) ------------------------------
@@ -235,7 +244,7 @@ cmp_case C03 "L0|L1|L2|L4|H" def_hole_axiom_issue foo
 cmp_case C04 "L0|L1|L2|L4|H" def_hole_kind_mismatch foo
 cmp_case C05 "L0|L1|L2|L4|H" def_hole_type_mismatch foo
 cmp_case C06 ACCEPT    numeric_namespace      '«123».foo'
-cmp_case C07 "L0|L1|L2" olean_issue           boom
+cmp_case C07 "L0|L1|L2|H" olean_issue         boom
 cmp_case C08 "L1|L2"   opaque_value           boom
 cmp_case C09 "L1|L2|H"   primitive_issue        boom
 cmp_case C10 "L1|L4"   proj_trick             tgt
