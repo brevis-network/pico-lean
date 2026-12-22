@@ -222,7 +222,15 @@ pub fn run(a: ProveArgs) -> Result<()> {
             builder = builder.concurrency(n);
             n.to_string()
         }
-        (None, Ok(v)) => format!("{v} (PROVE_CONCURRENCY)"),
+        // The SDK always passes its own concurrency down, so the variable is applied here.
+        (None, Ok(v)) => {
+            let n: std::num::NonZeroUsize = v
+                .trim()
+                .parse()
+                .with_context(|| format!("PROVE_CONCURRENCY=`{v}` is not a positive integer"))?;
+            builder = builder.concurrency(n);
+            format!("{n} (PROVE_CONCURRENCY)")
+        }
         (None, Err(_)) => {
             let n = default_concurrency(mem_gb);
             builder = builder.concurrency(std::num::NonZeroUsize::new(n).unwrap());
