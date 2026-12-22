@@ -331,8 +331,16 @@ struct ManifestPackage {
     sub_dir: Option<String>,
 }
 
-/// The project's lake dependencies, `(name, root dir)`, as `lake-manifest.json` lists them.
-pub fn dependencies(project: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// A lake dependency as `lake-manifest.json` lists it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub root: PathBuf,
+    /// A `path` dependency: its content is pinned by no revision in the manifest.
+    pub is_path: bool,
+}
+
+/// The project's lake dependencies, as `lake-manifest.json` lists them.
+pub fn dependencies(project: &Path) -> Result<Vec<Dependency>> {
     let path = project.join("lake-manifest.json");
     if !path.is_file() {
         return Ok(vec![]);
@@ -340,23 +348,23 @@ pub fn dependencies(project: &Path) -> Result<Vec<(String, PathBuf)>> {
     parse_manifest(project, &std::fs::read_to_string(&path)?)
 }
 
-fn parse_manifest(project: &Path, text: &str) -> Result<Vec<(String, PathBuf)>> {
+fn parse_manifest(project: &Path, text: &str) -> Result<Vec<Dependency>> {
     let m: Manifest = serde_json::from_str(text).context("lake-manifest.json")?;
     let pkgs = project.join(m.packages_dir.as_deref().unwrap_or(".lake/packages"));
     m.packages
         .into_iter()
         .map(|p| {
-            let root = match p.kind.as_str() {
-                "path" => project.join(p.dir.context("path package without dir")?),
-                _ => {
-                    let base = pkgs.join(&p.name);
-                    match p.sub_dir {
-                        Some(s) => base.join(s),
-                        None => base,
-                    }
+            let is_path = p.kind == "path";
+            let root = if is_path {
+                project.join(p.dir.context("path package without dir")?)
+            } else {
+                let base = pkgs.join(&p.name);
+                match p.sub_dir {
+                    Some(s) => base.join(s),
+                    None => base,
                 }
             };
-            Ok((p.name, root))
+            Ok(Dependency { root, is_path })
         })
         .collect()
 }
@@ -364,8 +372,8 @@ fn parse_manifest(project: &Path, text: &str) -> Result<Vec<(String, PathBuf)>> 
 /// `LEAN_PATH` for the project and every dependency's build output.
 pub fn lean_path(project: &Path) -> Result<OsString> {
     let mut dirs = vec![project.join(".lake/build/lib/lean")];
-    for (_, root) in dependencies(project)? {
-        dirs.push(root.join(".lake/build/lib/lean"));
+    for dep in dependencies(project)? {
+        dirs.push(dep.root.join(".lake/build/lib/lean"));
     }
     Ok(std::env::join_paths(dirs)?)
 }
@@ -490,13 +498,17 @@ mod tests {
         let deps = parse_manifest(p, text).unwrap();
         assert_eq!(
             deps[0],
-            (
-                "mathlib".into(),
-                PathBuf::from("/proj/.lake/packages/mathlib")
-            )
+            Dependency {
+                root: PathBuf::from("/proj/.lake/packages/mathlib"),
+                is_path: false,
+            }
         );
-        assert_eq!(deps[1].1, PathBuf::from("/proj/.lake/packages/sub/lib"));
-        assert_eq!(deps[2].1, PathBuf::from("/proj/../local"));
+        assert_eq!(deps[1].root, PathBuf::from("/proj/.lake/packages/sub/lib"));
+        assert_eq!(deps[2].root, PathBuf::from("/proj/../local"));
+        assert_eq!(
+            deps.iter().map(|d| d.is_path).collect::<Vec<_>>(),
+            [false, false, true]
+        );
     }
 
     #[test]

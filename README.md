@@ -239,8 +239,8 @@ Steps, in order:
    closure from each.
 3. Export the public environment (first run only; cached under `~/.cache/pico-lean`, or
    `$PICO_LEAN_CACHE`, keyed by toolchain, `lake-manifest.json`, module list and the compiled
-   project-local modules). Path dependencies and edits inside `.lake/packages` are not tracked:
-   after changing them, pass `--refresh-env`.
+   modules of the project and its path dependencies). Edits inside `.lake/packages` are not
+   tracked: after changing them, pass `--refresh-env`.
 4. Split the closure for the guest and run the native precheck.
 5. Draw a fresh 32-byte salt from the OS RNG and prove in Pico whitelist mode. By default,
    stop at COMPRESS and check the result with `verify_compress`. With `--groth16`, continue

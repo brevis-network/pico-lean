@@ -112,17 +112,32 @@ pub fn cache_key(
     hex::encode(&h.finalize()[..16])
 }
 
-/// Digest of the built `.olean` files of every module in `modules` that lives in the project's own
-/// build dir `lib`, and of the local modules they import (found through their sources under
-/// `src`). Unlike package and toolchain modules, these are pinned by neither the manifest nor the
-/// toolchain version, so editing one must change the cache key.
+/// A package whose build outputs neither the manifest nor the toolchain version pins: the project
+/// itself or a `path` dependency. `lib` is its build dir, `src` the root its sources sit under.
+struct LocalPackage {
+    lib: PathBuf,
+    src: PathBuf,
+    /// A `path` dependency: its modules are keyed by Lake's `.trace` files.
+    traced: bool,
+}
+
+/// Digest of the modules in `modules` that live in a local package, and of the local modules they
+/// import. Editing one must change the cache key.
+///
+/// A project module counts by its built `.olean` files, and its imports are followed through its
+/// source. A module whose source is not under its package's `src` (a custom `srcDir`) has imports
+/// this cannot follow, so its package's whole build dir is hashed instead. A path-dependency
+/// module counts by its Lake `.trace`, which records the hashes of its outputs and of everything
+/// it was built from, imports included: a large path dependency (a local Mathlib, say) then costs
+/// one small read per module and no `lean --deps`. Without a trace it is treated like a project
+/// module.
 fn local_modules_digest(
-    lib: &Path,
-    src: &Path,
+    packages: &[LocalPackage],
     modules: &[String],
     imports: impl Fn(&Path) -> Result<Vec<String>>,
 ) -> Result<String> {
     let mut seen = std::collections::BTreeMap::new();
+    let mut whole = std::collections::BTreeMap::new();
     let mut todo = modules.to_vec();
     while let Some(m) = todo.pop() {
         if seen.contains_key(&m) {
@@ -131,25 +146,32 @@ fn local_modules_digest(
         let Some(rel) = lean::module_rel_path(&m) else {
             continue;
         };
-        let olean = with_ext(&lib.join(&rel), "olean");
-        if !olean.is_file() {
-            continue;
-        }
-        let mut h = Sha256::new();
-        for ext in ["olean", "olean.private", "olean.server"] {
-            let f = with_ext(&lib.join(&rel), ext);
-            if f.is_file() {
-                let bytes =
-                    std::fs::read(&f).with_context(|| format!("cannot read `{}`", f.display()))?;
-                h.update(ext.as_bytes());
-                h.update((bytes.len() as u64).to_le_bytes());
-                h.update(&bytes);
+        let mut home = None;
+        for (i, p) in packages.iter().enumerate() {
+            if exists(&with_ext(&p.lib.join(&rel), "olean"))? {
+                home = Some((i, p));
+                break;
             }
         }
+        let Some((i, package)) = home else {
+            continue;
+        };
+        let mut h = Sha256::new();
+        let trace = with_ext(&package.lib.join(&rel), "trace");
+        if package.traced && exists(&trace)? {
+            hash_file_if_present(&mut h, "trace", &trace)?;
+            seen.insert(m, hex::encode(h.finalize()));
+            continue;
+        }
+        for ext in ["olean", "olean.private", "olean.server"] {
+            hash_file_if_present(&mut h, ext, &with_ext(&package.lib.join(&rel), ext))?;
+        }
         seen.insert(m, hex::encode(h.finalize()));
-        let source = with_ext(&src.join(&rel), "lean");
-        if source.is_file() {
+        let source = with_ext(&package.src.join(&rel), "lean");
+        if exists(&source)? {
             todo.extend(imports(&source)?);
+        } else if let std::collections::btree_map::Entry::Vacant(e) = whole.entry(i) {
+            e.insert(build_dir_digest(&package.lib)?);
         }
     }
     let mut h = Sha256::new();
@@ -158,7 +180,71 @@ fn local_modules_digest(
         h.update(m.as_bytes());
         h.update(d.as_bytes());
     }
+    for (i, d) in &whole {
+        h.update((*i as u64).to_le_bytes());
+        h.update(d.as_bytes());
+    }
     Ok(hex::encode(h.finalize()))
+}
+
+/// Every `.olean*` file under `lib`, by relative path. Symlinked directories are followed (Lake
+/// does not make them, but a hand-built tree may), each real directory once.
+fn build_dir_digest(lib: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut dirs = vec![lib.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        let real = d
+            .canonicalize()
+            .with_context(|| format!("cannot read `{}`", d.display()))?;
+        if !visited.insert(real) {
+            continue;
+        }
+        for e in std::fs::read_dir(&d).with_context(|| format!("cannot read `{}`", d.display()))? {
+            let e = e?;
+            let path = e.path();
+            // `metadata` follows a symlink, so a linked directory is walked like a real one.
+            let meta = std::fs::metadata(&path)
+                .with_context(|| format!("cannot read `{}`", path.display()))?;
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if e.file_name().to_string_lossy().contains(".olean") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut h = Sha256::new();
+    for f in &files {
+        let rel = f.strip_prefix(lib)?.to_string_lossy();
+        hash_file_if_present(&mut h, &rel, f)?;
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Hash `tag`, length and bytes of `path` if it exists. Only a missing file counts as absent;
+/// any other IO error is an error, so an unreadable build dir cannot weaken the key.
+fn hash_file_if_present(h: &mut Sha256, tag: &str, path: &Path) -> Result<()> {
+    if exists(path)? {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("cannot read `{}`", path.display()))?;
+        h.update((tag.len() as u64).to_le_bytes());
+        h.update(tag.as_bytes());
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(&bytes);
+    }
+    Ok(())
+}
+
+/// Whether `path` is a file; NotFound (or a path component that is not a directory) is `false`,
+/// other IO errors are errors.
+fn exists(path: &Path) -> Result<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cannot read `{}`", path.display())),
+    }
 }
 
 /// Which modules are public, and whether to bypass the cache. Prover and verifier must pass the
@@ -204,12 +290,21 @@ pub fn public_env(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => "no-manifest".to_string(),
         Err(e) => return Err(e).context(format!("cannot read `{}`", manifest_path.display())),
     };
-    let local = local_modules_digest(
-        &project.join(".lake/build/lib/lean"),
-        project,
-        &modules,
-        |src| tc.direct_imports(project, src),
-    )?;
+    let mut local = vec![LocalPackage {
+        lib: project.join(".lake/build/lib/lean"),
+        src: project.to_path_buf(),
+        traced: false,
+    }];
+    for dep in lean::dependencies(project)? {
+        if dep.is_path {
+            local.push(LocalPackage {
+                lib: dep.root.join(".lake/build/lib/lean"),
+                src: dep.root,
+                traced: true,
+            });
+        }
+    }
+    let local = local_modules_digest(&local, &modules, |src| tc.direct_imports(project, src))?;
     let key = cache_key(&binary_id()?, &tc.version, &manifest, &local, &modules);
     let cached = dir.join(format!("env-{key}.json"));
     if cached.is_file() && !refresh {
@@ -360,15 +455,26 @@ mod tests {
         );
     }
 
+    fn pkg(root: &Path) -> LocalPackage {
+        LocalPackage {
+            lib: root.join("lib"),
+            src: root.join("src"),
+            traced: false,
+        }
+    }
+
     #[test]
     fn local_modules_digest_follows_local_imports() {
         let dir = tempfile::tempdir().unwrap();
-        let (lib, src) = (dir.path().join("lib"), dir.path().join("src"));
+        let p = pkg(dir.path());
+        let (lib, src) = (p.lib.clone(), p.src.clone());
         std::fs::create_dir_all(lib.join("Sub")).unwrap();
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(lib.join("Defs.olean"), "defs").unwrap();
         std::fs::write(lib.join("Sub/Inner.olean"), "inner").unwrap();
         std::fs::write(src.join("Defs.lean"), "").unwrap();
+        std::fs::create_dir_all(src.join("Sub")).unwrap();
+        std::fs::write(src.join("Sub/Inner.lean"), "").unwrap();
         // Defs imports Sub.Inner (local) and Init (not in the project's build dir).
         let imports = |p: &Path| -> Result<Vec<String>> {
             Ok(if p.ends_with("Defs.lean") {
@@ -378,7 +484,8 @@ mod tests {
             })
         };
         let m = vec!["Defs".to_string(), "Init".to_string()];
-        let d = |m: &[String]| local_modules_digest(&lib, &src, m, imports).unwrap();
+        let pkgs = [p];
+        let d = |m: &[String]| local_modules_digest(&pkgs, m, imports).unwrap();
         let base = d(&m);
         assert_eq!(base, d(&m));
         // Only toolchain/package modules: nothing local.
@@ -393,6 +500,139 @@ mod tests {
         let with_private = d(&m);
         std::fs::write(lib.join("Defs.olean.private"), "q").unwrap();
         assert_ne!(with_private, d(&m));
+    }
+
+    #[test]
+    fn local_modules_digest_covers_path_dependencies_without_traces() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (project, dep) = (pkg(a.path()), pkg(b.path()));
+        for p in [&project, &dep] {
+            std::fs::create_dir_all(&p.lib).unwrap();
+            std::fs::create_dir_all(&p.src).unwrap();
+        }
+        std::fs::write(project.lib.join("Challenge.olean"), "c").unwrap();
+        std::fs::write(project.src.join("Challenge.lean"), "").unwrap();
+        std::fs::write(dep.lib.join("Dep.olean"), "d").unwrap();
+        std::fs::write(dep.src.join("Dep.lean"), "").unwrap();
+        std::fs::write(dep.lib.join("Inner.olean"), "i").unwrap();
+        std::fs::write(dep.src.join("Inner.lean"), "").unwrap();
+        let imports = |p: &Path| -> Result<Vec<String>> {
+            Ok(if p.ends_with("Dep.lean") {
+                vec!["Inner".into()]
+            } else {
+                vec![]
+            })
+        };
+        let pkgs = [project, dep];
+        let m = vec!["Challenge".to_string(), "Dep".to_string()];
+        let d = || local_modules_digest(&pkgs, &m, imports).unwrap();
+        let base = d();
+        std::fs::write(pkgs[1].lib.join("Dep.olean"), "d2").unwrap();
+        let edited = d();
+        assert_ne!(base, edited);
+        // A module the path dependency imports itself.
+        std::fs::write(pkgs[1].lib.join("Inner.olean"), "i2").unwrap();
+        assert_ne!(edited, d());
+    }
+
+    #[test]
+    fn path_dependency_modules_count_by_their_lake_trace() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = pkg(a.path());
+        let dep = LocalPackage {
+            traced: true,
+            ..pkg(b.path())
+        };
+        for p in [&project, &dep] {
+            std::fs::create_dir_all(&p.lib).unwrap();
+            std::fs::create_dir_all(&p.src).unwrap();
+        }
+        std::fs::write(project.lib.join("Challenge.olean"), "c").unwrap();
+        std::fs::write(project.src.join("Challenge.lean"), "").unwrap();
+        std::fs::write(dep.lib.join("Dep.olean"), "d").unwrap();
+        std::fs::write(dep.lib.join("Dep.trace"), "t").unwrap();
+        std::fs::write(dep.src.join("Dep.lean"), "").unwrap();
+        // The trace covers Dep's imports: its source is never read.
+        let imports = |p: &Path| -> Result<Vec<String>> {
+            assert!(
+                !p.ends_with("Dep.lean"),
+                "followed a traced module's imports"
+            );
+            Ok(if p.ends_with("Challenge.lean") {
+                vec!["Dep".into()]
+            } else {
+                vec![]
+            })
+        };
+        let pkgs = [project, dep];
+        let m = vec!["Challenge".to_string()];
+        let d = || local_modules_digest(&pkgs, &m, imports).unwrap();
+        let base = d();
+        std::fs::write(pkgs[1].lib.join("Dep.trace"), "t2").unwrap();
+        assert_ne!(base, d());
+    }
+
+    #[test]
+    fn a_path_component_that_is_a_file_counts_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), "").unwrap();
+        assert!(!exists(&dir.path().join("f/x.olean")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_dir_digest_follows_symlinked_dirs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("M.olean"), "m").unwrap();
+        std::os::unix::fs::symlink(&real, lib.join("Sub")).unwrap();
+        // A loop back to the root is walked once.
+        std::os::unix::fs::symlink(&lib, lib.join("Loop")).unwrap();
+        let base = build_dir_digest(&lib).unwrap();
+        std::fs::write(real.join("M.olean"), "m2").unwrap();
+        assert_ne!(base, build_dir_digest(&lib).unwrap());
+    }
+
+    #[test]
+    fn local_modules_digest_without_source_hashes_whole_build_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pkg(dir.path());
+        std::fs::create_dir_all(p.lib.join("Sub")).unwrap();
+        std::fs::create_dir_all(&p.src).unwrap();
+        // `Defs.lean` sits elsewhere (a custom srcDir): its imports cannot be followed.
+        std::fs::write(p.lib.join("Defs.olean"), "defs").unwrap();
+        std::fs::write(p.lib.join("Sub/Inner.olean"), "inner").unwrap();
+        let pkgs = [p];
+        let m = vec!["Defs".to_string()];
+        let d = || local_modules_digest(&pkgs, &m, |_| Ok(vec![])).unwrap();
+        let base = d();
+        std::fs::write(pkgs[0].lib.join("Sub/Inner.olean"), "inner2").unwrap();
+        assert_ne!(base, d());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_modules_digest_fails_on_unreadable_build_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = pkg(dir.path());
+        std::fs::create_dir_all(&p.lib).unwrap();
+        std::fs::write(p.lib.join("Defs.olean"), "defs").unwrap();
+        std::fs::set_permissions(&p.lib, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let probe = std::fs::metadata(p.lib.join("Defs.olean"));
+        let r = local_modules_digest(&[p], &["Defs".to_string()], |_| Ok(vec![]));
+        std::fs::set_permissions(
+            dir.path().join("lib"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        // Running as root bypasses permissions; nothing to check then.
+        if probe.is_err() {
+            assert!(r.is_err());
+        }
     }
 
     #[test]
