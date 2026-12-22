@@ -77,11 +77,11 @@ fn cache_dir() -> Result<PathBuf> {
 }
 
 /// Where the verifier side keeps the log of building the Challenge (public sources only), so the
-/// path an error names still exists afterwards.
+/// path an error names still exists afterwards. One per run, since runs share the cache dir.
 pub fn challenge_log() -> Result<PathBuf> {
     let dir = cache_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create `{}`", dir.display()))?;
-    Ok(dir.join("lake-challenge.log"))
+    Ok(dir.join(format!("lake-challenge-{}.log", std::process::id())))
 }
 
 /// Identifies the leaf encoding this binary computes: the hash of the running executable, so a
@@ -287,7 +287,10 @@ pub fn public_env(
             .filter(|m| !tc.ships_module(m))
             .cloned(),
     );
-    tc.lake_build(project, &targets, &dir.join("lake-public.log"), true)?;
+    // One log per run: concurrent runs share the cache dir.
+    let log = dir.join(format!("lake-public-{}.log", std::process::id()));
+    tc.lake_build(project, &targets, &log, true)?;
+    std::fs::remove_file(&log).ok();
     let mut modules = tc.direct_imports(project, challenge)?;
     modules.extend(args.public_modules.iter().cloned());
     modules.sort();
@@ -330,7 +333,14 @@ pub fn public_env(
         modules.len(),
         dir.display()
     );
-    let export_path = dir.join(format!("env-{key}.ndjson.tmp"));
+    // Temporary files are per process and the cache file appears by an atomic rename, so concurrent
+    // runs with a cold cache never see each other's partial files. Two runs that both export write
+    // the same content for the same key, so the later rename is harmless.
+    let export_file = tempfile::Builder::new()
+        .prefix(&format!("env-{key}."))
+        .suffix(".ndjson.tmp")
+        .tempfile_in(&dir)?;
+    let export_path = export_file.path().to_path_buf();
     let result = (|| {
         tc.export(project, &modules, &[], &export_path)?;
         let export = std::fs::read(&export_path)?;
@@ -361,11 +371,15 @@ pub fn public_env(
             unclean_units: built.stats.unclean_units.len(),
         })
     })();
-    std::fs::remove_file(&export_path).ok();
+    drop(export_file);
     let env = result?;
-    let tmp = cached.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&env)?)?;
-    std::fs::rename(&tmp, &cached)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!("env-{key}."))
+        .suffix(".json.tmp")
+        .tempfile_in(&dir)?;
+    std::io::Write::write_all(&mut tmp, &serde_json::to_vec(&env)?)?;
+    tmp.persist(&cached)
+        .with_context(|| format!("cannot write `{}`", cached.display()))?;
     Ok(env)
 }
 
@@ -407,14 +421,17 @@ pub fn expectation(
     let project = lean::find_project(challenge, project)?;
     let tc = Toolchain::locate(&project)?;
     let scratch = scratch_dir()?;
+    let log = challenge_log()?;
     let challenge_export = export_challenge(
         &project,
         &tc,
         challenge,
         target,
         &scratch.path().join("challenge.ndjson"),
-        &challenge_log()?,
+        &log,
     )?;
+    // Kept only when the build failed, for the path the error names.
+    std::fs::remove_file(&log).ok();
     let env = public_env(&project, &tc, challenge, env_args)?;
     let statement = expected_statement(&challenge_export, target, &env, verifier_challenge)?;
     Ok(Expectation {
