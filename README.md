@@ -250,7 +250,9 @@ Steps, in order:
    anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
    time. Only the heap limit gates proving; the cycle estimate is a guide, within about 10% on
    the examples, but large literals can be underestimated by up to about 30%. `--execute-only`
-   prints no proving time, and `--skip-precheck` no estimate.
+   prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
+   minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
+   proved.
 5. Draw a fresh 32-byte salt from the OS RNG and prove in Pico whitelist mode. By default,
    stop at COMPRESS and check the result with `verify_compress`. With `--groth16`, continue
    through wrap and check the final gnark proof. Both modes check the committed statement
@@ -542,6 +544,5 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   multi-party setup. Local setup keys are test-only.
 - [ ] Lower prover memory: stream emulation into proving so a 24 GB laptop can prove without swap,
   and validate the `--concurrency` defaults.
-- [ ] Add a timeout to the native precheck (a pathological input can make it loop).
 - [ ] Binary input encoding for the guest, which cuts parsing cycles by about 5x.
 - [ ] Validate the GPU path on more card types and CUDA versions.

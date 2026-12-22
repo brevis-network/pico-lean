@@ -28,6 +28,8 @@ pub struct ProveArgs {
     pub groth16: Option<groth16::Options>,
     pub export: Option<PathBuf>,
     pub skip_precheck: bool,
+    /// Seconds the native precheck may run before it is stopped.
+    pub precheck_timeout: std::num::NonZeroU64,
     pub ignore_heap_estimate: bool,
     pub faults: Vec<String>,
     /// The verifier's 32-byte challenge; `None` commits zeros (replayable).
@@ -202,6 +204,7 @@ pub fn run(a: ProveArgs) -> Result<()> {
             &expected,
             if a.ignore_heap_estimate { 0 } else { heap },
             &out.private("precheck.log"),
+            std::time::Duration::from_secs(a.precheck_timeout.get()),
         )?;
         report_estimate(&estimate, heap, !a.execute_only, wrap.is_some());
     }

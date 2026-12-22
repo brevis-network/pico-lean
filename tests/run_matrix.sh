@@ -272,6 +272,25 @@ if want N22 fast; then
   done
 fi
 
+# ---- a precheck that never returns is stopped at its deadline (N25) ---------------------------------
+if want N25 fast; then
+  d=$W/N25; rm -rf "$d"; mkdir -p "$d"; limit=3
+  (cd "$T1" && timeout 300 "$PL" prove "$T1/MyProof.lean" --theorem $A1 --challenge Challenge.lean $(nonce_args) \
+      --project "$T1" --out "$d/out" --execute-only --precheck-timeout $limit --fault precheck-hang:) \
+      >"$d/stdout" 2>"$d/stderr"; rc=$?; end=$(date +%s)
+  # request.bin is written just before the precheck starts; it exists only if the run got that far
+  took=$((end - $(date -r "$d/out/private/request.bin" +%s 2>/dev/null || echo 0)))
+  if [[ $rc == 0 ]]; then obs=RAN
+  elif ! grep -q "timed out after $limit s.*--precheck-timeout" "$d/stderr"; then obs=NOTIMEOUT
+  elif [[ $took -lt $((limit - 1)) ]]; then obs=EARLY   # whole-second clocks
+  elif [[ $took -gt $((limit + 5)) ]]; then obs=LATE
+  elif pgrep -f "__precheck $d/" >/dev/null; then obs=ALIVE
+  elif ! grep -qE "$PRIVATE_RE" "$d/out/private/precheck.log"; then obs=NOLOG
+  else obs=STOPPED; fi
+  record N25 STOPPED "$obs" "rc=$rc $(grep -E '^error' "$d/stderr" | tail -1 | cut -c1-140)"
+  leak_check N25 "$d"
+fi
+
 # ---- slow tier: full prove + verify, then file tampering ------------------------------------------
 VK=
 mem_gate() { # wait until MemAvailable > MIN_AVAIL_GB (default 250) before a COMPRESS prove

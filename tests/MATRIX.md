@@ -114,6 +114,7 @@ same check natively; `diffdecl` lists declarations whose canonical digests diffe
 | V2 | verify S-P1 with another `--challenge` | S-P1 | — | **L4** (exit 5) |
 | V3 | `prove --no-verifier-challenge` | T1/MyProof.lean, slow | — | warning mentions replay; committed `verifier_challenge` = 32 zero bytes; verifies only against zeros (nonzero → exit 5) |
 | N24 | a run whose check fails (`--skip-precheck`, full prove) | T1/NegSorryHelper.lean | — | no `proof.bin` |
+| N25 | precheck that never returns (fast) | T1/MyProof.lean + `--precheck-timeout 3 --fault precheck-hang:` (the child copies its input to stderr, then hangs) | L1: `prove` exits non-zero within 5 s of the limit and names the timeout and the flag; no `__precheck` process left; the child's output is in `private/precheck.log` only | — (time only: L2 is unaffected) |
 
 Bundle offsets: bundle = magic(8) ‖ version(4) ‖ zstd(bincode fixint `MleVkBundleV3`); body = vm_vk
 `Vec<u32>` (8-byte len + 20×4) at 0, `vk_root` at 88, members len at 120, first member's first sibling at 204.

@@ -6,8 +6,11 @@
 //! definitions), so the check runs in a child process: `pico-lean __precheck`.
 
 use std::{
+    io::Read,
     path::Path,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Duration,
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -49,8 +52,13 @@ pub fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
-/// Run [`check_in_process`] in a child and require it to produce `expected`. The child's stderr
-/// (which can name private declarations) goes to `log` only.
+/// `test-faults` builds only: when set, the child copies its input to stderr, then never returns.
+#[cfg(feature = "test-faults")]
+pub const HANG_VAR: &str = "PICO_LEAN_PRECHECK_HANG";
+
+/// Run [`check_in_process`] in a child and require it to produce `expected` within `limit`; past
+/// that the child is killed. The child's stderr (which can name private declarations) goes to
+/// `log` only.
 pub fn run(
     export: &Path,
     request: &Path,
@@ -58,17 +66,28 @@ pub fn run(
     expected: &PublicStatement,
     heap_limit: u64,
     log: &Path,
+    limit: Duration,
 ) -> Result<Estimate> {
     let exe = std::env::current_exe()?;
-    let out = Command::new(exe)
+    let mut child = Command::new(exe);
+    child
         .arg("__precheck")
         .args([export, request, witness])
         .arg(heap_limit.to_string())
         .stdin(Stdio::null())
-        .stderr(std::fs::File::create(log)?)
-        .output()
-        .context("cannot start the precheck")?;
-    if out.status.code() == Some(heapsim::EXIT_OUT_OF_HEAP) {
+        .stderr(std::fs::File::create(log)?);
+    // A killed child has no exit code, so a timeout never reads as the heap exit below.
+    let Some((status, stdout)) =
+        output_within(&mut child, limit).context("cannot run the precheck")?
+    else {
+        bail!(
+            "native precheck timed out after {} s and was stopped; details in {} (private). \
+             Nothing was proved. If the proof needs longer, raise --precheck-timeout <SECONDS>",
+            limit.as_secs(),
+            log.display()
+        );
+    };
+    if status.code() == Some(heapsim::EXIT_OUT_OF_HEAP) {
         bail!(
             "the guest would run out of heap: checking this proof natively takes more than the \
              guest's {:.2} GiB under the guest's allocator. Nothing was proved; pass \
@@ -76,15 +95,15 @@ pub fn run(
             gib(heap_limit)
         );
     }
-    if !out.status.success() {
+    if !status.success() {
         bail!(
             "native precheck rejected the proof ({}); details in {}. Nothing was proved: the \
              in-guest checker would reject it too",
-            out.status,
+            status,
             log.display()
         );
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&stdout);
     let mut lines = stdout.lines();
     let committed =
         hex::decode(lines.next().unwrap_or("").trim()).context("precheck printed no statement")?;
@@ -102,6 +121,32 @@ pub fn run(
     Ok(estimate)
 }
 
+/// The command's exit status and stdout, or `None` if it was still running at `limit` and was
+/// killed. The end of its stdout is what signals the exit.
+fn output_within(
+    cmd: &mut Command,
+    limit: Duration,
+) -> std::io::Result<Option<(ExitStatus, Vec<u8>)>> {
+    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    let mut pipe = child.stdout.take().expect("stdout is piped");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = pipe.read_to_end(&mut out).map(|_| out);
+        tx.send(read).ok();
+    });
+    let read = rx.recv_timeout(limit);
+    if read.is_err() {
+        child.kill()?;
+    }
+    let status = child.wait()?;
+    match read {
+        Ok(out) => Ok(Some((status, out?))),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => unreachable!("the reader always sends"),
+    }
+}
+
 /// The child: check, then print the statement the guest would commit, as hex.
 pub fn check_in_process(
     export: &Path,
@@ -111,6 +156,13 @@ pub fn check_in_process(
 ) -> Result<()> {
     heapsim::start(heap_limit);
     let export = std::fs::read(export)?;
+    #[cfg(feature = "test-faults")]
+    if std::env::var_os(HANG_VAR).is_some() {
+        eprintln!("{}", String::from_utf8_lossy(&export));
+        loop {
+            std::thread::park();
+        }
+    }
     let request = stmt::decode_request(&std::fs::read(request)?)?;
     let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
     let statement = stmt::check_export(&request, &export, &witness)?;
@@ -120,4 +172,34 @@ pub fn check_in_process(
     println!("{}", hex::encode(statement.encode()));
     println!("heap_peak={} bytes={}", stats.heap_peak, stats.bytes);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", script]);
+        c
+    }
+
+    #[test]
+    fn a_child_that_ends_in_time_keeps_its_status_and_output() {
+        let limit = Duration::from_secs(60);
+        let (status, out) = output_within(&mut sh("echo hi; exit 3"), limit)
+            .unwrap()
+            .unwrap();
+        assert_eq!((status.code(), out.as_slice()), (Some(3), &b"hi\n"[..]));
+    }
+
+    #[test]
+    fn a_child_that_never_ends_is_stopped_at_the_limit() {
+        let start = Instant::now();
+        let out = output_within(&mut sh("exec sleep 600"), Duration::from_secs(1)).unwrap();
+        assert!(out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(6));
+    }
 }

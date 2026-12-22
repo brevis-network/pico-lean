@@ -103,6 +103,9 @@ enum Cmd {
         /// Testing: skip the native precheck and go straight to the guest.
         #[arg(long)]
         skip_precheck: bool,
+        /// Stop the native precheck after this many seconds and fail, proving nothing.
+        #[arg(long, value_name = "SECONDS", default_value = "1800")]
+        precheck_timeout: std::num::NonZeroU64,
         /// Run the guest even when the precheck estimates it would run out of heap.
         #[arg(long)]
         ignore_heap_estimate: bool,
@@ -237,6 +240,7 @@ fn run(cmd: Cmd) -> ExitCode {
             setup,
             export,
             skip_precheck,
+            precheck_timeout,
             ignore_heap_estimate,
             faults,
             challenge_arg,
@@ -261,6 +265,7 @@ fn run(cmd: Cmd) -> ExitCode {
                 groth16: keys.map(|keys| groth16::Options { keys, setup }),
                 export,
                 skip_precheck,
+                precheck_timeout,
                 ignore_heap_estimate,
                 faults,
             })
@@ -409,10 +414,16 @@ mod tests {
             .concat(),
         )
         .unwrap();
-        let Cmd::Prove { concurrency, .. } = &c.cmd else {
+        let Cmd::Prove {
+            concurrency,
+            precheck_timeout,
+            ..
+        } = &c.cmd
+        else {
             panic!()
         };
         assert_eq!(concurrency.map(|n| n.get()), Some(1));
+        assert_eq!(precheck_timeout.get(), 1800);
         assert!(parse(
             &[
                 &base[..],
