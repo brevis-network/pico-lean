@@ -241,7 +241,8 @@ Steps, in order:
    `$PICO_LEAN_CACHE`, keyed by toolchain, `lake-manifest.json`, module list and the compiled
    project-local modules). Path dependencies and edits inside `.lake/packages` are not tracked:
    after changing them, pass `--refresh-env`.
-4. Split the closure for the guest and run the native precheck.
+4. Split the closure for the guest and run the native precheck. It is stopped after 30 minutes
+   (`--precheck-timeout <SECONDS>` changes the limit): `prove` then fails and nothing is proved.
 5. Draw a fresh 32-byte salt from the OS RNG and prove in Pico whitelist mode. By default,
    stop at COMPRESS and check the result with `verify_compress`. With `--groth16`, continue
    through wrap and check the final gnark proof. Both modes check the committed statement
@@ -533,6 +534,6 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   and validate the `--concurrency` defaults.
 - [ ] Have the native precheck estimate guest memory and cycles, so a proof that cannot fit fails
   early.
-- [ ] Add a timeout to the native precheck (a pathological input can make it loop).
+- [x] Add a timeout to the native precheck (a pathological input can make it loop).
 - [ ] Binary input encoding for the guest, which cuts parsing cycles by about 5x.
 - [ ] Validate the GPU path on more card types and CUDA versions.

@@ -205,6 +205,8 @@ pub mod faults {
                 let entry = w.public[i].clone();
                 w.public.push(entry);
             }
+            // The precheck child inherits it (`precheck-hang:`, no argument).
+            "precheck-hang" => std::env::set_var(crate::precheck::HANG_VAR, "1"),
             _ => bail!("unknown fault `{kind}`"),
         }
         Ok(())

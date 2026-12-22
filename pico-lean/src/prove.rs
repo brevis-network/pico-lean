@@ -27,6 +27,8 @@ pub struct ProveArgs {
     pub groth16: Option<groth16::Options>,
     pub export: Option<PathBuf>,
     pub skip_precheck: bool,
+    /// Seconds the native precheck may run before it is stopped.
+    pub precheck_timeout: std::num::NonZeroU64,
     pub faults: Vec<String>,
     /// The verifier's 32-byte challenge; `None` commits zeros (replayable).
     pub verifier_challenge: Option<[u8; 32]>,
@@ -197,6 +199,7 @@ pub fn run(a: ProveArgs) -> Result<()> {
             &witness_path,
             &expected,
             &out.private("precheck.log"),
+            std::time::Duration::from_secs(a.precheck_timeout.get()),
         )?;
     }
 

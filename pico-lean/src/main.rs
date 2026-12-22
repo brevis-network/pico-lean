@@ -96,6 +96,9 @@ enum Cmd {
         /// Testing: skip the native precheck and go straight to the guest.
         #[arg(long)]
         skip_precheck: bool,
+        /// Stop the native precheck after this many seconds and fail, proving nothing.
+        #[arg(long, value_name = "SECONDS", default_value = "1800")]
+        precheck_timeout: std::num::NonZeroU64,
         /// Testing (`test-faults` builds only): corrupt the guest input, `<kind>:<arg>`.
         #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
         faults: Vec<String>,
@@ -258,6 +261,7 @@ fn run(cmd: Cmd) -> Result<()> {
             setup,
             export,
             skip_precheck,
+            precheck_timeout,
             faults,
             challenge_arg,
             concurrency,
@@ -280,6 +284,7 @@ fn run(cmd: Cmd) -> Result<()> {
             groth16: keys.map(|keys| groth16::Options { keys, setup }),
             export,
             skip_precheck,
+            precheck_timeout,
             faults,
         }),
         Cmd::Statement {
@@ -407,10 +412,16 @@ mod tests {
             .concat(),
         )
         .unwrap();
-        let Cmd::Prove { concurrency, .. } = &c.cmd else {
+        let Cmd::Prove {
+            concurrency,
+            precheck_timeout,
+            ..
+        } = &c.cmd
+        else {
             panic!()
         };
         assert_eq!(concurrency.map(|n| n.get()), Some(1));
+        assert_eq!(precheck_timeout.get(), 1800);
         assert!(parse(
             &[
                 &base[..],
