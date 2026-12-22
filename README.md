@@ -161,8 +161,7 @@ All under `examples/`. Each is a lake project with `Challenge.lean` and `MyProof
 | Example | Theorem (`--theorem`) | Dependencies | What it shows |
 |---|---|---|---|
 | `quick` | `Quick.eq_chain` | Lean core | Smallest end-to-end run: a private helper, a public theorem loaded by Merkle proof |
-| `T1` | `Foo.my_add_comm` | Lean core | `a + b = b + a` by `omega`; a realistic closure of about 500 declarations |
-| `T2` | `Bar.sumList_reverse` | Lean core | A public definition shared through `Defs.lean`, private lemmas, `decide` |
+| `sum-list-reverse` | `Bar.sumList_reverse` | Lean core | A public definition shared through `Defs.lean`, private lemmas, `decide` |
 | `ethlib-ecdsa` | `mul_owns` | EthLib, Mathlib | Knowledge of the secp256k1 secret key of a public key `Q`, recovered from two ECDSA signatures that reuse a nonce. **Test key only.** |
 | `ethlib-smart-mov` | `secp256k1_resists_smart_and_mov` | EthLib, Mathlib | secp256k1 is not anomalous, and its embedding degree exceeds 100 |
 | `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost` | EthLib, Mathlib | One procedure of at most 7 scalar-field operations returns the private key from any two valid ECDSA signatures that share a nonce and sign different message hashes. The procedure model `Prog`, with its value and cost, is public in `Defs.lean`, so the verifier needs that file too |
@@ -194,8 +193,7 @@ Reference values measured on a shared machine; expect them to vary. TBD means no
 | Example | Guest cycles (chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
 | `quick` | 2.44M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `T1` | 150M (19) | ~16 min, ~230 GB (`--concurrency 2`: ~39 min, ~153 GB) | 47 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
-| `T2` | 197M (25) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 197M (25) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-ecdsa` | 2.81B (344) | not measured | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
 | `ethlib-smart-mov` | 885M (111) | not measured | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
 | `ethlib-nonce-reuse` | 829M (104) | not measured | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
@@ -300,7 +298,7 @@ export LD_LIBRARY_PATH=$(dirname $(ls $CARGO_HOME/git/checkouts/pico-*/88ae199/l
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
-A 32 GB card fits `T1` (29 GB used). Larger proofs on 32 GB cards are untested.
+A 32 GB card fits every example above (29 GB used, `ethlib-ecdsa` included). Other cards are untested.
 
 ### Memory
 
@@ -326,7 +324,7 @@ Linux: very large dependencies like Mathlib may need a higher `vm.max_map_count`
 You need the proof's `public/` directory, your own lake project containing `Challenge.lean` (same
 toolchain, the same dependency revisions in `lake-manifest.json`, and the same `--public-module`
 list as agreed), and the expected program id. The project must also hold every project-local
-module the Challenge imports, such as `Defs.lean` in `T2`: the prover shares those, never
+module the Challenge imports, such as `Defs.lean` in `sum-list-reverse`: the prover shares those, never
 `MyProof.lean`.
 
 ```sh
@@ -444,7 +442,7 @@ a deliverable: Pico's raw RISC-V proofs do not check the exit code and must neve
   even for an honest proof.
 - Definitions the challenge declares itself (not imported) are bound by the statement digest and
   must elaborate identically on both sides. Put anything non-trivial in a module both sides import
-  (as `T2` does with `Defs.lean`): a recursive definition written in two files gets different
+  (as `sum-list-reverse` does with `Defs.lean`): a recursive definition written in two files gets different
   auxiliary names, and an honest proof is rejected.
 - A proof is bound to one verifier challenge, not to a prover identity: whoever holds `public/` can
   show it to the verifier who chose that challenge, and a proof made with `--no-verifier-challenge`

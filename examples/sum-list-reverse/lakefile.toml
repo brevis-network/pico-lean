@@ -1,6 +1,6 @@
-name = "T2"
-defaultTargets = ["T2"]
+name = "SumListReverse"
+defaultTargets = ["SumListReverse"]
 
 [[lean_lib]]
-name = "T2"
+name = "SumListReverse"
 roots = ["Defs", "Challenge", "MyProof"]

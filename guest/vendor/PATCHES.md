@@ -13,4 +13,4 @@ trusted block binds every field the checker reads. No behaviour changes.
 The guest never calls `check_all_declars` (it spawns a thread even with `num_threads = 1`); it
 calls `ExportFile::check_declar` per declaration on the calling thread.
 
-- `src/env.rs` uses `std::collections::HashSet` (RandomState) in a few places. Not patched: iteration order there does not reach any output, and the guest ran T1/T2 correctly on the pico target.
+- `src/env.rs` uses `std::collections::HashSet` (RandomState) in a few places. Not patched: iteration order there does not reach any output, and the guest ran the T1/T2 test fixtures correctly on the pico target.
