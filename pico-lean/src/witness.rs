@@ -71,8 +71,9 @@ pub mod faults {
     /// ones: forced-private gets an empty non-membership proof, forced-public the published
     /// leaf's real membership path. So the guest's own checks are what decide.
     ///
-    /// `raw-export:<ndjson>`: the same, but the guest gets that file's bytes unparsed (say, a
-    /// mutated copy of `--export`); the witness still comes from `--export`.
+    /// `raw-export:<ndjson>`: the same, but the guest gets that file's records (say, a mutated
+    /// copy of `--export`) unpruned and unparsed, only encoded to its binary form record by
+    /// record; the witness still comes from `--export`.
     pub fn bypass_prune(
         faults: &[String],
         export: &[u8],
