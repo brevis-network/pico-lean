@@ -165,6 +165,7 @@ All under `examples/`. Each is a lake project with `Challenge.lean` and `MyProof
 | `T2` | `Bar.sumList_reverse` | Lean core | A public definition shared through `Defs.lean`, private lemmas, `decide` |
 | `ethlib-ecdsa` | `mul_owns` | EthLib, Mathlib | Knowledge of the secp256k1 secret key of a public key `Q`, recovered from two ECDSA signatures that reuse a nonce. **Test key only.** |
 | `ethlib-smart-mov` | `secp256k1_resists_smart_and_mov` | EthLib, Mathlib | secp256k1 is not anomalous, and its embedding degree exceeds 100 |
+| `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost` | EthLib, Mathlib | One procedure of at most 7 scalar-field operations returns the private key from any two valid ECDSA signatures that share a nonce and sign different message hashes. The procedure model `Prog`, with its value and cost, is public in `Defs.lean`, so the verifier needs that file too |
 
 The EthLib examples download Mathlib's prebuilt files: run `lake exe cache get` in the example
 first (about 8 GB of disk per example). Only the ~40 EthLib modules the example imports are then
@@ -197,6 +198,7 @@ Reference values measured on a shared machine; expect them to vary. TBD means no
 | `T2` | 197M (25) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-ecdsa` | 2.81B (344) | not measured | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
 | `ethlib-smart-mov` | 885M (111) | not measured | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
+| `ethlib-nonce-reuse` | 829M (104) | not measured | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at the default concurrency (4); GPU on an RTX 5090 32 GB. The
 CPU figures come from an earlier guest build whose cycle counts differ by a few percent, so they are
