@@ -391,16 +391,6 @@ fn map_count_hint(err: &str) -> String {
     }
 }
 
-/// `format.version` from an export's first (meta) line.
-pub fn export_format(export: &[u8]) -> Result<String> {
-    let first = export.split(|&b| b == b'\n').next().unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_slice(first).context("export has no meta line")?;
-    v.pointer("/meta/format/version")
-        .and_then(|s| s.as_str())
-        .map(str::to_string)
-        .context("export meta line has no format.version")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,13 +499,5 @@ mod tests {
             deps.iter().map(|d| d.is_path).collect::<Vec<_>>(),
             [false, false, true]
         );
-    }
-
-    #[test]
-    fn meta_format() {
-        let e = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"version":"4.36.0"}}}
-{"in":1}"#;
-        assert_eq!(export_format(e).unwrap(), "3.1.0");
-        assert!(export_format(b"{\"in\":1}\n").is_err());
     }
 }

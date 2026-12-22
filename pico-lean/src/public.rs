@@ -348,7 +348,7 @@ pub fn public_env(
     let result = (|| {
         tc.export(project, &modules, &[], &export_path)?;
         let export = std::fs::read(&export_path)?;
-        let export_format = lean::export_format(&export)?;
+        let export_format = stmt::export_format_version(&export)?;
         // Unsafe/partial records are dropped, every unit's axiom closure is computed with proofs,
         // and the kernel-special names must all be clean leaves.
         let built = stmt::pubenv::build_public_env_with(&export, None, true)
@@ -465,7 +465,7 @@ pub fn expected_statement(
     env: &PublicEnv,
     verifier_challenge: [u8; 32],
 ) -> Result<PublicStatement> {
-    let format = lean::export_format(challenge_export)?;
+    let format = stmt::export_format_version(challenge_export)?;
     ensure!(
         format == env.export_format,
         "the challenge export is format {format}, the public environment {}",
