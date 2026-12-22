@@ -234,7 +234,13 @@ pub fn run(a: ProveArgs) -> Result<()> {
             &out.private("precheck.log"),
             std::time::Duration::from_secs(a.precheck_timeout.get()),
         )?;
-        report_estimate(&estimate, heap, !a.execute_only, wrap.is_some());
+        report_estimate(
+            &estimate,
+            elements[2].len() as u64,
+            heap,
+            !a.execute_only,
+            wrap.is_some(),
+        );
     }
 
     let mut stdin = Stdin::new();
@@ -372,8 +378,14 @@ pub fn run(a: ProveArgs) -> Result<()> {
 }
 
 /// Print what the precheck predicts the guest will cost, before the long run.
-fn report_estimate(e: &precheck::Estimate, heap: u64, proving: bool, groth16: bool) {
-    let cycles = predicted_cycles(e);
+fn report_estimate(
+    e: &precheck::Estimate,
+    export_bytes: u64,
+    heap: u64,
+    proving: bool,
+    groth16: bool,
+) {
+    let cycles = predicted_cycles(e, export_bytes);
     let chunks = cycles.div_ceil(CYCLES_PER_CHUNK).max(1);
     eprintln!(
         "estimate: guest heap {} of {} MiB; about {} cycles, {chunks} chunk(s)",
@@ -396,11 +408,13 @@ fn report_estimate(e: &precheck::Estimate, heap: u64, proving: bool, groth16: bo
     }
 }
 
-/// Guest cycles per byte the native check requests from the allocator: the checker's work is
-/// mostly building terms and big numbers, so the two track each other (fitted on 16 guest runs,
-/// within 10%; large literals can be underestimated by up to about 30%). A guide only: the heap
-/// limit is what gates proving.
-const CYCLES_PER_ALLOC_BYTE: f64 = 11.7;
+/// Guest cycles per byte the native check requests from the allocator, plus cycles per byte of
+/// the binary export the guest decodes: the checker's work is mostly building terms and big
+/// numbers, so the first tracks it, and decoding adds a cost per input byte (fitted on 16 guest
+/// runs, within 8%; large literals can be underestimated by more). A guide only: the heap limit
+/// is what gates proving.
+const CYCLES_PER_ALLOC_BYTE: f64 = 10.3;
+const CYCLES_PER_EXPORT_BYTE: f64 = 310.0;
 /// A chunk, as `executed: ... chunk(s)` counts them, ends after about this many cycles.
 const CYCLES_PER_CHUNK: u64 = 8_000_000;
 /// Rough proving times, fitted to the README's cost table: one RTX 5090 32 GB, and a 124-core
@@ -412,8 +426,8 @@ const CPU_MS_PER_CHUNK: u64 = 20_000;
 /// The Pico wrap phases plus gnark proving with existing keys, on a CPU host.
 const GROTH16_WRAP_MS: u64 = 120_000;
 
-fn predicted_cycles(e: &precheck::Estimate) -> u64 {
-    (e.bytes as f64 * CYCLES_PER_ALLOC_BYTE) as u64
+fn predicted_cycles(e: &precheck::Estimate, export_bytes: u64) -> u64 {
+    (e.bytes as f64 * CYCLES_PER_ALLOC_BYTE + export_bytes as f64 * CYCLES_PER_EXPORT_BYTE) as u64
 }
 
 fn millions(n: u64) -> String {
@@ -535,16 +549,18 @@ mod tests {
 
     #[test]
     fn estimate_matches_measured_guest_runs() {
-        // (bytes the native check requested, guest cycles): the T1 test fixture, ECDSA.
-        for (bytes, cycles) in [
-            (12_975_807u64, 150_105_125u64),
-            (247_648_845, 2_807_482_894),
+        // (bytes the native check requested, binary export bytes, guest cycles): the T1 test
+        // fixture, ECDSA, the nonce-reuse cost example.
+        for (bytes, export, cycles) in [
+            (7_242_067u64, 59_799u64, 92_580_391u64),
+            (233_705_192, 162_692, 2_643_951_474),
+            (35_023_740, 375_869, 513_561_235),
         ] {
             let e = crate::precheck::Estimate {
                 heap_peak: 0,
                 bytes,
             };
-            let p = super::predicted_cycles(&e) as f64 / cycles as f64;
+            let p = super::predicted_cycles(&e, export) as f64 / cycles as f64;
             assert!((0.9..1.1).contains(&p), "{bytes} bytes: {p}");
         }
         assert_eq!(super::millions(2_442_315), "2.4M");

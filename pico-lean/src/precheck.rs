@@ -48,7 +48,7 @@ impl Estimate {
     }
 }
 
-pub fn gib(bytes: u64) -> f64 {
+fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
