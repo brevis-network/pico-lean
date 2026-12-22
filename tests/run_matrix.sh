@@ -95,7 +95,7 @@ exec_case() {
     else obs=COMMIT; fi   # guest accepted and committed; no Challenge statement to compare with (U / arena cases)
   elif [[ $rc == 0 ]]; then obs=ERR
   elif grep -q "unknown fault" "$d/stderr"; then obs=SKIP
-  elif grep -qE '^error: (private export: |challenge: |the challenge differs|force-\*: )|^unsafe axioms not supported' "$d/stderr"; then obs=H   # host-side refusal
+  elif grep -qE '^error: (the private export cannot be split for the guest|challenge: |the challenge differs|force-\*: )|^unsafe axioms not supported' "$d/stderr"; then obs=H   # host-side refusal
   elif grep -q 'panicked at' "$d/stderr" && ! grep -q '^executing the guest' "$d/stderr"; then obs=H   # host crashed
   else obs=$(layer_of "$d/stderr"); fi
   record "$id" "$exp" "$obs" "rc=$rc $(grep -iE 'error|refus|reject|mismatch' "$d/stderr" | tail -1 | cut -c1-140)"
