@@ -418,7 +418,7 @@ set, whose shape the whitelist fixes, so a CPU proof with many chunks peaks at a
 | Chunk size | `--concurrency 1` | 2 | 3 |
 |---|---|---|---|
 | 2^23 (default) | ~85 GiB | ~150 GiB | ~207 GiB |
-| 2^22 | ~61 GiB | ~116 GiB | ~171 GiB (estimate) |
+| 2^22 | ~61 GiB | ~116 GiB | ~152 GiB |
 
 (measured on a 25-chunk guest with an earlier guest build. The peak is set by the per-chunk working
 set, not the cycle count, so the figures still hold; a guest with fewer chunks than the concurrency
