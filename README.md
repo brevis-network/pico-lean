@@ -240,9 +240,10 @@ Steps, in order:
    any name containing `DUMP`, …).
 2. `lake build` the proof's module and the Challenge's module, then `leanexport` the theorem's
    closure from each.
-3. Export the public environment (first run only; cached under `~/.cache/pico-lean`, or
-   `$PICO_LEAN_CACHE`, keyed by toolchain, `lake-manifest.json`, module list and the compiled
-   modules of the project and its path dependencies). Edits inside `.lake/packages` are not
+3. Export the public environment (first run only; cached under `$PICO_LEAN_CACHE`, else
+   `$XDG_CACHE_HOME/pico-lean`, else `~/.cache/pico-lean`; keyed by the `pico-lean` binary itself,
+   toolchain, `lake-manifest.json`, module list and the compiled modules of the project and its
+   path dependencies, so a rebuilt `pico-lean` exports afresh). Edits inside `.lake/packages` are not
    tracked: after changing them, pass `--refresh-env`.
 4. Split the closure for the guest and run the native precheck. It replays the check's memory
    requests through a model of the guest's allocator; if the guest would run out of heap, it
