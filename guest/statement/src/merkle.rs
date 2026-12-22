@@ -23,7 +23,13 @@ pub struct EnvLeaf {
 }
 
 fn leaf_node(key: &[u8], digest: &Digest32, axioms_ok: bool) -> Digest32 {
-    sha256(&[&[0u8], &(key.len() as u64).to_le_bytes(), key, digest, &[axioms_ok as u8]])
+    sha256(&[
+        &[0u8],
+        &(key.len() as u64).to_le_bytes(),
+        key,
+        digest,
+        &[axioms_ok as u8],
+    ])
 }
 
 fn inner(l: &Digest32, r: &Digest32) -> Digest32 {
@@ -82,14 +88,25 @@ pub fn verify_membership(
     let mut h = leaf_node(key, digest, axioms_ok);
     let mut idx = p.index;
     for s in &p.siblings {
-        h = if idx & 1 == 0 { inner(&h, s) } else { inner(s, &h) };
+        h = if idx & 1 == 0 {
+            inner(&h, s)
+        } else {
+            inner(s, &h)
+        };
         idx >>= 1;
     }
     root_of(leaf_count, &h) == *root
 }
 
-pub fn verify_non_membership(root: &Digest32, leaf_count: u64, key: &[u8], p: &NonMembershipProof) -> bool {
-    let ok = |n: &NeighborProof| verify_membership(root, leaf_count, &n.key, &n.digest, n.axioms_ok, &n.proof);
+pub fn verify_non_membership(
+    root: &Digest32,
+    leaf_count: u64,
+    key: &[u8],
+    p: &NonMembershipProof,
+) -> bool {
+    let ok = |n: &NeighborProof| {
+        verify_membership(root, leaf_count, &n.key, &n.digest, n.axioms_ok, &n.proof)
+    };
     match (&p.left, &p.right) {
         // An empty tree: the root itself must be the empty root, or any non-empty tree could be
         // passed off as empty.
@@ -97,7 +114,8 @@ pub fn verify_non_membership(root: &Digest32, leaf_count: u64, key: &[u8], p: &N
         (Some(l), None) => ok(l) && l.proof.index + 1 == leaf_count && l.key.as_slice() < key,
         (None, Some(r)) => ok(r) && r.proof.index == 0 && key < r.key.as_slice(),
         (Some(l), Some(r)) => {
-            ok(l) && ok(r)
+            ok(l)
+                && ok(r)
                 && l.proof.index + 1 == r.proof.index
                 && l.key.as_slice() < key
                 && key < r.key.as_slice()
@@ -117,11 +135,17 @@ impl PublicEnvTree {
         leaves.sort_by(|a, b| a.key.cmp(&b.key));
         for w in leaves.windows(2) {
             if w[0].key == w[1].key {
-                return Err(Error::Encoding(format!("duplicate public name {}", w[0].name)));
+                return Err(Error::Encoding(format!(
+                    "duplicate public name {}",
+                    w[0].name
+                )));
             }
         }
         let n = leaves.len() as u64;
-        let mut level: Vec<Digest32> = leaves.iter().map(|l| leaf_node(&l.key, &l.digest, l.axioms_ok)).collect();
+        let mut level: Vec<Digest32> = leaves
+            .iter()
+            .map(|l| leaf_node(&l.key, &l.digest, l.axioms_ok))
+            .collect();
         level.resize(1usize << depth(n), ZERO);
         let mut levels = vec![level];
         while levels.last().unwrap().len() > 1 {
@@ -144,7 +168,11 @@ impl PublicEnvTree {
     }
 
     pub fn root(&self) -> Digest32 {
-        let top = if self.leaves.is_empty() { ZERO } else { self.levels.last().unwrap()[0] };
+        let top = if self.leaves.is_empty() {
+            ZERO
+        } else {
+            self.levels.last().unwrap()[0]
+        };
         root_of(self.len(), &top)
     }
 
@@ -155,7 +183,10 @@ impl PublicEnvTree {
             siblings.push(level[i ^ 1]);
             i >>= 1;
         }
-        MembershipProof { index: index as u64, siblings }
+        MembershipProof {
+            index: index as u64,
+            siblings,
+        }
     }
 
     pub fn find(&self, key: &[u8]) -> Result<usize, usize> {
@@ -184,4 +215,3 @@ impl PublicEnvTree {
         })
     }
 }
-

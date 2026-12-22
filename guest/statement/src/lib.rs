@@ -22,8 +22,15 @@ pub use merkle::{EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof, Pu
 
 /// Deterministic hash collections (no `RandomState`, which needs an entropy source the guest
 /// does not have).
-pub type DetMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
-pub type DetSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
+pub type DetMap<K, V> = std::collections::HashMap<
+    K,
+    V,
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>,
+>;
+pub type DetSet<K> = std::collections::HashSet<
+    K,
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>,
+>;
 
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -44,11 +51,39 @@ pub const LEAN_EXPORT_FORMAT: &str = "3.1.0";
 /// A private declaration may never take one of these names, and the public environment must
 /// declare them all.
 pub const KERNEL_NAMES: [&str; 33] = [
-    "eagerReduce", "Quot", "Quot.mk", "Quot.lift", "Quot.ind", "String", "String.ofList", "Nat",
-    "Nat.zero", "Nat.succ", "Nat.add", "Nat.sub", "Nat.mul", "Nat.pow", "Nat.mod", "Nat.div",
-    "Nat.beq", "Nat.ble", "Nat.gcd", "Nat.xor", "Nat.land", "Nat.lor", "Nat.shiftLeft",
-    "Nat.shiftRight", "Bool.true", "Bool.false", "Char", "Char.ofNat", "List", "List.nil",
-    "List.cons", "Eq", "Eq.refl",
+    "eagerReduce",
+    "Quot",
+    "Quot.mk",
+    "Quot.lift",
+    "Quot.ind",
+    "String",
+    "String.ofList",
+    "Nat",
+    "Nat.zero",
+    "Nat.succ",
+    "Nat.add",
+    "Nat.sub",
+    "Nat.mul",
+    "Nat.pow",
+    "Nat.mod",
+    "Nat.div",
+    "Nat.beq",
+    "Nat.ble",
+    "Nat.gcd",
+    "Nat.xor",
+    "Nat.land",
+    "Nat.lor",
+    "Nat.shiftLeft",
+    "Nat.shiftRight",
+    "Bool.true",
+    "Bool.false",
+    "Char",
+    "Char.ofNat",
+    "List",
+    "List.nil",
+    "List.cons",
+    "Eq",
+    "Eq.refl",
 ];
 
 pub type Digest32 = [u8; 32];
@@ -149,7 +184,9 @@ impl PublicStatement {
     ) -> Result<Self, Error> {
         let format = export_format_version(challenge_export)?;
         if format != LEAN_EXPORT_FORMAT {
-            return Err(Error::Policy(format!("export format {format}, expected {LEAN_EXPORT_FORMAT}")));
+            return Err(Error::Policy(format!(
+                "export format {format}, expected {LEAN_EXPORT_FORMAT}"
+            )));
         }
         if whitelist.iter().any(|a| a.name == NEVER_ADMITTED) {
             return Err(Error::Policy("sorryAx in the whitelist".into()));
@@ -163,7 +200,10 @@ impl PublicStatement {
                 return Err(Error::Policy("the statement uses sorryAx".into()));
             }
             if !whitelist.iter().any(|w| w.digest == a.decl_digests[i]) {
-                return Err(Error::Policy(format!("the statement uses axiom {} outside the whitelist", a.names[i])));
+                return Err(Error::Policy(format!(
+                    "the statement uses axiom {} outside the whitelist",
+                    a.names[i]
+                )));
             }
         }
         Ok(Self {
@@ -195,7 +235,9 @@ impl PublicStatement {
         let mut r = Reader { b, pos: 0 };
         let format_version = u32::from_le_bytes(r.take(4)?.try_into().unwrap());
         if format_version != FORMAT_VERSION {
-            return Err(Error::Decode(format!("unknown format_version {format_version}")));
+            return Err(Error::Decode(format!(
+                "unknown format_version {format_version}"
+            )));
         }
         let checker_id = r.digest()?;
         let lean_export_format = r.string()?;
@@ -260,7 +302,8 @@ impl<'a> Reader<'a> {
     }
     fn string(&mut self) -> Result<String, Error> {
         let n = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| Error::Decode("non-utf8 string".into()))
+        String::from_utf8(self.take(n)?.to_vec())
+            .map_err(|_| Error::Decode("non-utf8 string".into()))
     }
 }
 
@@ -351,7 +394,12 @@ pub fn decode_witness(b: &[u8]) -> Result<PublicWitness, Error> {
         let key = r.bytes()?;
         let digest = r.digest()?;
         let axioms_ok = r.flag()?;
-        Ok(Some(NeighborProof { key, digest, axioms_ok, proof: path(r)? }))
+        Ok(Some(NeighborProof {
+            key,
+            digest,
+            axioms_ok,
+            proof: path(r)?,
+        }))
     }
     let leaf_count = r.u64()?;
     let n = count(&mut r)?;
@@ -363,12 +411,22 @@ pub fn decode_witness(b: &[u8]) -> Result<PublicWitness, Error> {
     let mut private = Vec::with_capacity(n);
     for _ in 0..n {
         let key = r.bytes()?;
-        private.push((key, NonMembershipProof { left: neighbor(&mut r)?, right: neighbor(&mut r)? }));
+        private.push((
+            key,
+            NonMembershipProof {
+                left: neighbor(&mut r)?,
+                right: neighbor(&mut r)?,
+            },
+        ));
     }
     if r.pos != b.len() {
         return Err(Error::Decode("witness: trailing bytes".into()));
     }
-    Ok(PublicWitness { leaf_count, public, private })
+    Ok(PublicWitness {
+        leaf_count,
+        public,
+        private,
+    })
 }
 
 #[cfg(test)]

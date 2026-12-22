@@ -12,12 +12,14 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::canon::{name_key_of_str, parse_export, strip_unsafe, whitelist_of, Analysis, Kind};
 pub use crate::merkle::{
-    verify_membership, verify_non_membership, EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof,
-    PublicEnvTree,
+    verify_membership, verify_non_membership, EnvLeaf, MembershipProof, NeighborProof,
+    NonMembershipProof, PublicEnvTree,
 };
-use crate::{AxiomSpec, Error, PublicWitness, DEFAULT_AXIOMS, KERNEL_NAMES, NEVER_ADMITTED};
+use crate::{
+    canon::{name_key_of_str, parse_export, strip_unsafe, whitelist_of, Analysis, Kind},
+    AxiomSpec, Error, PublicWitness, DEFAULT_AXIOMS, KERNEL_NAMES, NEVER_ADMITTED,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Building the tree.
@@ -54,24 +56,40 @@ pub fn build_public_env_with(
         None if strict => whitelist_of(&a, &DEFAULT_AXIOMS)?,
         // Small closure exports may not declare all three.
         None => {
-            let present: Vec<&str> =
-                DEFAULT_AXIOMS.iter().copied().filter(|n| a.find_key(&name_key_of_str(n)).is_some()).collect();
+            let present: Vec<&str> = DEFAULT_AXIOMS
+                .iter()
+                .copied()
+                .filter(|n| a.find_key(&name_key_of_str(n)).is_some())
+                .collect();
             whitelist_of(&a, &present)?
         }
     };
     let clean = a.axiom_clean_units(&whitelist);
-    let mut stats = BuildStats { unsafe_records_dropped, ..Default::default() };
+    let mut stats = BuildStats {
+        unsafe_records_dropped,
+        ..Default::default()
+    };
     let mut leaves = Vec::with_capacity(a.keys.len());
     for (u, &(s, e, digest)) in a.units.iter().enumerate() {
         if !clean[u] {
-            stats.unclean_units.push((a.names[s..e].to_vec(), bad_roots(&a, &whitelist, u)));
+            stats
+                .unclean_units
+                .push((a.names[s..e].to_vec(), bad_roots(&a, &whitelist, u)));
         }
         for i in s..e {
-            leaves.push(EnvLeaf { name: a.names[i].clone(), key: a.keys[i].clone(), digest, axioms_ok: clean[u] });
+            leaves.push(EnvLeaf {
+                name: a.names[i].clone(),
+                key: a.keys[i].clone(),
+                digest,
+                axioms_ok: clean[u],
+            });
         }
     }
     for k in KERNEL_NAMES {
-        if !a.find_key(&name_key_of_str(k)).is_some_and(|i| clean[a.unit_of[i]]) {
+        if !a
+            .find_key(&name_key_of_str(k))
+            .is_some_and(|i| clean[a.unit_of[i]])
+        {
             stats.missing_kernel_names.push(k.to_string());
         }
     }
@@ -82,7 +100,11 @@ pub fn build_public_env_with(
         )));
     }
     let tree = PublicEnvTree::new(leaves)?;
-    Ok(PublicEnv { tree, whitelist, stats })
+    Ok(PublicEnv {
+        tree,
+        whitelist,
+        stats,
+    })
 }
 
 fn unit_deps(a: &Analysis, u: usize, with_proofs: bool) -> (Vec<usize>, bool) {
@@ -91,7 +113,11 @@ fn unit_deps(a: &Analysis, u: usize, with_proofs: bool) -> (Vec<usize>, bool) {
     let mut missing = false;
     for m in s..e {
         let proofs: &[Option<usize>] = if with_proofs { &a.proof_deps[m] } else { &[] };
-        for d in a.type_deps[m].iter().chain(&a.meaning_deps[m]).chain(proofs) {
+        for d in a.type_deps[m]
+            .iter()
+            .chain(&a.meaning_deps[m])
+            .chain(proofs)
+        {
             match d {
                 Some(d) if a.unit_of[*d] != u => out.push(a.unit_of[*d]),
                 Some(_) => {}
@@ -106,7 +132,11 @@ fn unit_deps(a: &Analysis, u: usize, with_proofs: bool) -> (Vec<usize>, bool) {
 
 /// The non-whitelisted axioms (and `missing` / forward references) an unclean unit reaches.
 fn bad_roots(a: &Analysis, whitelist: &[AxiomSpec], u: usize) -> Vec<String> {
-    let allowed: HashSet<_> = whitelist.iter().filter(|w| w.name != NEVER_ADMITTED).map(|w| w.digest).collect();
+    let allowed: HashSet<_> = whitelist
+        .iter()
+        .filter(|w| w.name != NEVER_ADMITTED)
+        .map(|w| w.digest)
+        .collect();
     let mut seen = HashSet::new();
     let mut stack = vec![u];
     let mut out = Vec::new();
@@ -122,7 +152,10 @@ fn bad_roots(a: &Analysis, whitelist: &[AxiomSpec], u: usize) -> Vec<String> {
         }
         let (deps, missing) = unit_deps(a, x, true);
         if missing {
-            out.push(format!("<missing constant, referenced from {}>", a.names[s]));
+            out.push(format!(
+                "<missing constant, referenced from {}>",
+                a.names[s]
+            ));
         }
         for d in deps {
             if a.units[d].0 > s {
@@ -152,7 +185,9 @@ pub struct Pruned {
 /// name of every kept unit.
 pub fn prune_for_guest(full_closure_export: &[u8], tree: &PublicEnvTree) -> Result<Pruned, Error> {
     if crate::canon::has_unsafe_marker(full_closure_export) {
-        return Err(Error::Policy("export has unsafe/partial declarations".into()));
+        return Err(Error::Policy(
+            "export has unsafe/partial declarations".into(),
+        ));
     }
     let ef = parse_export(full_closure_export)?;
     let a = Analysis::new(&ef)?;
@@ -165,8 +200,15 @@ pub fn prune_for_guest(full_closure_export: &[u8], tree: &PublicEnvTree) -> Resu
         for i in s..e {
             if let Some(l) = tree.get(&a.keys[i]) {
                 if l.digest != digest || !l.axioms_ok {
-                    let why = if l.digest != digest { "differs from the published unit" } else { "is published as not axiom-clean" };
-                    return Err(Error::Policy(format!("{} is a public name but this export's unit {why}", a.names[i])));
+                    let why = if l.digest != digest {
+                        "differs from the published unit"
+                    } else {
+                        "is published as not axiom-clean"
+                    };
+                    return Err(Error::Policy(format!(
+                        "{} is a public name but this export's unit {why}",
+                        a.names[i]
+                    )));
                 }
                 hits += 1;
             }
@@ -174,7 +216,10 @@ pub fn prune_for_guest(full_closure_export: &[u8], tree: &PublicEnvTree) -> Resu
         if hits == e - s {
             public[u] = true;
         } else if hits != 0 {
-            return Err(Error::Policy(format!("unit {:?} is partly public", &a.names[s..e])));
+            return Err(Error::Policy(format!(
+                "unit {:?} is partly public",
+                &a.names[s..e]
+            )));
         }
     }
 
@@ -192,23 +237,35 @@ pub fn prune_for_guest(full_closure_export: &[u8], tree: &PublicEnvTree) -> Resu
         keep[u] = true;
         let (deps, missing) = unit_deps(&a, u, !public[u]);
         if missing {
-            return Err(Error::Policy(format!("{} refers to a constant missing from the export", a.names[a.units[u].0])));
+            return Err(Error::Policy(format!(
+                "{} refers to a constant missing from the export",
+                a.names[a.units[u].0]
+            )));
         }
         stack.extend(deps.into_iter().filter(|&d| !keep[d]));
     }
 
-    let mut witness = PublicWitness { leaf_count: tree.len(), ..Default::default() };
+    let mut witness = PublicWitness {
+        leaf_count: tree.len(),
+        ..Default::default()
+    };
     let mut keep_key: HashMap<Vec<u8>, bool> = HashMap::new();
     for u in (0..n).filter(|&u| keep[u]) {
         let (s, e, _) = a.units[u];
         for i in s..e {
             let key = &a.keys[i];
             if public[u] {
-                witness.public.push((key.clone(), tree.membership(key).expect("public key is in the tree")));
+                witness.public.push((
+                    key.clone(),
+                    tree.membership(key).expect("public key is in the tree"),
+                ));
             } else {
-                let p = tree
-                    .non_membership(key)
-                    .ok_or_else(|| Error::Witness(format!("private declaration {} reuses a public name", a.names[i])))?;
+                let p = tree.non_membership(key).ok_or_else(|| {
+                    Error::Witness(format!(
+                        "private declaration {} reuses a public name",
+                        a.names[i]
+                    ))
+                })?;
                 witness.private.push((key.clone(), p));
             }
             keep_key.insert(key.clone(), public[u]);
@@ -230,10 +287,18 @@ enum NamePart {
 fn json_name(v: &Value) -> Option<(u64, u64, NamePart)> {
     let id = v.get("in")?.as_u64()?;
     if let Some(s) = v.get("str") {
-        Some((id, s.get("pre")?.as_u64()?, NamePart::Str(s.get("str")?.as_str()?.to_string())))
+        Some((
+            id,
+            s.get("pre")?.as_u64()?,
+            NamePart::Str(s.get("str")?.as_str()?.to_string()),
+        ))
     } else {
         let n = v.get("num")?;
-        Some((id, n.get("pre")?.as_u64()?, NamePart::Num(n.get("i")?.as_u64()?)))
+        Some((
+            id,
+            n.get("pre")?.as_u64()?,
+            NamePart::Num(n.get("i")?.as_u64()?),
+        ))
     }
 }
 
@@ -275,7 +340,10 @@ const DECL_TAGS: [&str; 6] = ["axiom", "def", "thm", "opaque", "quot", "inductiv
 
 fn is_decl_line(line: &[u8]) -> bool {
     DECL_TAGS.iter().any(|t| {
-        line.len() > t.len() + 3 && line[0] == b'{' && line[1] == b'"' && &line[2..2 + t.len()] == t.as_bytes()
+        line.len() > t.len() + 3
+            && line[0] == b'{'
+            && line[1] == b'"'
+            && &line[2..2 + t.len()] == t.as_bytes()
             && line[2 + t.len()] == b'"'
     })
 }
@@ -285,11 +353,18 @@ fn decl_tag(v: &Value) -> Option<(&'static str, &Value)> {
 }
 
 fn decl_member_name_ids(v: &Value) -> Vec<u64> {
-    let Some((tag, b)) = decl_tag(v) else { return vec![] };
+    let Some((tag, b)) = decl_tag(v) else {
+        return vec![];
+    };
     if tag == "inductive" {
         ["types", "ctors", "recs"]
             .iter()
-            .flat_map(|f| b.get(*f).and_then(Value::as_array).cloned().unwrap_or_default())
+            .flat_map(|f| {
+                b.get(*f)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
             .filter_map(|x| x.get("name").and_then(Value::as_u64))
             .collect()
     } else {
@@ -368,7 +443,12 @@ fn decl_refs(b: &Value, out: &mut Vec<(Tab, u64)>) {
             pushr(out, Tab::Name, Some(x));
         }
     }
-    for r in b.get("rules").and_then(Value::as_array).into_iter().flatten() {
+    for r in b
+        .get("rules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         pushr(out, Tab::Name, r.get("ctor"));
         pushr(out, Tab::Expr, r.get("rhs"));
     }
@@ -392,7 +472,11 @@ fn remap_refs(v: &mut Value, map: &dyn Fn(Tab, u64) -> u64) {
                 }
             }
             "succ" | "sort" => set(b, Tab::Level),
-            "max" | "imax" => b.as_array_mut().into_iter().flatten().for_each(|x| set(x, Tab::Level)),
+            "max" | "imax" => b
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+                .for_each(|x| set(x, Tab::Level)),
             "param" => set(b, Tab::Name),
             "const" => {
                 if let Some(x) = b.get_mut("name") {
@@ -446,7 +530,12 @@ fn remap_decl(b: &mut Value, map: &dyn Fn(Tab, u64) -> u64) {
             *x = Value::from(map(t, i));
         }
     };
-    for (f, t) in [("name", Tab::Name), ("induct", Tab::Name), ("type", Tab::Expr), ("value", Tab::Expr)] {
+    for (f, t) in [
+        ("name", Tab::Name),
+        ("induct", Tab::Name),
+        ("type", Tab::Expr),
+        ("value", Tab::Expr),
+    ] {
         if let Some(x) = b.get_mut(f) {
             set(x, t)
         }
@@ -471,7 +560,10 @@ fn remap_decl(b: &mut Value, map: &dyn Fn(Tab, u64) -> u64) {
 /// Keep the decl lines whose (first) name key is in `keep_key`, everything they reference, and
 /// renumber. Public theorems get `value := type`.
 fn rewrite(clean: &[u8], keep_key: &HashMap<Vec<u8>, bool>) -> Result<Vec<u8>, Error> {
-    let lines: Vec<&[u8]> = clean.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&[u8]> = clean
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
     // Pass 1: tables of references, names for keys, kept decl lines.
     let mut names: HashMap<u64, (u64, NamePart)> = HashMap::new();
     let mut refs: [HashMap<u64, Vec<(Tab, u64)>>; 3] = Default::default();
@@ -541,7 +633,11 @@ fn rewrite(clean: &[u8], keep_key: &HashMap<Vec<u8>, bool>) -> Result<Vec<u8>, E
             m.insert(id, k as u64 + base);
         }
     }
-    let map = |t: Tab, i: u64| -> u64 { *maps[t as usize].get(&i).expect("reference to a live record") };
+    let map = |t: Tab, i: u64| -> u64 {
+        *maps[t as usize]
+            .get(&i)
+            .expect("reference to a live record")
+    };
     // Pass 2: emit in original order.
     let mut out = Vec::new();
     out.extend_from_slice(lines[0]);
@@ -572,13 +668,20 @@ fn rewrite(clean: &[u8], keep_key: &HashMap<Vec<u8>, bool>) -> Result<Vec<u8>, E
 
 /// The table and id of a name/level/expr line, without a full parse.
 fn record_id(line: &[u8]) -> Result<(Tab, u64), Error> {
-    for (pat, t) in [(&b"\"in\":"[..], Tab::Name), (&b"\"il\":"[..], Tab::Level), (&b"\"ie\":"[..], Tab::Expr)] {
+    for (pat, t) in [
+        (&b"\"in\":"[..], Tab::Name),
+        (&b"\"il\":"[..], Tab::Level),
+        (&b"\"ie\":"[..], Tab::Expr),
+    ] {
         if let Some(p) = line.windows(pat.len()).position(|w| w == pat) {
-            let digits: Vec<u8> = line[p + pat.len()..].iter().copied().take_while(u8::is_ascii_digit).collect();
+            let digits: Vec<u8> = line[p + pat.len()..]
+                .iter()
+                .copied()
+                .take_while(u8::is_ascii_digit)
+                .collect();
             let s = std::str::from_utf8(&digits).map_err(|e| Error::Parse(e.to_string()))?;
             return Ok((t, s.parse().map_err(|_| Error::Parse("bad id".into()))?));
         }
     }
     Err(Error::Parse("record without id".into()))
 }
-

@@ -8,11 +8,13 @@
 
 use std::collections::BTreeMap;
 
-use nanoda_lib::env::{Declar, ReducibilityHint};
-use nanoda_lib::expr::Expr;
-use nanoda_lib::level::Level;
-use nanoda_lib::name::Name;
-use nanoda_lib::util::{Config, ExportFile, ExprPtr, LevelPtr, LevelsPtr, NamePtr, TcCtx};
+use nanoda_lib::{
+    env::{Declar, ReducibilityHint},
+    expr::Expr,
+    level::Level,
+    name::Name,
+    util::{Config, ExportFile, ExprPtr, LevelPtr, LevelsPtr, NamePtr, TcCtx},
+};
 
 use crate::{sha256, AxiomSpec, DetMap, DetSet, Digest32, Error, NEVER_ADMITTED};
 
@@ -57,20 +59,22 @@ pub fn parse_export(export_ndjson: &[u8]) -> Result<ExportFile<'static>, Error> 
 /// untrusted; the guest's decoder runs every check of the NDJSON parser).
 #[cfg(feature = "host")]
 pub fn encode_export(export_ndjson: &[u8]) -> Result<Vec<u8>, Error> {
-    nanoda_lib::parser::binary::ndjson_to_binary(export_ndjson).map_err(|e| Error::Parse(format!("encoding the export: {e}")))
+    nanoda_lib::parser::binary::ndjson_to_binary(export_ndjson)
+        .map_err(|e| Error::Parse(format!("encoding the export: {e}")))
 }
 
 /// Parse a binary export (see [`encode_export`]); also returns its format version. Builds the same
 /// `ExportFile` as [`parse_export`] on the NDJSON it was encoded from.
 pub fn parse_export_binary(export_bin: &[u8]) -> Result<(ExportFile<'static>, String), Error> {
     use nanoda_lib::parser::binary::{parse_export_binary, UnsafeRecord};
-    let (ef, skipped, format) = parse_export_binary(export_bin, checker_config()?).map_err(|e| {
-        if e.is::<UnsafeRecord>() {
-            Error::Policy("unsafe or partial declaration in the export".into())
-        } else {
-            Error::Parse(e.to_string())
-        }
-    })?;
+    let (ef, skipped, format) =
+        parse_export_binary(export_bin, checker_config()?).map_err(|e| {
+            if e.is::<UnsafeRecord>() {
+                Error::Policy("unsafe or partial declaration in the export".into())
+            } else {
+                Error::Parse(e.to_string())
+            }
+        })?;
     if !skipped.is_empty() {
         return Err(Error::Parse("parser skipped axioms".into()));
     }
@@ -83,7 +87,11 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 #[cfg(feature = "host")]
-const UNSAFE_MARKERS: [&[u8]; 3] = [b"\"isUnsafe\":true", b"\"safety\":\"unsafe\"", b"\"safety\":\"partial\""];
+const UNSAFE_MARKERS: [&[u8]; 3] = [
+    b"\"isUnsafe\":true",
+    b"\"safety\":\"unsafe\"",
+    b"\"safety\":\"partial\"",
+];
 
 /// Whether the export carries an unsafe or partial record, as the Lean exporter writes them.
 /// (Other spellings still reach nanoda's parser, which exits non-zero on them.) One pass: every
@@ -118,9 +126,14 @@ pub fn strip_unsafe(export_ndjson: &[u8]) -> Result<(Vec<u8>, usize), Error> {
     let mut dropped = 0;
     for line in export_ndjson.split_inclusive(|&b| b == b'\n') {
         let body = line.strip_suffix(b"\n").unwrap_or(line);
-        let is_decl = [b"\"def\"".as_slice(), b"\"opaque\"", b"\"axiom\"", b"\"inductive\""]
-            .iter()
-            .any(|k| find(body, k));
+        let is_decl = [
+            b"\"def\"".as_slice(),
+            b"\"opaque\"",
+            b"\"axiom\"",
+            b"\"inductive\"",
+        ]
+        .iter()
+        .any(|k| find(body, k));
         if is_decl {
             let v: serde_json::Value =
                 serde_json::from_slice(body).map_err(|e| Error::Parse(format!("record: {e}")))?;
@@ -276,7 +289,9 @@ impl Analysis {
                 let mut meaning = Vec::new();
                 let mut proof = Vec::new();
                 match d {
-                    Declar::Definition { val, .. } | Declar::Opaque { val, .. } => c.consts_in(*val, &mut meaning),
+                    Declar::Definition { val, .. } | Declar::Opaque { val, .. } => {
+                        c.consts_in(*val, &mut meaning)
+                    }
                     Declar::Theorem { val, .. } => c.consts_in(*val, &mut proof),
                     Declar::Axiom { .. } | Declar::Quot { .. } => {}
                     Declar::Inductive(i) => {
@@ -308,7 +323,10 @@ impl Analysis {
             .declars
             .values()
             .filter_map(|d| match d {
-                Declar::Inductive(i) => ef.mutual_block_sizes.get(&i.info.name).map(|&(s, k)| (s, s + k)),
+                Declar::Inductive(i) => ef
+                    .mutual_block_sizes
+                    .get(&i.info.name)
+                    .map(|&(s, k)| (s, s + k)),
                 _ => None,
             })
             .collect();
@@ -319,7 +337,8 @@ impl Analysis {
                 return Err(Error::Encoding("overlapping inductive blocks".into()));
             }
             let u = a.units.len();
-            let mut members: Vec<(&Vec<u8>, &Digest32)> = (s..e).map(|i| (&a.keys[i], &a.decl_digests[i])).collect();
+            let mut members: Vec<(&Vec<u8>, &Digest32)> =
+                (s..e).map(|i| (&a.keys[i], &a.decl_digests[i])).collect();
             members.sort();
             let mut buf = Vec::new();
             buf.extend_from_slice(&(members.len() as u64).to_le_bytes());
@@ -332,7 +351,10 @@ impl Analysis {
         }
         for i in 0..n {
             if a.unit_of[i] == usize::MAX {
-                if matches!(a.kinds[i], Kind::Constructor | Kind::Recursor | Kind::Inductive) {
+                if matches!(
+                    a.kinds[i],
+                    Kind::Constructor | Kind::Recursor | Kind::Inductive
+                ) {
                     return Err(Error::Encoding("inductive member outside a block".into()));
                 }
                 a.unit_of[i] = a.units.len();
@@ -363,7 +385,9 @@ impl Analysis {
         let mut members: BTreeMap<&[u8], Digest32> = BTreeMap::new();
         let mut axioms = Vec::new();
         while let Some(d) = work.pop() {
-            let d = d.ok_or_else(|| Error::Encoding("statement closure refers to a missing constant".into()))?;
+            let d = d.ok_or_else(|| {
+                Error::Encoding("statement closure refers to a missing constant".into())
+            })?;
             if d == t {
                 continue;
             }
@@ -413,7 +437,10 @@ impl Analysis {
                 {
                     ok = false;
                 }
-                let deps = self.type_deps[m].iter().chain(&self.meaning_deps[m]).chain(&self.proof_deps[m]);
+                let deps = self.type_deps[m]
+                    .iter()
+                    .chain(&self.meaning_deps[m])
+                    .chain(&self.proof_deps[m]);
                 for dep in deps {
                     match dep {
                         None => ok = false,
@@ -474,11 +501,16 @@ pub fn whitelist_of(a: &Analysis, names: &[&str]) -> Result<Vec<AxiomSpec>, Erro
             if *name == NEVER_ADMITTED {
                 return Err(Error::Policy("sorryAx cannot be whitelisted".into()));
             }
-            let i = a.find_key(&name_key_of_str(name)).ok_or_else(|| Error::Policy(format!("axiom {name} not in export")))?;
+            let i = a
+                .find_key(&name_key_of_str(name))
+                .ok_or_else(|| Error::Policy(format!("axiom {name} not in export")))?;
             if a.kinds[i] != Kind::Axiom {
                 return Err(Error::Policy(format!("{name} is not an axiom")));
             }
-            Ok(AxiomSpec { name: name.to_string(), digest: a.decl_digests[i] })
+            Ok(AxiomSpec {
+                name: name.to_string(),
+                digest: a.decl_digests[i],
+            })
         })
         .collect()
 }
@@ -497,7 +529,11 @@ struct Canon<'c, 't, 'p> {
 
 impl<'c, 't, 'p> Canon<'c, 't, 'p> {
     fn new(ctx: &'c TcCtx<'t, 'p>) -> Self {
-        Self { ctx, names: DetMap::default(), exprs: DetMap::default() }
+        Self {
+            ctx,
+            names: DetMap::default(),
+            exprs: DetMap::default(),
+        }
     }
 
     /// Injective name encoding: the components from the root, each tagged (Str 1, Num 2) and
@@ -603,10 +639,20 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 stack.push((e, true));
                 let children: Vec<ExprPtr<'t>> = match node {
                     Expr::App { fun, arg, .. } => vec![fun, arg],
-                    Expr::Pi { binder_type, body, .. } | Expr::Lambda { binder_type, body, .. } => {
+                    Expr::Pi {
+                        binder_type, body, ..
+                    }
+                    | Expr::Lambda {
+                        binder_type, body, ..
+                    } => {
                         vec![binder_type, body]
                     }
-                    Expr::Let { binder_type, val, body, .. } => vec![binder_type, val, body],
+                    Expr::Let {
+                        binder_type,
+                        val,
+                        body,
+                        ..
+                    } => vec![binder_type, val, body],
                     Expr::Proj { structure, .. } => vec![structure],
                     _ => vec![],
                 };
@@ -639,24 +685,39 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                     buf.extend_from_slice(&d(self, fun));
                     buf.extend_from_slice(&d(self, arg));
                 }
-                Expr::Pi { binder_type, body, .. } => {
+                Expr::Pi {
+                    binder_type, body, ..
+                } => {
                     buf.push(4);
                     buf.extend_from_slice(&d(self, binder_type));
                     buf.extend_from_slice(&d(self, body));
                 }
-                Expr::Lambda { binder_type, body, .. } => {
+                Expr::Lambda {
+                    binder_type, body, ..
+                } => {
                     buf.push(5);
                     buf.extend_from_slice(&d(self, binder_type));
                     buf.extend_from_slice(&d(self, body));
                 }
-                Expr::Let { binder_type, val, body, nondep, .. } => {
+                Expr::Let {
+                    binder_type,
+                    val,
+                    body,
+                    nondep,
+                    ..
+                } => {
                     buf.push(6);
                     buf.push(nondep as u8);
                     buf.extend_from_slice(&d(self, binder_type));
                     buf.extend_from_slice(&d(self, val));
                     buf.extend_from_slice(&d(self, body));
                 }
-                Expr::Proj { ty_name, idx, structure, .. } => {
+                Expr::Proj {
+                    ty_name,
+                    idx,
+                    structure,
+                    ..
+                } => {
                     buf.push(7);
                     let k = self.name_key(ty_name);
                     put_bytes(&mut buf, &k);
@@ -675,7 +736,9 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                     buf.push(9);
                     put_bytes(&mut buf, self.ctx.read_string(ptr).as_bytes());
                 }
-                Expr::Local { .. } => return Err(Error::Encoding("free variable in export".into())),
+                Expr::Local { .. } => {
+                    return Err(Error::Encoding("free variable in export".into()))
+                }
             }
             let h = sha256(&[DOMAIN_EXPR, &buf]);
             self.exprs.insert(e, h);
@@ -781,16 +844,28 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                     stack.push(fun);
                     stack.push(arg);
                 }
-                Expr::Pi { binder_type, body, .. } | Expr::Lambda { binder_type, body, .. } => {
+                Expr::Pi {
+                    binder_type, body, ..
+                }
+                | Expr::Lambda {
+                    binder_type, body, ..
+                } => {
                     stack.push(binder_type);
                     stack.push(body);
                 }
-                Expr::Let { binder_type, val, body, .. } => {
+                Expr::Let {
+                    binder_type,
+                    val,
+                    body,
+                    ..
+                } => {
                     stack.push(binder_type);
                     stack.push(val);
                     stack.push(body);
                 }
-                Expr::Proj { ty_name, structure, .. } => {
+                Expr::Proj {
+                    ty_name, structure, ..
+                } => {
                     if found.insert(ty_name) {
                         out.push(ty_name)
                     }

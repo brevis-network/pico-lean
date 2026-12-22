@@ -5,10 +5,19 @@
 use pico_lean_statement::{build_witness, check_export, Error, GuestRequest, PublicEnvTree};
 
 fn run(file: &str, target: &str) -> Result<(), Error> {
-    let export = std::fs::read(format!("{}/tests/upstream/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let export = std::fs::read(format!(
+        "{}/tests/upstream/{file}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
     let tree = PublicEnvTree::new(Vec::new()).unwrap();
     let w = build_witness(&tree, &export)?;
-    let req = GuestRequest { target: target.into(), axiom_whitelist: vec![], public_env_root: tree.root(), verifier_challenge: [0; 32] };
+    let req = GuestRequest {
+        target: target.into(),
+        axiom_whitelist: vec![],
+        public_env_root: tree.root(),
+        verifier_challenge: [0; 32],
+    };
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || check_export(&req, &export, &w).map(|_| ()))
@@ -48,13 +57,24 @@ fn ordinary_universe_polymorphic_block_passes() {
 /// constructor type swapped for one that mentions the block's own constructor, or projects out of
 /// the block type. The staging check runs before nanoda, so the recursor need not fit.
 fn with_ctor_type(extra: &[&str], ctor_type: usize) -> Vec<u8> {
-    let src = std::fs::read_to_string(format!("{}/tests/upstream/ctor_level_ok_95.ndjson", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let src = std::fs::read_to_string(format!(
+        "{}/tests/upstream/ctor_level_ok_95.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
     let mut lines: Vec<String> = src.lines().map(String::from).collect();
     // Expression ids must be contiguous, so the block moves after the last expression and the
     // extra expressions (numbered from 46) go just before it.
-    let at = lines.iter().position(|l| l.starts_with(r#"{"inductive":{"ctors":[{"cidx":0,"induct":2,"#)).unwrap();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with(r#"{"inductive":{"ctors":[{"cidx":0,"induct":2,"#))
+        .unwrap();
     let block = lines.remove(at);
-    let swapped = block.replacen(r#""type":8}],"recs""#, &format!(r#""type":{ctor_type}}}],"recs""#), 1);
+    let swapped = block.replacen(
+        r#""type":8}],"recs""#,
+        &format!(r#""type":{ctor_type}}}],"recs""#),
+        1,
+    );
     assert!(ctor_type == 8 || swapped != block);
     let last_expr = lines.iter().rposition(|l| l.contains(r#""ie":"#)).unwrap();
     let mut tail: Vec<String> = extra.iter().map(|e| e.to_string()).collect();
@@ -66,7 +86,12 @@ fn with_ctor_type(extra: &[&str], ctor_type: usize) -> Vec<u8> {
 fn run_bytes(export: Vec<u8>, target: &str) -> Result<(), Error> {
     let tree = PublicEnvTree::new(Vec::new()).unwrap();
     let w = build_witness(&tree, &export)?;
-    let req = GuestRequest { target: target.into(), axiom_whitelist: vec![], public_env_root: tree.root(), verifier_challenge: [0; 32] };
+    let req = GuestRequest {
+        target: target.into(),
+        axiom_whitelist: vec![],
+        public_env_root: tree.root(),
+        verifier_challenge: [0; 32],
+    };
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || check_export(&req, &export, &w).map(|_| ()))
@@ -149,11 +174,21 @@ fn constructor_type_with_a_let_is_refused() {
 /// R2 N3: a constructor whose universe parameters differ from its block's is refused.
 #[test]
 fn constructor_with_other_universe_parameters_is_refused() {
-    let src = std::fs::read_to_string(format!("{}/tests/upstream/ctor_level_ok_95.ndjson", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let src = std::fs::read_to_string(format!(
+        "{}/tests/upstream/ctor_level_ok_95.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
     for (from, to) in [
-        (r#""levelParams":[3],"name":5"#, r#""levelParams":[12],"name":5"#),
+        (
+            r#""levelParams":[3],"name":5"#,
+            r#""levelParams":[12],"name":5"#,
+        ),
         // A recursor keeps the block's parameters after its motive universe.
-        (r#""levelParams":[12,3],"name":11"#, r#""levelParams":[3,12],"name":11"#),
+        (
+            r#""levelParams":[12,3],"name":11"#,
+            r#""levelParams":[3,12],"name":11"#,
+        ),
     ] {
         let e = src.replacen(from, to, 1);
         assert_ne!(e, src);
@@ -164,11 +199,26 @@ fn constructor_with_other_universe_parameters_is_refused() {
 /// C06: targets whose names need `«»` resolve; the unescaped spelling names something else.
 #[test]
 fn escaped_target_names_resolve() {
-    let src = std::fs::read_to_string(format!("{}/tests/upstream/ctor_level_ok_95.ndjson", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    for (ns, thm, target, plain) in [("a.b", "c", "«a.b».c", "a.b.c"), ("123", "foo", "«123».foo", "123.foo")] {
+    let src = std::fs::read_to_string(format!(
+        "{}/tests/upstream/ctor_level_ok_95.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for (ns, thm, target, plain) in [
+        ("a.b", "c", "«a.b».c", "a.b.c"),
+        ("123", "foo", "«123».foo", "123.foo"),
+    ] {
         let e = src
-            .replacen(r#"{"in":1,"str":{"pre":0,"str":"Evil"}}"#, &format!(r#"{{"in":1,"str":{{"pre":0,"str":"{ns}"}}}}"#), 1)
-            .replacen(r#"{"in":21,"str":{"pre":1,"str":"t95"}}"#, &format!(r#"{{"in":21,"str":{{"pre":1,"str":"{thm}"}}}}"#), 1);
+            .replacen(
+                r#"{"in":1,"str":{"pre":0,"str":"Evil"}}"#,
+                &format!(r#"{{"in":1,"str":{{"pre":0,"str":"{ns}"}}}}"#),
+                1,
+            )
+            .replacen(
+                r#"{"in":21,"str":{"pre":1,"str":"t95"}}"#,
+                &format!(r#"{{"in":21,"str":{{"pre":1,"str":"{thm}"}}}}"#),
+                1,
+            );
         assert_ne!(e, src);
         run_bytes(e.clone().into_bytes(), target).unwrap();
         match run_bytes(e.into_bytes(), plain) {

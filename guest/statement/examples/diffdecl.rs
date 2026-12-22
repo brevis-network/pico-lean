@@ -17,7 +17,10 @@ fn main() {
             if aa.decl_digests[j] != ab.decl_digests[i] {
                 n += 1;
                 if n <= 3 {
-                    println!("decl differs: {} {:?} vs {:?}", ab.names[i], aa.kinds[j], ab.kinds[i]);
+                    println!(
+                        "decl differs: {} {:?} vs {:?}",
+                        ab.names[i], aa.kinds[j], ab.kinds[i]
+                    );
                     for (ef, k) in [(&pa, j), (&pb, i)] {
                         let (_, d) = ef.declars.get_index(k).unwrap();
                         if let nanoda_lib::env::Declar::Definition { info, val, hint } = d {

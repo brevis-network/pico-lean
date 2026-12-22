@@ -3,8 +3,10 @@
 //! skip when it is unset.
 
 use super::*;
-use crate::canon::{encode_export, name_key_of_str, parse_export, parse_export_binary, Analysis, Kind};
-use crate::merkle::{verify_non_membership, EnvLeaf, PublicEnvTree};
+use crate::{
+    canon::{encode_export, name_key_of_str, parse_export, parse_export_binary, Analysis, Kind},
+    merkle::{verify_non_membership, EnvLeaf, PublicEnvTree},
+};
 
 fn exports_dir() -> Option<std::path::PathBuf> {
     let p = std::path::PathBuf::from(std::env::var_os("PICO_LEAN_EXPORTS")?);
@@ -23,7 +25,12 @@ fn statement_digest(export_ndjson: &[u8], target: &str) -> Result<Digest32, Erro
 
 /// nanoda recurses deeply; run on a big stack, as the guest does.
 fn big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new().stack_size(256 << 20).spawn(f).unwrap().join().unwrap()
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
 }
 
 fn is_private_name(n: &str) -> bool {
@@ -42,7 +49,12 @@ fn tree_from(export: &[u8], w: &[AxiomSpec], exclude: &[&str]) -> PublicEnvTree 
             continue;
         }
         for i in s..e {
-            leaves.push(EnvLeaf { name: a.names[i].clone(), key: a.keys[i].clone(), digest, axioms_ok: clean[u] });
+            leaves.push(EnvLeaf {
+                name: a.names[i].clone(),
+                key: a.keys[i].clone(),
+                digest,
+                axioms_ok: clean[u],
+            });
         }
     }
     PublicEnvTree::new(leaves).unwrap()
@@ -59,7 +71,11 @@ fn fixture(t: &str) -> Option<Fixture> {
     let solution = load(&format!("{t}-solution"))?;
     let w = axiom_whitelist_from(&solution, &["propext", "Quot.sound"]).unwrap();
     Some(Fixture {
-        target: if t == "T1" { "Foo.my_add_comm" } else { "Bar.sumList_reverse" },
+        target: if t == "T1" {
+            "Foo.my_add_comm"
+        } else {
+            "Bar.sumList_reverse"
+        },
         tree: tree_from(&solution, &w, &[]),
         w,
         challenge: load(&format!("{t}-challenge"))?,
@@ -67,7 +83,12 @@ fn fixture(t: &str) -> Option<Fixture> {
 }
 
 fn request(f: &Fixture) -> GuestRequest {
-    GuestRequest { target: f.target.into(), axiom_whitelist: f.w.clone(), public_env_root: f.tree.root(), verifier_challenge: [7; 32] }
+    GuestRequest {
+        target: f.target.into(),
+        axiom_whitelist: f.w.clone(),
+        public_env_root: f.tree.root(),
+        verifier_challenge: [7; 32],
+    }
 }
 
 fn run(f: &Fixture, export: Vec<u8>) -> Result<PublicStatement, Error> {
@@ -85,7 +106,11 @@ fn statement_digest_matches_between_challenge_and_solution() {
         let wrong = statement_digest(&load(&format!("{t}-wrongstmt")).unwrap(), f.target).unwrap();
         assert_eq!(sol, chal, "{t}");
         assert_ne!(sol, wrong, "{t}");
-        assert_eq!(chal, statement_digest(&f.challenge, f.target).unwrap(), "{t} deterministic");
+        assert_eq!(
+            chal,
+            statement_digest(&f.challenge, f.target).unwrap(),
+            "{t} deterministic"
+        );
     }
 }
 
@@ -94,7 +119,8 @@ fn solutions_check_and_commit_the_expected_bytes() {
     for t in ["T1", "T2"] {
         let Some(f) = fixture(t) else { return };
         let got = run(&f, load(&format!("{t}-solution")).unwrap()).unwrap();
-        let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32]).unwrap();
+        let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32])
+            .unwrap();
         assert_eq!(got.encode(), want.encode(), "{t}");
         assert_eq!(PublicStatement::decode(&got.encode()).unwrap(), got);
     }
@@ -104,7 +130,8 @@ fn solutions_check_and_commit_the_expected_bytes() {
 fn wrong_statement_checks_but_commits_other_bytes() {
     let Some(f) = fixture("T1") else { return };
     let got = run(&f, load("T1-wrongstmt").unwrap()).unwrap();
-    let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32]).unwrap();
+    let want =
+        PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32]).unwrap();
     assert_ne!(got.encode(), want.encode());
 }
 
@@ -114,7 +141,10 @@ fn negative_variants_are_rejected() {
         let Some(f) = fixture(t) else { return };
         for v in ["sorryhelper", "axiom", "nativedecide"] {
             let r = run(&f, load(&format!("{t}-{v}")).unwrap());
-            assert!(matches!(r, Err(Error::Policy(_)) | Err(Error::Witness(_))), "{t}-{v}: {r:?}");
+            assert!(
+                matches!(r, Err(Error::Policy(_)) | Err(Error::Witness(_))),
+                "{t}-{v}: {r:?}"
+            );
         }
     }
 }
@@ -140,11 +170,21 @@ fn public_target_is_rejected() {
     let a = Analysis::new(&ef).unwrap();
     // Put every unit, target included, into the tree.
     let leaves = (0..a.keys.len())
-        .map(|i| EnvLeaf { name: a.names[i].clone(), key: a.keys[i].clone(), digest: a.unit_digest(i), axioms_ok: true })
+        .map(|i| EnvLeaf {
+            name: a.names[i].clone(),
+            key: a.keys[i].clone(),
+            digest: a.unit_digest(i),
+            axioms_ok: true,
+        })
         .collect();
     let tree = PublicEnvTree::new(leaves).unwrap();
     let w = build_witness(&tree, &solution).unwrap();
-    let req = GuestRequest { target: f.target.into(), axiom_whitelist: f.w.clone(), public_env_root: tree.root(), verifier_challenge: [7; 32] };
+    let req = GuestRequest {
+        target: f.target.into(),
+        axiom_whitelist: f.w.clone(),
+        public_env_root: tree.root(),
+        verifier_challenge: [7; 32],
+    };
     let r = big_stack(move || check_export(&req, &solution, &w));
     assert!(matches!(r, Err(Error::Policy(_))), "{r:?}");
 }
@@ -177,21 +217,35 @@ fn witness_tampering_is_rejected() {
     // Drop one public entry of an inductive block (partly public block).
     let ef = parse_export(&solution).unwrap();
     let a = Analysis::new(&ef).unwrap();
-    let ctor = (0..a.keys.len()).find(|&i| a.kinds[i] == Kind::Constructor && good.public.iter().any(|(k, _)| *k == a.keys[i])).unwrap();
+    let ctor = (0..a.keys.len())
+        .find(|&i| {
+            a.kinds[i] == Kind::Constructor && good.public.iter().any(|(k, _)| *k == a.keys[i])
+        })
+        .unwrap();
     let mut w = good.clone();
     w.public.retain(|(k, _)| *k != a.keys[ctor]);
     assert!(check_export(&req, &solution, &w).is_err());
 
     // Unused extra entry.
     let mut w = good.clone();
-    w.private.push((name_key_of_str("Zzz.unused"), f.tree.non_membership(&name_key_of_str("Zzz.unused")).unwrap()));
+    w.private.push((
+        name_key_of_str("Zzz.unused"),
+        f.tree
+            .non_membership(&name_key_of_str("Zzz.unused"))
+            .unwrap(),
+    ));
     assert!(check_export(&req, &solution, &w).is_err());
 }
 
 /// Non-membership needs adjacent leaves; ends are handled by index 0 / last.
 #[test]
 fn non_membership_requires_adjacent_leaves() {
-    let mk = |s: &str| EnvLeaf { name: s.into(), key: name_key_of_str(s), digest: [s.len() as u8; 32], axioms_ok: true };
+    let mk = |s: &str| EnvLeaf {
+        name: s.into(),
+        key: name_key_of_str(s),
+        digest: [s.len() as u8; 32],
+        axioms_ok: true,
+    };
     let tree = PublicEnvTree::new(vec![mk("b"), mk("d"), mk("f"), mk("h"), mk("j")]).unwrap();
     let root = tree.root();
     for probe in ["a", "c", "e", "z"] {
@@ -241,7 +295,12 @@ fn public_statement_round_trips_and_rejects_trailing_bytes() {
 
 #[test]
 fn guest_input_round_trips() {
-    let req = GuestRequest { target: "A.b".into(), axiom_whitelist: vec![], public_env_root: [9; 32], verifier_challenge: [8; 32] };
+    let req = GuestRequest {
+        target: "A.b".into(),
+        axiom_whitelist: vec![],
+        public_env_root: [9; 32],
+        verifier_challenge: [8; 32],
+    };
     let w = PublicWitness::default();
     let els = guest_input_elements(&[7; 32], &req, META, &w).unwrap();
     assert_eq!(els.len(), 4);
@@ -256,20 +315,51 @@ fn guest_input_round_trips() {
 #[test]
 fn witness_encoding_round_trips() {
     use crate::merkle::{MembershipProof, NeighborProof, NonMembershipProof};
-    let p = |i| MembershipProof { index: i, siblings: vec![[i as u8; 32]; 3] };
-    let nb = |i| Some(NeighborProof { key: vec![1, 2, i as u8], digest: [9; 32], axioms_ok: i % 2 == 0, proof: p(i) });
+    let p = |i| MembershipProof {
+        index: i,
+        siblings: vec![[i as u8; 32]; 3],
+    };
+    let nb = |i| {
+        Some(NeighborProof {
+            key: vec![1, 2, i as u8],
+            digest: [9; 32],
+            axioms_ok: i % 2 == 0,
+            proof: p(i),
+        })
+    };
     let w = PublicWitness {
         leaf_count: 5,
         public: vec![(vec![1, 0, 0, 0, 1, b'a'], p(0)), (vec![], p(1))],
         private: vec![
-            (vec![3], NonMembershipProof { left: nb(1), right: nb(2) }),
-            (vec![4], NonMembershipProof { left: None, right: nb(3) }),
-            (vec![5], NonMembershipProof { left: None, right: None }),
+            (
+                vec![3],
+                NonMembershipProof {
+                    left: nb(1),
+                    right: nb(2),
+                },
+            ),
+            (
+                vec![4],
+                NonMembershipProof {
+                    left: None,
+                    right: nb(3),
+                },
+            ),
+            (
+                vec![5],
+                NonMembershipProof {
+                    left: None,
+                    right: None,
+                },
+            ),
         ],
     };
     let b = encode_witness(&w);
     assert_eq!(decode_witness(&b).unwrap(), w);
-    assert_eq!(decode_witness(&encode_witness(&PublicWitness::default())).unwrap(), PublicWitness::default());
+    assert_eq!(
+        decode_witness(&encode_witness(&PublicWitness::default())).unwrap(),
+        PublicWitness::default()
+    );
     for cut in 0..b.len() {
         assert!(decode_witness(&b[..cut]).is_err(), "prefix {cut}");
     }
@@ -277,7 +367,18 @@ fn witness_encoding_round_trips() {
     t.push(0);
     assert!(decode_witness(&t).is_err());
     // A flag byte other than 0/1 (the first private entry's `left` flag).
-    let at = b.len() - encode_witness(&PublicWitness { private: w.private.clone(), ..Default::default() }).len() + 4 + 8 + 4 + 4 + 4 + 1;
+    let at = b.len()
+        - encode_witness(&PublicWitness {
+            private: w.private.clone(),
+            ..Default::default()
+        })
+        .len()
+        + 4
+        + 8
+        + 4
+        + 4
+        + 4
+        + 1;
     let mut f = b.clone();
     assert_eq!(f[at], 1);
     f[at] = 2;
@@ -299,7 +400,9 @@ fn binary_export_parses_to_the_same_export_file() {
     dirs.extend(std::env::var_os("PICO_LEAN_ETHLIB_EXPORTS").map(std::path::PathBuf::from));
     let mut checked = 0;
     for d in dirs {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             // The C-* corpus holds records nanoda's NDJSON parser exits the process on.
             let name = e.file_name().to_string_lossy().into_owned();
@@ -310,17 +413,29 @@ fn binary_export_parses_to_the_same_export_file() {
             let bin = encode_export(&text).unwrap();
             if crate::canon::has_unsafe_marker(&text) {
                 // nanoda would exit the process on these; the binary decoder refuses them.
-                assert!(matches!(parse_export_binary(&bin), Err(Error::Policy(_))), "{:?}", e.path());
+                assert!(
+                    matches!(parse_export_binary(&bin), Err(Error::Policy(_))),
+                    "{:?}",
+                    e.path()
+                );
                 continue;
             }
-            let Ok(json) = std::panic::catch_unwind(|| parse_export(&text)) else { continue };
+            let Ok(json) = std::panic::catch_unwind(|| parse_export(&text)) else {
+                continue;
+            };
             match (json, parse_export_binary(&bin)) {
                 (Ok(j), Ok((b, format))) => {
-                    nanoda_lib::parser::binary::same_export(&j, &b).unwrap_or_else(|m| panic!("{:?}: {m}", e.path()));
+                    nanoda_lib::parser::binary::same_export(&j, &b)
+                        .unwrap_or_else(|m| panic!("{:?}: {m}", e.path()));
                     assert_eq!(format, export_format_version(&text).unwrap());
                 }
                 (Err(_), Err(_)) => {}
-                (j, b) => panic!("{:?}: NDJSON {:?}, binary {:?}", e.path(), j.is_ok(), b.is_ok()),
+                (j, b) => panic!(
+                    "{:?}: NDJSON {:?}, binary {:?}",
+                    e.path(),
+                    j.is_ok(),
+                    b.is_ok()
+                ),
             }
             checked += 1;
         }
@@ -332,7 +447,10 @@ fn binary_export_parses_to_the_same_export_file() {
 fn binary_decoder_refuses_malformed_input() {
     let bin = encode_export(META).unwrap();
     assert!(parse_export_binary(&bin).is_ok());
-    assert!(parse_export_binary(&bin[..bin.len() - 1]).is_err(), "truncated");
+    assert!(
+        parse_export_binary(&bin[..bin.len() - 1]).is_err(),
+        "truncated"
+    );
     assert!(parse_export_binary(&bin[1..]).is_err(), "bad magic");
     assert!(parse_export_binary(&bin[..5]).is_err(), "no records");
     let mut trailing = bin.clone();
@@ -344,14 +462,22 @@ fn binary_decoder_refuses_malformed_input() {
     let b = encode_export(name_first).unwrap();
     assert!(matches!(parse_export_binary(&b), Err(Error::Parse(_))));
     // `i` must be the next index of its table; the encoder refuses to renumber.
-    let skipped = [META, br#"{"in":2,"str":{"pre":0,"str":"x"}}
-"#]
+    let skipped = [
+        META,
+        br#"{"in":2,"str":{"pre":0,"str":"x"}}
+"#,
+    ]
     .concat();
     assert!(encode_export(&skipped).is_err());
     // A non-minimal varint (a name's prefix 0 written as 0x80 0x00).
-    let ok = encode_export(&[META, br#"{"in":1,"str":{"pre":0,"str":"x"}}
-"#]
-    .concat())
+    let ok = encode_export(
+        &[
+            META,
+            br#"{"in":1,"str":{"pre":0,"str":"x"}}
+"#,
+        ]
+        .concat(),
+    )
     .unwrap();
     assert!(parse_export_binary(&ok).is_ok());
     let at = ok.len() - 3; // tag, pre, len, 'x'
@@ -400,7 +526,12 @@ fn bvar_index_overflow_panics() {
 /// An unsafe record is refused before parsing (nanoda itself would exit the process).
 #[test]
 fn unsafe_marker_is_rejected() {
-    let req = GuestRequest { target: "A.b".into(), axiom_whitelist: vec![], public_env_root: [0; 32], verifier_challenge: [0; 32] };
+    let req = GuestRequest {
+        target: "A.b".into(),
+        axiom_whitelist: vec![],
+        public_env_root: [0; 32],
+        verifier_challenge: [0; 32],
+    };
     let export = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
 {"def":{"name":1,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"unsafe"}}
 "#;
@@ -426,11 +557,18 @@ fn single_pass_unsafe_scan_matches_reference() {
     let mut dirs: Vec<std::path::PathBuf> = exports_dir().into_iter().collect();
     dirs.extend(std::env::var_os("PICO_LEAN_ETHLIB_EXPORTS").map(std::path::PathBuf::from));
     for d in dirs {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             if e.path().extension().is_some_and(|x| x == "ndjson") {
                 let b = std::fs::read(e.path()).unwrap();
-                assert_eq!(has_unsafe_marker(&b), has_unsafe_marker_reference(&b), "{:?}", e.path());
+                assert_eq!(
+                    has_unsafe_marker(&b),
+                    has_unsafe_marker_reference(&b),
+                    "{:?}",
+                    e.path()
+                );
                 checked += 1;
             }
         }
@@ -446,7 +584,12 @@ fn single_pass_unsafe_scan_matches_reference() {
         b"",
         b"\"",
     ] {
-        assert_eq!(has_unsafe_marker(s), has_unsafe_marker_reference(s), "{}", String::from_utf8_lossy(s));
+        assert_eq!(
+            has_unsafe_marker(s),
+            has_unsafe_marker_reference(s),
+            "{}",
+            String::from_utf8_lossy(s)
+        );
     }
     eprintln!("compared on {checked} exports");
 }
@@ -456,13 +599,36 @@ fn single_pass_unsafe_scan_matches_reference() {
 #[test]
 fn empty_non_membership_is_bound_to_the_root() {
     use crate::merkle::NonMembershipProof;
-    let mk = |s: &str| EnvLeaf { name: s.into(), key: name_key_of_str(s), digest: [1; 32], axioms_ok: true };
+    let mk = |s: &str| EnvLeaf {
+        name: s.into(),
+        key: name_key_of_str(s),
+        digest: [1; 32],
+        axioms_ok: true,
+    };
     let tree = PublicEnvTree::new(vec![mk("a"), mk("c")]).unwrap();
-    let forged = NonMembershipProof { left: None, right: None };
-    assert!(!verify_non_membership(&tree.root(), 0, &name_key_of_str("b"), &forged));
-    assert!(!verify_non_membership(&tree.root(), 2, &name_key_of_str("b"), &forged));
+    let forged = NonMembershipProof {
+        left: None,
+        right: None,
+    };
+    assert!(!verify_non_membership(
+        &tree.root(),
+        0,
+        &name_key_of_str("b"),
+        &forged
+    ));
+    assert!(!verify_non_membership(
+        &tree.root(),
+        2,
+        &name_key_of_str("b"),
+        &forged
+    ));
     let empty = PublicEnvTree::new(vec![]).unwrap();
-    assert!(verify_non_membership(&empty.root(), 0, &name_key_of_str("b"), &forged));
+    assert!(verify_non_membership(
+        &empty.root(),
+        0,
+        &name_key_of_str("b"),
+        &forged
+    ));
     // The same forgery through the whole check: a witness claiming an empty tree.
     let Some(f) = fixture("T1") else { return };
     let solution = load("T1-solution").unwrap();
@@ -496,11 +662,17 @@ fn name_keys_follow_lean_escapes() {
     assert_eq!(name_key_of_str("«a.b».c"), cat(&[s("a.b"), s("c")]));
     assert_ne!(name_key_of_str("«a.b».c"), name_key_of_str("a.b.c"));
     assert_eq!(name_key_of_str("«123».foo"), cat(&[s("123"), s("foo")]));
-    assert_eq!(name_key_of_str("_private.M.0.f"), cat(&[s("_private"), s("M"), n(0), s("f")]));
+    assert_eq!(
+        name_key_of_str("_private.M.0.f"),
+        cat(&[s("_private"), s("M"), n(0), s("f")])
+    );
     assert_eq!(name_key_of_str("x.«0»"), cat(&[s("x"), s("0")]));
     // Not how Lean prints a number: string components.
     assert_eq!(name_key_of_str("x.007"), cat(&[s("x"), s("007")]));
-    assert_eq!(name_key_of_str("x.99999999999999999999"), cat(&[s("x"), s("99999999999999999999")]));
+    assert_eq!(
+        name_key_of_str("x.99999999999999999999"),
+        cat(&[s("x"), s("99999999999999999999")])
+    );
     // Malformed quoting is read literally.
     assert_eq!(name_key_of_str("«a.b"), cat(&[s("«a"), s("b")]));
     assert_eq!(name_key_of_str("«a»b.c"), cat(&[s("«a»b"), s("c")]));
@@ -524,13 +696,35 @@ fn display_names_read_back_to_their_keys() {
 #[test]
 fn huge_leaf_count_is_refused() {
     use crate::merkle::{verify_membership, MembershipProof, MAX_LEAVES};
-    let mk = |s: &str| EnvLeaf { name: s.into(), key: name_key_of_str(s), digest: [1; 32], axioms_ok: true };
+    let mk = |s: &str| EnvLeaf {
+        name: s.into(),
+        key: name_key_of_str(s),
+        digest: [1; 32],
+        axioms_ok: true,
+    };
     let tree = PublicEnvTree::new(vec![mk("a"), mk("b"), mk("c")]).unwrap();
     let p = tree.membership(&name_key_of_str("b")).unwrap();
-    assert!(verify_membership(&tree.root(), 3, &name_key_of_str("b"), &[1; 32], true, &p));
+    assert!(verify_membership(
+        &tree.root(),
+        3,
+        &name_key_of_str("b"),
+        &[1; 32],
+        true,
+        &p
+    ));
     for n in [MAX_LEAVES + 1, 1 << 63, u64::MAX] {
-        let q = MembershipProof { index: 0, siblings: vec![[0; 32]; 64] };
-        assert!(!verify_membership(&tree.root(), n, &name_key_of_str("b"), &[1; 32], true, &q));
+        let q = MembershipProof {
+            index: 0,
+            siblings: vec![[0; 32]; 64],
+        };
+        assert!(!verify_membership(
+            &tree.root(),
+            n,
+            &name_key_of_str("b"),
+            &[1; 32],
+            true,
+            &q
+        ));
     }
 }
 
@@ -549,7 +743,13 @@ fn expected_refuses_sorry_ax_by_key() {
     let ef = parse_export(e).unwrap();
     let a = Analysis::new(&ef).unwrap();
     let i = a.find_key(&name_key_of_str("sorryAx")).unwrap();
-    let w = vec![AxiomSpec { name: "notSorry".into(), digest: a.decl_digests[i] }];
+    let w = vec![AxiomSpec {
+        name: "notSorry".into(),
+        digest: a.decl_digests[i],
+    }];
     let r = PublicStatement::expected(e, "t", [0; 32], &w, [0; 32]);
-    assert!(matches!(&r, Err(Error::Policy(m)) if m.contains("sorryAx")), "{r:?}");
+    assert!(
+        matches!(&r, Err(Error::Policy(m)) if m.contains("sorryAx")),
+        "{r:?}"
+    );
 }

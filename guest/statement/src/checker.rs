@@ -5,20 +5,24 @@
 //! `axioms_ok`. Everything else is type-checked by nanoda on the calling thread, in export
 //! order. Type errors panic inside nanoda; policy and witness errors return `Err`.
 
-use nanoda_lib::env::Declar;
-use nanoda_lib::expr::Expr;
-use nanoda_lib::level::Level;
-use nanoda_lib::util::{ExportFile, ExprPtr, NamePtr};
+use nanoda_lib::{
+    env::Declar,
+    expr::Expr,
+    level::Level,
+    util::{ExportFile, ExprPtr, NamePtr},
+};
 
-use crate::canon::{name_key_of_str, parse_export_binary, Analysis, Kind};
 #[cfg(feature = "host")]
 use crate::canon::{encode_export, parse_export};
 #[cfg(feature = "host")]
 use crate::merkle::PublicEnvTree;
-use crate::merkle::{verify_membership, verify_non_membership};
 use crate::{
-    axiom_whitelist_digest, checker_id, DetMap, DetSet, Error, GuestRequest,
-    PublicStatement, PublicWitness, FORMAT_VERSION, KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED,
+    axiom_whitelist_digest,
+    canon::{name_key_of_str, parse_export_binary, Analysis, Kind},
+    checker_id,
+    merkle::{verify_membership, verify_non_membership},
+    DetMap, DetSet, Error, GuestRequest, PublicStatement, PublicWitness, FORMAT_VERSION,
+    KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED,
 };
 
 /// Build the witness the guest needs (host side). A unit is public when every member name is in
@@ -28,16 +32,25 @@ use crate::{
 pub fn build_witness(tree: &PublicEnvTree, export_ndjson: &[u8]) -> Result<PublicWitness, Error> {
     let ef = parse_export(export_ndjson)?;
     let a = Analysis::new(&ef)?;
-    let mut w = PublicWitness { leaf_count: tree.len(), ..Default::default() };
+    let mut w = PublicWitness {
+        leaf_count: tree.len(),
+        ..Default::default()
+    };
     for &(s, e, digest) in &a.units {
-        let public = (s..e).all(|i| tree.get(&a.keys[i]).is_some_and(|l| l.digest == digest && l.axioms_ok));
+        let public = (s..e).all(|i| {
+            tree.get(&a.keys[i])
+                .is_some_and(|l| l.digest == digest && l.axioms_ok)
+        });
         for i in s..e {
             let k = &a.keys[i];
             if public {
                 w.public.push((k.clone(), tree.membership(k).unwrap()));
             } else {
                 let p = tree.non_membership(k).ok_or_else(|| {
-                    Error::Witness(format!("private declaration {} reuses a public name", a.names[i]))
+                    Error::Witness(format!(
+                        "private declaration {} reuses a public name",
+                        a.names[i]
+                    ))
                 })?;
                 w.private.push((k.clone(), p));
             }
@@ -91,15 +104,23 @@ pub fn check_export_binary(
         for i in s..e {
             let k = a.keys[i].as_slice();
             if claimed_public {
-                let p = pub_proofs.remove(k).ok_or_else(|| Error::Witness("unit is partly public".into()))?;
+                let p = pub_proofs
+                    .remove(k)
+                    .ok_or_else(|| Error::Witness("unit is partly public".into()))?;
                 if !verify_membership(root, n, k, &digest, true, p) {
-                    return Err(Error::Witness("a unit claimed public is not a loadable public unit".into()));
+                    return Err(Error::Witness(
+                        "a unit claimed public is not a loadable public unit".into(),
+                    ));
                 }
                 public[i] = true;
             } else {
-                let p = priv_proofs.remove(k).ok_or_else(|| Error::Witness("missing witness entry".into()))?;
+                let p = priv_proofs
+                    .remove(k)
+                    .ok_or_else(|| Error::Witness("missing witness entry".into()))?;
                 if !verify_non_membership(root, n, k, p) {
-                    return Err(Error::Witness("a private declaration's name is in the public environment".into()));
+                    return Err(Error::Witness(
+                        "a private declaration's name is in the public environment".into(),
+                    ));
                 }
             }
         }
@@ -109,7 +130,11 @@ pub fn check_export_binary(
     }
 
     // Axioms and Quot come only from the public environment; public axioms must be whitelisted.
-    if request.axiom_whitelist.iter().any(|w| w.name == NEVER_ADMITTED) {
+    if request
+        .axiom_whitelist
+        .iter()
+        .any(|w| w.name == NEVER_ADMITTED)
+    {
         return Err(Error::Policy("sorryAx in the whitelist".into()));
     }
     let never = name_key_of_str(NEVER_ADMITTED);
@@ -118,12 +143,17 @@ pub fn check_export_binary(
             Kind::Axiom if !public[i] => return Err(Error::Policy("private axiom".into())),
             Kind::Axiom => {
                 let ok = a.keys[i] != never
-                    && request.axiom_whitelist.iter().any(|w| w.digest == a.decl_digests[i]);
+                    && request
+                        .axiom_whitelist
+                        .iter()
+                        .any(|w| w.digest == a.decl_digests[i]);
                 if !ok {
                     return Err(Error::Policy("axiom outside the whitelist".into()));
                 }
             }
-            Kind::Quot if !public[i] => return Err(Error::Policy("private Quot declaration".into())),
+            Kind::Quot if !public[i] => {
+                return Err(Error::Policy("private Quot declaration".into()))
+            }
             _ => {}
         }
     }
@@ -131,7 +161,9 @@ pub fn check_export_binary(
     let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
     for i in 0..a.keys.len() {
         if kernel.contains(&a.keys[i]) && !public[i] {
-            return Err(Error::Policy("a kernel-special name is declared privately".into()));
+            return Err(Error::Policy(
+                "a kernel-special name is declared privately".into(),
+            ));
         }
     }
 
@@ -188,14 +220,27 @@ pub fn check_export_binary(
 ///
 /// Names are compared as parser pointers, which is sound because the parser refuses duplicate
 /// names and declarations.
-pub fn check_block_staging(ef: &ExportFile<'_>, a: &Analysis, public: &[bool]) -> Result<(), Error> {
-    let err = |m: &str| Err(Error::Policy(format!("inductive block not in Lean's staged form: {m}")));
+pub fn check_block_staging(
+    ef: &ExportFile<'_>,
+    a: &Analysis,
+    public: &[bool],
+) -> Result<(), Error> {
+    let err = |m: &str| {
+        Err(Error::Policy(format!(
+            "inductive block not in Lean's staged form: {m}"
+        )))
+    };
     for &(s, e, _) in &a.units {
         if a.kinds[s] != Kind::Inductive || public[s] {
             continue;
         }
-        let names: Vec<NamePtr> = (s..e).map(|i| *ef.declars.get_index(i).unwrap().0).collect();
-        let types: Vec<NamePtr> = (s..e).filter(|&i| a.kinds[i] == Kind::Inductive).map(|i| names[i - s]).collect();
+        let names: Vec<NamePtr> = (s..e)
+            .map(|i| *ef.declars.get_index(i).unwrap().0)
+            .collect();
+        let types: Vec<NamePtr> = (s..e)
+            .filter(|&i| a.kinds[i] == Kind::Inductive)
+            .map(|i| names[i - s])
+            .collect();
         let ok = ef.with_ctx(|ctx| -> Result<(), &'static str> {
             let params = |i: usize| -> Option<Vec<NamePtr>> {
                 let d = ef.declars.get_index(i).unwrap().1;
