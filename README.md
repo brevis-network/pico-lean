@@ -361,9 +361,17 @@ proving log stays there. The verifier constructs its own gnark inputs from the p
 id and committed bytes, verifies the proof, then checks those bytes against its own Lean
 statement and verifier challenge. Neither mode falls back to the other.
 
-Run `tests/run_groth16.sh` for the slow test with disposable keys (set `PL` to the `pico-lean`
-binary if it is not on `PATH`), or pass an existing key directory as its first argument. It uses two separate Lean projects and checks
-both acceptance and rejection cases.
+The slow test uses separate prover and verifier projects. It creates disposable keys by
+default or reuses the key directory passed as its first argument. To test Docker from the
+repository root with the local image built above, unset `PICO_GNARK_BIN` and run
+
+```sh
+PICO_GNARK_IMAGE=pico-gnark tests/run_groth16.sh
+```
+
+The test checks valid and tampered proofs. In Docker mode it also checks that the CLI
+exits with code 1 if the image is missing, even for a valid proof. Set `PL` to the path
+of the `pico-lean` binary if it is outside `PATH`.
 
 ### GPU proving
 
@@ -567,7 +575,6 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 
 ## Roadmap / TODO
 
-- [ ] Test the Groth16 wrap with the Docker gnark backend.
 - [ ] Lower prover memory: tune the chunk size, the `--concurrency` default or the allocator.
   Streaming emulation into proving barely helps.
 - [ ] Binary input encoding for the guest, plus guest cleanup: measured 32–42% fewer total guest

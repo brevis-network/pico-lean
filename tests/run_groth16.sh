@@ -44,6 +44,12 @@ inputs=(--vkey "$vk" --verifier-challenge "$vc")
 echo '{}' > "$pub/inputs.json"
 echo '{}' > "$pub/statement.json"
 expect 0 "${verify[@]}" "${inputs[@]}" "${trust[@]}"
+if [[ -n ${PICO_GNARK_IMAGE:-} ]]; then
+    # The same valid proof with a missing local image must fail as a backend error.
+    expect 1 env PICO_GNARK_IMAGE="sha256:$(printf '%064d' 0)" \
+        "${verify[@]}" "${inputs[@]}" "${trust[@]}"
+    grep -Fq '(exit code 125)' "$tmp/result" || { cat "$tmp/result" >&2; exit 1; }
+fi
 expect 1 "${verify[@]}" "${inputs[@]}"
 expect 4 "${verify[@]}" "${trust[@]}" --vkey "$(printf '11%.0s' {1..32})" --verifier-challenge "$vc"
 expect 5 "${verify[@]}" "${trust[@]}" --vkey "$vk" --no-verifier-challenge
