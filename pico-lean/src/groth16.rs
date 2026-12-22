@@ -311,6 +311,7 @@ impl Runner {
         verify_outcome(
             output.status.code(),
             &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
         )
     }
 }
@@ -320,7 +321,7 @@ impl Runner {
 /// Only an error about the proof itself (its encoding, its public inputs, the pairing check) rejects the
 /// proof (exit 4); a key or inputs file it cannot read, or a backend that did not run (Docker's
 /// 125-127, a missing binary, a crash), means it could not verify (exit 1).
-fn verify_outcome(code: Option<i32>, stdout: &str) -> Result<(), Failure> {
+fn verify_outcome(code: Option<i32>, stdout: &str, stderr: &str) -> Result<(), Failure> {
     const PREFIX: &str = "failed to koalabear: fail to verify: ";
     if code == Some(0) && stdout.lines().any(|l| l.trim() == "proof verified") {
         return Ok(());
@@ -340,11 +341,29 @@ fn verify_outcome(code: Option<i32>, stdout: &str) -> Result<(), Failure> {
             Err(Failure::ProofRejected(format!("gnark verify: {e}")))
         }
         (_, Some(e)) => Err(anyhow::anyhow!("gnark verify could not run: {e}").into()),
-        (Some(c), None) => {
-            Err(anyhow::anyhow!("gnark verify could not run (exit code {c})").into())
-        }
-        (None, None) => Err(anyhow::anyhow!("gnark verify was killed by a signal").into()),
+        (Some(c), None) => Err(anyhow::anyhow!(
+            "gnark verify could not run (exit code {c}){}",
+            stderr_hint(stderr)
+        )
+        .into()),
+        (None, None) => Err(anyhow::anyhow!(
+            "gnark verify was killed by a signal{}",
+            stderr_hint(stderr)
+        )
+        .into()),
     }
+}
+
+/// The line that says why the backend did not run: Docker's "docker: ..." error (its last line is
+/// only a usage hint), else the last line.
+fn stderr_hint(stderr: &str) -> String {
+    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines
+        .clone()
+        .find(|l| l.starts_with("docker: "))
+        .or_else(|| lines.next_back());
+    line.map(|l| format!(": {}", l.chars().take(300).collect::<String>()))
+        .unwrap_or_default()
 }
 
 fn volume(path: &Path, guest: &str, read_only: bool) -> Result<String> {
@@ -419,7 +438,7 @@ mod tests {
 
     #[test]
     fn only_a_proof_gnark_rejects_is_exit_4() {
-        let code = |c: Option<i32>, out: &str| match verify_outcome(c, out) {
+        let code = |c: Option<i32>, out: &str| match verify_outcome(c, out, "") {
             Ok(()) => 0,
             Err(f) => f.exit_code(),
         };
@@ -550,6 +569,31 @@ mod tests {
         let dirs: Vec<_> = env::split_paths(value).collect();
         assert_eq!(dirs[0], Path::new("/opt/gnark"));
         assert!(dirs.iter().all(|d| !d.as_os_str().is_empty()), "{dirs:?}");
+    }
+
+    #[test]
+    fn a_backend_that_did_not_run_says_why() {
+        // Real `docker run` stderr for an image that is neither local nor pullable (exit 125).
+        let docker = "Unable to find image 'pico-gnark:missing' locally\n\
+            docker: Error response from daemon: pull access denied for pico-gnark\n\n\
+            Run 'docker run --help' for more information\n";
+        let err = verify_outcome(Some(125), "", docker).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            err.to_string().ends_with(
+                "(exit code 125): docker: Error response from daemon: pull access denied for pico-gnark"
+            ),
+            "{err}"
+        );
+        let err =
+            verify_outcome(Some(1), "", "permission denied while trying to connect\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with("(exit code 1): permission denied while trying to connect"),
+            "{err}"
+        );
+        let err = verify_outcome(Some(127), "", "").unwrap_err();
+        assert!(err.to_string().ends_with("(exit code 127)"), "{err}");
     }
 
     #[test]
