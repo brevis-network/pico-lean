@@ -12,11 +12,13 @@ path = "src/main.rs"
 
 [dependencies]
 # The proof ends at the compress phase, which needs none of the embed/wrap machinery.
-pico-prover = { path = "../../sdk/prover", default-features = false }
-pico-verifier = { path = "../../verifier" }
+# Pico by git revision: the same commit the guest builds against (guest/Cargo.toml), so the
+# whitelist root this binary proves and verifies under is that commit's.
+pico-prover = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false }
+pico-verifier = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590" }
 pico-lean-statement = { path = "../guest/statement" }
 # Same build as pico-prover's, for `riscv_vm_vk_for_elf` (the guest id without proving keygen).
-pico-vm = { path = "../../vm", default-features = false, features = ["rayon", "strict"] }
+pico-vm = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false, features = ["rayon", "strict"] }
 
 anyhow = "1.0.100"
 clap = { version = "4.5.13", features = ["derive"] }

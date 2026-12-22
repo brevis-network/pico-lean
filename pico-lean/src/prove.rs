@@ -340,7 +340,7 @@ pub fn load_elf(elf: Option<&Path>) -> Result<Vec<u8>> {
     return Ok(include_bytes!(env!("PICO_LEAN_GUEST_ELF")).to_vec());
     #[allow(unreachable_code)]
     {
-        bail!("this pico-lean was built without the guest ELF (lean-proof/guest/elf/pico-lean-guest.elf); pass --elf")
+        bail!("this pico-lean was built without the guest ELF (guest/elf/pico-lean-guest.elf); pass --elf")
     }
 }
 

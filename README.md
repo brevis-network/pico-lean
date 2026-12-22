@@ -1,6 +1,6 @@
 # pico-lean
 
-`pico-lean` proves, with the [Pico](../README.md) zkVM, that a publicly agreed Lean 4 theorem has a
+`pico-lean` proves, with the [Pico](https://github.com/brevis-network/pico) zkVM, that a publicly agreed Lean 4 theorem has a
 proof accepted by a Lean kernel checker ([nanoda_lib](https://github.com/ammkrn/nanoda_lib)) running
 inside the Pico RISC-V guest. The prover keeps the Lean source, the proof terms and any private
 helper lemmas on their own machine. The verifier receives a succinct proof and a short public
@@ -86,16 +86,15 @@ rustup toolchain install nightly-2026-09-27
 
 ## Install
 
-`lean-proof/` builds against the Pico SDK, prover and verifier in this repository by path, so it
-needs a full checkout of this repository, not just the `lean-proof/` directory. From the root of
-the checkout:
+`pico-lean` depends on the Pico prover and verifier by git revision (`pico-lean/Cargo.toml`), the
+same revision the guest is built with (`guest/Cargo.toml`). From the root of this repository:
 
 ```sh
-cargo install --locked --path lean-proof/pico-lean
+cargo install --locked --path pico-lean
 pico-lean vkey    # prints the guest program id; compare it with the one below
 ```
 
-The binary embeds the prebuilt guest ELF committed at `lean-proof/guest/elf/pico-lean-guest.elf`.
+The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest.elf`.
 Its program id is:
 
 ```
@@ -110,15 +109,15 @@ No, not to prove or verify: the Pico SDK is linked into `pico-lean`, and the gue
 
 You need Pico's CLI and guest toolchain only to rebuild the guest ELF from source, for example to
 confirm that the committed ELF and its program id match the source. The guest needs the CLI from
-this repository and its guest toolchain `pico-4e34c34`. From the root of the checkout:
+the pinned Pico revision and its guest toolchain `pico-4e34c34`:
 
 ```sh
 # `cargo pico install` deletes every other Pico guest toolchain under ~/.pico/toolchains,
 # whatever RUSTUP_HOME is. If you use other Pico versions, back that directory up first.
-cargo install --locked --path sdk/cli
+cargo install --locked --git https://github.com/brevis-network/pico --rev 88ae199c9d32494f54891139645dc21a36092590 pico-cli
 cargo pico install
 
-cd lean-proof/guest
+cd guest
 cargo pico build                                   # writes elf/riscv64im-pico-zkvm-elf
 pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf   # must print the id above (Linux x86_64)
 ```
@@ -134,7 +133,7 @@ whole pipeline, including a private helper lemma. Its guest run is about 2.4M cy
 so proving costs only the fixed overhead of a COMPRESS proof.
 
 ```sh
-cd lean-proof/examples/quick
+cd examples/quick
 VC=0x$(openssl rand -hex 32)   # the verifier's challenge; here you play both sides
 
 # 1. Dry run: build, export, native check, guest execution. No proof. Under a minute the first
@@ -157,7 +156,7 @@ prints is what drives proving time and memory.
 
 ## Examples
 
-All under `lean-proof/examples/`. Each is a lake project with `Challenge.lean` and `MyProof.lean`.
+All under `examples/`. Each is a lake project with `Challenge.lean` and `MyProof.lean`.
 
 | Example | Theorem (`--theorem`) | Dependencies | What it shows |
 |---|---|---|---|
@@ -175,7 +174,7 @@ available (os error 24)". Their sources live in a subdirectory, so from the root
 the commands are, for example:
 
 ```sh
-cd lean-proof/examples/ethlib-ecdsa
+cd examples/ethlib-ecdsa
 VC=0x$(openssl rand -hex 32)
 ulimit -n 65536
 lake exe cache get
@@ -268,12 +267,12 @@ or logs to the verifier.
 ### GPU proving
 
 Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`; see
-Pico's [requirements](../docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
-GPU. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), a git
-dependency of the root `Cargo.toml`; this repository's `gpu-api` crate compiles them with `nvcc`.
+Pico's [requirements](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
+GPU. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
+Pico pins; Pico's `gpu-api` crate compiles them with `nvcc`.
 
 ```sh
-cargo install --locked --path lean-proof/pico-lean --features cuda
+cargo install --locked --path pico-lean --features cuda
 ```
 
 The CUDA bindings hardcode `/usr/local/cuda`: their headers, link path and CUDA-version check all come
@@ -283,18 +282,19 @@ from there. To build against a particular toolkit, make `/usr/local/cuda` point 
 ```sh
 C=/usr/local/cuda-13.3   # /usr/local/cuda must point here too
 export PATH=$C/bin:$PATH CUDA_PATH=$C CUDA_LIB_DIR=$C/lib64 CUDA_VERSION=13.3.1
-cargo install --locked --path lean-proof/pico-lean --features cuda
+cargo install --locked --path pico-lean --features cuda
 ldd $(command -v pico-lean) | grep -E 'cudart|nvrtc'   # check: libraries of that same version
 ```
 
 Changing only `PATH` gives a mixed build: kernels compiled by one `nvcc`, bindings and runtime from
 another.
 
-The build writes `libgpu_api.so` to the root of the checkout, and the binary does not record where
-it or the CUDA libraries are. Point the loader at both before proving:
+The build writes `libgpu_api.so` to the root of Cargo's checkout of Pico
+(`$CARGO_HOME/git/checkouts/pico-*/<short rev>/`), and the binary does not record where it or the
+CUDA libraries are. Point the loader at both before proving:
 
 ```sh
-export LD_LIBRARY_PATH=/path/to/checkout:$C/lib64:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$(dirname $(ls $CARGO_HOME/git/checkouts/pico-*/88ae199/libgpu_api.so)):$C/lib64:$LD_LIBRARY_PATH
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
@@ -400,7 +400,7 @@ the inductive shapes behind those two) and about eight accept-`False` bugs fixed
 Any nanoda soundness bug is a bug of this tool, and its input is adversarial: a prover can
 hand-write an export.
 
-**Trusted code.** nanoda_lib@7aa17cf with the vendored patch; the guest program (`lean-proof/guest`)
+**Trusted code.** nanoda_lib@7aa17cf with the vendored patch; the guest program (`guest`)
 and the `pico-lean-statement` crate (statement digest, Merkle tree, policy); Pico's prover, verifier
 and shipped whitelist; `pico-lean verify`; your own Lean v4.36.0 toolchain, its `leanexport`, and the
 dependency revisions you build.
