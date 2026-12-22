@@ -1,5 +1,5 @@
-//! `pico-lean prove`: Lean build and export, native precheck, then the Pico proof to the compress
-//! phase in whitelist mode, optionally wrapped with Groth16.
+//! `pico-lean prove`: Lean build and export, native precheck, then a whitelist-mode Pico
+//! proof to COMPRESS or a wrap bundle for gnark.
 
 use std::path::{Path, PathBuf};
 
@@ -265,45 +265,52 @@ pub fn run(a: ProveArgs) -> Result<()> {
         return Ok(());
     }
 
+    let phase = if wrap.is_some() { "wrap" } else { "compress" };
     eprintln!(
-        "keygen (whitelist mode), then proving to compress; guest output goes to {}",
+        "keygen (whitelist mode), then proving to {phase}; guest output goes to {}",
         log.display()
     );
     let mut prover = builder.build()?;
-    let proof = {
-        let _quiet = safety::Redirect::to_file(&log)?;
-        prover.prove_to(stdin, Phase::Compress)
-    };
-    let proof = proof.map_err(|e| guest_failed(e, &log))?;
-    if let Some(n) = proof.chunk_count() {
-        eprintln!("proved: {n} chunk proof(s)");
-    }
-    let committed = proof.committed();
-    ensure!(
-        committed.as_bytes() == expected.encode(),
-        "the guest committed a statement other than the challenge's; no public files written"
-    );
     let vk_bundle = prover.vk_bundle()?;
     let vkey = vkey_of_bundle(&vk_bundle)?;
+    let checked_output = |proof: &pico_prover::Proof| -> Result<pico_prover::CommittedValues> {
+        if let Some(n) = proof.chunk_count() {
+            eprintln!("proved: {n} chunk proof(s)");
+        }
+        let committed = proof.committed();
+        ensure!(
+            committed.as_bytes() == expected.encode(),
+            "the guest committed a statement other than the challenge's; no public files written"
+        );
+        Ok(committed)
+    };
 
-    if let Some(wrap) = wrap {
-        eprintln!("embedding the COMPRESS proof and building the wrap witness");
-        let log = out.private("wrap.log");
+    // Pico v3.3 takes stdin in both entry points. Select one before running the guest.
+    let committed = if let Some(wrap) = wrap {
         let bundle = {
             let _quiet = safety::Redirect::to_file(&log)?;
-            prover.wrap_compress(proof)
+            prover.prove_evm(stdin)
         }
         .map_err(|e| guest_failed(e, &log))?;
         drop(prover);
+        let committed = checked_output(bundle.proof())?;
         let data = wrap.prove(bundle, &out, &vkey, committed.as_bytes())?;
         std::fs::write(out.public(layout::GROTH16_PROOF), data)?;
+        committed
     } else {
+        let proof = {
+            let _quiet = safety::Redirect::to_file(&log)?;
+            prover.prove_to(stdin, Phase::Compress)
+        }
+        .map_err(|e| guest_failed(e, &log))?;
+        let committed = checked_output(&proof)?;
         let (envelope, _) = proof.export_compress_v5()?;
         pico_verifier::verify_compress(&vk_bundle, &envelope, committed.as_bytes())
             .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
         std::fs::write(out.public(layout::PROOF), &envelope)?;
         std::fs::write(out.public(layout::BUNDLE), &vk_bundle)?;
-    }
+        committed
+    };
     std::fs::write(out.public(layout::COMMITTED), committed.as_bytes())?;
     write_statement_json(&out, &expected, Some(&vkey))?;
     println!("proved `{}`", a.theorem);
@@ -382,11 +389,29 @@ pub fn vkey_of_elf(elf: &[u8]) -> Result<String> {
 /// The same id in the wrap circuit's / on-chain `vkey_hash` spelling (`ProgramId::vkey_hash`):
 /// the 8 words packed base 2^31, first word most significant, as 32 big-endian bytes.
 pub fn vkey_hash_bn254(vkey: &str) -> Result<String> {
+    use pico_verifier::hash::{digest_from_u32s, digest_to_u32s};
+
     let h = crate::verify::normalize_vkey(vkey)?;
     let bytes = hex::decode(&h[2..])?;
     let words =
         std::array::from_fn(|i| u32::from_be_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
-    Ok(pico_prover::ProgramId::from_stored_words(words)?.to_string())
+    // The verifier supplies a raw digest. Reject any limb the field would reduce before
+    // packing it in the same order as Pico's ProgramId::vkey_hash.
+    ensure!(
+        digest_to_u32s(&digest_from_u32s(&words)) == words,
+        "--vkey must contain eight canonical KoalaBear words"
+    );
+    let mut limbs = [0u64; 4];
+    for word in words {
+        let mut carry = u128::from(word);
+        for limb in &mut limbs {
+            let wide = (u128::from(*limb) << 31) + carry;
+            *limb = wide as u64;
+            carry = wide >> 64;
+        }
+    }
+    let out: Vec<u8> = limbs.iter().rev().flat_map(|l| l.to_be_bytes()).collect();
+    Ok(format!("0x{}", hex::encode(out)))
 }
 
 pub fn statement_json(s: &PublicStatement, vkey: Option<&str>) -> serde_json::Value {
@@ -428,8 +453,18 @@ mod tests {
     }
 
     #[test]
-    fn vkey_hash_packs_base_2_31_first_word_high() {
+    fn vkey_hash_requires_canonical_koalabear_words() {
+        assert!(super::vkey_hash_bn254(&"7f000000".repeat(8)).is_ok());
+        for i in 0..8 {
+            let mut words = ["00000000"; 8];
+            words[i] = "7f000001"; // KoalaBear modulus, still fits in 31 bits.
+            assert!(super::vkey_hash_bn254(&words.concat()).is_err());
+        }
         assert!(super::vkey_hash_bn254(&"ff".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn vkey_hash_packs_base_2_31_first_word_high() {
         // Words [1, 0, ..., 0] pack to 2^(31*7) = 2^217: byte 4 (big-endian) holds 2.
         let v = format!("0x00000001{}", "0".repeat(56));
         let mut want = [0u8; 32];

@@ -81,7 +81,7 @@ enum Cmd {
         /// Testing: precheck and execute the guest, no proof; writes public/committed.bin.
         #[arg(long)]
         execute_only: bool,
-        /// Wrap the COMPRESS proof with gnark (PICO_GNARK_BIN or PICO_GNARK_IMAGE).
+        /// Prove through Pico wrap and run gnark (PICO_GNARK_BIN or PICO_GNARK_IMAGE).
         #[arg(long, requires = "keys", conflicts_with = "execute_only")]
         groth16: bool,
         /// Groth16 setup directory. Supply existing keys or use --setup for local tests.

@@ -26,8 +26,8 @@ By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` 
    private. A native precheck runs the guest's own checking code. Then, inside the guest, nanoda
    checks every private declaration, public ones are loaded by Merkle proof without re-checking,
    the theorem's statement digest and the axiom whitelist (`propext`, `Classical.choice`,
-   `Quot.sound`) are enforced, and a `PublicStatement` is committed. Pico proves that run to
-   COMPRESS and optionally wraps that proof with Groth16.
+   `Quot.sound`) are enforced, and a `PublicStatement` is committed. The prover produces a
+   COMPRESS proof by default or a Groth16 proof with `--groth16`.
 3. The verifier runs `pico-lean verify`. It pins the guest program id, verifies the selected proof,
    recomputes the whole expected `PublicStatement` from **their own** `Challenge.lean` and **their
    own** export of the public environment, and requires the committed bytes to be exactly that.
@@ -242,8 +242,10 @@ Steps, in order:
    project-local modules). Path dependencies and edits inside `.lake/packages` are not tracked:
    after changing them, pass `--refresh-env`.
 4. Split the closure for the guest and run the native precheck.
-5. Draw a fresh 32-byte salt from the OS RNG and prove in Pico whitelist mode to COMPRESS.
-   By default, check the result with `verify_compress` before writing it.
+5. Draw a fresh 32-byte salt from the OS RNG and prove in Pico whitelist mode. By default,
+   stop at COMPRESS and check the result with `verify_compress`. With `--groth16`, continue
+   through wrap and check the final gnark proof. Both modes check the committed statement
+   against the challenge before writing public files.
 
 `--execute-only` stops after running the guest once, without proving; it writes no `proof.bin`, so
 its `out/public/` cannot be verified. `--no-verifier-challenge`
@@ -269,8 +271,10 @@ or logs to the verifier.
 
 Only `--groth16` runs [gnark](../gnark/README.md). The default commands require no Go
 installation, Docker daemon, image or Groth16 keys. A CPU build can run the whole flow.
-The host calls `Prover::wrap_compress` on the in-memory proof, checks it under the pinned
-whitelist, then builds the embed proof and wrap witness without running the guest again.
+The CLI selects one Pico v3.3 entry point before proving. The default calls
+`Prover::prove_to` with `Phase::Compress`. With `--groth16`, `Prover::prove_evm` takes the
+same guest input and produces the wrap bundle in one run. No separate COMPRESS proof or
+on-chain transaction is needed.
 
 Choose one backend on each machine. For a native Linux build, run these commands from the
 repository root with Go 1.24 or later and a C compiler. Keep the field library on the loader path.
@@ -477,8 +481,8 @@ Lean version/githash line is the prover's claim; the format the verifier expects
 verifier's own export).
 
 **Rejection means no proof.** When the guest rejects (type error, unknown axiom, wrong statement,
-bad Merkle path) it panics and exits non-zero, and COMPRESS proving fails. Only a COMPRESS proof is
-a deliverable: Pico's raw RISC-V proofs do not check the exit code and must never be accepted.
+bad Merkle path) it panics and exits non-zero. Both proving modes fail. Only accept the selected
+COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 
 **Other limits.**
 
