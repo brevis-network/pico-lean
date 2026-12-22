@@ -324,7 +324,9 @@ To choose the backend yourself, set exactly one of these. Docker is never chosen
   pico-lean finds a `libfield_ffi` placed next to the binary. Otherwise keep it on the loader path.
 - `PICO_GNARK_IMAGE`: a trusted image built from that checkout's
   [`gnark/Dockerfile`](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/gnark/Dockerfile),
-  for example with `docker build -f gnark/Dockerfile -t pico-gnark .` from its root. Docker may
+  for example with `docker build -f gnark/Dockerfile -t pico-gnark .` from the root of the Pico
+  checkout cloned above (`pico-gnark-src`, at the pinned revision) and then
+  `PICO_GNARK_IMAGE=pico-gnark`. Docker may
   pull it on the first Groth16 run, so pin it by digest when using a registry. The container
   runs without networking and mounts work files plus, for proving, the key directory.
 
