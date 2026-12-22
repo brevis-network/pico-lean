@@ -269,17 +269,20 @@ or logs to the verifier.
 
 ### Optional Groth16 wrap
 
-Only `--groth16` runs [gnark](../gnark/README.md). The default commands require no Go
-installation, Docker daemon, image or Groth16 keys. A CPU build can run the whole flow.
+Only `--groth16` runs [gnark](https://github.com/brevis-network/pico/tree/88ae199c9d32494f54891139645dc21a36092590/gnark), from the pinned Pico revision.
+The default commands require no Go installation, Docker daemon, image or Groth16 keys. A CPU build can run the whole flow.
 The CLI selects one Pico v3.3 entry point before proving. The default calls
 `Prover::prove_to` with `Phase::Compress`. With `--groth16`, `Prover::prove_evm` takes the
 same guest input and produces the wrap bundle in one run. No separate COMPRESS proof or
 on-chain transaction is needed.
 
-Choose one backend on each machine. For a native Linux build, run these commands from the
-repository root with Go 1.24 or later and a C compiler. Keep the field library on the loader path.
+Choose one backend on each machine. Both build from the `gnark/` directory of the Pico revision
+this crate pins. For a native Linux build, run these commands with Go 1.24 or later and a C
+compiler. Keep the field library on the loader path.
 
 ```sh
+git clone https://github.com/brevis-network/pico pico-gnark-src && cd pico-gnark-src
+git checkout 88ae199c9d32494f54891139645dc21a36092590
 cargo build --release --locked -p field-ffi
 lib="$(pwd)/target/release"
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -287,13 +290,15 @@ export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PICO_GNARK_BIN="$lib/pico-gnark"
 ```
 
-For Docker, set only `PICO_GNARK_IMAGE` to a trusted image built from
-[`gnark/Dockerfile`](../gnark/Dockerfile). Docker may pull it on the first Groth16 run.
+For Docker, set only `PICO_GNARK_IMAGE` to a trusted image built from that checkout's
+[`gnark/Dockerfile`](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/gnark/Dockerfile), for example with
+`docker build -f gnark/Dockerfile -t pico-gnark .` from its root. Docker may pull the image on the
+first Groth16 run.
 Pin the image by digest when using a registry. The backend handles private witness data.
 The container runs without networking and mounts work files plus, for proving, the key
 directory. Use a dedicated key directory. No mode downloads keys or runs setup implicitly.
 
-For a local test in `lean-proof/examples/quick`, use a new key directory outside `public/`.
+For a local test in `examples/quick`, use a new key directory outside `public/`.
 The setup writes `pk`, `vk`, `ccs`, `manifest.json` and the Solidity verifier. Omit
 `--setup` on subsequent proofs to reuse these files for the same circuit and whitelist.
 On reuse, the CLI checks the manifest's `vk_root` against Pico's shipped whitelist before
@@ -321,8 +326,8 @@ proving log stays there. The verifier constructs its own gnark inputs from the p
 id and committed bytes, verifies the proof, then checks those bytes against its own Lean
 statement and verifier challenge. Neither mode falls back to the other.
 
-Run `lean-proof/tests/run_groth16.sh` for the slow test with disposable keys, or pass an
-existing key directory as its first argument. It uses two separate Lean projects and checks
+Run `tests/run_groth16.sh` for the slow test with disposable keys (set `PL` to the `pico-lean`
+binary if it is not on `PATH`), or pass an existing key directory as its first argument. It uses two separate Lean projects and checks
 both acceptance and rejection cases.
 
 ### GPU proving
