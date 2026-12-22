@@ -491,8 +491,8 @@ mod tests {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../guest/elf/pico-lean-guest.elf");
         let Ok(elf) = std::fs::read(p) else { return };
-        // `_heap_start` 0x2e7050 to `_heap_end` 0x777f0000 in the shipped ELF.
-        assert_eq!(guest_heap_bytes(&elf).unwrap(), 0x777f_0000 - 0x2e_7050);
+        // `_heap_start` 0x2ba050 to `_heap_end` 0x777f0000 in the shipped ELF.
+        assert_eq!(guest_heap_bytes(&elf).unwrap(), 0x777f_0000 - 0x2b_a050);
         // Program headers past the end of the file are an error, not a panic.
         let mut bad = elf[..64].to_vec();
         bad[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
