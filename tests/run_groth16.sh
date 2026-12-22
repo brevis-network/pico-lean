@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Slow CLI test. With no argument, make disposable local keys. Pass a setup directory
-# to exercise reuse. Set PICO_GNARK_BIN or PICO_GNARK_IMAGE as for pico-lean.
+# to exercise reuse. The gnark backend is chosen as by pico-lean (see the README).
 set -euo pipefail
 umask 077
 PL=${PL:-pico-lean}

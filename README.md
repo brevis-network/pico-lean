@@ -287,27 +287,36 @@ The CLI selects one Pico v3.3 entry point before proving. The default calls
 same guest input and produces the wrap bundle in one run. No separate COMPRESS proof or
 on-chain transaction is needed.
 
-Choose one backend on each machine. Both build from the `gnark/` directory of the Pico revision
-this crate pins. For a native Linux build, run these commands with Go 1.24 or later and a C
-compiler. Keep the field library on the loader path.
+By default `--groth16` needs only Go 1.24 or later, a C compiler and the Rust toolchain
+(rustup). pico-lean then uses `pico-gnark` from `PATH` or, failing that, builds it once from the
+Pico source Cargo fetched for it (the `gnark/` directory and its field library of the pinned Pico
+revision, the same revision as the linked prover). A `pico-gnark` on `PATH` is trusted and used
+as is, whatever revision it was built from. The first `--groth16` run takes about a minute longer
+and may download Go modules and crates. The build is cached under the pico-lean cache dir
+(`$PICO_LEAN_CACHE`, else `$XDG_CACHE_HOME/pico-lean` or `~/.cache/pico-lean`) in `gnark/`, one
+directory per source hash, with its log. A Pico bump builds again.
 
-```sh
-git clone https://github.com/brevis-network/pico pico-gnark-src && cd pico-gnark-src
-git checkout 88ae199c9d32494f54891139645dc21a36092590
-cargo build --release --locked -p field-ffi
-lib="$(pwd)/target/release"
-export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-(cd gnark && CGO_LDFLAGS="-L$lib" go build -o "$lib/pico-gnark" ./sdk/main)
-export PICO_GNARK_BIN="$lib/pico-gnark"
-```
+To choose the backend yourself, set exactly one of these. Docker is never chosen otherwise.
 
-For Docker, set only `PICO_GNARK_IMAGE` to a trusted image built from that checkout's
-[`gnark/Dockerfile`](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/gnark/Dockerfile), for example with
-`docker build -f gnark/Dockerfile -t pico-gnark .` from its root. Docker may pull the image on the
-first Groth16 run.
-Pin the image by digest when using a registry. The backend handles private witness data.
-The container runs without networking and mounts work files plus, for proving, the key
-directory. Use a dedicated key directory. No mode downloads keys or runs setup implicitly.
+- `PICO_GNARK_BIN`: a built `pico-gnark`. Build it from a Pico checkout at the pinned revision:
+
+  ```sh
+  git clone https://github.com/brevis-network/pico pico-gnark-src && cd pico-gnark-src
+  git checkout 88ae199c9d32494f54891139645dc21a36092590
+  cargo build --release --locked -p field-ffi
+  (cd gnark && CGO_LDFLAGS="-L$(pwd)/../target/release" go build -o ../target/release/pico-gnark ./sdk/main)
+  export PICO_GNARK_BIN="$(pwd)/target/release/pico-gnark"
+  ```
+
+  pico-lean finds a `libfield_ffi` placed next to the binary. Otherwise keep it on the loader path.
+- `PICO_GNARK_IMAGE`: a trusted image built from that checkout's
+  [`gnark/Dockerfile`](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/gnark/Dockerfile),
+  for example with `docker build -f gnark/Dockerfile -t pico-gnark .` from its root. Docker may
+  pull it on the first Groth16 run, so pin it by digest when using a registry. The container
+  runs without networking and mounts work files plus, for proving, the key directory.
+
+The backend handles private witness data. Use a dedicated key directory. No mode downloads keys
+or runs setup implicitly.
 
 For a local test in `examples/quick`, use a new key directory outside `public/`.
 The setup writes `pk`, `vk`, `ccs`, `manifest.json` and the Solidity verifier. Omit

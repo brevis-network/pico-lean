@@ -243,6 +243,8 @@ What a verifier relies on when it accepts:
   matches the prover's Pico revision (otherwise exit 4).
 - **For Groth16, the verifying key.** Whoever runs setup can forge proofs; `--setup` keys are for
   tests only. The key must come from a setup you trust, independently of the proof.
+- **For Groth16, the gnark backend it runs:** `PICO_GNARK_BIN` or `PICO_GNARK_IMAGE` if set, else
+  a `pico-gnark` on `PATH`, else one built from the Pico source pico-lean was built against.
 - **The verifier's own Lean side.** Its toolchain and `leanexport` produce the Challenge export and
   the public environment from which the expected statement is computed.
 - **The public environment.** Its declarations are loaded without kernel checking, and their
@@ -271,6 +273,7 @@ this tool.
 | `pico-lean/src/precheck.rs` | the native precheck child and its estimate |
 | `pico-lean/src/heapsim.rs` | global allocator that models the guest heap in the precheck child |
 | `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 verify |
+| `pico-lean/src/gnark_build.rs` | default `pico-gnark`: from `PATH`, or built once from the linked Pico source and cached |
 | `pico-lean/src/vkey.rs` | program id from an ELF or a bundle, BN254 form, statement JSON |
 | `pico-lean/src/layout.rs` | the `public/` and `private/` directories |
 | `pico-lean/src/safety.rs` | refused debug variables, stdout/stderr redirect, open-file limit |
@@ -304,7 +307,7 @@ install Pico?" for the build and reproducibility notes.
 - **Test matrix:** [`tests/MATRIX.md`](tests/MATRIX.md) lists every positive and negative case and
   the layer that must reject it; `tests/run_matrix.sh` drives them through the CLI and needs a
   `pico-lean` built with `--features test-faults` (below).
-- **Groth16:** `tests/run_groth16.sh` (slow; needs a gnark backend).
+- **Groth16:** `tests/run_groth16.sh` (slow; builds `pico-gnark` unless a backend is set).
 
 ### Test faults
 
