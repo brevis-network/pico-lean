@@ -326,8 +326,8 @@ To choose the backend yourself, set exactly one of these. Docker is never chosen
   [`gnark/Dockerfile`](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/gnark/Dockerfile),
   for example with `docker build -f gnark/Dockerfile -t pico-gnark .` from the root of the Pico
   checkout cloned above (`pico-gnark-src`, at the pinned revision) and then
-  `PICO_GNARK_IMAGE=pico-gnark`. Docker may
-  pull it on the first Groth16 run, so pin it by digest when using a registry. The container
+  `PICO_GNARK_IMAGE=pico-gnark`. pico-lean never pulls: build or `docker pull` the image yourself
+  first (pin a registry image by digest). The container
   runs without networking and mounts work files plus, for proving, the key directory.
 
 The backend handles private witness data. Use a dedicated key directory. No mode downloads keys

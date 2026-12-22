@@ -268,7 +268,7 @@ impl Runner {
             Self::Docker(image) => {
                 let owner = work.metadata()?;
                 let mut cmd = Command::new("docker");
-                cmd.args(["run", "--rm", "--network=none", "--user"])
+                cmd.args(["run", "--rm", "--pull=never", "--network=none", "--user"])
                     .arg(format!("{}:{}", owner.uid(), owner.gid()))
                     .args(["--workdir", "/work", "--volume"])
                     .arg(volume(work, "/work", false)?);
@@ -607,6 +607,7 @@ mod tests {
             assert_eq!(dir, Path::new("/keys"));
             let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
             assert!(args.contains(&"--network=none"));
+            assert!(args.contains(&"--pull=never"));
             assert!(args.contains(&if setup {
                 "/trusted:/keys:rw"
             } else {
