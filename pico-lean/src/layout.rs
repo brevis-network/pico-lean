@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 pub const PROOF: &str = "proof.bin";
+pub const GROTH16_PROOF: &str = "proof.data";
 pub const BUNDLE: &str = "bundle.bin";
 pub const COMMITTED: &str = "committed.bin";
 pub const STATEMENT_JSON: &str = "statement.json";
 /// Every file `public/` holds; `verify` reads nothing else.
-pub const PUBLIC_FILES: [&str; 4] = [PROOF, BUNDLE, COMMITTED, STATEMENT_JSON];
+pub const PUBLIC_FILES: [&str; 5] = [PROOF, BUNDLE, GROTH16_PROOF, COMMITTED, STATEMENT_JSON];
 
 pub struct Layout {
     pub public: PathBuf,
@@ -38,8 +39,9 @@ impl Layout {
         }
         for f in PUBLIC_FILES {
             let p = self.public.join(f);
-            if p.exists() {
-                std::fs::remove_file(&p)?;
+            match std::fs::remove_file(&p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
             }
         }
         Ok(())
@@ -63,10 +65,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let l = Layout::new(&d.path().join("out"));
         l.create().unwrap();
-        std::fs::write(l.public(PROOF), b"old").unwrap();
+        for name in PUBLIC_FILES {
+            std::fs::write(l.public(name), b"old").unwrap();
+        }
         std::fs::write(l.private("export.ndjson"), b"x").unwrap();
         l.create().unwrap();
-        assert!(!l.public(PROOF).exists());
+        assert!(PUBLIC_FILES.iter().all(|name| !l.public(name).exists()));
         assert!(l.private("export.ndjson").exists());
         #[cfg(unix)]
         {

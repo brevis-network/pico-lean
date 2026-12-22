@@ -1,14 +1,13 @@
-//! `pico-lean verify`: needs only the public directory, the verifier's own Challenge project and
-//! the expected vkey. The expected committed bytes are recomputed entirely on this machine
-//! (Challenge export + public environment exported here) and compared byte for byte; nothing the
-//! prover sent besides the proof decides what is expected.
+//! `pico-lean verify` uses the verifier's own Challenge project and guest id, plus a trusted
+//! verifying key for Groth16. Recompute the expected bytes locally from the Challenge export
+//! and public environment, then compare them byte for byte with the authenticated output.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::{
-    layout,
+    groth16, layout,
     lean::{self, Toolchain},
     prove, public,
     stmt::{self, PublicStatement},
@@ -19,6 +18,7 @@ pub struct VerifyArgs {
     pub challenge: PathBuf,
     pub project: Option<PathBuf>,
     pub vkey: String,
+    pub groth16_vk: Option<PathBuf>,
     pub theorem: String,
     pub env_args: crate::public::EnvArgs,
     /// The 32-byte challenge this verifier gave the prover; `None` expects zeros (replayable).
@@ -39,7 +39,7 @@ pub enum Failure {
     Input(anyhow::Error),
     /// The bundle names another guest program. Exit 3.
     VkeyMismatch { expected: String, found: String },
-    /// The STARK proof or its binding to the committed bytes is invalid. Exit 4.
+    /// The proof or its binding to the public inputs is invalid. Exit 4.
     ProofRejected(String),
     /// The proof is valid but states something other than what this verifier expects. Exit 5.
     StatementMismatch(Vec<FieldDiff>),
@@ -194,14 +194,10 @@ fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
     std::fs::read(&p).with_context(|| format!("missing `{}`", p.display()))
 }
 
-pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
-    let expected_vkey = normalize_vkey(&a.vkey)?;
-    let envelope = read(&a.public_dir, layout::PROOF)?;
-    let bundle = read(&a.public_dir, layout::BUNDLE)?;
-    let committed = read(&a.public_dir, layout::COMMITTED)?;
-
-    // Cheap checks first: program identity, then the STARK proof. `verify_compress` itself does
-    // not pin the program: the bundle's vm_vk is the prover's, so it is held to --vkey here.
+fn verify_compress(dir: &Path, expected_vkey: String, committed: &[u8]) -> Result<(), Failure> {
+    let envelope = read(dir, layout::PROOF)?;
+    let bundle = read(dir, layout::BUNDLE)?;
+    // The bundle's vm_vk is the prover's, so it is held to --vkey here.
     let found_vkey =
         prove::vkey_of_bundle(&bundle).map_err(|e| Failure::ProofRejected(e.to_string()))?;
     if found_vkey != expected_vkey {
@@ -210,8 +206,19 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
             found: found_vkey,
         });
     }
-    pico_verifier::verify_compress(&bundle, &envelope, &committed)
-        .map_err(|e| Failure::ProofRejected(e.to_string()))?;
+    pico_verifier::verify_compress(&bundle, &envelope, committed)
+        .map_err(|e| Failure::ProofRejected(e.to_string()))
+}
+
+pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
+    let expected_vkey = normalize_vkey(&a.vkey)?;
+    let committed = read(&a.public_dir, layout::COMMITTED)?;
+    if let Some(vk) = &a.groth16_vk {
+        let proof = read(&a.public_dir, layout::GROTH16_PROOF)?;
+        groth16::verify(&a.public_dir, vk, &proof, &expected_vkey, &committed)?;
+    } else {
+        verify_compress(&a.public_dir, expected_vkey, &committed)?;
+    }
 
     // The target is the verifier's choice, never the prover's.
     let target = a.theorem;
@@ -351,6 +358,7 @@ mod tests {
             challenge: d.path().join("C.lean"),
             project: None,
             vkey: "00".repeat(32),
+            groth16_vk: None,
             theorem: "Foo.t".into(),
             env_args: Default::default(),
             verifier_challenge: None,

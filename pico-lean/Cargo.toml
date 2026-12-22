@@ -11,10 +11,10 @@ name = "pico-lean"
 path = "src/main.rs"
 
 [dependencies]
-# The proof ends at the compress phase, which needs none of the embed/wrap machinery.
+# Include embed/wrap for --groth16. Only that mode invokes the external gnark CLI.
 # Pico by git revision: the same commit the guest builds against (guest/Cargo.toml), so the
 # whitelist root this binary proves and verifies under is that commit's.
-pico-prover = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false }
+pico-prover = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false, features = ["multi-field-transcript"] }
 pico-verifier = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590" }
 pico-lean-statement = { path = "../guest/statement" }
 # Same build as pico-prover's, for `riscv_vm_vk_for_elf` (the guest id without proving keygen).

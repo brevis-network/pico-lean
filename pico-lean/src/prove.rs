@@ -1,5 +1,5 @@
 //! `pico-lean prove`: Lean build and export, native precheck, then the Pico proof to the compress
-//! phase in whitelist mode.
+//! phase in whitelist mode, optionally wrapped with Groth16.
 
 use std::path::{Path, PathBuf};
 
@@ -7,6 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use pico_prover::{Phase, Prover, Stdin};
 
 use crate::{
+    groth16,
     layout::{self, Layout},
     lean::{self, Toolchain},
     precheck, public, safety,
@@ -23,6 +24,7 @@ pub struct ProveArgs {
     pub elf: Option<PathBuf>,
     pub env_args: public::EnvArgs,
     pub execute_only: bool,
+    pub groth16: Option<groth16::Options>,
     pub export: Option<PathBuf>,
     pub skip_precheck: bool,
     pub faults: Vec<String>,
@@ -77,6 +79,10 @@ pub fn run(a: ProveArgs) -> Result<()> {
     let tc = Toolchain::locate(&project)?;
     let out = Layout::new(&a.out);
     out.create()?;
+    let wrap = a
+        .groth16
+        .map(|opts| opts.prepare(&out.public))
+        .transpose()?;
 
     // The private export: the proof module's target and everything it uses.
     let export_path = out.private("export.ndjson");
@@ -272,19 +278,33 @@ pub fn run(a: ProveArgs) -> Result<()> {
     if let Some(n) = proof.chunk_count() {
         eprintln!("proved: {n} chunk proof(s)");
     }
-    let (envelope, committed) = proof.export_compress_v5()?;
-    let bundle = prover.vk_bundle()?;
-    pico_verifier::verify_compress(&bundle, &envelope, &committed)
-        .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
+    let committed = proof.committed();
     ensure!(
-        committed == expected.encode(),
+        committed.as_bytes() == expected.encode(),
         "the guest committed a statement other than the challenge's; no public files written"
     );
-    let vkey = vkey_of_bundle(&bundle)?;
+    let vk_bundle = prover.vk_bundle()?;
+    let vkey = vkey_of_bundle(&vk_bundle)?;
 
-    std::fs::write(out.public(layout::PROOF), &envelope)?;
-    std::fs::write(out.public(layout::BUNDLE), &bundle)?;
-    std::fs::write(out.public(layout::COMMITTED), &committed)?;
+    if let Some(wrap) = wrap {
+        eprintln!("embedding the COMPRESS proof and building the wrap witness");
+        let log = out.private("wrap.log");
+        let bundle = {
+            let _quiet = safety::Redirect::to_file(&log)?;
+            prover.wrap_compress(proof)
+        }
+        .map_err(|e| guest_failed(e, &log))?;
+        drop(prover);
+        let data = wrap.prove(bundle, &out, &vkey, committed.as_bytes())?;
+        std::fs::write(out.public(layout::GROTH16_PROOF), data)?;
+    } else {
+        let (envelope, _) = proof.export_compress_v5()?;
+        pico_verifier::verify_compress(&vk_bundle, &envelope, committed.as_bytes())
+            .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
+        std::fs::write(out.public(layout::PROOF), &envelope)?;
+        std::fs::write(out.public(layout::BUNDLE), &vk_bundle)?;
+    }
+    std::fs::write(out.public(layout::COMMITTED), committed.as_bytes())?;
     write_statement_json(&out, &expected, Some(&vkey))?;
     println!("proved `{}`", a.theorem);
     println!("vkey: {vkey}");
@@ -364,17 +384,9 @@ pub fn vkey_of_elf(elf: &[u8]) -> Result<String> {
 pub fn vkey_hash_bn254(vkey: &str) -> Result<String> {
     let h = crate::verify::normalize_vkey(vkey)?;
     let bytes = hex::decode(&h[2..])?;
-    let mut limbs = [0u64; 4];
-    for w in bytes.chunks(4) {
-        let mut carry = u128::from(u32::from_be_bytes(w.try_into().unwrap()));
-        for limb in &mut limbs {
-            let wide = (u128::from(*limb) << 31) + carry;
-            *limb = wide as u64;
-            carry = wide >> 64;
-        }
-    }
-    let out: Vec<u8> = limbs.iter().rev().flat_map(|l| l.to_be_bytes()).collect();
-    Ok(format!("0x{}", hex::encode(out)))
+    let words =
+        std::array::from_fn(|i| u32::from_be_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+    Ok(pico_prover::ProgramId::from_stored_words(words)?.to_string())
 }
 
 pub fn statement_json(s: &PublicStatement, vkey: Option<&str>) -> serde_json::Value {
@@ -417,6 +429,7 @@ mod tests {
 
     #[test]
     fn vkey_hash_packs_base_2_31_first_word_high() {
+        assert!(super::vkey_hash_bn254(&"ff".repeat(32)).is_err());
         // Words [1, 0, ..., 0] pack to 2^(31*7) = 2^217: byte 4 (big-endian) holds 2.
         let v = format!("0x00000001{}", "0".repeat(56));
         let mut want = [0u8; 32];

@@ -6,9 +6,10 @@ inside the Pico RISC-V guest. The prover keeps the Lean source, the proof terms 
 helper lemmas on their own machine. The verifier receives a succinct proof and a short public
 statement, and checks them against their own copy of the theorem statement.
 
-The proof ends at Pico's **COMPRESS** phase and is checked with `pico_verifier::verify_compress`. It
-is **verifiable, not zero-knowledge**: read [Security and limitations](#security-and-limitations)
-before relying on it.
+By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` checks it.
+**COMPRESS provides no zero-knowledge guarantee.** Both parties can opt into the
+[Groth16 wrap](#optional-groth16-wrap) with gnark. Read
+[Security and limitations](#security-and-limitations) before relying on either mode.
 
 > Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
 
@@ -26,8 +27,8 @@ before relying on it.
    checks every private declaration, public ones are loaded by Merkle proof without re-checking,
    the theorem's statement digest and the axiom whitelist (`propext`, `Classical.choice`,
    `Quot.sound`) are enforced, and a `PublicStatement` is committed. Pico proves that run to
-   COMPRESS.
-3. The verifier runs `pico-lean verify`. It pins the guest program id, verifies the STARK proof,
+   COMPRESS and optionally wraps that proof with Groth16.
+3. The verifier runs `pico-lean verify`. It pins the guest program id, verifies the selected proof,
    recomputes the whole expected `PublicStatement` from **their own** `Challenge.lean` and **their
    own** export of the public environment, and requires the committed bytes to be exactly that.
 
@@ -241,15 +242,15 @@ Steps, in order:
    project-local modules). Path dependencies and edits inside `.lake/packages` are not tracked:
    after changing them, pass `--refresh-env`.
 4. Split the closure for the guest and run the native precheck.
-5. Draw a fresh 32-byte salt from the OS RNG, prove in Pico whitelist mode to COMPRESS, and check the
-   result with `verify_compress` before writing it.
+5. Draw a fresh 32-byte salt from the OS RNG and prove in Pico whitelist mode to COMPRESS.
+   By default, check the result with `verify_compress` before writing it.
 
 `--execute-only` stops after running the guest once, without proving; it writes no `proof.bin`, so
 its `out/public/` cannot be verified. `--no-verifier-challenge`
 commits an all-zero challenge instead and prints a warning: such a proof can be replayed by anyone
 who holds it.
 
-Output:
+**Default output**
 
 ```
 out/public/    proof.bin  bundle.bin  committed.bin  statement.json   <- send this directory
@@ -263,6 +264,59 @@ your proof in clear: keep it or delete it, but never share it. The salt is not w
 Errors from building, exporting or splitting your proof, the precheck and the guest can quote
 private source or declarations; they go only to the logs in `private/`. Do not forward error output
 or logs to the verifier.
+
+### Optional Groth16 wrap
+
+Only `--groth16` runs [gnark](../gnark/README.md). The default commands require no Go
+installation, Docker daemon, image or Groth16 keys. A CPU build can run the whole flow.
+The host calls `Prover::wrap_compress` on the in-memory proof, checks it under the pinned
+whitelist, then builds the embed proof and wrap witness without running the guest again.
+
+Choose one backend on each machine. For a native Linux build, run these commands from the
+repository root with Go 1.24 or later and a C compiler. Keep the field library on the loader path.
+
+```sh
+cargo build --release --locked -p field-ffi
+lib="$(pwd)/target/release"
+export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+(cd gnark && CGO_LDFLAGS="-L$lib" go build -o "$lib/pico-gnark" ./sdk/main)
+export PICO_GNARK_BIN="$lib/pico-gnark"
+```
+
+For Docker, set only `PICO_GNARK_IMAGE` to a trusted image built from
+[`gnark/Dockerfile`](../gnark/Dockerfile). Docker may pull it on the first Groth16 run.
+Pin the image by digest when using a registry. The backend handles private witness data.
+The container runs without networking and mounts work files plus, for proving, the key
+directory. Use a dedicated key directory. No mode downloads keys or runs setup implicitly.
+
+For a local test in `lean-proof/examples/quick`, use a new key directory outside `public/`.
+The setup writes `pk`, `vk`, `ccs`, `manifest.json` and the Solidity verifier. Omit
+`--setup` on subsequent proofs to reuse these files for the same circuit and whitelist.
+
+```sh
+VC=$(openssl rand -hex 32)
+VK=$(pico-lean vkey)
+KEYS="$PWD/out-test-keys"
+pico-lean prove MyProof.lean --challenge Challenge.lean --theorem Quick.eq_chain \
+  --verifier-challenge "$VC" --out out --groth16 --keys "$KEYS" --setup
+pico-lean verify out/public --challenge Challenge.lean --theorem Quick.eq_chain \
+  --verifier-challenge "$VC" --vkey "$VK" --groth16 --groth16-vk "$KEYS/vk"
+```
+
+**Local setup is for tests only.** A party that controls setup can forge proofs. For a real
+deployment the verifier must independently obtain the trusted Groth16 verifying key for
+the agreed circuit and whitelist from a reviewed multi-party setup. This project supplies
+no production keys. Keep `--vkey` (the guest program id) pinned independently as well.
+
+Send only `public/`, containing `proof.data`, `committed.bin` and the informational
+`statement.json`. The wrap files live in a temporary directory under `private/` and gnark's
+proving log stays there. The verifier constructs its own gnark inputs from the pinned guest
+id and committed bytes, verifies the proof, then checks those bytes against its own Lean
+statement and verifier challenge. Neither mode falls back to the other.
+
+Run `lean-proof/tests/run_groth16.sh` for the slow test with disposable keys, or pass an
+existing key directory as its first argument. It uses two separate Lean projects and checks
+both acceptance and rejection cases.
 
 ### GPU proving
 
@@ -353,8 +407,8 @@ Exit codes:
 |---|---|
 | 0 | `VERIFIED` |
 | 1 | cannot verify: a file is missing, the local Lean build/export failed, or `--theorem` is not in your Challenge |
-| 3 | the proof is for another guest program (program id mismatch) |
-| 4 | the proof is invalid (STARK verification or committed-value binding failed) |
+| 3 | the COMPRESS bundle names a different guest program |
+| 4 | proof verification failed, including a Groth16 public input mismatch |
 | 5 | the proof is valid but proves another statement (theorem, statement digest, public-environment root, axiom whitelist, verifier challenge, checker or format differ) |
 
 Build prover and verifier from the same checkout (or release): the verifier pins the recursion keys'
@@ -378,7 +432,7 @@ agree before anyone spends time proving.
 
 ## Security and limitations
 
-**Verifiable, not zero-knowledge.** Pico's STARK layers add no hiding: commitments are unsalted and
+**Default COMPRESS mode.** Pico's STARK layers add no hiding: commitments are unsalted and
 round polynomials unmasked. The COMPRESS proof does not contain the Lean proof and opens no raw
 RISC-V cells, but there is no argument that nothing can be extracted from it. It reveals at least:
 
@@ -389,7 +443,10 @@ RISC-V cells, but there is no argument that nothing can be extracted from it. It
   `prove` mixes a fresh 32-byte salt into the guest input to prevent this (by design; not tested).
 - **Proving time**, to whoever watches you prove.
 
-Zero knowledge needs the optional Groth16 wrap (see the [Roadmap](#roadmap--todo)).
+**Groth16 mode.** The intended hiding layer is the [outer proof](#optional-groth16-wrap).
+Sharing the intermediate STARK, witness or private logs defeats that separation. The statement,
+guest id and any observed proving time remain visible. This PoC has no production setup or
+independent privacy audit.
 
 **What a verified proof means.** "Some Lean export, every private declaration of which is accepted
 by **nanoda_lib at commit 7aa17cf** (plus the patch in `guest/vendor/PATCHES.md`), proves a theorem
@@ -456,10 +513,9 @@ a deliverable: Pico's raw RISC-V proofs do not check the exit code and must neve
 
 ## Roadmap / TODO
 
-- [ ] Optional Groth16 wrap, off by default and enabled with a flag (e.g. `pico-lean prove --groth16`).
-  This is the only route to zero knowledge. It needs a `wrap_compress` entry point in the SDK, the
-  gnark step (native or container), and production keys from a multi-party setup (local setup keys
-  are test-only).
+- [x] Optional Groth16 wrap and verification with gnark. See [usage](#optional-groth16-wrap).
+- [ ] Publish independently verifiable production keys for the pinned wrap circuit from a
+  multi-party setup. Local setup keys are test-only.
 - [ ] Lower prover memory: stream emulation into proving so a 24 GB laptop can prove without swap,
   and validate the `--concurrency` defaults.
 - [ ] Have the native precheck estimate guest memory and cycles, so a proof that cannot fit fails

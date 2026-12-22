@@ -8,6 +8,7 @@
 # Lean / prover / benchmark output
 .lake/
 out/
+out-test-keys/
 pico-lean-out*/
 bench-out/
 /tests/matrix-work/

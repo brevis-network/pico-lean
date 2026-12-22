@@ -1,7 +1,8 @@
 //! `pico-lean`: prove with Pico that a public Lean 4 theorem has a proof the in-guest kernel
 //! checker (nanoda_lib) accepts, and verify such a proof, without the Lean proof leaving the
-//! prover's machine. Verifiable, not zero-knowledge: see README.md.
+//! prover's machine. The default COMPRESS proof is not zero-knowledge. See README.md.
 
+mod groth16;
 mod layout;
 mod lean;
 mod precheck;
@@ -22,7 +23,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "pico-lean",
     version,
-    about = "Prove and verify Lean 4 theorems with Pico, keeping the proof private"
+    about = "Prove and verify Lean 4 theorems with Pico (COMPRESS by default, optional Groth16)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -52,7 +53,7 @@ impl ChallengeArg {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Check the proof natively, then prove with Pico to the compress phase. Writes
+    /// Check natively, then prove to COMPRESS (default, not zero-knowledge) or Groth16. Writes
     /// <out>/public (hand to the verifier) and <out>/private (never share).
     Prove {
         /// The Lean file holding the proof (inside a lake project).
@@ -80,6 +81,15 @@ enum Cmd {
         /// Testing: precheck and execute the guest, no proof; writes public/committed.bin.
         #[arg(long)]
         execute_only: bool,
+        /// Wrap the COMPRESS proof with gnark (PICO_GNARK_BIN or PICO_GNARK_IMAGE).
+        #[arg(long, requires = "keys", conflicts_with = "execute_only")]
+        groth16: bool,
+        /// Groth16 setup directory. Supply existing keys or use --setup for local tests.
+        #[arg(long, requires = "groth16", value_name = "DIR")]
+        keys: Option<PathBuf>,
+        /// Generate test-only keys in a new --keys directory. Never use for production.
+        #[arg(long, requires = "groth16")]
+        setup: bool,
         /// Testing: use this export as the private export instead of building the file.
         #[arg(long, value_name = "NDJSON")]
         export: Option<PathBuf>,
@@ -115,6 +125,12 @@ enum Cmd {
         /// Expected guest program id, from a trusted `pico-lean vkey` or the README.
         #[arg(long)]
         vkey: String,
+        /// Require a Groth16 proof. Never fall back to COMPRESS.
+        #[arg(long, requires = "groth16_vk")]
+        groth16: bool,
+        /// Trusted Groth16 verifying key obtained independently of the proof directory.
+        #[arg(long, requires = "groth16", value_name = "FILE")]
+        groth16_vk: Option<PathBuf>,
         #[command(flatten)]
         env_args: public::EnvArgs,
         #[command(flatten)]
@@ -171,6 +187,8 @@ fn main() -> ExitCode {
         theorem,
         project,
         vkey,
+        groth16: _,
+        groth16_vk,
         env_args,
         challenge_arg,
     } = cli.cmd
@@ -190,6 +208,7 @@ fn main() -> ExitCode {
             challenge,
             project,
             vkey,
+            groth16_vk,
             theorem,
             env_args,
             verifier_challenge,
@@ -234,6 +253,9 @@ fn run(cmd: Cmd) -> Result<()> {
             elf,
             env_args,
             execute_only,
+            groth16: _,
+            keys,
+            setup,
             export,
             skip_precheck,
             faults,
@@ -255,6 +277,7 @@ fn run(cmd: Cmd) -> Result<()> {
             elf,
             env_args,
             execute_only,
+            groth16: keys.map(|keys| groth16::Options { keys, setup }),
             export,
             skip_precheck,
             faults,
@@ -433,6 +456,55 @@ mod tests {
         // --theorem and --challenge are required.
         assert!(parse(&["prove", "MyProof.lean", "--challenge", "C.lean", nc]).is_err());
         assert!(parse(&["prove", "MyProof.lean", "--theorem", "T", nc]).is_err());
+    }
+
+    #[test]
+    fn groth16_is_explicit_on_both_sides() {
+        let prove = |opts: &[&str]| {
+            parse(
+                &[
+                    &[
+                        "prove",
+                        "P.lean",
+                        "--theorem",
+                        "T",
+                        "--challenge",
+                        "C.lean",
+                        "--no-verifier-challenge",
+                    ][..],
+                    opts,
+                ]
+                .concat(),
+            )
+        };
+        assert!(prove(&["--groth16", "--keys", "test", "--setup"]).is_ok());
+        assert!(prove(&["--groth16", "--keys", "existing"]).is_ok());
+        assert!(prove(&["--groth16"]).is_err());
+        assert!(prove(&["--keys", "test"]).is_err());
+        assert!(prove(&["--setup"]).is_err());
+        assert!(prove(&["--groth16", "--keys", "test", "--execute-only"]).is_err());
+        let verify = |opts: &[&str]| {
+            parse(
+                &[
+                    &[
+                        "verify",
+                        "public",
+                        "--theorem",
+                        "T",
+                        "--challenge",
+                        "C.lean",
+                        "--vkey",
+                        CH,
+                        "--no-verifier-challenge",
+                    ][..],
+                    opts,
+                ]
+                .concat(),
+            )
+        };
+        assert!(verify(&["--groth16", "--groth16-vk", "trusted/vk"]).is_ok());
+        assert!(verify(&["--groth16"]).is_err());
+        assert!(verify(&["--groth16-vk", "trusted/vk"]).is_err());
     }
 
     #[test]
