@@ -127,7 +127,7 @@ pub fn run(a: ProveArgs) -> Result<()> {
         }
         (None, None) => bail!("give the proof file, or --export"),
     }
-    let export = std::fs::read(&export_path)?;
+    let export = read_export(&export_path)?;
 
     let challenge = (!no_expect)
         .then(|| {
@@ -419,6 +419,14 @@ fn minutes(ms: u64) -> String {
     }
 }
 
+/// The private export, refused unless it starts with a Lean export's meta line: pruning indexes
+/// into that line, so an empty or cut-off file would otherwise panic.
+fn read_export(path: &Path) -> Result<Vec<u8>> {
+    let export = std::fs::read(path)?;
+    stmt::export_format_version(&export).context("private export: not a Lean export")?;
+    Ok(export)
+}
+
 /// An error whose text can name private declarations or quote private source: the details go to
 /// `log` only, and the returned error carries just `what` and the path.
 fn private_error(what: &str, e: impl std::fmt::Display, log: &Path) -> anyhow::Error {
@@ -487,6 +495,23 @@ fn write_statement_json(out: &Layout, s: &PublicStatement, vkey: Option<&str>) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_export_without_a_meta_line_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.ndjson");
+        let meta = r#"{"meta":{"format":{"version":"3.1.0"}}}"#;
+        for bad in ["", "\n\n", "{", &meta[..20]] {
+            std::fs::write(&path, bad).unwrap();
+            let e = super::read_export(&path).unwrap_err();
+            assert!(
+                e.to_string().contains("not a Lean export"),
+                "{bad:?}: {e:#}"
+            );
+        }
+        std::fs::write(&path, meta).unwrap();
+        super::read_export(&path).unwrap();
+    }
+
     #[test]
     fn default_concurrency_by_memory() {
         let c = super::default_concurrency;
