@@ -154,15 +154,16 @@ pub fn check_in_process(
     witness: &Path,
     heap_limit: u64,
 ) -> Result<()> {
-    heapsim::start(heap_limit);
-    let export = std::fs::read(export)?;
+    // Before the heap model starts, so a large input cannot end the child with the heap exit.
     #[cfg(feature = "test-faults")]
     if std::env::var_os(HANG_VAR).is_some() {
-        eprintln!("{}", String::from_utf8_lossy(&export));
+        eprintln!("{}", String::from_utf8_lossy(&std::fs::read(export)?));
         loop {
             std::thread::park();
         }
     }
+    heapsim::start(heap_limit);
+    let export = std::fs::read(export)?;
     let request = stmt::decode_request(&std::fs::read(request)?)?;
     let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
     let statement = stmt::check_export(&request, &export, &witness)?;
