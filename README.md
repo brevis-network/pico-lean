@@ -397,8 +397,9 @@ Linux: very large dependencies like Mathlib may need a higher `vm.max_map_count`
 You need the proof's `public/` directory, your own lake project containing `Challenge.lean` (same
 toolchain, the same dependency revisions in `lake-manifest.json`, and the same `--public-module`
 list as agreed), and the expected program id. The project must also hold every project-local
-module the Challenge imports, such as `Defs.lean` in `sum-list-reverse`: the prover shares those, never
-`MyProof.lean`.
+module the Challenge imports, such as `Defs.lean` in `sum-list-reverse`. Those files are part of
+the agreed challenge: read and agree to them (or write them yourself) as you do `Challenge.lean`,
+and never take them unread from the prover. `MyProof.lean` is never shared.
 
 ```sh
 cd ChallengeProject
