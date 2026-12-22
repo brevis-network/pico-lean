@@ -11,7 +11,7 @@ implements this table (case IDs match).
 | L0 | prover side: `lake build` / `leanexport` | no |
 | L1 | `pico-lean prove` native precheck | no |
 | L2 | guest: parse, Merkle / non-membership, kernel check, policy; panics, commits nothing | **yes** |
-| L3 | Pico verify inside `pico-lean verify`: bundle decode, `verify_compress`, committed-bytes binding (exit 4) | **yes** |
+| L3 | Pico verify inside `pico-lean verify`: bundle decode, `verify_compress`, committed-bytes binding (exit 4); with `--groth16`, gnark checks `proof.data` against the verifier's `--groth16-vk` with `--vkey` and the committed bytes as public inputs (all exit 4, so a wrong `--vkey` is exit 4 there, not V3; `tests/run_groth16.sh`) | **yes** |
 | L4 | `pico-lean` statement compare: committed bytes == `PublicStatement::expected(...)` from the verifier's own Challenge + public env (`verify` exit 5; with `--execute-only` the runner compares `decode` with `statement`) | **yes** |
 | V3 | `pico-lean verify` vkey pin: bundle `vm_vk` == `--vkey` (exit 3) | **yes** |
 
@@ -38,7 +38,7 @@ same check natively; `diffdecl` lists declarations whose canonical digests diffe
 | P1 | T1 solution | T1/MyProof.lean (private helper) | cli, fast + slow (S-P1) | ACCEPT |
 | P2 | T2 solution | T2/MyProof.lean (private lemmas, `decide`, `Defs` import) | cli, fast + slow (S-P2) | ACCEPT |
 | P3 | other binder names, other proof | T1/AltProof.lean | cli | ACCEPT, same statement as P1 |
-| P4 | salt | S-P1 vs a second prove (S-P4) | slow | committed.bin identical; proof.bin differs; `global_chain_end` (recursion PV 102..110) differs |
+| P4 | salt | S-P1 vs a second prove (S-P4) | slow | committed.bin identical; proof.bin differs |
 | P5 | EthLib sample | see section E | cli, fast + slow | ACCEPT |
 | P6 | `statement.json` is not trusted | S-P1 dir with statement.json edited | slow | ACCEPT (verify never reads it) |
 | P7a | private mutual + nested inductives | T1/PosInductives.lean | cli | ACCEPT (regression) |
@@ -81,9 +81,9 @@ same check natively; `diffdecl` lists declarations whose canonical digests diffe
 | B11a | claimed-public decl, corrupted Merkle path | T1-altproof + `--fault bad-member-path:Nat.add_comm` | — | **L2** |
 | B11b | public def body tampered, honest path for the real leaf | M-T2-tamperpub (`List.reverse`) | — | **L2** |
 | B11c | public decl claimed private | T1-altproof + `--fault claim-private:Nat.add_comm` | — | **L2** |
-| B11d | non-membership with non-adjacent leaves | `--fault nonmember-gap:<private name>` (test-faults build) | — | **L2** |
+| B11d | non-membership with non-adjacent leaves | `--fault nonmember-gap:<private name>` | — | **L2** |
 | B12a | request root ≠ witness root | T1-solution + `--fault env-root:0xabab…` | — | **L2** |
-| B12b | consistent forged public env with `theorem boom : False` | T1-forgedenv + `--fault forge-env:T1-boom.ndjson` (requested) | — | **L4** (`public_env_root` ≠ verifier's) |
+| B12b | consistent forged public env with `theorem boom : False` | T1-forgedenv + `--fault forge-env:T1-boom.ndjson` | — | **L4** (`public_env_root` ≠ verifier's) |
 | N23 / B21 | proof uses a non-public `boom : False` (no forging) | T1/NegForgedEnv.lean | L1 | **L2** (`boom` is private, proof uses `sorryAx`) |
 | B13 | wider axiom whitelist sent to the guest | T1-axiom + `--fault whitelist-add:Foo.helper_ax` | — | **L2/L4** (private axioms banned; else whitelist digest differs) |
 | N14 / B14 | implicit instead of explicit binders | T1/NegImplicit.lean | L1 or ACCEPT | L4, or ACCEPT if binder info is dropped from the digest (sound: the kernel ignores binder info) |
@@ -95,7 +95,7 @@ same check natively; `diffdecl` lists declarations whose canonical digests diffe
 | B19a | loose `bvar 65535` | M-T1-bvar65535 | — | **L2** |
 | B19b | 200 000 nested lambdas | M-T1-deep200k (bare nanoda with overflow checks: "attempt to add with overflow") | — | **L2**, no wrap-around, no commit |
 | B20 | the same private declaration twice | M-T1-dupdecl | — | **L2** |
-| B22 | the same public leaf twice in the witness | `--fault dup-member:Nat.add_comm` (requested) | — | **L2** |
+| B22 | the same public leaf twice in the witness | `--fault dup-member:Nat.add_comm` | — | **L2** |
 | R5 | public theorem whose own proof uses `sorry` / a non-W axiom | needs a lake dependency in Pub (planned fixture T3, Pub = core + lake deps) | — | **L2** (leaf axiom bit false) |
 | R12 | private redefinition of kernel-named constants | comparator `primitive_issue` (C09), `quot_mismatch` (C11), `char_ofnat_issue` (C01) | L1 | **L2** (kernel names must be public) |
 | R16 | comparator corpus | section C | | |
@@ -230,12 +230,10 @@ untested) are re-run with the test-only `--fault force-private:<name>`, `force-p
 |---|---|---|
 | X1 | stdout + stderr of every `prove` (all cases), after removing the text of the runner's own `--fault` arguments (which name private declarations on purpose) | no private name (`helper`, `sumList_append`, `small_fact`, `_private`, `Tok`, `evil…`) |
 | X2 | `out/public/` of S-P1 | exactly `proof.bin bundle.bin committed.bin statement.json`; no private name inside |
-| X3 | committed bytes | decode to the 7 `PublicStatement` fields; salt absent |
+| X3 | committed bytes | decode to the 8 `PublicStatement` fields, no trailing bytes, so no salt (unit test `public_statement_round_trips_and_rejects_trailing_bytes`, not the runner) |
 
 ## Not covered yet
 
 - R5 (public theorem proved with `sorry` in a lake dependency): fixture T3 pending the
   "Pub = core + lake dependencies" path being runnable.
-- Stack overflow beyond `deep200k` (only if the guest does not already stop it), N19c evil guest,
-  Lean Kernel Arena corpus (not available offline).
-- B11d, B12b, B22 need the three extra fault kinds of the test-faults build.
+- Stack overflow beyond `deep200k` (only if the guest does not already stop it), N19c evil guest.

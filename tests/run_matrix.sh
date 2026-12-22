@@ -379,7 +379,8 @@ if [[ $TIER == slow || $TIER == all ]] && [[ P1 =~ $ONLY || N1 =~ $ONLY || . == 
   rc=$(prove_full S-P4 "$T1" $A1 MyProof.lean); record S-P4prove 0 "$rc"
   cmp -s "$P/committed.bin" "$W/S-P4/out/public/committed.bin" && obs=same || obs=differ; record P4:committed same "$obs"
   cmp -s "$P/proof.bin" "$W/S-P4/out/public/proof.bin" && obs=same || obs=differ; record P4:proof differ "$obs"
-  # N17b: committed bytes of another valid proof (S-P2, or the B-nonce statement when T2 was skipped)
+  # N17b: committed bytes of another valid proof with the last byte flipped (S-P2; without SLOW_T2, S-P4,
+  # a second proof of the same statement)
   copy_pub "$P" "$W/N17b"; python3 -I -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[-1]^=0xff; open(sys.argv[2],"wb").write(b)' "$N17B_SRC" "$W/N17b/committed.bin"
   verify_case N17b "V4|V5" "$W/N17b" "$T1" Challenge.lean $A1 "$VK"
   # N24: a failed check yields no verifiable proof (full prove, precheck skipped)
