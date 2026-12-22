@@ -13,6 +13,8 @@ By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` 
 
 > Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
 
+For the components, data formats and trust assumptions, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## How it works
 
 1. The prover and the verifier agree on `Challenge.lean` (the theorem statement with proof `sorry`)
