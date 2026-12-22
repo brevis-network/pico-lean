@@ -69,7 +69,7 @@ pub fn strip_0x(h: &str) -> &str {
         .unwrap_or(h)
 }
 
-fn cache_dir() -> Result<PathBuf> {
+pub fn cache_dir() -> Result<PathBuf> {
     if let Some(d) = std::env::var_os("PICO_LEAN_CACHE") {
         return Ok(PathBuf::from(d));
     }

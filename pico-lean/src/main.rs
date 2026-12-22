@@ -2,6 +2,7 @@
 //! checker (nanoda_lib) accepts, and verify such a proof, without the Lean proof leaving the
 //! prover's machine. The default COMPRESS proof is not zero-knowledge. See README.md.
 
+mod gnark_build;
 mod groth16;
 mod heapsim;
 mod layout;

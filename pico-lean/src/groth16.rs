@@ -2,8 +2,10 @@
 //! Verification constructs its own inputs.json and never mounts the prover's directory.
 
 use std::{
-    env, fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    env,
+    ffi::OsString,
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -12,6 +14,7 @@ use anyhow::{bail, ensure, Context, Result};
 use pico_prover::{EvmBundle, WRAP_CONSTRAINTS_FILE, WRAP_WITNESS_FILE};
 
 use crate::{
+    gnark_build,
     layout::{Layout, GROTH16_PROOF},
     verify::Failure,
     vkey::vkey_hash_bn254,
@@ -187,19 +190,59 @@ enum Runner {
 
 impl Runner {
     fn from_env() -> Result<Self> {
-        match (env::var_os("PICO_GNARK_BIN"), env::var_os("PICO_GNARK_IMAGE")) {
+        Self::select(
+            env::var_os("PICO_GNARK_BIN"),
+            env::var_os("PICO_GNARK_IMAGE"),
+            env::var_os("PATH"),
+            gnark_build::pico_source(),
+            crate::public::cache_dir,
+        )
+    }
+
+    /// An explicit PICO_GNARK_BIN or PICO_GNARK_IMAGE, else `pico-gnark` on PATH, else the cached
+    /// build from the linked Pico source, built on first use. Docker is never chosen implicitly.
+    fn select(
+        bin: Option<OsString>,
+        image: Option<OsString>,
+        path: Option<OsString>,
+        source: Option<&Path>,
+        cache: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Self> {
+        match (bin, image) {
             (Some(bin), None) => {
-                let bin = PathBuf::from(bin).canonicalize().context("cannot locate PICO_GNARK_BIN")?;
-                ensure!(bin.is_file() && bin.metadata()?.permissions().mode() & 0o111 != 0,
-                    "PICO_GNARK_BIN must be an executable file");
+                let bin = PathBuf::from(bin)
+                    .canonicalize()
+                    .context("cannot locate PICO_GNARK_BIN")?;
+                ensure!(
+                    gnark_build::is_executable(&bin),
+                    "PICO_GNARK_BIN must be an executable file"
+                );
                 Ok(Self::Binary(bin))
             }
             (None, Some(image)) => {
-                let image = image.into_string().map_err(|_| anyhow::anyhow!("invalid PICO_GNARK_IMAGE"))?;
-                ensure!(!image.is_empty() && !image.starts_with('-'), "invalid PICO_GNARK_IMAGE");
+                let image = image
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid PICO_GNARK_IMAGE"))?;
+                ensure!(
+                    !image.is_empty() && !image.starts_with('-'),
+                    "invalid PICO_GNARK_IMAGE"
+                );
                 Ok(Self::Docker(image))
             }
-            _ => bail!("--groth16 needs exactly one of PICO_GNARK_BIN (path to pico-gnark) or PICO_GNARK_IMAGE (trusted Docker image)"),
+            (Some(_), Some(_)) => bail!("set only one of PICO_GNARK_BIN and PICO_GNARK_IMAGE"),
+            (None, None) => {
+                if let Some(bin) = gnark_build::on_path(path.as_deref()) {
+                    return Ok(Self::Binary(bin.canonicalize()?));
+                }
+                let source = source.filter(|s| s.join("gnark").is_dir()).with_context(|| {
+                    format!(
+                        "--groth16 needs pico-gnark: none on PATH, and the Pico source this pico-lean was built from is {}. \
+                         Set PICO_GNARK_BIN (path to pico-gnark) or PICO_GNARK_IMAGE (trusted Docker image)",
+                        source.map_or("unknown".into(), |s| format!("missing ({})", s.display()))
+                    )
+                })?;
+                Ok(Self::Binary(gnark_build::find_or_build(source, &cache()?)?))
+            }
         }
     }
 
@@ -210,6 +253,16 @@ impl Runner {
             Self::Binary(bin) => {
                 let mut cmd = Command::new(bin);
                 cmd.current_dir(work);
+                // Load a field library shipped next to the binary without user setup.
+                let var = if cfg!(target_os = "macos") {
+                    "DYLD_LIBRARY_PATH"
+                } else {
+                    "LD_LIBRARY_PATH"
+                };
+                let dirs = bin.parent().map(Path::to_path_buf).into_iter();
+                let old = env::var_os(var).unwrap_or_default();
+                let old = env::split_paths(&old).filter(|d| !d.as_os_str().is_empty());
+                cmd.env(var, env::join_paths(dirs.chain(old))?);
                 (cmd, keys.map(|(dir, _)| dir.to_owned()).unwrap_or_default())
             }
             Self::Docker(image) => {
@@ -401,6 +454,102 @@ mod tests {
         ] {
             assert_eq!(code(c, out), 1, "{c:?} {out}");
         }
+    }
+
+    fn executable(path: &Path) -> PathBuf {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        path.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn backend_resolution_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let explicit = executable(&t.join("explicit/pico-gnark"));
+        let on_path = executable(&t.join("bin/pico-gnark"));
+        fs::create_dir(t.join("empty")).unwrap();
+        // The first PATH entry holds a non-executable pico-gnark, which is skipped.
+        fs::write(t.join("empty/pico-gnark"), "").unwrap();
+        let path = Some(env::join_paths([t.join("empty"), t.join("bin")]).unwrap());
+        let no_cache = || -> Result<PathBuf> { panic!("cache must not be consulted") };
+        let bin = |r: Result<Runner>| match r.unwrap() {
+            Runner::Binary(b) => b,
+            Runner::Docker(_) => panic!("unexpected Docker"),
+        };
+
+        // Explicit settings win and behave as before.
+        let pick = Runner::select(
+            Some(explicit.clone().into()),
+            None,
+            path.clone(),
+            None,
+            no_cache,
+        );
+        assert_eq!(bin(pick), explicit);
+        let image = Runner::select(None, Some("img".into()), path.clone(), None, no_cache).unwrap();
+        assert!(matches!(image, Runner::Docker(i) if i == "img"));
+        let both = Runner::select(
+            Some(explicit.into()),
+            Some("img".into()),
+            path.clone(),
+            None,
+            no_cache,
+        );
+        assert!(both.err().unwrap().to_string().contains("only one"));
+        let missing = Runner::select(Some(t.join("nope").into()), None, None, None, no_cache);
+        assert!(missing.is_err());
+
+        // Then PATH.
+        assert_eq!(
+            bin(Runner::select(None, None, path, None, no_cache)),
+            on_path
+        );
+
+        // Then the cache for the linked source; never Docker, never a relative PATH entry.
+        let src = t.join("pico");
+        fs::create_dir_all(src.join("gnark/sdk/main")).unwrap();
+        fs::write(src.join("gnark/sdk/main/main.go"), "package main").unwrap();
+        let cache = t.join("cache");
+        let cached = executable(&gnark_build::cached(
+            &cache,
+            &gnark_build::source_key(&src).unwrap(),
+        ));
+        let rel = Some(OsString::from("explicit"));
+        let pick = Runner::select(None, None, rel, Some(&src), || Ok(cache.clone()));
+        assert_eq!(bin(pick), cached);
+
+        // Nothing to find and no known source: name the manual options.
+        let none = Runner::select(None, None, None, None, no_cache)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            none.contains("PICO_GNARK_BIN") && none.contains("unknown"),
+            "{none}"
+        );
+        let gone = Runner::select(None, None, None, Some(&t.join("moved")), no_cache);
+        assert!(gone.err().unwrap().to_string().contains("missing"));
+    }
+
+    #[test]
+    fn binary_finds_its_own_libraries() {
+        let runner = Runner::Binary(PathBuf::from("/opt/gnark/pico-gnark"));
+        let (cmd, _) = runner.command(Path::new("/"), None).unwrap();
+        let var = if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let value = cmd
+            .get_envs()
+            .find(|(k, _)| *k == var)
+            .and_then(|(_, v)| v)
+            .unwrap();
+        let dirs: Vec<_> = env::split_paths(value).collect();
+        assert_eq!(dirs[0], Path::new("/opt/gnark"));
+        assert!(dirs.iter().all(|d| !d.as_os_str().is_empty()), "{dirs:?}");
     }
 
     #[test]
