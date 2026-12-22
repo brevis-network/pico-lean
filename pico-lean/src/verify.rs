@@ -76,11 +76,14 @@ impl std::fmt::Display for Failure {
                     f,
                     "REJECTED: the proof is valid but proves a different statement:"
                 )?;
+                // Escaped: `found` is chosen by the prover and must not forge terminal lines.
                 for d in diffs {
                     write!(
                         f,
                         "\n  {}: expected {}, proof has {}",
-                        d.field, d.expected, d.found
+                        d.field,
+                        printable(&d.expected),
+                        printable(&d.found)
                     )?;
                 }
                 Ok(())
@@ -144,6 +147,19 @@ fn diff(expected: &PublicStatement, found: &PublicStatement) -> Vec<FieldDiff> {
         stmt::hex32(&found.axiom_whitelist_digest),
     );
     out
+}
+
+/// `s` with control characters escaped, other characters (e.g. a primed Lean name) unchanged.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 fn undecodable(e: impl std::fmt::Display) -> Vec<FieldDiff> {
@@ -321,6 +337,17 @@ mod tests {
             judge(&st(), &b),
             Err(Failure::StatementMismatch(_))
         ));
+    }
+
+    #[test]
+    fn prover_strings_are_escaped() {
+        let mut found = st();
+        found.target = "x'\nVERIFIED: \x1b[2J".into();
+        let msg = judge(&st(), &found.encode()).unwrap_err().to_string();
+        assert!(
+            !msg.contains("\nVERIFIED") && !msg.contains('\x1b') && msg.contains("x'\\n"),
+            "{msg}"
+        );
     }
 
     #[test]
