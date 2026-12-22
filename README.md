@@ -497,7 +497,11 @@ hand-write an export.
 **Trusted code.** nanoda_lib@7aa17cf with the vendored patch; the guest program (`guest`)
 and the `pico-lean-statement` crate (statement digest, Merkle tree, policy); Pico's prover, verifier
 and shipped whitelist; `pico-lean verify`; your own Lean v4.36.0 toolchain, its `leanexport`, and the
-dependency revisions you build.
+dependency revisions you build. Your project's `lakefile` and `lake-manifest.json` belong here too
+(lake runs the lakefile on your machine, and the manifest picks the dependencies you trust), as does
+the public-environment cache (`$PICO_LEAN_CACHE`, else `$XDG_CACHE_HOME/pico-lean` or
+`~/.cache/pico-lean`, which must be writable by you alone): never copy either from the prover.
+`--refresh-env` rebuilds the cache entry.
 
 **The public environment is trusted, not checked.** Its declarations are loaded without kernel
 checking, and their axiom-cleanliness flags are computed from the same build output. A `.olean`
