@@ -287,7 +287,7 @@ pub fn run(a: ProveArgs) -> Result<()> {
         stdin.write_bytes(e);
     }
     // Whitelist mode is mandatory: only its proofs verify outside this process. It also fixes the
-    // stacked height, so concurrency and threads are the only memory knobs.
+    // stacked height, so concurrency and the chunk size are the memory knobs.
     let mut builder = Prover::builder(&elf)
         .shipped_whitelist()
         .chunk_size(1 << chunk_log2);
@@ -320,7 +320,11 @@ pub fn run(a: ProveArgs) -> Result<()> {
     }
     eprintln!(
         "settings: concurrency {concurrency}{origin}, chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
-        if a.chunk_size_log2.is_some() { "" } else { " (from RAM)" },
+        match a.chunk_size_log2 {
+            Some(_) => String::new(),
+            None if chunk_log2 < 23 => format!(" (for {mem_gib} GiB RAM)"),
+            None => " (default)".to_string(),
+        },
         rayon::current_num_threads(),
         workers.map_or("Pico default".to_string(), |n| n.to_string())
     );
@@ -446,7 +450,8 @@ fn report_estimate(
     );
     if proving {
         eprintln!(
-            "estimate: proving takes roughly {} on one GPU, {} on a CPU host",
+            "estimate: proving takes roughly {} on one GPU, {} on a 124-core CPU host at \
+             concurrency 4",
             minutes(GPU_SETUP_MS + chunks * GPU_MS_PER_CHUNK),
             minutes(CPU_SETUP_MS + chunks * CPU_MS_PER_CHUNK)
         );
@@ -466,13 +471,17 @@ fn report_estimate(
 /// is what gates proving.
 const CYCLES_PER_ALLOC_BYTE: f64 = 10.3;
 const CYCLES_PER_EXPORT_BYTE: f64 = 310.0;
-/// A chunk, as `executed: ... chunk(s)` counts them, ends after about this many cycles: a little
-/// under its instruction count (8M at 2^23).
+/// A chunk, as `executed: ... chunk(s)` counts them, ends after about this many cycles: 8M at
+/// 2^23; 2^22 makes 1.7x as many chunks, not 2x (42 vs 25 on one 197M-cycle guest).
 fn cycles_per_chunk(chunk_log2: u8) -> u64 {
-    8_000_000 >> (23 - chunk_log2.min(23))
+    if chunk_log2 <= 22 {
+        4_700_000
+    } else {
+        8_000_000
+    }
 }
-/// Rough proving times, fitted to the README's cost table: one RTX 5090 32 GB, and a 124-core
-/// CPU host at the default concurrency.
+/// Rough proving times, fitted to the README's cost table at 2^23 chunks: one RTX 5090 32 GB, and
+/// a 124-core CPU host at concurrency 4. Lower concurrency is slower; 2^22 is not timed.
 const GPU_SETUP_MS: u64 = 30_000;
 const GPU_MS_PER_CHUNK: u64 = 1_200;
 const CPU_SETUP_MS: u64 = 700_000;
