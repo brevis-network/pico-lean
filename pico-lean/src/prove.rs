@@ -278,7 +278,7 @@ pub fn run(a: ProveArgs) -> Result<()> {
         "keygen (whitelist mode), then proving to {phase}; guest output goes to {}",
         log.display()
     );
-    let mut prover = builder.build()?;
+    let mut prover = builder.build().map_err(build_error)?;
     let vk_bundle = prover.vk_bundle()?;
     let vkey = vkey_of_bundle(&vk_bundle)?;
     let checked_output = |proof: &pico_prover::Proof| -> Result<pico_prover::CommittedValues> {
@@ -404,7 +404,20 @@ fn private_error(what: &str, e: impl std::fmt::Display, log: &Path) -> anyhow::E
     }
 }
 
+/// Names an unloadable guest ELF as such; other errors pass through.
+fn build_error(e: pico_prover::ProveError) -> anyhow::Error {
+    match e {
+        pico_prover::ProveError::InvalidElf(why) => {
+            anyhow::anyhow!("the guest ELF could not be loaded: {why}")
+        }
+        e => e.into(),
+    }
+}
+
 fn guest_failed(e: pico_prover::ProveError, log: &Path) -> anyhow::Error {
+    if matches!(e, pico_prover::ProveError::InvalidElf(_)) {
+        return build_error(e);
+    }
     anyhow::anyhow!(
         "the guest rejected the input or proving failed: {e} (guest output in {}, private)",
         log.display()
