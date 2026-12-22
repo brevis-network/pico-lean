@@ -101,7 +101,7 @@ The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest
 Its program id is:
 
 ```
-0x11803dac3d41dbe64ea9127576370cf61d2e9f1d0f0111603c896ef00365fb4f
+0x6fdfe7bf3411417b7995a78227d941f54ef6fde9649c738244c9cff619552f33
 ```
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
@@ -132,7 +132,7 @@ a different ELF and program id, so check reproducibility on Linux. To use a rebu
 ## Quick start
 
 `examples/quick` proves a one-line theorem (`Quick.eq_chain : a = b → c = b → a = c`) through the
-whole pipeline, including a private helper lemma. Its guest run is about 2.4M cycles (one chunk),
+whole pipeline, including a private helper lemma. Its guest run is about 1.4M cycles (one chunk),
 so proving costs only the fixed overhead of a COMPRESS proof.
 
 ```sh
@@ -143,8 +143,8 @@ VC=0x$(openssl rand -hex 32)   # the verifier's challenge; here you play both si
 #    time (the public environment is exported and cached), a few seconds afterwards.
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
   --verifier-challenge $VC --out out --execute-only
-#    expect "executed: 2442315 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
-#    after the precheck's "estimate: guest heap 1 of 1909 MiB; about 2.6M cycles, 1 chunk(s)"
+#    expect "executed: 1411269 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+#    after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.5M cycles, 1 chunk(s)"
 
 # 2. Full proof to COMPRESS (see Expected cost).
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
@@ -152,7 +152,7 @@ pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean
 
 # 3. Verify, as the verifier would, from Challenge.lean and out/public only.
 pico-lean verify out/public --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --vkey 0x11803dac3d41dbe64ea9127576370cf61d2e9f1d0f0111603c896ef00365fb4f
+  --verifier-challenge $VC --vkey 0x6fdfe7bf3411417b7995a78227d941f54ef6fde9649c738244c9cff619552f33
 ```
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
@@ -196,15 +196,15 @@ Reference values measured on a shared machine; expect them to vary. TBD means no
 
 | Example | Guest cycles (chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
-| `quick` | 2.44M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `sum-list-reverse` | 197M (25) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
-| `ethlib-ecdsa` | 2.81B (344) | not measured | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
-| `ethlib-smart-mov` | 885M (111) | not measured | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
-| `ethlib-nonce-reuse` | 829M (104) | not measured | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
+| `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 133M (17) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `ethlib-ecdsa` | 2.64B (323) | not measured | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
+| `ethlib-smart-mov` | 583M (71) | not measured | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
+| `ethlib-nonce-reuse` | 514M (63) | not measured | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at the default concurrency (4); GPU on an RTX 5090 32 GB. The
-CPU figures come from an earlier guest build whose cycle counts differ by a few percent, so they are
-approximate. GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with
+prove times and memory come from the previous guest build, which took 6% (`ethlib-ecdsa`) to 42%
+(`quick`) more cycles before the guest input was binary-encoded, so they are upper bounds. GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with
 concurrency. The EthLib GPU times include about 2.5 minutes of first public-environment export and
 precheck.
 
@@ -577,5 +577,3 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 
 - [ ] Lower prover memory: tune the chunk size, the `--concurrency` default or the allocator.
   Streaming emulation into proving barely helps.
-- [ ] Binary input encoding for the guest, plus guest cleanup: measured 32–42% fewer total guest
-  cycles (6% on `ethlib-ecdsa`).

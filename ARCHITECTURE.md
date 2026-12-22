@@ -95,11 +95,14 @@ separate crate built with `cargo pico build`.
    Of public units only what stating them needs is kept, and public theorems lose their proofs.
    The result is the guest export plus a `PublicWitness`: a Merkle membership proof for every
    public name and a non-membership proof for every private one.
-6. **Native precheck** (`precheck::run`). Runs the same `check_export` natively in a child process
-   (nanoda can panic or exit on bad input), with a model of the guest's allocator
+6. **Encode the guest input** (`guest_input_elements`): the pruned export in nanoda's binary form
+   and the witness in a fixed layout (see [Guest input](#guest-input)), written to `private/`.
+   **Native precheck** (`precheck::run`). Runs the guest's `check_export_binary` natively on those
+   exact bytes in a child process (nanoda can panic or exit on bad input), with a model of the guest's allocator
    (`heapsim`) that stops the child with exit 75 if the guest would run out of heap. A child still
    running at `--precheck-timeout` (default 30 minutes) is killed and `prove` fails. It must
-   produce exactly the expected statement. Its output is a cycle and chunk estimate. It is only a
+   produce exactly the expected statement. Its output is a cycle and chunk estimate (from the bytes the
+   check allocates and the size of the binary export). It is only a
    time saver: the prover controls it, so nothing relies on it.
 7. **Prove** with a fresh 32-byte salt from the OS RNG, in Pico whitelist mode
    (`Prover::builder(..).shipped_whitelist()`). Default: `prove_to(.., Phase::Compress)`, then a
@@ -115,13 +118,15 @@ stdout/stderr (`safety::Redirect`) and gnark's output all go to logs in `private
 guest committed and only prints whether it matches the challenge. Its `public/` has no proof and is
 not something to hand over.
 
-### Guest (`guest/src/main.rs`, `checker::check_export`)
+### Guest (`guest/src/main.rs`, `checker::check_export_binary`)
 
-The guest reads four inputs (`guest_input_elements`): salt, `GuestRequest`, the pruned export, and
-the `PublicWitness`. `check_export` then:
+The guest reads four inputs (`guest_input_elements`): salt, `GuestRequest`, the pruned export in
+binary form, and the `PublicWitness`. `check_export_binary` then:
 
-1. requires export format 3.1.0 and no unsafe or partial declaration;
-2. parses the export with nanoda's parser and computes canonical digests (`canon::Analysis`);
+1. decodes the export with nanoda's binary front end, which feeds every record through the same
+   parser checks as the NDJSON path and refuses unsafe or partial declarations while decoding,
+   and requires export format 3.1.0;
+2. computes canonical digests of the parsed export (`canon::Analysis`);
 3. checks the witness: each declaration has exactly one entry; a unit claimed public must verify
    by membership against `request.public_env_root` with its own unit digest and `axioms_ok`; a
    private name must verify by non-membership (the two adjacent leaves around it, or the
@@ -169,8 +174,11 @@ Four byte vectors, read in order with `read_vec` (`lib.rs`, `guest_input_element
 |---|---|---|
 | 1 | salt | 32 random bytes |
 | 2 | `GuestRequest { target, axiom_whitelist, public_env_root, verifier_challenge }` | bincode |
-| 3 | the pruned Lean export | NDJSON, export format 3.1.0 |
-| 4 | `PublicWitness { leaf_count, public: [(key, MembershipProof)], private: [(key, NonMembershipProof)] }` | bincode |
+| 3 | the pruned Lean export, format 3.1.0 | nanoda's binary form (`NDBX` `01`): the NDJSON records in order, without keys, decimal numbers or explicit table indices (`parser/binary.rs`) |
+| 4 | `PublicWitness { leaf_count, public: [(key, MembershipProof)], private: [(key, NonMembershipProof)] }` | `PLW\x01`, then little-endian integers, `u32` counts and lengths, raw 32-byte digests; trailing bytes refused (`encode_witness`) |
+
+The host's encoder is untrusted: the decoder rebuilds the same records and runs every check the
+NDJSON parser runs, so both forms of an export parse to the same `ExportFile`.
 
 ### `PublicStatement` (the committed bytes)
 
@@ -281,16 +289,18 @@ this tool.
 | `pico-lean/src/witness.rs` | test-only guest-input corruptions (`test-faults` feature) |
 | `pico-lean/src/stmt.rs` | re-export of the statement crate, hex helper |
 | `guest/statement/src/lib.rs` | constants (`checker_id`, axioms, kernel names), I/O types, `PublicStatement` |
-| `guest/statement/src/canon.rs` | export parsing, canonical digests, units, statement digest, whitelist digest |
-| `guest/statement/src/checker.rs` | `check_export` (the guest's check), `check_block_staging`, `build_witness` |
+| `guest/statement/src/canon.rs` | export parsing (binary in the guest, NDJSON on the host), canonical digests, units, statement digest, whitelist digest |
+| `guest/statement/src/checker.rs` | `check_export_binary` (the guest's check), `check_block_staging`, `build_witness` |
 | `guest/statement/src/merkle.rs` | the public-environment tree, membership and non-membership proofs |
-| `guest/statement/src/pubenv.rs` | building the tree from a full export; `prune_for_guest` |
+| `guest/statement/src/pubenv.rs` | building the tree from a full export; `prune_for_guest` (host only) |
+| `guest/vendor/nanoda_lib/src/parser/binary.rs` | the binary export encoder (host) and decoder (guest) |
 | `guest/src/main.rs` | guest entry point |
 
 ## Changing the guest
 
 The program id is a function of the guest ELF, and the ELF contains `guest/src`, all of
-`guest/statement` (shared with the host), the vendored nanoda and the pinned `pico-sdk`. It also
+`guest/statement` the guest links (shared with the host; host-only code sits behind the crate's
+default `host` feature, which the guest build turns off), the vendored nanoda and the pinned `pico-sdk`. It also
 includes the patched `sha2` fork named in `guest/Cargo.toml`. Any change there, even one that only
 moves lines (panic locations are compiled in), can give a new program id that every verifier must
 re-pin: always rebuild and re-check the id. A

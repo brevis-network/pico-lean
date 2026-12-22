@@ -144,7 +144,7 @@ not produced by `scripts/`: #100 and #101 are the issues' own NDJSON reproducers
 of a small inductive with its constructor's result universe rewritten to `imax 0 u`, and the others are T1's
 solution export with hand-written declarations appended. They are not committed; without `$EXP/U/` the runner
 reports these cases SKIP. Expected guest result after the
-block-staging policy (guest 0.1.1, ELF `81e18787…`):
+block-staging policy (guest 0.1.1 and later):
 
 | id | fixture | issue | expected |
 |---|---|---|---|
