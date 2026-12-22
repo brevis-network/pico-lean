@@ -24,9 +24,6 @@ pub struct PublicEnv {
     /// `(name, key hex, unit digest hex, axioms_ok)`, sorted by key.
     leaves: Vec<(String, String, String, bool)>,
     pub modules: Vec<String>,
-    /// What building the tree dropped or flagged, for the record.
-    pub unsafe_records_dropped: usize,
-    pub unclean_units: usize,
 }
 
 impl PublicEnv {
@@ -374,8 +371,6 @@ pub fn public_env(
                 })
                 .collect(),
             modules: modules.clone(),
-            unsafe_records_dropped: built.stats.unsafe_records_dropped,
-            unclean_units: built.stats.unclean_units.len(),
         })
     })();
     drop(export_file);
