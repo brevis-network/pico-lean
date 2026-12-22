@@ -258,8 +258,10 @@ Steps, in order:
    through wrap and check the final gnark proof. Both modes check the committed statement
    against the challenge before writing public files.
 
-`--execute-only` stops after running the guest once, without proving; it writes no `proof.bin`, so
-its `out/public/` cannot be verified. `--no-verifier-challenge`
+`--execute-only` stops after running the guest once, without proving. It writes
+`out/public/committed.bin` and `statement.json` even when the statement does not match the
+challenge's (it prints `matches the challenge's: false`), and no `proof.bin`, so its `out/public/`
+cannot be verified. `--no-verifier-challenge`
 commits an all-zero challenge instead and prints a warning: such a proof can be replayed by anyone
 who holds it.
 
