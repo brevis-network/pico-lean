@@ -1,0 +1,469 @@
+# pico-lean
+
+`pico-lean` proves, with the [Pico](../README.md) zkVM, that a publicly agreed Lean 4 theorem has a
+proof accepted by a Lean kernel checker ([nanoda_lib](https://github.com/ammkrn/nanoda_lib)) running
+inside the Pico RISC-V guest. The prover keeps the Lean source, the proof terms and any private
+helper lemmas on their own machine. The verifier receives a succinct proof and a short public
+statement, and checks them against their own copy of the theorem statement.
+
+The proof ends at Pico's **COMPRESS** phase and is checked with `pico_verifier::verify_compress`. It
+is **verifiable, not zero-knowledge**: read [Security and limitations](#security-and-limitations)
+before relying on it.
+
+> Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
+
+## How it works
+
+1. The prover and the verifier agree on `Challenge.lean` (the theorem statement with proof `sorry`)
+   and the verifier picks a random 32-byte **verifier challenge** (`openssl rand -hex 32`). The
+   proof commits that value, so it cannot be presented to anyone else.
+2. The prover runs `pico-lean prove`. It builds the project with `lake`, exports the theorem and its
+   dependency closure with Lean's built-in `leanexport`, and splits that closure. Declarations of
+   the **public environment** (see below) keep only what the guest needs (types, definition
+   values, inductive structure; public theorems lose their proofs): the guest recomputes each one's
+   digest and checks it by Merkle proof against the public-environment root. Everything else is
+   private. A native precheck runs the guest's own checking code. Then, inside the guest, nanoda
+   checks every private declaration, public ones are loaded by Merkle proof without re-checking,
+   the theorem's statement digest and the axiom whitelist (`propext`, `Classical.choice`,
+   `Quot.sound`) are enforced, and a `PublicStatement` is committed. Pico proves that run to
+   COMPRESS.
+3. The verifier runs `pico-lean verify`. It pins the guest program id, verifies the STARK proof,
+   recomputes the whole expected `PublicStatement` from **their own** `Challenge.lean` and **their
+   own** export of the public environment, and requires the committed bytes to be exactly that.
+
+**The public environment** is the transitive import closure of `Challenge.lean` (including Lean's
+`Init`), plus any module named with `--public-module M` (repeatable) that **both** sides pass. Its
+Merkle root is part of the public values, so if the two sides disagree (another list, another
+Challenge) verification fails with exit 5. It is always one consistent Lean environment, because
+the Challenge itself compiles. Library lemmas your proof uses from outside that set are not public:
+they are exported with your proof and checked privately in the guest, which costs more cycles. Add
+their modules with `--public-module` to avoid that.
+
+The verifier, not the prover, decides the `--public-module` list. Every module added is trusted
+wholesale: its theorems are taken as true and not re-checked in the guest. So add only modules you
+have locally and trust, pinned to a commit (for example EthLib at a fixed revision). Public
+declarations are trusted because the verifier's own Lean build kernel-checked them; if you fetch
+prebuilt Mathlib `.olean` files with `lake exe cache get`, you trust that cache instead. For the
+strictest check, build the dependencies locally from source.
+
+Example: the `ethlib-ecdsa` Challenge imports `EthLib.Cryptography.Proofs.Secp256k1.Curve`, and the
+proof rewrites with `Point.mulNat_eq_jacobian` from that same module, so the lemma is public and no
+flag is needed. Had the proof used a lemma from a module the Challenge does not import, both sides
+would name that module:
+
+```sh
+pico-lean prove Ecdsa/MyProof.lean --theorem mul_owns --challenge Ecdsa/Challenge.lean \
+  --public-module EthLib.Some.Other.Module --verifier-challenge 0x<hex from the verifier> --out out
+pico-lean verify out/public --challenge Ecdsa/Challenge.lean --theorem mul_owns \
+  --public-module EthLib.Some.Other.Module --vkey 0x… --verifier-challenge 0x<same hex>
+```
+
+## Prerequisites
+
+| | Prover | Verifier |
+|---|---|---|
+| OS | Linux x86_64 or macOS on Apple silicon. GPU proving: Linux, NVIDIA GPU, CUDA Toolkit | Linux or macOS |
+| Lean | [elan](https://github.com/leanprover/elan) with `leanprover/lean4:v4.36.0` | same |
+| Rust | [rustup](https://rustup.rs) with `nightly-2026-09-27` | same |
+| Memory | Depends on the proof; see [Expected cost](#expected-cost) and [Memory](#memory) | a few GB |
+
+Only Lean **v4.36.0** is accepted: its built-in exporter writes export format 3.1.0, the only format
+the guest accepts. A project whose `lean-toolchain` pins anything else is refused.
+
+On a fresh machine:
+
+```sh
+# Rust (skip if rustup is installed)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+# Lean (skip if elan is installed)
+curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+# Put both on PATH in this shell (the installers add this to your shell profile for later shells)
+source "$HOME/.cargo/env"; source "$HOME/.elan/env"
+
+elan toolchain install leanprover/lean4:v4.36.0
+rustup toolchain install nightly-2026-09-27
+```
+
+## Install
+
+`lean-proof/` builds against the Pico SDK, prover and verifier in this repository by path, so it
+needs a full checkout of this repository, not just the `lean-proof/` directory. From the root of
+the checkout:
+
+```sh
+cargo install --locked --path lean-proof/pico-lean
+pico-lean vkey    # prints the guest program id; compare it with the one below
+```
+
+The binary embeds the prebuilt guest ELF committed at `lean-proof/guest/elf/pico-lean-guest.elf`.
+Its program id is:
+
+```
+0x11803dac3d41dbe64ea9127576370cf61d2e9f1d0f0111603c896ef00365fb4f
+```
+
+This id is for this ELF; recheck it after rebuilding the guest (see below).
+
+### Do I need to install Pico?
+
+No, not to prove or verify: the Pico SDK is linked into `pico-lean`, and the guest ELF is embedded.
+
+You need Pico's CLI and guest toolchain only to rebuild the guest ELF from source, for example to
+confirm that the committed ELF and its program id match the source. The guest needs the CLI from
+this repository and its guest toolchain `pico-4e34c34`. From the root of the checkout:
+
+```sh
+# `cargo pico install` deletes every other Pico guest toolchain under ~/.pico/toolchains,
+# whatever RUSTUP_HOME is. If you use other Pico versions, back that directory up first.
+cargo install --locked --path sdk/cli
+cargo pico install
+
+cd lean-proof/guest
+cargo pico build                                   # writes elf/riscv64im-pico-zkvm-elf
+pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf   # must print the id above (Linux x86_64)
+```
+
+The guest depends on `pico-sdk` by git revision, so the ELF does not depend on where the checkout
+lives. The committed ELF reproduces byte for byte on Linux x86_64; a build on macOS currently gives
+a different ELF and program id, so check reproducibility on Linux. To use a rebuilt ELF, copy it over `elf/pico-lean-guest.elf` and reinstall `pico-lean`.
+
+## Quick start
+
+`examples/quick` proves a one-line theorem (`Quick.eq_chain : a = b → c = b → a = c`) through the
+whole pipeline, including a private helper lemma. Its guest run is about 2.4M cycles (one chunk),
+so proving costs only the fixed overhead of a COMPRESS proof.
+
+```sh
+cd lean-proof/examples/quick
+VC=0x$(openssl rand -hex 32)   # the verifier's challenge; here you play both sides
+
+# 1. Dry run: build, export, native check, guest execution. No proof. Under a minute the first
+#    time (the public environment is exported and cached), a few seconds afterwards.
+pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
+  --verifier-challenge $VC --out out --execute-only
+#    expect "executed: 2442315 cycle(s) in 1 chunk(s)" and "matches the challenge's: true"
+
+# 2. Full proof to COMPRESS (see Expected cost).
+pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
+  --verifier-challenge $VC --out out
+
+# 3. Verify, as the verifier would, from Challenge.lean and out/public only.
+pico-lean verify out/public --theorem Quick.eq_chain --challenge Challenge.lean \
+  --verifier-challenge $VC --vkey 0x11803dac3d41dbe64ea9127576370cf61d2e9f1d0f0111603c896ef00365fb4f
+```
+
+Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
+prints is what drives proving time and memory.
+
+## Examples
+
+All under `lean-proof/examples/`. Each is a lake project with `Challenge.lean` and `MyProof.lean`.
+
+| Example | Theorem (`--theorem`) | Dependencies | What it shows |
+|---|---|---|---|
+| `quick` | `Quick.eq_chain` | Lean core | Smallest end-to-end run: a private helper, a public theorem loaded by Merkle proof |
+| `T1` | `Foo.my_add_comm` | Lean core | `a + b = b + a` by `omega`; a realistic closure of about 500 declarations |
+| `T2` | `Bar.sumList_reverse` | Lean core | A public definition shared through `Defs.lean`, private lemmas, `decide` |
+| `ethlib-ecdsa` | `mul_owns` | EthLib, Mathlib | Knowledge of the secp256k1 secret key of a public key `Q`, recovered from two ECDSA signatures that reuse a nonce. **Test key only.** |
+| `ethlib-smart-mov` | `secp256k1_resists_smart_and_mov` | EthLib, Mathlib | secp256k1 is not anomalous, and its embedding degree exceeds 100 |
+
+The EthLib examples download Mathlib's prebuilt files: run `lake exe cache get` in the example
+first (about 8 GB of disk per example). Only the ~40 EthLib modules the example imports are then
+built from source, in under a minute. On Linux, raise the open-file limit first
+(`ulimit -n 65536`); with the common default of 1024, `cache get` fails with "No file descriptors
+available (os error 24)". Their sources live in a subdirectory, so from the root of the checkout
+the commands are, for example:
+
+```sh
+cd lean-proof/examples/ethlib-ecdsa
+VC=0x$(openssl rand -hex 32)
+ulimit -n 65536
+lake exe cache get
+pico-lean prove Ecdsa/MyProof.lean --theorem mul_owns \
+  --challenge Ecdsa/Challenge.lean --verifier-challenge $VC --out out --execute-only
+```
+
+In `ethlib-smart-mov` the group order comes from EthLib's public theorem `card_point`, which is
+trusted like the rest of the public environment, and "embedding degree > 100" rules out MOV/Frey–Rück
+reductions with k ≤ 100 only.
+
+## Expected cost
+
+Reference values measured on a shared machine; expect them to vary. TBD means not measured yet.
+
+| Example | Guest cycles (chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
+|---|---|---|---|---|
+| `quick` | 2.44M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
+| `T1` | 150M (19) | ~16 min, ~230 GB (`--concurrency 2`: ~39 min, ~153 GB) | 47 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `T2` | 197M (25) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `ethlib-ecdsa` | 2.81B (344) | not measured | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
+| `ethlib-smart-mov` | 885M (111) | not measured | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
+
+Machines: CPU on a 124-core x86 server at the default concurrency (4); GPU on an RTX 5090 32 GB. The
+CPU figures come from an earlier guest build whose cycle counts differ by a few percent, so they are
+approximate. GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with
+concurrency. The EthLib GPU times include about 2.5 minutes of first public-environment export and
+precheck.
+
+Verify times assume the public environment is cached. The first run for a project also builds that
+cache: 17–47 s and about 1 GB for Lean core only; about 2–2.5 minutes and 5 GB more for each EthLib
+example (about 310,000 public leaves: EthLib plus the Mathlib modules its Challenge imports).
+
+On a 24 GB Apple Silicon Mac, prove with `--concurrency 1`. Even `quick` may swap; times are TBD.
+
+## Prover
+
+Your proof lives in a lake project pinned to v4.36.0, next to the agreed challenge:
+
+```
+MyProject/
+  lean-toolchain        # leanprover/lean4:v4.36.0
+  lakefile.toml         # Challenge and MyProof are modules of a lean_lib
+  Challenge.lean        # theorem Foo.my_add_comm (a b : Nat) : a + b = b + a := by sorry
+  MyProof.lean          # the same theorem, proved; private helpers allowed
+```
+
+```sh
+cd MyProject
+pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean \
+  --verifier-challenge 0x<32 bytes from the verifier> --out out
+```
+
+Steps, in order:
+
+1. Refuse to start if any Pico debug variable that dumps witness data is set
+   (`MLE_REC_EMULATE_DUMP`, `DEBUG_MEMORY_EVENTS`, `DEBUG_LOCAL_MEMORY`, `LOG_SYSCALLS`,
+   `MLE_RECORD_DIGEST`, `MLE_LEDGER`, `MLE_HEIGHTS`, `MLE_SPANS`, `BYTE_TRACE_DEBUG`, `RUST_LOG`,
+   any name containing `DUMP`, …).
+2. `lake build` the proof's module and the Challenge's module, then `leanexport` the theorem's
+   closure from each.
+3. Export the public environment (first run only; cached under `~/.cache/pico-lean`, or
+   `$PICO_LEAN_CACHE`, keyed by toolchain, `lake-manifest.json`, module list and the compiled
+   project-local modules). Path dependencies and edits inside `.lake/packages` are not tracked:
+   after changing them, pass `--refresh-env`.
+4. Split the closure for the guest and run the native precheck.
+5. Draw a fresh 32-byte salt from the OS RNG, prove in Pico whitelist mode to COMPRESS, and check the
+   result with `verify_compress` before writing it.
+
+`--execute-only` stops after running the guest once, without proving; it writes no `proof.bin`, so
+its `out/public/` cannot be verified. `--no-verifier-challenge`
+commits an all-zero challenge instead and prints a warning: such a proof can be replayed by anyone
+who holds it.
+
+Output:
+
+```
+out/public/    proof.bin  bundle.bin  committed.bin  statement.json   <- send this directory
+out/private/   exports, guest input, lake/precheck/prove logs          <- never send
+```
+
+`statement.json` is informational; `verify` ignores it.
+
+The guest's own stdout/stderr goes to `out/private/prove.log`, not the terminal. `private/` holds
+your proof in clear: keep it or delete it, but never share it. The salt is not written anywhere.
+Errors from building, exporting or splitting your proof, the precheck and the guest can quote
+private source or declarations; they go only to the logs in `private/`. Do not forward error output
+or logs to the verifier.
+
+### GPU proving
+
+Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`; see
+Pico's [requirements](../docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
+GPU. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), a git
+dependency of the root `Cargo.toml`; this repository's `gpu-api` crate compiles them with `nvcc`.
+
+```sh
+cargo install --locked --path lean-proof/pico-lean --features cuda
+```
+
+The CUDA bindings hardcode `/usr/local/cuda`: their headers, link path and CUDA-version check all come
+from there. To build against a particular toolkit, make `/usr/local/cuda` point at it and set `PATH`,
+`CUDA_PATH`, `CUDA_LIB_DIR` and `CUDA_VERSION` to that same version, for example:
+
+```sh
+C=/usr/local/cuda-13.3   # /usr/local/cuda must point here too
+export PATH=$C/bin:$PATH CUDA_PATH=$C CUDA_LIB_DIR=$C/lib64 CUDA_VERSION=13.3.1
+cargo install --locked --path lean-proof/pico-lean --features cuda
+ldd $(command -v pico-lean) | grep -E 'cudart|nvrtc'   # check: libraries of that same version
+```
+
+Changing only `PATH` gives a mixed build: kernels compiled by one `nvcc`, bindings and runtime from
+another.
+
+The build writes `libgpu_api.so` to the root of the checkout, and the binary does not record where
+it or the CUDA libraries are. Point the loader at both before proving:
+
+```sh
+export LD_LIBRARY_PATH=/path/to/checkout:$C/lib64:$LD_LIBRARY_PATH
+CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
+```
+
+A 32 GB card fits `T1` (29 GB used). Larger proofs on 32 GB cards are untested.
+
+### Memory
+
+Peak memory comes from the RISC-V phase: every chunk's record stays resident while up to
+`--concurrency` chunks are proved at once. Whitelist mode fixes the stacked trace height, so
+lowering it is not an option. The knobs:
+
+- `--concurrency N` (same as Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. The default
+  follows detected RAM: `(GB - 30) / 35`, clamped to 1..=4. Lower means less memory, slower proving.
+- `--threads N` (or `RAYON_NUM_THREADS`): prover worker threads [default: all cores].
+- `--emulation-workers N`: emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
+
+`prove` prints the settings it chose before proving. `MEMORY_POOL_SIZE` and the GPU event pool
+affect CUDA builds only.
+
+Linux: very large dependencies like Mathlib may need a higher `vm.max_map_count` than the default
+65530 (importing Mathlib alone takes about 58k memory maps), e.g.
+`sudo sysctl -w vm.max_map_count=1048576`. Otherwise `leanexport` fails with "failed to read file";
+`pico-lean` prints this hint when that happens.
+
+## Verifier
+
+You need the proof's `public/` directory, your own lake project containing `Challenge.lean` (same
+toolchain, the same dependency revisions in `lake-manifest.json`, and the same `--public-module`
+list as agreed), and the expected program id. The project must also hold every project-local
+module the Challenge imports, such as `Defs.lean` in `T2`: the prover shares those, never
+`MyProof.lean`.
+
+```sh
+cd ChallengeProject
+pico-lean verify path/to/out/public --challenge Challenge.lean --theorem Foo.my_add_comm \
+  --verifier-challenge 0x<the challenge you gave the prover> --vkey 0x<expected program id>
+```
+
+Before `VERIFIED` it prints the theorem's type as the checker sees it, pretty-printed from **your**
+Challenge export, and the full committed statement.
+
+`--vkey` is the guest program id: the 8-word `vm_vk` digest a whitelist-mode proof names, as
+`pico-lean vkey` prints it. Take it from a source you trust: this README for the shipped ELF, or
+`pico-lean vkey` on **your own** build of the guest from source. Never compute it from an ELF the
+prover sent you; that only shows the proof matches the prover's program. `--theorem` is required:
+the verifier, not the prover, names the theorem.
+
+Cost: the STARK check itself takes well under a second. The rest is recomputing the
+public-environment root locally, once per toolchain, dependency set and module list (cached
+afterwards): under a minute and about 1 GB for a Challenge that imports only Lean core, about
+2 minutes and 5 GB for the EthLib examples.
+
+Exit codes:
+
+| Exit | Meaning |
+|---|---|
+| 0 | `VERIFIED` |
+| 1 | cannot verify: a file is missing, the local Lean build/export failed, or `--theorem` is not in your Challenge |
+| 3 | the proof is for another guest program (program id mismatch) |
+| 4 | the proof is invalid (STARK verification or committed-value binding failed) |
+| 5 | the proof is valid but proves another statement (theorem, statement digest, public-environment root, axiom whitelist, verifier challenge, checker or format differ) |
+
+Build prover and verifier from the same checkout (or release): the verifier pins the recursion keys'
+whitelist root built into it, so a proof from a different Pico version fails verification with exit
+4 even with the same program id.
+
+Other commands:
+
+```sh
+pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--verifier-challenge 0x…] [--public-module M]...  # expected PublicStatement
+pico-lean env-root Challenge.lean [--public-module M]...      # the public-environment root
+pico-lean vkey [--elf path]                                   # the guest program id
+pico-lean decode out/public/committed.bin                     # committed bytes as JSON
+```
+
+Without `--verifier-challenge`, `statement` uses an all-zero challenge (as `--no-verifier-challenge`
+does).
+
+Publishing the `env-root` and `statement` output next to a challenge lets both sides confirm they
+agree before anyone spends time proving.
+
+## Security and limitations
+
+**Verifiable, not zero-knowledge.** Pico's STARK layers add no hiding: commitments are unsalted and
+round polynomials unmasked. The COMPRESS proof does not contain the Lean proof and opens no raw
+RISC-V cells, but there is no argument that nothing can be extracted from it. It reveals at least:
+
+- **Scale.** Its public values carry the chunk count, final pc, memory high-water marks and a global
+  row count: roughly how large and how hard to check the private proof is. Nothing pads this.
+- **Guess confirmation.** A deterministic commitment to the execution trace is public. Without a
+  salt, anyone holding a candidate proof could re-run it and confirm it is the one used. Every
+  `prove` mixes a fresh 32-byte salt into the guest input to prevent this (by design; not tested).
+- **Proving time**, to whoever watches you prove.
+
+Zero knowledge needs the optional Groth16 wrap (see the [Roadmap](#roadmap--todo)).
+
+**What a verified proof means.** "Some Lean export, every private declaration of which is accepted
+by **nanoda_lib at commit 7aa17cf** (plus the patch in `guest/vendor/PATCHES.md`), proves a theorem
+whose statement equals your Challenge's, using only whitelisted axioms, over the public environment
+whose root you computed." It does **not** mean the official Lean kernel accepted it. nanoda is an
+independent implementation with open soundness issues upstream (e.g. #95, #100; the guest rejects
+the inductive shapes behind those two) and about eight accept-`False` bugs fixed in Oct–Nov 2026.
+Any nanoda soundness bug is a bug of this tool, and its input is adversarial: a prover can
+hand-write an export.
+
+**Trusted code.** nanoda_lib@7aa17cf with the vendored patch; the guest program (`lean-proof/guest`)
+and the `pico-lean-statement` crate (statement digest, Merkle tree, policy); Pico's prover, verifier
+and shipped whitelist; `pico-lean verify`; your own Lean v4.36.0 toolchain, its `leanexport`, and the
+dependency revisions you build.
+
+**The public environment is trusted, not checked.** Its declarations are loaded without kernel
+checking, and their axiom-cleanliness flags are computed from the same build output. A `.olean`
+(including one downloaded with `lake exe cache get`) can contain declarations added without kernel
+checking. Either trust the dependencies' builds, or replay them yourself with `leanchecker` or a
+native nanoda run; `pico-lean` does not do this replay.
+
+**Other guest checks.** An export with any unsafe or partial declaration is rejected. Private
+declarations cannot be axioms or `Quot`, and the kernel's special names (`Nat`, `Eq`, `Quot`, ...)
+must come from the public environment.
+
+Untrusted: everything the prover runs or sends besides the proof, including export metadata (the
+Lean version/githash line is the prover's claim; the format the verifier expects comes from the
+verifier's own export).
+
+**Rejection means no proof.** When the guest rejects (type error, unknown axiom, wrong statement,
+bad Merkle path) it panics and exits non-zero, and COMPRESS proving fails. Only a COMPRESS proof is
+a deliverable: Pico's raw RISC-V proofs do not check the exit code and must never be accepted.
+
+**Other limits.**
+
+- Lean v4.36.0 only (export format exactly 3.1.0); other toolchains are refused.
+- Public theorems are loaded **without their proofs**. A private proof that depends on unfolding a
+  public theorem (for example `decide`/`rfl` through well-founded recursion that must reduce an
+  `Acc` proof) fails to check.
+- Some honest proofs are rejected because of open nanoda bugs that make it panic on valid input:
+  upstream #102 (projection `t.1` out of a single-constructor inductive family with indices), #87
+  and #88. Such a proof gets no COMPRESS proof; it is never wrongly accepted.
+- A private inductive type whose type or constructor types contain a `let` value or a β-redex
+  argument that mentions the type's own block is rejected (Lean's libraries have none).
+- Prover and verifier must use the same toolchain, dependency revisions and `--public-module` list;
+  otherwise the public-environment roots differ and verification fails with exit 5.
+- Both sides must spell `--theorem` the same way: `foo.bar` and `«foo».bar` name the same theorem,
+  but verification fails with exit 5.
+- A private `partial def` or `unsafe def` anywhere in the proof's closure makes the export rejected,
+  even for an honest proof.
+- Definitions the challenge declares itself (not imported) are bound by the statement digest and
+  must elaborate identically on both sides. Put anything non-trivial in a module both sides import
+  (as `T2` does with `Defs.lean`): a recursive definition written in two files gets different
+  auxiliary names, and an honest proof is rejected.
+- A proof is bound to one verifier challenge, not to a prover identity: whoever holds `public/` can
+  show it to the verifier who chose that challenge, and a proof made with `--no-verifier-challenge`
+  can be shown to anyone.
+- The guest has about 1.9 GiB of memory: very large proof closures cannot be checked.
+- Heavy computation must go through public lemmas: a native precheck that passes does not mean the
+  run fits in guest memory (a direct kernel evaluation of a curve multiplication ran out of guest
+  heap after about 30 minutes).
+- A proof verifies only with the `pico-lean` (and Pico verifier) built from the same Pico version
+  that proved it.
+
+## Roadmap / TODO
+
+- [ ] Optional Groth16 wrap, off by default and enabled with a flag (e.g. `pico-lean prove --groth16`).
+  This is the only route to zero knowledge. It needs a `wrap_compress` entry point in the SDK, the
+  gnark step (native or container), and production keys from a multi-party setup (local setup keys
+  are test-only).
+- [ ] Lower prover memory: stream emulation into proving so a 24 GB laptop can prove without swap,
+  and validate the `--concurrency` defaults.
+- [ ] Have the native precheck estimate guest memory and cycles, so a proof that cannot fit fails
+  early.
+- [ ] Add a timeout to the native precheck (a pathological input can make it loop).
+- [ ] Binary input encoding for the guest, which cuts parsing cycles by about 5x.
+- [ ] Validate the GPU path on more card types and CUDA versions.

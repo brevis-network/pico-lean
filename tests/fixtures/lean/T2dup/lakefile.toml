@@ -1,0 +1,8 @@
+name = "T2dup"
+defaultTargets = ["MyProof"]
+
+# The pre-Defs layout: the Challenge-local def is written out in every module. Kept to document
+# that this fails for honest provers (auxiliary names carry the module name).
+[[lean_lib]]
+name = "MyProof"
+roots = ["MyProof", "Challenge"]

@@ -1,0 +1,18 @@
+# Build output
+/target/
+/guest/target/
+# cargo pico build writes riscv64im-pico-zkvm-elf here; only the renamed, published ELF is tracked
+/guest/elf/*
+!/guest/elf/pico-lean-guest.elf
+
+# Lean / prover / benchmark output
+.lake/
+out/
+pico-lean-out*/
+bench-out/
+/tests/matrix-work/
+
+# Lean exports are generated (tests/scripts/gen_exports.sh); only the upstream regression inputs are tracked
+*.ndjson
+!/guest/statement/tests/upstream/*.ndjson
+SHA256SUMS

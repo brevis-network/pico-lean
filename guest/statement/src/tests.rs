@@ -1,0 +1,426 @@
+//! Native tests on the T1/T2 exports. Set `PICO_LEAN_EXPORTS` to the directory holding
+//! `T1-solution.ndjson` etc. (`tests/scripts/gen_exports.sh` writes them); tests that need them
+//! skip when it is unset.
+
+use super::*;
+use crate::canon::{name_key_of_str, parse_export, Analysis, Kind};
+use crate::merkle::{verify_non_membership, EnvLeaf, PublicEnvTree};
+
+fn exports_dir() -> Option<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(std::env::var_os("PICO_LEAN_EXPORTS")?);
+    p.join("T1-solution.ndjson").exists().then_some(p)
+}
+
+fn load(name: &str) -> Option<Vec<u8>> {
+    exports_dir().map(|d| std::fs::read(d.join(format!("{name}.ndjson"))).unwrap())
+}
+
+/// nanoda recurses deeply; run on a big stack, as the guest does.
+fn big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new().stack_size(256 << 20).spawn(f).unwrap().join().unwrap()
+}
+
+fn is_private_name(n: &str) -> bool {
+    n.starts_with("Foo.") || n.starts_with("Bar.") || n.starts_with("_private.")
+}
+
+/// A stand-in public environment: every unit of `export` with no private-looking member and
+/// none of `exclude`, with axiom bits against `w`.
+fn tree_from(export: &[u8], w: &[AxiomSpec], exclude: &[&str]) -> PublicEnvTree {
+    let ef = parse_export(export).unwrap();
+    let a = Analysis::new(&ef).unwrap();
+    let clean = a.axiom_clean_units(w);
+    let mut leaves = Vec::new();
+    for (u, &(s, e, digest)) in a.units.iter().enumerate() {
+        if (s..e).any(|i| is_private_name(&a.names[i]) || exclude.contains(&a.names[i].as_str())) {
+            continue;
+        }
+        for i in s..e {
+            leaves.push(EnvLeaf { name: a.names[i].clone(), key: a.keys[i].clone(), digest, axioms_ok: clean[u] });
+        }
+    }
+    PublicEnvTree::new(leaves).unwrap()
+}
+
+struct Fixture {
+    target: &'static str,
+    w: Vec<AxiomSpec>,
+    tree: PublicEnvTree,
+    challenge: Vec<u8>,
+}
+
+fn fixture(t: &str) -> Option<Fixture> {
+    let solution = load(&format!("{t}-solution"))?;
+    let w = axiom_whitelist_from(&solution, &["propext", "Quot.sound"]).unwrap();
+    Some(Fixture {
+        target: if t == "T1" { "Foo.my_add_comm" } else { "Bar.sumList_reverse" },
+        tree: tree_from(&solution, &w, &[]),
+        w,
+        challenge: load(&format!("{t}-challenge"))?,
+    })
+}
+
+fn request(f: &Fixture) -> GuestRequest {
+    GuestRequest { target: f.target.into(), axiom_whitelist: f.w.clone(), public_env_root: f.tree.root(), verifier_challenge: [7; 32] }
+}
+
+fn run(f: &Fixture, export: Vec<u8>) -> Result<PublicStatement, Error> {
+    let w = build_witness(&f.tree, &export)?;
+    let req = request(f);
+    big_stack(move || check_export(&req, &export, &w))
+}
+
+#[test]
+fn statement_digest_matches_between_challenge_and_solution() {
+    for t in ["T1", "T2"] {
+        let Some(f) = fixture(t) else { return };
+        let sol = statement_digest(&load(&format!("{t}-solution")).unwrap(), f.target).unwrap();
+        let chal = statement_digest(&f.challenge, f.target).unwrap();
+        let wrong = statement_digest(&load(&format!("{t}-wrongstmt")).unwrap(), f.target).unwrap();
+        assert_eq!(sol, chal, "{t}");
+        assert_ne!(sol, wrong, "{t}");
+        assert_eq!(chal, statement_digest(&f.challenge, f.target).unwrap(), "{t} deterministic");
+    }
+}
+
+#[test]
+fn solutions_check_and_commit_the_expected_bytes() {
+    for t in ["T1", "T2"] {
+        let Some(f) = fixture(t) else { return };
+        let got = run(&f, load(&format!("{t}-solution")).unwrap()).unwrap();
+        let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32]).unwrap();
+        assert_eq!(got.encode(), want.encode(), "{t}");
+        assert_eq!(PublicStatement::decode(&got.encode()).unwrap(), got);
+    }
+}
+
+#[test]
+fn wrong_statement_checks_but_commits_other_bytes() {
+    let Some(f) = fixture("T1") else { return };
+    let got = run(&f, load("T1-wrongstmt").unwrap()).unwrap();
+    let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32]).unwrap();
+    assert_ne!(got.encode(), want.encode());
+}
+
+#[test]
+fn negative_variants_are_rejected() {
+    for t in ["T1", "T2"] {
+        let Some(f) = fixture(t) else { return };
+        for v in ["sorryhelper", "axiom", "nativedecide"] {
+            let r = run(&f, load(&format!("{t}-{v}")).unwrap());
+            assert!(matches!(r, Err(Error::Policy(_)) | Err(Error::Witness(_))), "{t}-{v}: {r:?}");
+        }
+    }
+}
+
+/// A public unit whose proof uses a non-whitelisted axiom cannot be loaded. Quot.sound is
+/// left out of the whitelist, so units depending on it get axioms_ok = false.
+#[test]
+fn unclean_public_unit_is_not_loadable() {
+    let Some(mut f) = fixture("T1") else { return };
+    let solution = load("T1-solution").unwrap();
+    let w = axiom_whitelist_from(&solution, &["propext"]).unwrap();
+    f.tree = tree_from(&solution, &w, &[]);
+    f.w = w;
+    assert!(run(&f, solution).is_err());
+}
+
+/// The target may not be taken from the public environment.
+#[test]
+fn public_target_is_rejected() {
+    let Some(f) = fixture("T1") else { return };
+    let solution = load("T1-solution").unwrap();
+    let ef = parse_export(&solution).unwrap();
+    let a = Analysis::new(&ef).unwrap();
+    // Put every unit, target included, into the tree.
+    let leaves = (0..a.keys.len())
+        .map(|i| EnvLeaf { name: a.names[i].clone(), key: a.keys[i].clone(), digest: a.unit_digest(i), axioms_ok: true })
+        .collect();
+    let tree = PublicEnvTree::new(leaves).unwrap();
+    let w = build_witness(&tree, &solution).unwrap();
+    let req = GuestRequest { target: f.target.into(), axiom_whitelist: f.w.clone(), public_env_root: tree.root(), verifier_challenge: [7; 32] };
+    let r = big_stack(move || check_export(&req, &solution, &w));
+    assert!(matches!(r, Err(Error::Policy(_))), "{r:?}");
+}
+
+/// A kernel-special name (Nat.gcd's whole Nat block here: `Nat`) may not be private.
+#[test]
+fn private_kernel_name_is_rejected() {
+    let Some(mut f) = fixture("T1") else { return };
+    let solution = load("T1-solution").unwrap();
+    f.tree = tree_from(&solution, &f.w, &["Nat"]);
+    let r = run(&f, solution);
+    assert!(matches!(r, Err(Error::Policy(_))), "{r:?}");
+}
+
+/// Claiming a private unit public, a partly public block, or dropping entries fails.
+#[test]
+fn witness_tampering_is_rejected() {
+    let Some(f) = fixture("T1") else { return };
+    let solution = load("T1-solution").unwrap();
+    let good = build_witness(&f.tree, &solution).unwrap();
+    let req = request(&f);
+
+    // Move one private entry to the public list with a borrowed proof.
+    let mut w = good.clone();
+    let (k, _) = w.private.pop().unwrap();
+    let borrowed = w.public[0].1.clone();
+    w.public.push((k, borrowed));
+    assert!(check_export(&req, &solution, &w).is_err());
+
+    // Drop one public entry of an inductive block (partly public block).
+    let ef = parse_export(&solution).unwrap();
+    let a = Analysis::new(&ef).unwrap();
+    let ctor = (0..a.keys.len()).find(|&i| a.kinds[i] == Kind::Constructor && good.public.iter().any(|(k, _)| *k == a.keys[i])).unwrap();
+    let mut w = good.clone();
+    w.public.retain(|(k, _)| *k != a.keys[ctor]);
+    assert!(check_export(&req, &solution, &w).is_err());
+
+    // Unused extra entry.
+    let mut w = good.clone();
+    w.private.push((name_key_of_str("Zzz.unused"), f.tree.non_membership(&name_key_of_str("Zzz.unused")).unwrap()));
+    assert!(check_export(&req, &solution, &w).is_err());
+}
+
+/// Non-membership needs adjacent leaves; ends are handled by index 0 / last.
+#[test]
+fn non_membership_requires_adjacent_leaves() {
+    let mk = |s: &str| EnvLeaf { name: s.into(), key: name_key_of_str(s), digest: [s.len() as u8; 32], axioms_ok: true };
+    let tree = PublicEnvTree::new(vec![mk("b"), mk("d"), mk("f"), mk("h"), mk("j")]).unwrap();
+    let root = tree.root();
+    for probe in ["a", "c", "e", "z"] {
+        let k = name_key_of_str(probe);
+        let p = tree.non_membership(&k).unwrap();
+        assert!(verify_non_membership(&root, tree.len(), &k, &p), "{probe}");
+    }
+    assert!(tree.non_membership(&name_key_of_str("d")).is_none());
+    // "e" with neighbours d and h (not adjacent) fails.
+    let k = name_key_of_str("e");
+    let mut p = tree.non_membership(&k).unwrap();
+    p.right = tree.non_membership(&name_key_of_str("g")).unwrap().right; // h
+    assert!(!verify_non_membership(&root, tree.len(), &k, &p));
+    // Dropping the left end on an interior gap fails.
+    let mut p = tree.non_membership(&k).unwrap();
+    p.left = None;
+    assert!(!verify_non_membership(&root, tree.len(), &k, &p));
+}
+
+/// Names are structured; a single component "Nat.add" is a different key from Nat.add.
+#[test]
+fn name_keys_are_structured() {
+    let two = name_key_of_str("Nat.add");
+    let mut one = vec![1u8];
+    one.extend_from_slice(&(7u32).to_be_bytes());
+    one.extend_from_slice(b"Nat.add");
+    assert_ne!(two, one);
+}
+
+#[test]
+fn public_statement_round_trips_and_rejects_trailing_bytes() {
+    let s = PublicStatement {
+        format_version: FORMAT_VERSION,
+        checker_id: checker_id(),
+        lean_export_format: LEAN_EXPORT_FORMAT.into(),
+        target: "Foo.bar".into(),
+        statement_digest: [1; 32],
+        public_env_root: [2; 32],
+        axiom_whitelist_digest: [3; 32],
+        verifier_challenge: [4; 32],
+    };
+    let mut b = s.encode();
+    assert_eq!(PublicStatement::decode(&b).unwrap(), s);
+    b.push(0);
+    assert!(PublicStatement::decode(&b).is_err());
+}
+
+#[test]
+fn guest_input_round_trips() {
+    let req = GuestRequest { target: "A.b".into(), axiom_whitelist: vec![], public_env_root: [9; 32], verifier_challenge: [8; 32] };
+    let w = PublicWitness::default();
+    let els = guest_input_elements(&[7; 32], &req, b"{}", &w);
+    assert_eq!(els.len(), 4);
+    assert_eq!(decode_request(&els[1]).unwrap(), req);
+    assert_eq!(decode_witness(&els[3]).unwrap(), w);
+}
+
+/// Stack-depth probe: `PROBE_STACK=<bytes> cargo test --release stack_probe -- --ignored`.
+/// A too-small stack aborts the process, so the caller bisects over separate runs.
+#[test]
+#[ignore]
+fn stack_probe() {
+    let size: usize = std::env::var("PROBE_STACK").unwrap().parse().unwrap();
+    for t in ["T1", "T2"] {
+        let Some(f) = fixture(t) else { return };
+        let export = load(&format!("{t}-solution")).unwrap();
+        let w = build_witness(&f.tree, &export).unwrap();
+        let req = request(&f);
+        std::thread::Builder::new()
+            .stack_size(size)
+            .spawn(move || check_export(&req, &export, &w).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+/// A bound variable index 65535 overflows nanoda's u16 loose-bvar count; with
+/// overflow-checks on (workspace and guest profiles) this panics instead of wrapping to 0.
+#[test]
+fn bvar_index_overflow_panics() {
+    let export = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"x"}}
+{"ie":0,"bvar":65535}
+{"ie":1,"sort":0}
+{"ie":2,"lam":{"name":1,"type":1,"body":0,"binderInfo":"default"}}
+"#;
+    let r = std::panic::catch_unwind(|| parse_export(export).map(|_| ()));
+    assert!(r.is_err(), "expected an overflow panic, got {:?}", r);
+}
+
+/// An unsafe record is refused before parsing (nanoda itself would exit the process).
+#[test]
+fn unsafe_marker_is_rejected() {
+    let req = GuestRequest { target: "A.b".into(), axiom_whitelist: vec![], public_env_root: [0; 32], verifier_challenge: [0; 32] };
+    let export = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"def":{"name":1,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"unsafe"}}
+"#;
+    let r = check_export(&req, export, &PublicWitness::default());
+    assert!(matches!(r, Err(Error::Policy(_))), "{r:?}");
+}
+
+/// The single-pass unsafe scan flags exactly what the three-pass one did, on every sample export
+/// (T1/T2 from `PICO_LEAN_EXPORTS`, EthLib from `PICO_LEAN_ETHLIB_EXPORTS`) and on crafted lines.
+#[test]
+fn single_pass_unsafe_scan_matches_reference() {
+    use crate::canon::{has_unsafe_marker, has_unsafe_marker_reference};
+    let mut checked = 0;
+    let mut dirs: Vec<std::path::PathBuf> = exports_dir().into_iter().collect();
+    dirs.extend(std::env::var_os("PICO_LEAN_ETHLIB_EXPORTS").map(std::path::PathBuf::from));
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x == "ndjson") {
+                let b = std::fs::read(e.path()).unwrap();
+                assert_eq!(has_unsafe_marker(&b), has_unsafe_marker_reference(&b), "{:?}", e.path());
+                checked += 1;
+            }
+        }
+    }
+    for s in [
+        &br#"{"def":{"safety":"unsafe"}}"#[..],
+        br#"{"def":{"safety":"partial"}}"#,
+        br#"{"def":{"safety":"safe"}}"#,
+        br#"{"axiom":{"isUnsafe":true}}"#,
+        br#"{"axiom":{"isUnsafe":false}}"#,
+        br#""""isUnsafe":true"#,
+        br#""isUnsafe""#,
+        b"",
+        b"\"",
+    ] {
+        assert_eq!(has_unsafe_marker(s), has_unsafe_marker_reference(s), "{}", String::from_utf8_lossy(s));
+    }
+    eprintln!("compared on {checked} exports");
+}
+
+/// An empty non-membership proof with a claimed leaf count of 0 must not pass against a
+/// non-empty root; it passes only against the genuine empty root.
+#[test]
+fn empty_non_membership_is_bound_to_the_root() {
+    use crate::merkle::NonMembershipProof;
+    let mk = |s: &str| EnvLeaf { name: s.into(), key: name_key_of_str(s), digest: [1; 32], axioms_ok: true };
+    let tree = PublicEnvTree::new(vec![mk("a"), mk("c")]).unwrap();
+    let forged = NonMembershipProof { left: None, right: None };
+    assert!(!verify_non_membership(&tree.root(), 0, &name_key_of_str("b"), &forged));
+    assert!(!verify_non_membership(&tree.root(), 2, &name_key_of_str("b"), &forged));
+    let empty = PublicEnvTree::new(vec![]).unwrap();
+    assert!(verify_non_membership(&empty.root(), 0, &name_key_of_str("b"), &forged));
+    // The same forgery through the whole check: a witness claiming an empty tree.
+    let Some(f) = fixture("T1") else { return };
+    let solution = load("T1-solution").unwrap();
+    let ef = parse_export(&solution).unwrap();
+    let a = Analysis::new(&ef).unwrap();
+    let w = PublicWitness {
+        leaf_count: 0,
+        public: vec![],
+        private: a.keys.iter().map(|k| (k.clone(), forged.clone())).collect(),
+    };
+    let req = request(&f);
+    let r = check_export(&req, &solution, &w);
+    assert!(matches!(r, Err(Error::Witness(_))), "{r:?}");
+}
+
+/// C06: `«»` components and numeric components are read the way Lean prints them.
+#[test]
+fn name_keys_follow_lean_escapes() {
+    let s = |c: &str| {
+        let mut k = vec![1u8];
+        k.extend_from_slice(&(c.len() as u32).to_be_bytes());
+        k.extend_from_slice(c.as_bytes());
+        k
+    };
+    let n = |i: u64| {
+        let mut k = vec![2u8];
+        k.extend_from_slice(&i.to_be_bytes());
+        k
+    };
+    let cat = |cs: &[Vec<u8>]| cs.concat();
+    assert_eq!(name_key_of_str("«a.b».c"), cat(&[s("a.b"), s("c")]));
+    assert_ne!(name_key_of_str("«a.b».c"), name_key_of_str("a.b.c"));
+    assert_eq!(name_key_of_str("«123».foo"), cat(&[s("123"), s("foo")]));
+    assert_eq!(name_key_of_str("_private.M.0.f"), cat(&[s("_private"), s("M"), n(0), s("f")]));
+    assert_eq!(name_key_of_str("x.«0»"), cat(&[s("x"), s("0")]));
+    // Not how Lean prints a number: string components.
+    assert_eq!(name_key_of_str("x.007"), cat(&[s("x"), s("007")]));
+    assert_eq!(name_key_of_str("x.99999999999999999999"), cat(&[s("x"), s("99999999999999999999")]));
+    // Malformed quoting is read literally.
+    assert_eq!(name_key_of_str("«a.b"), cat(&[s("«a"), s("b")]));
+    assert_eq!(name_key_of_str("«a»b.c"), cat(&[s("«a»b"), s("c")]));
+    assert_eq!(name_key_of_str("Nat.add"), cat(&[s("Nat"), s("add")]));
+}
+
+/// Every printed name reads back to its own key.
+#[test]
+fn display_names_read_back_to_their_keys() {
+    for t in ["T1-solution", "T2-solution"] {
+        let Some(e) = load(t) else { return };
+        let ef = parse_export(&e).unwrap();
+        let a = Analysis::new(&ef).unwrap();
+        for (n, k) in a.names.iter().zip(&a.keys) {
+            assert_eq!(&name_key_of_str(n), k, "{t}: {n}");
+        }
+    }
+}
+
+/// R2 N4: an absurd leaf count is refused instead of overflowing the depth computation.
+#[test]
+fn huge_leaf_count_is_refused() {
+    use crate::merkle::{verify_membership, MembershipProof, MAX_LEAVES};
+    let mk = |s: &str| EnvLeaf { name: s.into(), key: name_key_of_str(s), digest: [1; 32], axioms_ok: true };
+    let tree = PublicEnvTree::new(vec![mk("a"), mk("b"), mk("c")]).unwrap();
+    let p = tree.membership(&name_key_of_str("b")).unwrap();
+    assert!(verify_membership(&tree.root(), 3, &name_key_of_str("b"), &[1; 32], true, &p));
+    for n in [MAX_LEAVES + 1, 1 << 63, u64::MAX] {
+        let q = MembershipProof { index: 0, siblings: vec![[0; 32]; 64] };
+        assert!(!verify_membership(&tree.root(), n, &name_key_of_str("b"), &[1; 32], true, &q));
+    }
+}
+
+/// R2 N5: `expected()` refuses a statement using `sorryAx` even if the whitelist admits its
+/// digest under another name.
+#[test]
+fn expected_refuses_sorry_ax_by_key() {
+    let e = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"sorryAx"}}
+{"in":2,"str":{"pre":0,"str":"t"}}
+{"ie":0,"sort":0}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
+{"const":{"name":1,"us":[]},"ie":1}
+{"thm":{"all":[2],"levelParams":[],"name":2,"type":1,"value":1}}
+"#;
+    let ef = parse_export(e).unwrap();
+    let a = Analysis::new(&ef).unwrap();
+    let i = a.find_key(&name_key_of_str("sorryAx")).unwrap();
+    let w = vec![AxiomSpec { name: "notSorry".into(), digest: a.decl_digests[i] }];
+    let r = PublicStatement::expected(e, "t", [0; 32], &w, [0; 32]);
+    assert!(matches!(&r, Err(Error::Policy(m)) if m.contains("sorryAx")), "{r:?}");
+}

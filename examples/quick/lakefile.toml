@@ -1,0 +1,6 @@
+name = "quick"
+defaultTargets = ["Quick"]
+
+[[lean_lib]]
+name = "Quick"
+roots = ["Challenge", "MyProof"]

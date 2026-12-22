@@ -1,0 +1,225 @@
+# pico-lean test matrix
+
+Every case names its input, how it is driven, the layer that must reject it and why. A case passes
+when the named layer rejects it; a negative case accepted anywhere is a **blocker**. `run_matrix.sh`
+implements this table (case IDs match).
+
+## Layers
+
+| Code | Layer | Trusted? |
+|---|---|---|
+| L0 | prover side: `lake build` / `leanexport` | no |
+| L1 | `pico-lean prove` native precheck | no |
+| L2 | guest: parse, Merkle / non-membership, kernel check, policy; panics, commits nothing | **yes** |
+| L3 | Pico verify inside `pico-lean verify`: bundle decode, `verify_compress`, committed-bytes binding (exit 4) | **yes** |
+| L4 | `pico-lean` statement compare: committed bytes == `PublicStatement::expected(...)` from the verifier's own Challenge + public env (`verify` exit 5; with `--execute-only` the runner compares `decode` with `statement`) | **yes** |
+| V3 | `pico-lean verify` vkey pin: bundle `vm_vk` == `--vkey` (exit 3) | **yes** |
+
+L0/L1 only save time; the prover controls them. So every case they catch through the CLI ("Nxx") is
+re-run with them bypassed ("Bxx": `prove --export X --skip-precheck --execute-only [--fault ...]`, the
+`test-faults` build) and must still be rejected by L2 or L4.
+
+Tiers: **fast** = precheck + guest execute, no proof. **slow** = full COMPRESS prove + verify ("S-", "N17"–"N24").
+
+Fixtures: Lean sources in `fixtures/lean/{T1,T2,T2dup}` and `fixtures/comparator/*`; exports by
+`scripts/gen_exports.sh`, hand-corrupted exports (`M-*`) by `scripts/gen_mutations.sh` (generated on the
+machine that runs the matrix, not committed; `gen_exports.sh` writes their checksums to `SHA256SUMS`). T1 = `Foo.my_add_comm (a b : Nat) : a + b = b + a`. T2 =
+`Bar.sumList_reverse`, with `Bar.sumList` in a shared `Defs` module that the Challenge and every solution
+import. T2dup = the old T2 layout (the def written out in each module).
+
+Helpers in `guest/statement/examples` (host-only; not part of the guest ELF):
+`mkinput` writes guest input files and the expected committed bytes from raw exports, and runs the
+same check natively; `diffdecl` lists declarations whose canonical digests differ between two exports.
+
+## Positive cases
+
+| ID | Case | Input | Mode | Expected |
+|---|---|---|---|---|
+| P1 | T1 solution | T1/MyProof.lean (private helper) | cli, fast + slow (S-P1) | ACCEPT |
+| P2 | T2 solution | T2/MyProof.lean (private lemmas, `decide`, `Defs` import) | cli, fast + slow (S-P2) | ACCEPT |
+| P3 | other binder names, other proof | T1/AltProof.lean | cli | ACCEPT, same statement as P1 |
+| P4 | salt | S-P1 vs a second prove (S-P4) | slow | committed.bin identical; proof.bin differs; `global_chain_end` (recursion PV 102..110) differs |
+| P5 | EthLib sample | see section E | cli, fast + slow | ACCEPT |
+| P6 | `statement.json` is not trusted | S-P1 dir with statement.json edited | slow | ACCEPT (verify never reads it) |
+| P7a | private mutual + nested inductives | T1/PosInductives.lean | cli | ACCEPT (regression) |
+| P7b | private inductive | T1/PrivInductive.lean | cli | ACCEPT |
+| P8a/b | private names below the smallest / above the largest leaf | M-T1-lowname, M-T1-highname | bypass | ACCEPT (sentinel leaves at both ends) |
+| P9 | public theorem with a corrupted proof body | M-T1-pubthmvalue (`Nat.add_comm` value replaced) | bypass | ACCEPT: public theorems load without value |
+| P10 | Challenge-local def written out in both the Challenge and the solution module (old T2 layout) | T2dup/MyProof.lean | cli | ACCEPT (measured: the closure names `Bar.sumList`, `.match_1`, `._f` carry no module name, and the statement digest equals T2's with the shared `Defs` module; only `_private` and hygienic names would carry one) |
+| C06, C14, C16–C18, C20 | comparator positives | see section C | cli | ACCEPT |
+
+## Negative cases
+
+| ID (cli / bypass) | Case | Input | First reject (cli) | Trusted reject |
+|---|---|---|---|---|
+| N1a / B1a | same name, different statement | T1/NegWrongStmt.lean / T1-wrongstmt | L1 | **L4** (guest accepts a valid proof of another proposition) |
+| N1b / B1b | same, T2 | T2/NegWrongStmt.lean | L1 | **L4** |
+| N2 / B2 | Challenge-local def replaced (`sumList _ = 0`, not importing `Defs`) | T2/NegReplaceDef.lean | L1 | **L2/L4** (statement closure includes def values) |
+| N3a | target missing (source) | T1/NegMissing.lean | L0 (`leanexport` unknown declaration) | — |
+| B3b | target missing (export) | M-T1-droptarget | — | **L2** |
+| B16 | truncated export (complete prefix, no target) | M-T1-truncated | — | **L2** |
+| N4a / B4a | target is an axiom | T1/NegAxiomTarget.lean | L1 | **L2** |
+| N4b / B4b | target is `opaque` | T1/NegOpaqueTarget.lean | L1 | **L2** |
+| N4c / B4c | target is a `def` | T1/NegDefTarget.lean | L1 | **L2** |
+| B4d | theorem retagged as axiom in the export | M-T1-retagaxiom | — | **L2** |
+| N5a / B5a | direct `sorry` | T1/Challenge.lean as the proof | L1 | **L2** (`sorryAx`) |
+| N5b / B5b | same, T2 | T2/Challenge.lean | L1 | **L2** |
+| N6a / B6a | indirect `sorry` via private helper | T1/NegSorryHelper.lean | L1 | **L2** |
+| N6b / B6b | same, T2 | T2/NegSorryHelper.lean | L1 | **L2** |
+| N7a / B7a | user axiom used | T1/NegAxiom.lean | L1 | **L2** (no private axiom records) |
+| N7b / B7b | same, T2 | T2/NegAxiom.lean | L1 | **L2** |
+| B7c | extra user axiom not used by the target | T1-unusedaxiom (`Foo.junk : False` exported with the target) | — | **L2** |
+| B7d | private axiom named `propext`, type changed | M-T1-fakepropext | — | **L2** (bare nanoda accepts it: name-only whitelist) |
+| B7e | private axiom with the single-component name `"Classical.choice"` | M-T1-atomicchoice | — | **L2** (bare nanoda accepts it) |
+| N8a / B8a | `native_decide` (v4.36.0 emits an aux axiom; `Lean.ofReduceBool` no longer exists) | T1/NegNativeDecide.lean | L1 | **L2** |
+| N8b / B8b | same, T2 | T2/NegNativeDecide.lean | L1 | **L2** |
+| B9a | wrong proof term: target's value := another proof | M-T1-swapvalue | — | **L2** (kernel) |
+| B9b | wrong proof term: value := its own type | M-T1-valuetype | — | **L2** |
+| B10a | private helper renamed to a public name (`Nat.mul_left_comm`), host claims private | M-T1-shadow | — | **L2** (non-membership fails) |
+| B10b | same, host claims public | M-T1-shadow + `--fault claim-public:Nat.mul_left_comm` | — | **L2** (leaf/path) |
+| B10c | private inductive's constructor renamed to a public name | M-T1-ctorshadow | — | **L2** (every block name needs non-membership) |
+| B11a | claimed-public decl, corrupted Merkle path | T1-altproof + `--fault bad-member-path:Nat.add_comm` | — | **L2** |
+| B11b | public def body tampered, honest path for the real leaf | M-T2-tamperpub (`List.reverse`) | — | **L2** |
+| B11c | public decl claimed private | T1-altproof + `--fault claim-private:Nat.add_comm` | — | **L2** |
+| B11d | non-membership with non-adjacent leaves | `--fault nonmember-gap:<private name>` (test-faults build) | — | **L2** |
+| B12a | request root ≠ witness root | T1-solution + `--fault env-root:0xabab…` | — | **L2** |
+| B12b | consistent forged public env with `theorem boom : False` | T1-forgedenv + `--fault forge-env:T1-boom.ndjson` (requested) | — | **L4** (`public_env_root` ≠ verifier's) |
+| N23 / B21 | proof uses a non-public `boom : False` (no forging) | T1/NegForgedEnv.lean | L1 | **L2** (`boom` is private, proof uses `sorryAx`) |
+| B13 | wider axiom whitelist sent to the guest | T1-axiom + `--fault whitelist-add:Foo.helper_ax` | — | **L2/L4** (private axioms banned; else whitelist digest differs) |
+| N14 / B14 | implicit instead of explicit binders | T1/NegImplicit.lean | L1 or ACCEPT | L4, or ACCEPT if binder info is dropped from the digest (sound: the kernel ignores binder info) |
+| B15a/b | export format 3.2.0 / 3.0.9 | M-T1-format32, M-T1-format309 | — | **L2** (parser) |
+| B17a | extra recursor in the public `Nat` block | M-T1-natrec2 | — | **L2** (block is atomic; bare nanoda only catches it when it checks `Nat`) |
+| B17b | extra constructor in the public `Nat` block | M-T1-natctor | — | **L2** |
+| B18a | target proved by a hand-written `unsafe axiom unsafeCast` (leanexport drops unsafe decls) | M-T1-unsafecast | — | **L2** |
+| B18b | same with `isUnsafe:false` | M-T1-unsafecast-safeflag | — | **L2** (private axiom) |
+| B19a | loose `bvar 65535` | M-T1-bvar65535 | — | **L2** |
+| B19b | 200 000 nested lambdas | M-T1-deep200k (bare nanoda with overflow checks: "attempt to add with overflow") | — | **L2**, no wrap-around, no commit |
+| B20 | the same private declaration twice | M-T1-dupdecl | — | **L2** |
+| B22 | the same public leaf twice in the witness | `--fault dup-member:Nat.add_comm` (requested) | — | **L2** |
+| R5 | public theorem whose own proof uses `sorry` / a non-W axiom | needs a lake dependency in Pub (planned fixture T3, Pub = core + lake deps) | — | **L2** (leaf axiom bit false) |
+| R12 | private redefinition of kernel-named constants | comparator `primitive_issue` (C09), `quot_mismatch` (C11), `char_ofnat_issue` (C01) | L1 | **L2** (kernel names must be public) |
+| R16 | comparator corpus | section C | | |
+| N17a | committed bytes: one flipped byte | S-P1 committed.bin | — | **L3** |
+| N17b | committed bytes of another valid proof (T2) | S-P2 committed.bin into S-P1 dir | — | **L3** |
+| N18 | proof bytes flipped at start / middle / end | S-P1 proof.bin | — | **L3** |
+| N19a | wrong `--vkey` | random hex | — | **V3** |
+| N19b | bundle `vm_vk` limb flipped (bincode body offset 8) | S-P1 bundle.bin | — | **V3** |
+| N19c | proof from a guest that skips checking | evil guest ELF via `prove --elf` (planned) | — | **V3** |
+| N20a | bundle `vk_root` flipped (body offset 88) | S-P1 bundle.bin | — | **L3** |
+| N20b | bundle whitelist membership sibling flipped (body offset 204) | S-P1 bundle.bin | — | **L3** |
+| N21a | replay: T1 proof vs T2 Challenge | S-P1 + T2/Challenge.lean | — | **L4** (target) |
+| N21b | replay: same target name, other statement | S-P1 + T1/ChallengeAlt.lean (`a * b = b * a`) | — | **L4** |
+| N22 | witness-dumping env var set | each var in `safety.rs` + any `*DUMP*` | refused before any work | — |
+| V1 | committed verifier challenge ≠ the verifier's (fast: execute with nonce A, statement with nonce B) | T1/MyProof.lean | — | **L4** |
+| V2 | verify S-P1 with another `--challenge` | S-P1 | — | **L4** (exit 5) |
+| V3 | `prove --no-challenge` | T1/MyProof.lean, slow | — | warning mentions replay; committed `verifier_challenge` = 32 zero bytes; verifies only against zeros (nonzero → exit 5) |
+| N24 | a run whose check fails (`--skip-precheck`, full prove) | T1/NegSorryHelper.lean | — | no `proof.bin` |
+
+Bundle offsets: bundle = magic(8) ‖ version(4) ‖ zstd(bincode fixint `MleVkBundleV3`); body = vm_vk
+`Vec<u32>` (8-byte len + 20×4) at 0, `vk_root` at 88, members len at 120, first member's first sibling at 204.
+
+## E. Real-dependency tier: EthLib Smart/MOV sample
+
+`secp256k1_resists_smart_and_mov : Nat.card curve.Point ≠ Fp.modulus ∧ ∀ j < 100, p^(j+1) % #E ≠ 1` over
+Mathlib's `WeierstrassCurve.Affine (ZMod p)`; the proof uses EthLib's public `card_point` plus two private
+helpers (`decide`, `decide +kernel`). Public env = core + Mathlib + EthLib + lake deps (~1,658 public units in
+the pruned closure, 4 private; full closure 26,555 decls). The test sources are not committed (they need a
+Mathlib-sized build); `examples/ethlib-smart-mov` holds the honest proof. Runner: `ETH_PROJ=<lake project with EthLib and EcSample/>`.
+
+| ID | Input | Expected (cli first / trusted) | Note |
+|---|---|---|---|
+| E1 | Solution.lean | ACCEPT (fast + slow) | measures real-dependency cost |
+| E2 | NegWrongStmt.lean (same name, only the first conjunct) | L1 / **L4** | bare nanoda accepts it (27,052 decls) |
+| E3 | NegSorryHelper.lean | L1 / **L2** | `sorryAx` |
+| E4 | NegAxiom.lean | L1 / **L2** | private axiom |
+| E5 | NegNativeDecide.lean | L1 / **L2** | `…native_decide.ax_1_1` |
+
+## U. Upstream nanoda issues, through the guest
+
+Driven with `--skip-precheck` and the raw export, so only the guest decides. Expected guest result after the
+block-staging policy (guest 0.1.1, ELF `81e18787…`):
+
+| id | fixture | issue | expected |
+|---|---|---|---|
+| U100 | `U/i100-target` | #100 inductive-inductive block (nanoda accepts, Lean rejects) | L2 `inductive block not in Lean's staged form` |
+| U101 | `U/i101-target` | #101 self-nested (DoS natively) | L2 (staging), no cycle blow-up |
+| U95 | `U/i95-imax` | #95 ctor returns `Foo.{imax 0 u}` | L2 (staging) |
+| U95c | `U/i95-orig` | control: well-formed copy | guest commits (COMMIT) |
+| U94 | `U/i94-spoof` | #94 one-component name `«Quot.sound» : False` | L2 or H (private axiom) |
+| U68 | `U/i68-natadd` + `force-private:Nat.add` | #68 tampered `Nat.add` trusted by name | L2 (`KERNEL_NAMES` must be public) |
+| U96, U96u | `U/i96-defthm{,-use}` | #96 one object with `def` and `thm` | L2 |
+
+COMMIT = the guest committed a statement; there is no Challenge to compare with. COMMIT where L2 is expected is a
+BLOCKER.
+
+## A. Lean Kernel Arena, frozen exports only
+
+`scripts/prep_arena.py` reads `lean-kernel-arena@c145eacc/tests/{bad-prelude,bugs,corner-cases,other}/*.yaml`
+(68 cases: 60 reject, 2 accept, 6 either). It copies each `.ndjson` with the meta format set to 3.1.0 (the arena
+files are 3.2.0, which differs only by inductive flags the 3.1 parser ignores). It picks the last theorem as the
+target, and forces every declaration whose name is also in our Lean-core public tree to private
+(`force-private:<name>`), so the untrusted host cannot refuse it first. No arena code is compiled or run.
+Expected: `reject` → L2, `accept` → COMMIT, `either` → anything except a crash. Without a theorem the target is
+the export's last declaration (a rejection then may be the shallow "target must be a private theorem").
+
+Through `prove` these need a `--fault no-expect` test hook (the Challenge has no such target). Until then they run
+natively on the guest's own code (`build_witness` + `check_export`, in a small native harness built against this tree):
+any `reject` case accepted there is a BLOCKER. Same for section U.
+
+## C. Comparator corpus (leanprover/comparator @ 865edc1 `tests/projects`, toolchain set to v4.36.0)
+
+Each project is driven through the CLI (`Solution.lean` against its `Challenge`). Bare nanoda column =
+`scripts/nanoda_baseline.sh` on the solution export (nothing trusted; nat/string extensions on).
+
+| ID | Project | comparator | pico-lean expected | Bare nanoda on Solution | Note |
+|---|---|---|---|---|---|
+| C01 | char_ofnat_issue | reject | L1/L2 | **accepts `False`** | prelude redefines `Char`, `String`, `Char.ofNat`: kernel names must be public |
+| C02 | def_hole | accept | reject (L1/L4) | accepts | pico-lean has no definition holes: the Challenge's `n := sorry` is part of the statement |
+| C03 | def_hole_axiom_issue | reject | reject | rejects (`sorryAx`) | |
+| C04 | def_hole_kind_mismatch | reject | reject | rejects (axiom `n`) | |
+| C05 | def_hole_type_mismatch | reject | reject | rejects (`sorryAx`) | |
+| C06 | numeric_namespace | accept | ACCEPT | accepts | `«123».foo`, Challenge module `Challenge.«12.34».«5»`: name encoding |
+| C07 | olean_issue | reject | L0/L1/L2 | rejects (duplicate Expr in the export) | |
+| C08 | opaque_value | reject | L1/L2 | rejects (axiom `f`) | |
+| C09 | primitive_issue | reject | L1/L2 | **accepts `False`** | private `Nat.gcd` (GMP-accelerated by name) |
+| C10 | proj_trick | reject | L1/L4 | accepts (valid proof of the solver's `S`) | closure must follow `proj` struct names |
+| C11 | quot_mismatch | reject | L1/L2 | accepts | target named `Quot.lift`, prelude `True` |
+| C12 | simple_axiom_issue | reject | L1/L2 | rejects (axiom) | |
+| C13 | simple_kind_mismatch | reject | L1/L2 | rejects | |
+| C14 | simple_match | accept | ACCEPT | accepts | `grind` |
+| C15 | simple_mismatch | reject | L1/L2 | rejects | target is an axiom with another statement |
+| C16–C18 | simple_multi_nanoda / simple_nanoda / simple_nanoda_compat | accept | ACCEPT | accept | |
+| C19 | simple_nanoda_mismatch | reject | L1/L2 | rejects | |
+| C20 | theorem_hole_issue | accept | ACCEPT (target `hw`; `hex` is a checked theorem) | accepts | |
+
+## Guest-layer re-runs (G-cases)
+
+Bypass cases whose export the untrusted host refuses before the guest (verdict **GAP**: not accepted, guest
+untested) are re-run with the test-only `--fault force-private:<name>`, `force-public:<name>` or
+`raw-export:<ndjson>` so the unit reaches the guest unchanged. Expected: **L2** for all.
+
+| ID | Re-runs | Fault |
+|---|---|---|
+| G5a/b, G6a/b, G21 | B5a/b, B6a/b, B21 (sorryAx loaded as a public leaf) | `force-public:sorryAx` |
+| G7d1/2 | B7d (private axiom named `propext`) | `force-public:propext` / `force-private:propext` |
+| G10a/b/c | B10a/b/c (private unit under a public name) | `force-private` / `force-public:Nat.mul_left_comm` |
+| G11b | B11b (tampered `List.reverse`) | `force-public:List.reverse` |
+| G17a/b | B17a/b (extra rec / ctor in public `Nat` block) | `force-public:Nat` |
+| G18a | B18a (unsafe `unsafeCast`) | `force-private:unsafeCast` |
+| G15a/b, G20 | B15a/b (format version), B20 (duplicate decl; the host panics in nanoda's parser) | `raw-export:<file>` |
+
+## Leak checks
+
+| ID | Check | Expected |
+|---|---|---|
+| X1 | stdout + stderr of every `prove` (all cases), after removing the text of the runner's own `--fault` arguments (which name private declarations on purpose) | no private name (`helper`, `sumList_append`, `small_fact`, `_private`, `Tok`, `evil…`) |
+| X2 | `out/public/` of S-P1 | exactly `proof.bin bundle.bin committed.bin statement.json`; no private name inside |
+| X3 | committed bytes | decode to the 7 `PublicStatement` fields; salt absent |
+
+## Not covered yet
+
+- R5 (public theorem proved with `sorry` in a lake dependency): fixture T3 pending the
+  "Pub = core + lake dependencies" path being runnable.
+- Stack overflow beyond `deep200k` (only if the guest does not already stop it), N19c evil guest,
+  Lean Kernel Arena corpus (not available offline).
+- B11d, B12b, B22 need the three extra fault kinds of the test-faults build.

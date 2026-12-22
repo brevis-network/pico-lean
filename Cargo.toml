@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+# The statement crate and nanoda live under guest/ so the guest ELF does not depend on the
+# checkout path (path deps outside a workspace root get their absolute path hashed in).
+# The guest is built by `cargo pico build` in its own workspace.
+members = ["guest/statement", "pico-lean"]
+exclude = ["guest"]
+
+
+[profile.release]
+opt-level = 3
+overflow-checks = true

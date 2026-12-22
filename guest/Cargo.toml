@@ -1,0 +1,24 @@
+[package]
+name = "pico-lean-guest"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pico guest: checks a Lean export with nanoda_lib and commits the PublicStatement"
+
+# Built on its own by `cargo pico build`, outside the lean-proof workspace.
+[workspace]
+
+[dependencies]
+# A git revision, not a path: the ELF (and so the program id) must not depend on where the
+# checkout lives.
+pico-sdk = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590" }
+pico-lean-statement = { path = "statement" }
+
+[patch.crates-io]
+# Pico's sha2 fork, which hashes with the SHA-256 precompile.
+sha2 = { git = "https://github.com/brevis-network/hashes.git", package = "sha2", rev = "fab87605a85bddf65229fdd414c5201367b583ff" }
+
+[profile.release]
+opt-level = 3
+# nanoda counts loose bound variables in u16; an overflow must panic, never wrap.
+overflow-checks = true

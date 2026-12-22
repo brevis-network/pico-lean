@@ -1,0 +1,27 @@
+{"meta": {"exporter": {"name": "lean4export", "version": "3.1.0"}, "format": {"version": "3.1.0"}, "lean": {"githash": "0", "version": "4.27.0"}}}
+{"in": 1, "str": {"pre": 0, "str": "Foo"}}
+{"in": 2, "str": {"pre": 0, "str": "α"}}
+{"in": 3, "str": {"pre": 0, "str": "a"}}
+{"in": 4, "str": {"pre": 1, "str": "mk"}}
+{"str": {"pre": 0, "str": "h"}, "in": 5}
+{"str": {"pre": 0, "str": "P"}, "in": 6}
+{"str": {"pre": 0, "str": "Evil"}, "in": 7}
+{"str": {"pre": 7, "str": "t101"}, "in": 8}
+{"succ": 0, "il": 1}
+{"sort": 1, "ie": 0}
+{"const": {"name": 1, "us": []}, "ie": 1}
+{"forallE": {"binderInfo": "default", "body": 0, "name": 2, "type": 0}, "ie": 2}
+{"bvar": 0, "ie": 3}
+{"app": {"fn": 1, "arg": 3}, "ie": 4}
+{"app": {"fn": 1, "arg": 4}, "ie": 5}
+{"bvar": 1, "ie": 6}
+{"app": {"fn": 1, "arg": 6}, "ie": 7}
+{"forallE": {"binderInfo": "default", "body": 7, "name": 3, "type": 5}, "ie": 8}
+{"forallE": {"binderInfo": "implicit", "body": 8, "name": 2, "type": 0}, "ie": 9}
+{"sort": 0, "ie": 10}
+{"forallE": {"binderInfo": "default", "body": 6, "name": 5, "type": 3}, "ie": 11}
+{"forallE": {"binderInfo": "default", "body": 11, "name": 6, "type": 10}, "ie": 12}
+{"lam": {"binderInfo": "default", "body": 3, "name": 5, "type": 3}, "ie": 13}
+{"lam": {"binderInfo": "default", "body": 13, "name": 6, "type": 10}, "ie": 14}
+{"inductive": {"types": [{"name": 1, "levelParams": [], "type": 2, "all": [1], "ctors": [4], "isRec": true, "isReflexive": false, "numIndices": 0, "numNested": 1, "numParams": 1, "isUnsafe": false}], "ctors": [{"name": 4, "levelParams": [], "type": 9, "isUnsafe": false, "cidx": 0, "numParams": 1, "numFields": 1, "induct": 1}], "recs": []}}
+{"thm": {"all": [8], "levelParams": [], "name": 8, "type": 12, "value": 14}}

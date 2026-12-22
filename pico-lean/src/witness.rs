@@ -1,0 +1,212 @@
+//! Test-only corruption of the guest input (the honest split is `pubenv::prune_for_guest` in the
+//! statement crate).
+
+/// Test-only corruptions of the guest input, so negative cases reach the guest instead of stopping
+/// at the host. Compiled only with the `test-faults` feature.
+#[cfg(feature = "test-faults")]
+pub mod faults {
+    use anyhow::{bail, Context, Result};
+
+    use crate::{
+        public::PublicEnv,
+        stmt::{
+            self, EnvLeaf, GuestRequest, MembershipProof, NeighborProof, NonMembershipProof,
+            PublicEnvTree, PublicWitness,
+        },
+    };
+
+    /// `forge-env:<ndjson>`: a consistent forged public environment, the real leaves plus every
+    /// declaration of the given export (claimed axiom-clean). Applied before pruning, so the root,
+    /// the paths and the request all agree with it.
+    pub fn forge_env(faults: &[String], env: &PublicEnv) -> Result<Option<PublicEnvTree>> {
+        let Some(path) = faults.iter().find_map(|f| f.strip_prefix("forge-env:")) else {
+            return Ok(None);
+        };
+        let extra = std::fs::read(path).with_context(|| format!("`{path}`"))?;
+        let built = stmt::pubenv::build_public_env_with(&extra, Some(&env.axiom_whitelist), false)
+            .map_err(|e| anyhow::anyhow!("forge-env: {e}"))?;
+        let mut leaves: Vec<EnvLeaf> = built
+            .tree
+            .leaves()
+            .iter()
+            .cloned()
+            .map(|mut l| {
+                l.axioms_ok = true;
+                l
+            })
+            .collect();
+        let forged: std::collections::HashSet<Vec<u8>> =
+            leaves.iter().map(|l| l.key.clone()).collect();
+        leaves.extend(
+            env.leaves()?
+                .into_iter()
+                .filter(|l| !forged.contains(&l.key)),
+        );
+        Ok(Some(
+            PublicEnvTree::new(leaves).map_err(|e| anyhow::anyhow!("forge-env: {e}"))?,
+        ))
+    }
+
+    /// A declaration's structured key, looked up by its display name in `export` (so numeric
+    /// components such as `_private.M.0.f` resolve); falls back to the all-string spelling.
+    fn key_of(export: &[u8], name: &str) -> Vec<u8> {
+        stmt::parse_export(export)
+            .ok()
+            .and_then(|ef| stmt::canon::Analysis::new(&ef).ok())
+            .and_then(|a| {
+                let i = a.names.iter().position(|n| n == name)?;
+                Some(a.keys[i].clone())
+            })
+            .unwrap_or_else(|| stmt::name_key_of_str(name))
+    }
+
+    /// `force-private:<name>` / `force-public:<name>`: skip the host's pruning and policy checks
+    /// and send the whole export, with each declaration classified by the tree except the forced
+    /// ones: forced-private gets an empty non-membership proof, forced-public the published
+    /// leaf's real membership path. So the guest's own checks are what decide.
+    pub fn bypass_prune(
+        faults: &[String],
+        export: &[u8],
+        tree: &PublicEnvTree,
+    ) -> Result<Option<(Vec<u8>, PublicWitness)>> {
+        let forced = |kind: &str| -> Vec<&str> {
+            faults.iter().filter_map(|f| f.strip_prefix(kind)).collect()
+        };
+        let (fpriv, fpub) = (forced("force-private:"), forced("force-public:"));
+        if fpriv.is_empty() && fpub.is_empty() {
+            return Ok(None);
+        }
+        let ef = stmt::parse_export(export).map_err(|e| anyhow::anyhow!("force-*: {e}"))?;
+        let a = stmt::canon::Analysis::new(&ef).map_err(|e| anyhow::anyhow!("force-*: {e}"))?;
+        for n in fpriv.iter().chain(&fpub) {
+            if !a.names.iter().any(|m| m == n) {
+                bail!("force-*: `{n}` is not in the export");
+            }
+        }
+        let mut w = PublicWitness {
+            leaf_count: tree.len(),
+            ..Default::default()
+        };
+        for (i, key) in a.keys.iter().enumerate() {
+            let name = a.names[i].as_str();
+            let public =
+                !fpriv.contains(&name) && (fpub.contains(&name) || tree.get(key).is_some());
+            if public {
+                let p = tree
+                    .membership(key)
+                    .with_context(|| format!("force-public: `{name}` is not published"))?;
+                w.public.push((key.clone(), p));
+            } else {
+                let empty = NonMembershipProof {
+                    left: None,
+                    right: None,
+                };
+                let p = if fpriv.contains(&name) {
+                    empty
+                } else {
+                    tree.non_membership(key).unwrap_or(empty)
+                };
+                w.private.push((key.clone(), p));
+            }
+        }
+        Ok(Some((export.to_vec(), w)))
+    }
+
+    fn neighbor(tree: &PublicEnvTree, i: usize) -> NeighborProof {
+        let l = &tree.leaves()[i];
+        NeighborProof {
+            key: l.key.clone(),
+            digest: l.digest,
+            axioms_ok: l.axioms_ok,
+            proof: tree.membership(&l.key).expect("leaf is in the tree"),
+        }
+    }
+
+    pub fn apply(
+        spec: &str,
+        export: &[u8],
+        tree: &PublicEnvTree,
+        req: &mut GuestRequest,
+        w: &mut PublicWitness,
+    ) -> Result<()> {
+        let (kind, arg) = spec.split_once(':').context("--fault takes <kind>:<arg>")?;
+        let key = key_of(export, arg);
+        let public_pos = |w: &PublicWitness| {
+            w.public
+                .iter()
+                .position(|(k, _)| *k == key)
+                .with_context(|| format!("`{arg}` is not a public entry"))
+        };
+        let private_pos = |w: &PublicWitness| {
+            w.private
+                .iter()
+                .position(|(k, _)| *k == key)
+                .with_context(|| format!("`{arg}` is not a private entry"))
+        };
+        match kind {
+            "forge-env" | "force-private" | "force-public" => {} // applied before/instead of pruning
+            "env-root" => req.public_env_root = crate::public::decode32(arg)?,
+            "whitelist-add" => {
+                let mut extra = stmt::axiom_whitelist_from(export, &[arg])?;
+                req.axiom_whitelist.append(&mut extra);
+            }
+            "claim-private" => {
+                let i = public_pos(w)?;
+                w.public.remove(i);
+                w.private.push((
+                    key,
+                    NonMembershipProof {
+                        left: None,
+                        right: None,
+                    },
+                ));
+            }
+            "claim-public" => {
+                let i = private_pos(w)?;
+                w.private.remove(i);
+                w.public.push((
+                    key,
+                    MembershipProof {
+                        index: 0,
+                        siblings: vec![[0; 32]],
+                    },
+                ));
+            }
+            "bad-member-path" => {
+                let i = public_pos(w)?;
+                let p = &mut w.public[i].1;
+                match p.siblings.first_mut() {
+                    Some(s) => s[0] ^= 1,
+                    None => p.index ^= 1,
+                }
+            }
+            "nonmember-gap" => {
+                // Two leaves that still bracket the key but are not adjacent.
+                let i = private_pos(w)?;
+                let pos = match tree.find(&key) {
+                    Err(pos) => pos,
+                    Ok(_) => bail!("`{arg}` is in the tree"),
+                };
+                let n = tree.leaves().len();
+                let (l, r) = if pos >= 2 && pos < n {
+                    (pos - 2, pos)
+                } else if pos >= 1 && pos + 1 < n {
+                    (pos - 1, pos + 1)
+                } else {
+                    bail!("no non-adjacent bracket for `{arg}`")
+                };
+                w.private[i].1 = NonMembershipProof {
+                    left: Some(neighbor(tree, l)),
+                    right: Some(neighbor(tree, r)),
+                };
+            }
+            "dup-member" => {
+                let i = public_pos(w)?;
+                let entry = w.public[i].clone();
+                w.public.push(entry);
+            }
+            _ => bail!("unknown fault `{kind}`"),
+        }
+        Ok(())
+    }
+}

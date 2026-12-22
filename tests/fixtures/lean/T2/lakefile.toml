@@ -1,0 +1,7 @@
+name = "T2"
+defaultTargets = ["MyProof"]
+
+[[lean_lib]]
+name = "MyProof"
+roots = ["Defs", "MyProof", "Challenge", "NegWrongStmt", "NegSorryHelper", "NegAxiom", "NegNativeDecide",
+         "NegReplaceDef"]

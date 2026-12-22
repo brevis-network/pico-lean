@@ -1,0 +1,514 @@
+//! `pico-lean`: prove with Pico that a public Lean 4 theorem has a proof the in-guest kernel
+//! checker (nanoda_lib) accepts, and verify such a proof, without the Lean proof leaving the
+//! prover's machine. Verifiable, not zero-knowledge: see README.md.
+
+mod layout;
+mod lean;
+mod precheck;
+mod pretty;
+mod prove;
+mod public;
+mod safety;
+mod stmt;
+mod verify;
+mod witness;
+
+use std::{path::PathBuf, process::ExitCode};
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "pico-lean",
+    version,
+    about = "Prove and verify Lean 4 theorems with Pico, keeping the proof private"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+/// The verifier's challenge, committed in the proof so it cannot be presented to anyone else.
+#[derive(clap::Args, Debug)]
+#[group(required = true, multiple = false)]
+struct ChallengeArg {
+    /// 32 bytes of hex chosen by the verifier (e.g. `openssl rand -hex 32`).
+    #[arg(long, value_name = "HEX32")]
+    verifier_challenge: Option<String>,
+    /// Use an all-zero challenge: the proof can then be replayed by anyone who holds it.
+    #[arg(long)]
+    no_verifier_challenge: bool,
+}
+
+impl ChallengeArg {
+    fn resolve(&self) -> Result<Option<[u8; 32]>> {
+        self.verifier_challenge
+            .as_deref()
+            .map(public::decode32)
+            .transpose()
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Check the proof natively, then prove with Pico to the compress phase. Writes
+    /// <out>/public (hand to the verifier) and <out>/private (never share).
+    Prove {
+        /// The Lean file holding the proof (inside a lake project).
+        #[arg(required_unless_present = "export")]
+        file: Option<PathBuf>,
+        /// Full name of the theorem, e.g. `Foo.my_add_comm`.
+        #[arg(long)]
+        theorem: String,
+        /// The public challenge file (same statement, proof `sorry`), inside the same project.
+        #[arg(long)]
+        challenge: PathBuf,
+        /// The lake project [default: nearest ancestor of the file with a lakefile].
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long, default_value = "pico-lean-out")]
+        out: PathBuf,
+        /// Prove on the GPU (needs a build with `--features cuda`).
+        #[arg(long)]
+        gpu: bool,
+        /// Guest ELF [default: the one embedded at build time].
+        #[arg(long)]
+        elf: Option<PathBuf>,
+        #[command(flatten)]
+        env_args: public::EnvArgs,
+        /// Testing: precheck and execute the guest, no proof; writes public/committed.bin.
+        #[arg(long)]
+        execute_only: bool,
+        /// Testing: use this export as the private export instead of building the file.
+        #[arg(long, value_name = "NDJSON")]
+        export: Option<PathBuf>,
+        /// Testing: skip the native precheck and go straight to the guest.
+        #[arg(long)]
+        skip_precheck: bool,
+        /// Testing (`test-faults` builds only): corrupt the guest input, `<kind>:<arg>`.
+        #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
+        faults: Vec<String>,
+        #[command(flatten)]
+        challenge_arg: ChallengeArg,
+        /// Chunk proofs in flight at once; lower means less peak memory
+        /// [default: PROVE_CONCURRENCY, else (RAM GB - 30) / 35 clamped to 1..=4].
+        #[arg(long, value_name = "N")]
+        concurrency: Option<std::num::NonZeroUsize>,
+        /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
+        #[arg(long, value_name = "N")]
+        threads: Option<std::num::NonZeroUsize>,
+        /// Emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
+        #[arg(long, value_name = "N")]
+        emulation_workers: Option<std::num::NonZeroUsize>,
+    },
+    /// Verify a proof directory against your own Challenge.lean and the expected vkey.
+    Verify {
+        public_dir: PathBuf,
+        #[arg(long)]
+        challenge: PathBuf,
+        /// The theorem you expect, e.g. `Foo.my_add_comm` (required: the prover must not pick it).
+        #[arg(long)]
+        theorem: String,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Expected guest program id, from a trusted `pico-lean vkey` or the README.
+        #[arg(long)]
+        vkey: String,
+        #[command(flatten)]
+        env_args: public::EnvArgs,
+        #[command(flatten)]
+        challenge_arg: ChallengeArg,
+    },
+    /// Print the PublicStatement a correct proof of the theorem commits.
+    Statement {
+        challenge: PathBuf,
+        #[arg(long)]
+        theorem: String,
+        /// The verifier challenge to put in the statement [default: zeros].
+        #[arg(long, value_name = "HEX32")]
+        verifier_challenge: Option<String>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[command(flatten)]
+        env_args: public::EnvArgs,
+    },
+    /// Print the public environment root: the closure of the Challenge's imports (plus any
+    /// --public-module).
+    EnvRoot {
+        challenge: PathBuf,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[command(flatten)]
+        env_args: public::EnvArgs,
+    },
+    /// Print the guest program id (vkey) verifiers pin: the whitelist-mode `vm_vk` digest of the ELF.
+    Vkey {
+        #[arg(long)]
+        elf: Option<PathBuf>,
+    },
+    /// Decode a committed.bin into PublicStatement JSON.
+    Decode { committed: PathBuf },
+    #[command(name = "__precheck", hide = true)]
+    Precheck {
+        export: PathBuf,
+        request: PathBuf,
+        witness: PathBuf,
+    },
+}
+
+/// A fresh private scratch directory (unpredictable name, owner-only), removed on drop.
+fn scratch_dir() -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new().prefix("pico-lean-").tempdir()?)
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    safety::raise_open_file_limit();
+    if let Cmd::Verify {
+        public_dir,
+        challenge,
+        theorem,
+        project,
+        vkey,
+        env_args,
+        challenge_arg,
+    } = cli.cmd
+    {
+        let verifier_challenge = match challenge_arg.resolve() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if verifier_challenge.is_none() {
+            eprintln!("warning: expecting a zero verifier challenge: this proof may be a replay");
+        }
+        return match verify::run(verify::VerifyArgs {
+            public_dir,
+            challenge,
+            project,
+            vkey,
+            theorem,
+            env_args,
+            verifier_challenge,
+        }) {
+            Ok(v) => {
+                println!("theorem {} : {}", v.statement.target, v.target_type);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&prove::statement_json(&v.statement, None))
+                        .unwrap()
+                );
+                println!(
+                    "VERIFIED: `{}` has a proof accepted by the pinned checker",
+                    v.statement.target
+                );
+                ExitCode::SUCCESS
+            }
+            Err(f) => {
+                eprintln!("{f}");
+                ExitCode::from(f.exit_code())
+            }
+        };
+    }
+    match run(cli.cmd) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
+        Cmd::Prove {
+            file,
+            theorem,
+            challenge,
+            project,
+            out,
+            gpu,
+            elf,
+            env_args,
+            execute_only,
+            export,
+            skip_precheck,
+            faults,
+            challenge_arg,
+            concurrency,
+            threads,
+            emulation_workers,
+        } => prove::run(prove::ProveArgs {
+            verifier_challenge: challenge_arg.resolve()?,
+            concurrency,
+            threads,
+            emulation_workers,
+            file,
+            theorem,
+            challenge,
+            project,
+            out,
+            gpu,
+            elf,
+            env_args,
+            execute_only,
+            export,
+            skip_precheck,
+            faults,
+        }),
+        Cmd::Statement {
+            challenge,
+            theorem,
+            verifier_challenge,
+            project,
+            env_args,
+        } => {
+            let project = lean::find_project(&challenge, project.as_deref())?;
+            let tc = lean::Toolchain::locate(&project)?;
+            let scratch = scratch_dir()?;
+            let scratch = scratch.path();
+            let r = (|| {
+                let c = public::export_challenge(
+                    &project,
+                    &tc,
+                    &challenge,
+                    &theorem,
+                    &scratch.join("challenge.ndjson"),
+                    &scratch.join("lake.log"),
+                )?;
+                let env = public::public_env(&project, &tc, &challenge, &env_args)?;
+                let ch = verifier_challenge
+                    .as_deref()
+                    .map(public::decode32)
+                    .transpose()?
+                    .unwrap_or_default();
+                public::expected_statement(&c, &theorem, &env, ch)
+            })();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&prove::statement_json(&r?, None))?
+            );
+            Ok(())
+        }
+        Cmd::EnvRoot {
+            challenge,
+            project,
+            env_args,
+        } => {
+            let project = lean::find_project(&challenge, project.as_deref())?;
+            let tc = lean::Toolchain::locate(&project)?;
+            let env = public::public_env(&project, &tc, &challenge, &env_args)?;
+            println!("{}", stmt::hex32(&env.root));
+            eprintln!(
+                "{} root module(s), {} leaves; axiom whitelist: {}",
+                env.modules.len(),
+                env.leaf_count(),
+                env.axiom_whitelist
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            Ok(())
+        }
+        Cmd::Vkey { elf } => {
+            let elf = prove::load_elf(elf.as_deref())?;
+            let vkey = prove::vkey_of_elf(&elf)?;
+            println!("{vkey}");
+            eprintln!("(BN254 form: {})", prove::vkey_hash_bn254(&vkey)?);
+            Ok(())
+        }
+        Cmd::Decode { committed } => {
+            let b = std::fs::read(&committed)?;
+            let st = stmt::PublicStatement::decode(&b)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&prove::statement_json(&st, None))?
+            );
+            Ok(())
+        }
+        Cmd::Precheck {
+            export,
+            request,
+            witness,
+        } => precheck::check_in_process(&export, &request, &witness),
+        Cmd::Verify { .. } => unreachable!("handled in main"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("pico-lean").chain(args.iter().copied()))
+    }
+
+    const CH: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";
+
+    #[test]
+    fn prove_args() {
+        let base = [
+            "prove",
+            "MyProof.lean",
+            "--theorem",
+            "Foo.t",
+            "--challenge",
+            "Challenge.lean",
+        ];
+        let c = parse(&[&base[..], &["--verifier-challenge", CH]].concat()).unwrap();
+        match c.cmd {
+            Cmd::Prove {
+                file,
+                out,
+                gpu,
+                execute_only,
+                challenge_arg,
+                ..
+            } => {
+                assert_eq!(file.unwrap(), PathBuf::from("MyProof.lean"));
+                assert_eq!(out, PathBuf::from("pico-lean-out"));
+                assert!(!gpu && !execute_only);
+                assert_eq!(challenge_arg.resolve().unwrap(), Some([1; 32]));
+            }
+            other => panic!("{other:?}"),
+        }
+        let c = parse(
+            &[
+                &base[..],
+                &["--no-verifier-challenge", "--concurrency", "1"],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let Cmd::Prove { concurrency, .. } = &c.cmd else {
+            panic!()
+        };
+        assert_eq!(concurrency.map(|n| n.get()), Some(1));
+        assert!(parse(
+            &[
+                &base[..],
+                &["--no-verifier-challenge", "--concurrency", "0"]
+            ]
+            .concat()
+        )
+        .is_err());
+        let Cmd::Prove { challenge_arg, .. } = c.cmd else {
+            panic!()
+        };
+        assert_eq!(challenge_arg.resolve().unwrap(), None);
+        // Exactly one of the two challenge flags.
+        assert!(parse(&base).is_err());
+        assert!(parse(
+            &[
+                &base[..],
+                &["--verifier-challenge", CH, "--no-verifier-challenge"]
+            ]
+            .concat()
+        )
+        .is_err());
+        // A malformed challenge parses but does not resolve.
+        let c = parse(&[&base[..], &["--verifier-challenge", "0x12"]].concat()).unwrap();
+        let Cmd::Prove { challenge_arg, .. } = c.cmd else {
+            panic!()
+        };
+        assert!(challenge_arg.resolve().is_err());
+        // The file may be replaced by --export, but one of them is required.
+        let nc = "--no-verifier-challenge";
+        assert!(parse(&["prove", "--theorem", "T", "--challenge", "C.lean", nc]).is_err());
+        parse(&[
+            "prove",
+            "--theorem",
+            "T",
+            "--challenge",
+            "C.lean",
+            "--export",
+            "e.ndjson",
+            nc,
+        ])
+        .unwrap();
+        // --theorem and --challenge are required.
+        assert!(parse(&["prove", "MyProof.lean", "--challenge", "C.lean", nc]).is_err());
+        assert!(parse(&["prove", "MyProof.lean", "--theorem", "T", nc]).is_err());
+    }
+
+    #[test]
+    fn verify_needs_vkey_challenge_file_and_verifier_challenge() {
+        let ok = [
+            "verify",
+            "out/public",
+            "--challenge",
+            "C.lean",
+            "--theorem",
+            "Foo.t",
+            "--vkey",
+            "0x00",
+        ];
+        // --theorem is required.
+        assert!(parse(&[
+            "verify",
+            "out/public",
+            "--challenge",
+            "C.lean",
+            "--vkey",
+            "0x00",
+            "--no-verifier-challenge"
+        ])
+        .is_err());
+        parse(&[&ok[..], &["--verifier-challenge", CH]].concat()).unwrap();
+        parse(&[&ok[..], &["--no-verifier-challenge"]].concat()).unwrap();
+        assert!(parse(&ok).is_err());
+        assert!(parse(&[
+            "verify",
+            "out/public",
+            "--challenge",
+            "C.lean",
+            "--no-verifier-challenge"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "verify",
+            "out/public",
+            "--vkey",
+            "0x00",
+            "--no-verifier-challenge"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn other_subcommands() {
+        parse(&["statement", "C.lean", "--theorem", "T"]).unwrap();
+        parse(&[
+            "statement",
+            "C.lean",
+            "--theorem",
+            "T",
+            "--verifier-challenge",
+            CH,
+        ])
+        .unwrap();
+        assert!(parse(&["env-root"]).is_err());
+        parse(&["env-root", "C.lean", "--project", "p"]).unwrap();
+        let c = parse(&[
+            "env-root",
+            "C.lean",
+            "--public-module",
+            "A.B",
+            "--public-module",
+            "C",
+        ])
+        .unwrap();
+        let Cmd::EnvRoot { env_args, .. } = c.cmd else {
+            panic!()
+        };
+        assert_eq!(env_args.public_modules, ["A.B", "C"]);
+        parse(&["vkey"]).unwrap();
+        parse(&["vkey", "--elf", "g.elf"]).unwrap();
+        parse(&["decode", "committed.bin"]).unwrap();
+        assert!(parse(&["statement", "C.lean"]).is_err());
+    }
+}
