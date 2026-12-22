@@ -33,6 +33,10 @@ sha2 = "0.10.8"
 sysinfo = "0.30.13"
 tempfile = "3.20"
 
+[build-dependencies]
+# Reads `cargo metadata` to record the Pico source for building pico-gnark.
+serde_json = "1.0.140"
+
 [features]
 # Prove the RISC-V chunks and the compress proof on an NVIDIA GPU (Linux, CUDA Toolkit).
 cuda = ["pico-prover/cuda"]

@@ -1,6 +1,12 @@
-//! Embed the committed guest ELF when it exists, so an installed `pico-lean` carries the program
-//! whose vkey verifiers pin. Without it, `prove` and `vkey` need `--elf`.
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
 fn main() {
+    // Embed the committed guest ELF when it exists, so an installed `pico-lean` carries the
+    // program whose vkey verifiers pin. Without it, `prove` and `vkey` need `--elf`.
     let elf =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../guest/elf/pico-lean-guest.elf");
     println!("cargo:rerun-if-changed={}", elf.display());
@@ -12,4 +18,71 @@ fn main() {
             elf.canonicalize().unwrap().display()
         );
     }
+
+    // Record the Pico checkout `pico-prover` comes from, so `--groth16` can build `pico-gnark`
+    // (gnark/ and its field-ffi) from the same revision as the linked prover.
+    match pico_source() {
+        Ok((root, workspace)) => {
+            println!(
+                "cargo:rerun-if-changed={}",
+                workspace.join("Cargo.lock").display()
+            );
+            println!("cargo:rustc-env=PICO_LEAN_PICO_SRC={}", root.display());
+        }
+        Err(e) => println!(
+            "cargo:warning=pico-lean cannot locate the Pico source ({e}); --groth16 will need \
+             PICO_GNARK_BIN or PICO_GNARK_IMAGE"
+        ),
+    }
+}
+
+/// The root of the Pico checkout (path or git) holding `pico-prover`, and this workspace's root.
+fn pico_source() -> Result<(PathBuf, PathBuf), String> {
+    let cargo = env::var("CARGO").map_err(|_| "CARGO is not set")?;
+    let manifest = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("Cargo.toml");
+    let target = env::var("TARGET").unwrap();
+    let metadata = |offline: bool| {
+        let mut cmd = Command::new(&cargo);
+        cmd.args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            &target,
+        ]);
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--manifest-path").arg(&manifest).output()
+    };
+    let out = match metadata(true) {
+        Ok(out) if out.status.success() => out,
+        _ => metadata(false).map_err(|e| format!("cargo metadata: {e}"))?,
+    };
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let meta: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata output: {e}"))?;
+    let prover = meta["packages"]
+        .as_array()
+        .and_then(|p| p.iter().find(|p| p["name"] == "pico-prover"))
+        .and_then(|p| p["manifest_path"].as_str())
+        .ok_or("no pico-prover package")?;
+    // <root>/sdk/prover/Cargo.toml
+    let root = Path::new(prover)
+        .ancestors()
+        .nth(3)
+        .ok_or("unexpected pico-prover path")?;
+    if !root.join("gnark/sdk/main").is_dir() || !root.join("gnark/field-ffi/Cargo.toml").is_file() {
+        return Err(format!(
+            "no gnark/ next to pico-prover in {}",
+            root.display()
+        ));
+    }
+    let workspace = meta["workspace_root"].as_str().ok_or("no workspace_root")?;
+    Ok((root.to_path_buf(), PathBuf::from(workspace)))
 }
