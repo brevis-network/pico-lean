@@ -7,7 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use pico_prover::{Phase, Prover, Stdin};
 
 use crate::{
-    groth16,
+    groth16, heapsim,
     layout::{self, Layout},
     lean::{self, Toolchain},
     precheck, public, safety,
@@ -28,6 +28,7 @@ pub struct ProveArgs {
     pub groth16: Option<groth16::Options>,
     pub export: Option<PathBuf>,
     pub skip_precheck: bool,
+    pub ignore_heap_estimate: bool,
     pub faults: Vec<String>,
     /// The verifier's 32-byte challenge; `None` commits zeros (replayable).
     pub verifier_challenge: Option<[u8; 32]>,
@@ -188,24 +189,27 @@ pub fn run(a: ProveArgs) -> Result<()> {
     std::fs::write(&request_path, &elements[1])?;
     std::fs::write(&witness_path, &elements[3])?;
 
+    let elf = load_elf(a.elf.as_deref())?;
     if a.skip_precheck {
         eprintln!("warning: --skip-precheck: going to the guest without the native check");
     } else {
         eprintln!("native precheck (nanoda, same checker as the guest)");
-        precheck::run(
+        let heap = heapsim::guest_heap_bytes(&elf)?;
+        let estimate = precheck::run(
             &guest_export_path,
             &request_path,
             &witness_path,
             &expected,
+            if a.ignore_heap_estimate { 0 } else { heap },
             &out.private("precheck.log"),
         )?;
+        report_estimate(&estimate, heap, !a.execute_only, wrap.is_some());
     }
 
     let mut stdin = Stdin::new();
     for e in &elements {
         stdin.write_bytes(e);
     }
-    let elf = load_elf(a.elf.as_deref())?;
     // Whitelist mode is mandatory: only its proofs verify outside this process. It also fixes the
     // stacked height, so concurrency and threads are the only memory knobs.
     let mut builder = Prover::builder(&elf).shipped_whitelist();
@@ -325,6 +329,66 @@ pub fn run(a: ProveArgs) -> Result<()> {
     Ok(())
 }
 
+/// Print what the precheck predicts the guest will cost, before the long run.
+fn report_estimate(e: &precheck::Estimate, heap: u64, proving: bool, groth16: bool) {
+    let cycles = predicted_cycles(e);
+    let chunks = cycles.div_ceil(CYCLES_PER_CHUNK).max(1);
+    eprintln!(
+        "estimate: guest heap {} of {} MiB; about {} cycles, {chunks} chunk(s)",
+        e.heap_peak.div_ceil(1 << 20),
+        heap >> 20,
+        millions(cycles),
+    );
+    if proving {
+        eprintln!(
+            "estimate: proving takes roughly {} on one GPU, {} on a CPU host",
+            minutes(GPU_SETUP_MS + chunks * GPU_MS_PER_CHUNK),
+            minutes(CPU_SETUP_MS + chunks * CPU_MS_PER_CHUNK)
+        );
+        if groth16 {
+            eprintln!(
+                "estimate: plus about {} for the Groth16 wrap",
+                minutes(GROTH16_WRAP_MS)
+            );
+        }
+    }
+}
+
+/// Guest cycles per byte the native check requests from the allocator: the checker's work is
+/// mostly building terms and big numbers, so the two track each other (fitted on 16 guest runs,
+/// within 10%; large literals can be underestimated by up to about 30%). A guide only: the heap
+/// limit is what gates proving.
+const CYCLES_PER_ALLOC_BYTE: f64 = 11.7;
+/// A chunk, as `executed: ... chunk(s)` counts them, ends after about this many cycles.
+const CYCLES_PER_CHUNK: u64 = 8_000_000;
+/// Rough proving times, fitted to the README's cost table: one RTX 5090 32 GB, and a 124-core
+/// CPU host at the default concurrency.
+const GPU_SETUP_MS: u64 = 30_000;
+const GPU_MS_PER_CHUNK: u64 = 1_200;
+const CPU_SETUP_MS: u64 = 700_000;
+const CPU_MS_PER_CHUNK: u64 = 20_000;
+/// The Pico wrap phases plus gnark proving with existing keys, on a CPU host.
+const GROTH16_WRAP_MS: u64 = 120_000;
+
+fn predicted_cycles(e: &precheck::Estimate) -> u64 {
+    (e.bytes as f64 * CYCLES_PER_ALLOC_BYTE) as u64
+}
+
+fn millions(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}G", n as f64 / 1e9)
+    } else {
+        format!("{:.1}M", n as f64 / 1e6)
+    }
+}
+
+fn minutes(ms: u64) -> String {
+    match ms.div_ceil(60_000) {
+        m if m < 120 => format!("{m} min"),
+        m => format!("{:.1} h", m as f64 / 60.0),
+    }
+}
+
 /// An error whose text can name private declarations or quote private source: the details go to
 /// `log` only, and the returned error carries just `what` and the path.
 fn private_error(what: &str, e: impl std::fmt::Display, log: &Path) -> anyhow::Error {
@@ -387,5 +451,25 @@ mod tests {
             [c(0), c(24), c(64), c(100), c(128), c(170), c(920)],
             [1, 1, 1, 2, 2, 4, 4]
         );
+    }
+
+    #[test]
+    fn estimate_matches_measured_guest_runs() {
+        // (bytes the native check requested, guest cycles): the T1 test fixture, ECDSA.
+        for (bytes, cycles) in [
+            (12_975_807u64, 150_105_125u64),
+            (247_648_845, 2_807_482_894),
+        ] {
+            let e = crate::precheck::Estimate {
+                heap_peak: 0,
+                bytes,
+            };
+            let p = super::predicted_cycles(&e) as f64 / cycles as f64;
+            assert!((0.9..1.1).contains(&p), "{bytes} bytes: {p}");
+        }
+        assert_eq!(super::millions(2_442_315), "2.4M");
+        assert_eq!(super::millions(196_797_808), "196.8M");
+        assert_eq!(super::millions(2_807_482_894), "2.8G");
+        assert_eq!(super::minutes(1), "1 min");
     }
 }

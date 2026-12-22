@@ -3,6 +3,7 @@
 //! prover's machine. The default COMPRESS proof is not zero-knowledge. See README.md.
 
 mod groth16;
+mod heapsim;
 mod layout;
 mod lean;
 mod precheck;
@@ -19,6 +20,9 @@ use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+
+#[global_allocator]
+static ALLOC: heapsim::GuestHeapModel = heapsim::GuestHeapModel;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -99,6 +103,9 @@ enum Cmd {
         /// Testing: skip the native precheck and go straight to the guest.
         #[arg(long)]
         skip_precheck: bool,
+        /// Run the guest even when the precheck estimates it would run out of heap.
+        #[arg(long)]
+        ignore_heap_estimate: bool,
         /// Testing (`test-faults` builds only): corrupt the guest input, `<kind>:<arg>`.
         #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
         faults: Vec<String>,
@@ -174,6 +181,8 @@ enum Cmd {
         export: PathBuf,
         request: PathBuf,
         witness: PathBuf,
+        /// The guest's heap in bytes; 0 for no limit.
+        heap_limit: u64,
     },
 }
 
@@ -228,6 +237,7 @@ fn run(cmd: Cmd) -> ExitCode {
             setup,
             export,
             skip_precheck,
+            ignore_heap_estimate,
             faults,
             challenge_arg,
             concurrency,
@@ -251,6 +261,7 @@ fn run(cmd: Cmd) -> ExitCode {
                 groth16: keys.map(|keys| groth16::Options { keys, setup }),
                 export,
                 skip_precheck,
+                ignore_heap_estimate,
                 faults,
             })
         }),
@@ -307,7 +318,8 @@ fn run(cmd: Cmd) -> ExitCode {
             export,
             request,
             witness,
-        } => precheck::check_in_process(&export, &request, &witness),
+            heap_limit,
+        } => precheck::check_in_process(&export, &request, &witness, heap_limit),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
