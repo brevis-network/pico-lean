@@ -296,6 +296,9 @@ directory. Use a dedicated key directory. No mode downloads keys or runs setup i
 For a local test in `lean-proof/examples/quick`, use a new key directory outside `public/`.
 The setup writes `pk`, `vk`, `ccs`, `manifest.json` and the Solidity verifier. Omit
 `--setup` on subsequent proofs to reuse these files for the same circuit and whitelist.
+On reuse, the CLI checks the manifest's `vk_root` against Pico's shipped whitelist before
+proving. gnark also checks the circuit digest. A matching guest id alone is insufficient
+when moving between Pico revisions.
 
 ```sh
 VC=$(openssl rand -hex 32)
@@ -512,8 +515,9 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 - Heavy computation must go through public lemmas: a native precheck that passes does not mean the
   run fits in guest memory (a direct kernel evaluation of a curve multiplication ran out of guest
   heap after about 30 minutes).
-- A proof verifies only with the `pico-lean` (and Pico verifier) built from the same Pico version
-  that proved it.
+- Pin the exact Pico revision. COMPRESS verification checks the whitelist shipped with the
+  verifier. Groth16 verification uses the whitelist bound into the circuit behind the trusted
+  `--groth16-vk`. The verifier must independently select the key for the intended circuit.
 
 ## Roadmap / TODO
 

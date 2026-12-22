@@ -28,6 +28,23 @@ pub struct Plan {
     setup: bool,
 }
 
+// Two Pico revisions can have the same guest id but different recursion whitelists.
+// Fail before proving. gnark still checks the actual circuit against the manifest.
+fn check_setup_root(keys: &Path) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        vk_root: [u32; 8],
+    }
+    let manifest: Manifest =
+        serde_json::from_reader(fs::File::open(keys.join("manifest.json"))?)
+            .context("invalid Groth16 manifest.json (expected an eight-word vk_root)")?;
+    ensure!(
+        manifest.vk_root == pico_verifier::hash::digest_to_u32s(&pico_verifier::shipped_vk_root()),
+        "Groth16 keys target a different Pico whitelist. Use --keys for this Pico revision"
+    );
+    Ok(())
+}
+
 impl Options {
     /// Refuse configuration errors before doing any expensive work. --setup creates its
     /// directory exclusively at the point of use, even if another prover raced this check.
@@ -61,6 +78,9 @@ impl Options {
             !keys.starts_with(public.canonicalize()?),
             "--keys must be outside public/"
         );
+        if !self.setup {
+            check_setup_root(&keys)?;
+        }
         ensure!(
             fs::read_dir(public)?.next().is_none(),
             "use a clean output directory for --groth16"
@@ -261,6 +281,23 @@ fn volume(path: &Path, guest: &str, read_only: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_requires_a_matching_whitelist_before_proving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("manifest.json");
+        let mut root = pico_verifier::hash::digest_to_u32s(&pico_verifier::shipped_vk_root());
+        let manifest = |vk_root| serde_json::json!({"vk_root": vk_root, "nb_public_inputs": 2});
+        fs::write(&path, manifest(root).to_string()).unwrap();
+        check_setup_root(tmp.path()).unwrap();
+        root[0] ^= 1;
+        fs::write(&path, manifest(root).to_string()).unwrap();
+        assert!(check_setup_root(tmp.path()).is_err());
+        for bad in ["{}", r#"{"vk_root":[1]}"#, "invalid"] {
+            fs::write(&path, bad).unwrap();
+            assert!(check_setup_root(tmp.path()).is_err());
+        }
+    }
 
     #[test]
     fn setup_never_overwrites_or_publishes_keys() {
