@@ -4,10 +4,10 @@ use anyhow::Result;
 
 use crate::stmt::{self, PublicStatement};
 
-/// `0x`-optional, case-insensitive, 32 bytes.
+/// `0x`/`0X`-optional, case-insensitive, 32 bytes.
 pub fn normalize_vkey(s: &str) -> Result<String> {
     let t = s.trim();
-    let h = t.strip_prefix("0x").unwrap_or(t).to_ascii_lowercase();
+    let h = crate::public::strip_0x(t).to_ascii_lowercase();
     anyhow::ensure!(
         h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()),
         "--vkey must be 32 bytes of hex (as `pico-lean vkey` prints), got `{s}`"
@@ -90,6 +90,10 @@ mod tests {
         assert_eq!(normalize_vkey(&h).unwrap(), format!("0x{h}"));
         assert_eq!(
             normalize_vkey(&format!("0x{}", h.to_uppercase())).unwrap(),
+            format!("0x{h}")
+        );
+        assert_eq!(
+            normalize_vkey(&format!("0X{}", h.to_uppercase())).unwrap(),
             format!("0x{h}")
         );
         assert!(normalize_vkey("0x1234").is_err());

@@ -59,10 +59,17 @@ impl PublicEnv {
 }
 
 pub fn decode32(h: &str) -> Result<[u8; 32]> {
-    let h = h.strip_prefix("0x").unwrap_or(h);
+    let h = strip_0x(h);
     let v = hex::decode(h).with_context(|| format!("`{h}` is not hex"))?;
     v.try_into()
         .map_err(|v: Vec<u8>| anyhow::anyhow!("expected 32 bytes, got {}", v.len()))
+}
+
+/// `h` without a `0x` or `0X` prefix.
+pub fn strip_0x(h: &str) -> &str {
+    h.strip_prefix("0x")
+        .or_else(|| h.strip_prefix("0X"))
+        .unwrap_or(h)
 }
 
 fn cache_dir() -> Result<PathBuf> {
@@ -703,6 +710,7 @@ mod tests {
     fn hex32_roundtrip() {
         let b = [7u8; 32];
         assert_eq!(decode32(&stmt::hex32(&b)).unwrap(), b);
+        assert_eq!(decode32(&stmt::hex32(&b).replace("0x", "0X")).unwrap(), b);
         assert!(decode32("0x1234").is_err());
         assert!(decode32("zz").is_err());
     }
