@@ -82,7 +82,7 @@ pub fn cache_dir() -> Result<PathBuf> {
 
 /// Where the verifier side keeps the log of building the Challenge (public sources only), so the
 /// path an error names still exists afterwards. One per run, since runs share the cache dir.
-pub fn challenge_log() -> Result<PathBuf> {
+fn challenge_log() -> Result<PathBuf> {
     let dir = cache_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create `{}`", dir.display()))?;
     Ok(dir.join(format!("lake-challenge-{}.log", std::process::id())))
@@ -97,7 +97,7 @@ fn binary_id() -> Result<String> {
 
 /// Cache key: binary, toolchain, lake manifest, the project's own public modules (see
 /// [`local_modules_digest`]), module list and the statement format.
-pub fn cache_key(
+fn cache_key(
     binary: &str,
     toolchain_version: &str,
     manifest: &str,
@@ -444,7 +444,7 @@ pub fn expectation(
 
 /// Units of `export` that use a public name but are not exactly the published unit: some member
 /// names missing from the tree, or a different unit digest. Returns their first member names.
-pub fn mismatched_public_units(tree: &PublicEnvTree, export: &[u8]) -> Result<Vec<String>> {
+fn mismatched_public_units(tree: &PublicEnvTree, export: &[u8]) -> Result<Vec<String>> {
     let ef = stmt::parse_export(export)?;
     let a = stmt::canon::Analysis::new(&ef)?;
     let mut bad = Vec::new();

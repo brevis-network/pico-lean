@@ -48,7 +48,7 @@ fn has_lakefile(dir: &Path) -> bool {
 }
 
 /// Accept exactly [`LEAN_TOOLCHAIN`] in a `lean-toolchain` file's contents.
-pub fn check_toolchain_pin(contents: &str) -> Result<()> {
+fn check_toolchain_pin(contents: &str) -> Result<()> {
     let pin = contents.trim();
     ensure!(
         pin == LEAN_TOOLCHAIN,
@@ -96,7 +96,7 @@ pub fn module_rel_path(module: &str) -> Option<PathBuf> {
     Some(parts.iter().collect())
 }
 
-pub fn module_name_of_relative(rel: &Path) -> Result<String> {
+fn module_name_of_relative(rel: &Path) -> Result<String> {
     ensure!(
         rel.extension().is_some_and(|e| e == "lean"),
         "`{}` is not a .lean file",
@@ -370,7 +370,7 @@ fn parse_manifest(project: &Path, text: &str) -> Result<Vec<Dependency>> {
 }
 
 /// `LEAN_PATH` for the project and every dependency's build output.
-pub fn lean_path(project: &Path) -> Result<OsString> {
+fn lean_path(project: &Path) -> Result<OsString> {
     let mut dirs = vec![project.join(".lake/build/lib/lean")];
     for dep in dependencies(project)? {
         dirs.push(dep.root.join(".lake/build/lib/lean"));

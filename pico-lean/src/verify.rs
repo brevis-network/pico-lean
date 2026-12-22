@@ -96,7 +96,7 @@ impl<E: Into<anyhow::Error>> From<E> for Failure {
 }
 
 /// Field-by-field differences, for the error message only: acceptance is byte equality.
-pub fn diff(expected: &PublicStatement, found: &PublicStatement) -> Vec<FieldDiff> {
+fn diff(expected: &PublicStatement, found: &PublicStatement) -> Vec<FieldDiff> {
     let mut out = Vec::new();
     let mut cmp = |field, e: String, f: String| {
         if e != f {

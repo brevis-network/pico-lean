@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 
 /// Environment variables under which Pico writes witness data, memory events or per-record
 /// digests to disk or stderr. Any variable whose name contains `DUMP` is refused as well.
-pub const REFUSED_ENV_VARS: &[&str] = &[
+const REFUSED_ENV_VARS: &[&str] = &[
     "MLE_REC_EMULATE_DUMP",
     "DEBUG_MEMORY_EVENTS",
     "DEBUG_LOCAL_MEMORY",
