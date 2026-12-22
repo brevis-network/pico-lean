@@ -40,7 +40,7 @@ pub struct ProveArgs {
     pub threads: Option<std::num::NonZeroUsize>,
     /// Emulation replay workers; `None` = 2 below 32 GB, else Pico's default.
     pub emulation_workers: Option<std::num::NonZeroUsize>,
-    /// log2 of the instructions per chunk (22 or 23); `None` = 23.
+    /// log2 of the instructions per chunk (22 or 23); `None` = chosen from RAM.
     pub chunk_size_log2: Option<u8>,
 }
 
@@ -58,10 +58,42 @@ fn host_mem_gib() -> u64 {
     bytes >> 30
 }
 
-/// Default chunk concurrency for `mem_gib`: all chunk records stay resident during the RISC-V
-/// phase, so each extra chunk in flight costs tens of GB.
-fn default_concurrency(mem_gib: u64) -> usize {
-    (mem_gib.saturating_sub(30) / 35).clamp(1, 4) as usize
+/// Peak resident GiB of a CPU proof with full chunks: `(at concurrency 1, per extra chunk in
+/// flight)`, measured on a 25-chunk guest. Each in-flight chunk holds a whole proving working set
+/// whose trace shape the whitelist fixes, so guests with fewer chunks than `concurrency` peak
+/// lower.
+fn cpu_peak_model(chunk_log2: u8) -> (u64, u64) {
+    if chunk_log2 <= 22 {
+        (62, 55)
+    } else {
+        (85, 63)
+    }
+}
+
+/// Room left for the OS and the rest of the process when sizing the defaults.
+const HEADROOM_GIB: u64 = 10;
+
+fn cpu_peak_gib(chunk_log2: u8, concurrency: usize) -> u64 {
+    let (first, step) = cpu_peak_model(chunk_log2);
+    first + step * (concurrency as u64 - 1)
+}
+
+/// 2^23 (the stacked height) unless one 2^23 chunk does not fit in RAM: 2^22 peaks about 20 GiB
+/// lower, at the cost of more chunks. GPU builds keep 2^23, the size their figures are for.
+fn default_chunk_log2(mem_gib: u64) -> u8 {
+    if !cfg!(feature = "cuda") && mem_gib > 0 && mem_gib < cpu_peak_gib(23, 1) + HEADROOM_GIB {
+        22
+    } else {
+        23
+    }
+}
+
+/// The most chunks in flight, up to 4, whose peak fits in RAM; at least 1.
+fn default_concurrency(mem_gib: u64, chunk_log2: u8) -> usize {
+    (1..=4)
+        .rev()
+        .find(|&c| cpu_peak_gib(chunk_log2, c) + HEADROOM_GIB <= mem_gib)
+        .unwrap_or(1)
 }
 
 pub fn run(a: ProveArgs) -> Result<()> {
@@ -222,7 +254,9 @@ pub fn run(a: ProveArgs) -> Result<()> {
 
     let elf = load_elf(a.elf.as_deref())?;
     let mem_gib = host_mem_gib();
-    let chunk_log2 = a.chunk_size_log2.unwrap_or(23);
+    let chunk_log2 = a
+        .chunk_size_log2
+        .unwrap_or_else(|| default_chunk_log2(mem_gib));
     if a.skip_precheck {
         eprintln!("warning: --skip-precheck: going to the guest without the native check");
     } else {
@@ -268,7 +302,7 @@ pub fn run(a: ProveArgs) -> Result<()> {
             (n, " (PROVE_CONCURRENCY)".to_string())
         }
         (None, Err(_)) => {
-            let n = default_concurrency(mem_gib);
+            let n = default_concurrency(mem_gib, chunk_log2);
             (
                 std::num::NonZeroUsize::new(n).unwrap(),
                 format!(" (for {mem_gib} GiB RAM)"),
@@ -285,10 +319,21 @@ pub fn run(a: ProveArgs) -> Result<()> {
         builder = builder.emulation_workers(n);
     }
     eprintln!(
-        "settings: concurrency {concurrency}{origin}, chunk size 2^{chunk_log2}, threads {}, emulation workers {}",
+        "settings: concurrency {concurrency}{origin}, chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
+        if a.chunk_size_log2.is_some() { "" } else { " (from RAM)" },
         rayon::current_num_threads(),
         workers.map_or("Pico default".to_string(), |n| n.to_string())
     );
+    if !a.execute_only && !cfg!(feature = "cuda") {
+        let peak = cpu_peak_gib(chunk_log2, concurrency.get());
+        if mem_gib > 0 && mem_gib < peak {
+            eprintln!(
+                "WARNING: a proof with this many chunks can peak at about {peak} GiB, more than the \
+                 {mem_gib} GiB of RAM here: expect heavy swapping. Lower --concurrency, use \
+                 --chunk-size-log2 22, or prove on a larger host or a GPU"
+            );
+        }
+    }
     let log = out.private("prove.log");
 
     if a.execute_only {
@@ -549,10 +594,21 @@ mod tests {
 
     #[test]
     fn default_concurrency_by_memory() {
-        let c = super::default_concurrency;
+        // Thresholds at 2^23: the peak with one more chunk in flight, plus the headroom.
+        let got = [0, 24, 128, 157, 158, 220, 221, 283, 284, 920]
+            .map(|g| super::default_concurrency(g, 23));
+        assert_eq!(got, [1, 1, 1, 1, 2, 2, 3, 3, 4, 4]);
+        let got = [126, 127, 181, 182, 237].map(|g| super::default_concurrency(g, 22));
+        assert_eq!(got, [1, 2, 2, 3, 4]);
+    }
+
+    #[test]
+    fn small_hosts_get_the_smaller_chunk() {
+        let k = super::default_chunk_log2;
+        let small = if cfg!(feature = "cuda") { 23 } else { 22 };
         assert_eq!(
-            [c(0), c(24), c(64), c(100), c(128), c(170), c(920)],
-            [1, 1, 1, 2, 2, 4, 4]
+            [k(0), k(24), k(94), k(95), k(920)],
+            [23, small, small, 23, 23]
         );
     }
 

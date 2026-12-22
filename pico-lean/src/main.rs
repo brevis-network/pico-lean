@@ -116,7 +116,7 @@ enum Cmd {
         #[command(flatten)]
         challenge_arg: ChallengeArg,
         /// Chunk proofs in flight at once; lower means less peak memory
-        /// [default: PROVE_CONCURRENCY, else (RAM GB - 30) / 35 clamped to 1..=4].
+        /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM; see the README].
         #[arg(long, value_name = "N")]
         concurrency: Option<std::num::NonZeroUsize>,
         /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
@@ -126,7 +126,7 @@ enum Cmd {
         #[arg(long, value_name = "N")]
         emulation_workers: Option<std::num::NonZeroUsize>,
         /// Instructions per chunk, as a power of two: 23 or 22 (less memory, more chunks); the
-        /// program id is the same for both [default: 23].
+        /// program id is the same for both [default: from RAM, see the README].
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
         chunk_size_log2: Option<u8>,
     },

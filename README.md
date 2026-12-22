@@ -202,11 +202,12 @@ Reference values measured on a shared machine; expect them to vary. TBD means no
 | `ethlib-smart-mov` | 583M (71) | not measured | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
 | `ethlib-nonce-reuse` | 514M (63) | not measured | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
-Machines: CPU on a 124-core x86 server at the default concurrency (4); GPU on an RTX 5090 32 GB. The
-prove times and memory come from the previous guest build, which took 6% (`ethlib-ecdsa`) to 42%
-(`quick`) more cycles before the guest input was binary-encoded, so they are upper bounds. GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with
-concurrency. The EthLib GPU times include about 2.5 minutes of first public-environment export and
-precheck.
+Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
+see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from the previous
+guest build, which took 6% (`ethlib-ecdsa`) to 42% (`quick`) more cycles before the guest input was
+binary-encoded, so they are upper bounds. GPU memory stays about 29 GB whatever the chunk count; CPU
+memory grows with concurrency, about 85 GiB at concurrency 1. The EthLib GPU times include about 2.5
+minutes of first public-environment export and precheck.
 
 Verify times assume the public environment is cached. The first run for a project also builds that
 cache: 17–47 s and about 1 GB for Lean core only; about 2–2.5 minutes and 5 GB more for each EthLib
@@ -215,7 +216,7 @@ example (about 310,000 public leaves: EthLib plus the Mathlib modules its Challe
 On a 24 GB Apple Silicon Mac, use `--execute-only` and `verify` only. A full proof needs a Linux
 host with about 96 GB of RAM or more, or a Linux host with an NVIDIA GPU: proving one chunk takes
 25–37 GB on top of what is already resident, even at `--concurrency 1`, so a 24 GB machine swaps
-heavily.
+heavily. See [Memory](#memory).
 
 ## Prover
 
@@ -411,14 +412,30 @@ A 32 GB card fits every example above (29 GB used, `ethlib-ecdsa` included). Oth
 
 ### Memory
 
-Peak memory comes from the RISC-V phase: every chunk's record stays resident while up to
-`--concurrency` chunks are proved at once. Whitelist mode fixes the stacked trace height, so
-lowering it is not an option. The knobs:
+Peak memory comes from the RISC-V phase: each chunk proved at once holds a full proving working
+set, whose shape the whitelist fixes, so a CPU proof with many chunks peaks at about:
 
-- `--concurrency N` (same as Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. The default
-  follows detected RAM: `(GB - 30) / 35`, clamped to 1..=4. Lower means less memory, slower proving.
-- `--threads N` (or `RAYON_NUM_THREADS`): prover worker threads [default: all cores].
+| Chunk size | `--concurrency 1` | 2 | 3 |
+|---|---|---|---|
+| 2^23 (default) | ~85 GiB | ~150 GiB | ~207 GiB |
+| 2^22 | ~61 GiB | ~116 GiB | ~171 GiB (estimate) |
+
+(measured on a 25-chunk guest with an earlier guest build. The peak is set by the per-chunk working
+set, not the cycle count, so the figures still hold; a guest with fewer chunks than the concurrency
+peaks lower, e.g. `quick` is one chunk.) The knobs:
+
+- `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. The default is the
+  largest N up to 4 whose peak above, plus 10 GiB, fits in detected RAM: at 2^23, 1 below
+  158 GiB, 2 below 221 GiB, 3 below 284 GiB, else 4. Lower means less memory, slower proving.
+- `--chunk-size-log2 22|23`: instructions per chunk. 2^22 peaks about 20 GiB lower but makes
+  about 1.7x as many chunks. The program id is the same for both. The
+  default is 2^23, or 2^22 on a CPU build when detected RAM is under 95 GiB (one 2^23 chunk plus
+  headroom).
+- `--threads N` (or `RAYON_NUM_THREADS`): prover worker threads [default: all cores]. Little
+  effect on peak memory.
 - `--emulation-workers N`: emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
+
+When RAM is below the peak for the chosen settings, `prove` warns that the run will swap.
 
 `prove` prints the settings it chose before proving. `MEMORY_POOL_SIZE` and the GPU event pool
 affect CUDA builds only.
@@ -575,5 +592,5 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 
 ## Roadmap / TODO
 
-- [ ] Lower prover memory: tune the chunk size, the `--concurrency` default or the allocator.
+- [ ] Lower prover memory further: try another allocator; freed proving memory stays resident.
   Streaming emulation into proving barely helps.

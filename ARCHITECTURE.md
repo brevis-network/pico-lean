@@ -274,7 +274,7 @@ this tool.
 | File | Responsibility |
 |---|---|
 | `pico-lean/src/main.rs` | CLI parsing, subcommand dispatch, exit codes, printing |
-| `pico-lean/src/prove.rs` | the `prove` pipeline, prover settings (concurrency, threads, workers), cost estimate |
+| `pico-lean/src/prove.rs` | the `prove` pipeline, prover settings (concurrency, chunk size, threads, workers) and their memory model, cost estimate |
 | `pico-lean/src/verify.rs` | the `verify` pipeline, `Failure` and its exit codes, byte comparison (`judge`) |
 | `pico-lean/src/public.rs` | the public environment and its cache, Challenge export, `expected_statement` |
 | `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lean --deps`, `leanexport` |
