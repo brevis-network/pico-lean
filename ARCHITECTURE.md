@@ -1,0 +1,337 @@
+# pico-lean architecture
+
+How `pico-lean` is put together: who runs what, what crosses from the prover to the verifier, what
+each side has to trust, and where each piece lives in the code. [README.md](README.md) covers
+installation and usage; this file assumes you have read its "How it works" section.
+
+## The idea in one paragraph
+
+A prover wants to convince a verifier that a Lean 4 theorem, whose statement they agreed on, has a
+proof, without handing over the proof. The prover runs a Lean kernel checker
+([nanoda_lib](https://github.com/ammkrn/nanoda_lib)) on the proof inside a Pico RISC-V guest
+program. The guest succeeds only if the proof checks, and then commits a short `PublicStatement`
+(theorem name, digest of its statement, root of the public environment, axiom whitelist, the
+verifier's challenge). Pico turns that run into a succinct proof. The verifier checks the proof,
+recomputes the `PublicStatement` it expects from **its own** copy of the challenge, and accepts only
+if the committed bytes are exactly those.
+
+## Overview
+
+```mermaid
+flowchart LR
+  subgraph Prover["Prover machine (pico-lean prove)"]
+    P1["lake build + leanexport<br/>MyProof closure"] --> P3
+    P2["leanexport public env<br/>(Challenge imports + --public-module)<br/>→ Merkle tree, cached"] --> P3
+    P2 --> PE["own Challenge export<br/>→ expected PublicStatement"]
+    PE -. "must match" .-> P4
+    PE -. "must match" .-> P6
+    P3["prune_for_guest<br/>pruned export + witness"] --> P4["native precheck<br/>(same check_export, child process)"]
+    P4 --> P5["Pico guest<br/>check_export → commit PublicStatement"]
+    P5 --> P6["Pico prover<br/>COMPRESS (default) or Groth16 wrap"]
+  end
+  subgraph Verifier["Verifier machine (pico-lean verify)"]
+    V1["verify proof<br/>COMPRESS: vkey pin + verify_compress<br/>Groth16: gnark verify"] --> V3
+    V2["own Challenge.lean export<br/>+ own public env root<br/>→ PublicStatement::expected"] --> V3["committed bytes ==<br/>expected.encode() ?"]
+  end
+  P6 -- "public/: proof + committed.bin" --> V1
+  C(["agreed: Challenge.lean, theorem name,<br/>--public-module list, verifier challenge,<br/>guest program id"]) -.-> Prover
+  C -.-> Verifier
+```
+
+Only `out/public/` crosses the line. `out/private/` (exports, guest input, logs) stays with the
+prover.
+
+## Components
+
+### Crates and directories
+
+| Path | What it is |
+|---|---|
+| `pico-lean/` | The host CLI. Builds and exports Lean, prepares guest input, runs the precheck, drives the Pico prover, and verifies. Links Pico's prover (`sdk/prover`), verifier and VM by git revision (`pico-lean/Cargo.toml`). |
+| `guest/statement/` | `pico-lean-statement`: the code **shared by the guest and the host**. Export parsing (through nanoda), canonical digests, the public-environment Merkle tree, the checking procedure `check_export`, guest I/O types and the `PublicStatement` encoding. |
+| `guest/src/main.rs` | The guest program: about 20 lines that read the input, call `check_export`, and commit or panic. |
+| `guest/vendor/nanoda_lib/` | Vendored nanoda_lib at `7aa17cf`, with the one patch in [`guest/vendor/PATCHES.md`](guest/vendor/PATCHES.md). |
+| `guest/elf/pico-lean-guest.elf` | The prebuilt guest; `pico-lean/build.rs` embeds it into the CLI. |
+| `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. |
+| `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 test, Lean fixtures and export generators. |
+| `bench/` | Phase-by-phase measurement of one sample ([`bench/README.md`](bench/README.md)). |
+
+This repository is one Cargo workspace (`pico-lean` and `guest/statement`); the guest is a
+separate crate built with `cargo pico build`.
+
+### CLI subcommands (`pico-lean/src/main.rs`)
+
+| Command | Who runs it | What it does |
+|---|---|---|
+| `prove` | prover | The whole host pipeline below. `--execute-only` stops after one guest run without proving. |
+| `verify` | verifier | Checks a `public/` directory against the verifier's own Challenge (below). |
+| `statement` | either | Prints the `PublicStatement` a correct proof commits (`public::expectation`). |
+| `env-root` | either | Prints the public-environment root (`public::public_env`). |
+| `vkey` | either | Prints the guest program id of an ELF (`vkey::vkey_of_elf`). |
+| `decode` | either | Decodes `committed.bin` to JSON. |
+| `__precheck` | internal | Hidden. The child process the precheck runs in (`precheck::check_in_process`). |
+
+### Prover pipeline (`prove::run`)
+
+1. **Refuse leaky settings.** `safety::refuse_debug_env` stops if any Pico variable that dumps
+   witness data is set (`safety::REFUSED_ENV_VARS`, or any name containing `DUMP`).
+2. **Export the proof.** `lean::Toolchain::lake_build`, then `Toolchain::export` runs the
+   toolchain's `leanexport` on the proof module, restricted to the theorem: the theorem plus its
+   whole dependency closure, as NDJSON (`private/export.ndjson`). Only Lean v4.36.0 is accepted
+   (`lean::LEAN_TOOLCHAIN`), because its exporter writes format 3.1.0, the only one the guest
+   parses.
+3. **Export the Challenge** (`public::export_challenge`).
+4. **Load the public environment** (`public::public_env`). The modules the Challenge imports, plus
+   every `--public-module`, are exported in full, turned into a Merkle tree
+   (`pubenv::build_public_env_with`) and cached as `env-<key>.json` under `$PICO_LEAN_CACHE`,
+   `$XDG_CACHE_HOME/pico-lean` or `~/.cache/pico-lean`. The key (`public::cache_key`) covers the
+   `pico-lean` binary's own hash, the toolchain, `lake-manifest.json`, the project's local modules
+   and the module list. From the Challenge export and this environment, compute the expected
+   statement (`public::expected_statement`), exactly as the verifier will.
+5. **Split the closure** (`pubenv::prune_for_guest`). Each *unit* (one declaration, or a whole
+   inductive block) of the proof's closure is public if all its names are leaves with the same
+   unit digest, private if none are. A partly public unit, or a public name whose unit digest
+   differs from the published one or whose leaf is not axiom-clean, is refused. Private units are kept whole.
+   Of public units only what stating them needs is kept, and public theorems lose their proofs.
+   The result is the guest export plus a `PublicWitness`: a Merkle membership proof for every
+   public name and a non-membership proof for every private one.
+6. **Native precheck** (`precheck::run`). Runs the same `check_export` natively in a child process
+   (nanoda can panic or exit on bad input), with a model of the guest's allocator
+   (`heapsim`) that stops the child with exit 75 if the guest would run out of heap. It must
+   produce exactly the expected statement. Its output is a cycle and chunk estimate. It is only a
+   time saver: the prover controls it, so nothing relies on it.
+7. **Prove** with a fresh 32-byte salt from the OS RNG, in Pico whitelist mode
+   (`Prover::builder(..).shipped_whitelist()`). Default: `prove_to(.., Phase::Compress)`, then a
+   self-check with `pico_verifier::verify_compress`. With `--groth16`: `prove_evm`, then gnark
+   (`groth16::Plan::prove`) and a self-check of the proof file. Either way the committed bytes
+   must equal the expected statement before anything is written to `public/`.
+
+Output that can quote private source never reaches the terminal: the private `lake build` log, the
+export and pruning errors (`prove::private_error`), the precheck child's stderr, the guest's
+stdout/stderr (`safety::Redirect`) and gnark's output all go to logs in `private/`.
+
+`--execute-only` is a dry run: it writes `public/committed.bin` and `statement.json` whatever the
+guest committed and only prints whether it matches the challenge. Its `public/` has no proof and is
+not something to hand over.
+
+### Guest (`guest/src/main.rs`, `checker::check_export`)
+
+The guest reads four inputs (`guest_input_elements`): salt, `GuestRequest`, the pruned export, and
+the `PublicWitness`. `check_export` then:
+
+1. requires export format 3.1.0 and no unsafe or partial declaration;
+2. parses the export with nanoda's parser and computes canonical digests (`canon::Analysis`);
+3. checks the witness: each declaration has exactly one entry; a unit claimed public must verify
+   by membership against `request.public_env_root` with its own unit digest and `axioms_ok`; a
+   private name must verify by non-membership (the two adjacent leaves around it, or the
+   first or last leaf at an end);
+4. enforces the policy: no private axiom or `Quot`; every public axiom in the whitelist (by
+   declaration digest, so a stronger axiom under the same name fails) and never `sorryAx`; the
+   kernel's special names (`KERNEL_NAMES`) only from the public environment; private inductive
+   blocks in Lean's staged form (`check_block_staging`, which also rules out upstream nanoda
+   issues #95, #100 and #101);
+5. requires the target to be a private theorem and computes its statement digest;
+6. turns public theorems into axioms of the same type (their proofs are never used), then
+   type-checks every private declaration with nanoda, in export order.
+
+Any failure panics, so the run exits non-zero and no proof exists. On success the guest commits
+`PublicStatement::encode()`. The salt is read and never committed: it only makes the execution
+trace, and so its public commitments, different for every proof.
+
+### Verifier (`verify::run`)
+
+1. **Check the proof.**
+   - COMPRESS: read `bundle.bin`, require its `vm_vk` digest to equal `--vkey` (exit 3; an undecodable bundle is exit 4), then
+     `pico_verifier::verify_compress(bundle, proof.bin, committed.bin)` (exit 4).
+   - Groth16 (`groth16::verify`): the verifying key must come from outside `public/`. The verifier
+     builds gnark's public inputs itself, the program id in BN254 form
+     (`vkey::vkey_hash_bn254(--vkey)`) and `committed.bin`, and runs `pico-gnark -cmd verify`. A
+     proof gnark rejects, including one for another program id, is exit 4.
+2. **Rebuild the expected statement** (`public::expectation`): build and export **its own**
+   Challenge, load **its own** public environment, and call `PublicStatement::expected`. The
+   target name is the verifier's `--theorem`, never read from the proof.
+3. **Compare bytes** (`verify::judge`): `committed.bin` must equal `expected.encode()`. A
+   difference is exit 5, with a field-by-field diff for the message only.
+4. Print the theorem's type, pretty-printed from the verifier's own export (`pretty::target_type`),
+   and `VERIFIED`.
+
+`statement.json` is never read. The exit codes (`verify::Failure::exit_code`) are listed in the
+README.
+
+## Data formats
+
+### Guest input
+
+Four byte vectors, read in order with `read_vec` (`lib.rs`, `guest_input_elements`):
+
+| # | Content | Encoding |
+|---|---|---|
+| 1 | salt | 32 random bytes |
+| 2 | `GuestRequest { target, axiom_whitelist, public_env_root, verifier_challenge }` | bincode |
+| 3 | the pruned Lean export | NDJSON, export format 3.1.0 |
+| 4 | `PublicWitness { leaf_count, public: [(key, MembershipProof)], private: [(key, NonMembershipProof)] }` | bincode |
+
+### `PublicStatement` (the committed bytes)
+
+`PublicStatement::encode` writes the fields in this order, with no padding; `decode` refuses
+trailing bytes. Integers are little-endian, strings are a `u32` length followed by UTF-8.
+
+| Field | Bytes | Meaning |
+|---|---|---|
+| `format_version` | u32 | `FORMAT_VERSION`, currently 1 |
+| `checker_id` | 32 | SHA-256 of `"pico-lean/checker/v1\0"`, the nanoda commit, the patch name and `GUEST_VERSION` (`checker_id()`) |
+| `lean_export_format` | string | always `"3.1.0"`, a constant, not the prover's claim |
+| `target` | string | the theorem's full name |
+| `statement_digest` | 32 | digest of the theorem's type and of every unit that type reaches (`Analysis::statement`) |
+| `public_env_root` | 32 | root of the public-environment Merkle tree |
+| `axiom_whitelist_digest` | 32 | digest of the admitted axioms, each by name and declaration digest |
+| `verifier_challenge` | 32 | the verifier's nonce, or zeros with `--no-verifier-challenge` |
+
+### Digests
+
+All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
+
+- **Declarations** hash bottom-up over expressions. Binder names and binder info are left out (the
+  kernel ignores both); universe parameter names are kept. Names are encoded as structured
+  component lists, never as dotted strings, so `foo.bar` and `«foo.bar»` differ.
+- A **unit** is one declaration, or a whole inductive block (types, constructors, recursors),
+  hashed together.
+- The **statement digest** covers the target's name and type, and every unit its type reaches:
+  definitions with their values, theorems by type only, inductive blocks whole. So a Challenge-local
+  `def` is part of the statement.
+- The **public-environment tree** has one leaf per declaration name, sorted by name key:
+  `leaf = H(0 ‖ len ‖ key ‖ unit digest ‖ axioms_ok)`, `inner = H(1 ‖ left ‖ right)`, padded with
+  zeros to a power of two, and `root = H("pico-lean/env-root/v1\0" ‖ leaf count ‖ top)`. Because the
+  root binds the leaf count, two leaves can be shown adjacent, which is how a name is proved
+  absent. `axioms_ok` says the unit's whole dependency closure, proofs included, uses only
+  whitelisted axioms; units that fail stay in the tree (so their names cannot be reused
+  privately) but cannot be loaded.
+
+### Output files (`layout.rs`)
+
+| File | Mode | Content |
+|---|---|---|
+| `public/committed.bin` | both | the committed `PublicStatement` bytes |
+| `public/proof.bin` | COMPRESS | the COMPRESS proof (`export_compress_v5`) |
+| `public/bundle.bin` | COMPRESS | the verifying-key bundle; its `vm_vk` is the program id |
+| `public/proof.data` | Groth16 | the gnark proof |
+| `public/statement.json` | both | informational JSON; never read by `verify` |
+| `private/*` | both | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700) |
+
+## What is public, what is private
+
+| Public (in `public/` or agreed beforehand) | Private (never leaves the prover) |
+|---|---|
+| `Challenge.lean` and any project-local module it imports | `MyProof.lean` and the proof terms |
+| theorem name, `--public-module` list, toolchain and dependency revisions | private helper lemmas and definitions |
+| the verifier challenge | the exports in `private/`, the guest input |
+| the guest program id | the salt (never written to disk) |
+| the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | logs, which can quote private source |
+
+COMPRESS is not zero-knowledge: its public values reveal the chunk count and other size
+information. See the README's "Security and limitations" for what leaks.
+
+## Trust assumptions
+
+What a verifier relies on when it accepts:
+
+- **The guest program id** (`--vkey`). It names the exact guest ELF: nanoda at `7aa17cf` with the
+  vendored patch, the `pico-lean-statement` crate, and `guest/src/main.rs`. Take it from a trusted
+  source or from your own build of the guest, never from the prover.
+- **Pico.** Its prover and verifier are sound, and the verifier's shipped recursion whitelist
+  matches the prover's Pico revision (otherwise exit 4).
+- **For Groth16, the verifying key.** Whoever runs setup can forge proofs; `--setup` keys are for
+  tests only. The key must come from a setup you trust, independently of the proof.
+- **The verifier's own Lean side.** Its toolchain and `leanexport` produce the Challenge export and
+  the public environment from which the expected statement is computed.
+- **The public environment.** Its declarations are loaded without kernel checking, and their
+  `axioms_ok` flags come from the same build output. A downloaded `.olean` cache is trusted as
+  well. The verifier decides the `--public-module` list; any module added is trusted wholesale.
+- **The `pico-lean verify` binary**, built from the same source as the pinned guest.
+
+What a verifier does **not** rely on: anything the prover's host does (export, pruning, witness
+construction, precheck); the prover's `statement.json`; the target name inside the proof (it must
+match the verifier's `--theorem`). A malicious prover can hand-write any export or witness; only the
+guest's checks and the verifier's byte comparison stand between it and a false accept, which is why
+`tests/MATRIX.md` re-runs every host rejection with the host bypassed.
+
+The guarantee is about nanoda, not the official Lean kernel. Soundness bugs in nanoda are bugs of
+this tool.
+
+## Module map
+
+| File | Responsibility |
+|---|---|
+| `pico-lean/src/main.rs` | CLI parsing, subcommand dispatch, exit codes, printing |
+| `pico-lean/src/prove.rs` | the `prove` pipeline, prover settings (concurrency, threads, workers), cost estimate |
+| `pico-lean/src/verify.rs` | the `verify` pipeline, `Failure` and its exit codes, byte comparison (`judge`) |
+| `pico-lean/src/public.rs` | the public environment and its cache, Challenge export, `expected_statement` |
+| `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lean --deps`, `leanexport` |
+| `pico-lean/src/precheck.rs` | the native precheck child and its estimate |
+| `pico-lean/src/heapsim.rs` | global allocator that models the guest heap in the precheck child |
+| `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 verify |
+| `pico-lean/src/vkey.rs` | program id from an ELF or a bundle, BN254 form, statement JSON |
+| `pico-lean/src/layout.rs` | the `public/` and `private/` directories |
+| `pico-lean/src/safety.rs` | refused debug variables, stdout/stderr redirect, open-file limit |
+| `pico-lean/src/pretty.rs` | pretty-print the target's type from the verifier's export |
+| `pico-lean/src/witness.rs` | test-only guest-input corruptions (`test-faults` feature) |
+| `pico-lean/src/stmt.rs` | re-export of the statement crate, hex helper |
+| `guest/statement/src/lib.rs` | constants (`checker_id`, axioms, kernel names), I/O types, `PublicStatement` |
+| `guest/statement/src/canon.rs` | export parsing, canonical digests, units, statement digest, whitelist digest |
+| `guest/statement/src/checker.rs` | `check_export` (the guest's check), `check_block_staging`, `build_witness` |
+| `guest/statement/src/merkle.rs` | the public-environment tree, membership and non-membership proofs |
+| `guest/statement/src/pubenv.rs` | building the tree from a full export; `prune_for_guest` |
+| `guest/src/main.rs` | guest entry point |
+
+## Changing the guest
+
+The program id is a function of the guest ELF, and the ELF contains `guest/src`, all of
+`guest/statement` (shared with the host), the vendored nanoda and the pinned `pico-sdk`. It also
+includes the patched `sha2` fork named in `guest/Cargo.toml`. Any change there, even one that only
+moves lines (panic locations are compiled in), can give a new program id that every verifier must
+re-pin: always rebuild and re-check the id. A
+change to what the guest accepts should also bump `GUEST_VERSION` (or `NANODA_PATCH` for a nanoda
+change), which changes `checker_id` and so the committed statement. After rebuilding, copy the ELF
+over `guest/elf/pico-lean-guest.elf` and update the id in the README; see the README's "Do I need to
+install Pico?" for the build and reproducibility notes.
+
+## Tests
+
+- **Unit tests:** `cargo test` at the repository root runs the CLI's tests and the statement crate's
+  tests (`guest/statement/src/tests.rs` and `guest/statement/tests/`, whose `upstream/` directory holds
+  reproducers of nanoda upstream issues).
+- **Test matrix:** [`tests/MATRIX.md`](tests/MATRIX.md) lists every positive and negative case and
+  the layer that must reject it; `tests/run_matrix.sh` drives them through the CLI and needs a
+  `pico-lean` built with `--features test-faults` (below).
+- **Groth16:** `tests/run_groth16.sh` (slow; needs a gnark backend).
+
+### Test faults
+
+A `pico-lean` built with `--features test-faults` accepts `prove --fault <kind>:<arg>`
+(repeatable), so a negative case can reach the guest instead of being refused by the host. Without
+the feature, `--fault` is hidden and refused. The kinds (`witness.rs`):
+
+| Kind | Effect |
+|---|---|
+| `env-root:<hex32>` | send another public-environment root in the request |
+| `whitelist-add:<axiom>` | add an axiom from the export to the request's whitelist |
+| `claim-private:<name>` | move a public entry to the private list with an empty non-membership proof |
+| `claim-public:<name>` | move a private entry to the public list with a dummy membership proof |
+| `bad-member-path:<name>` | flip a bit in a public entry's Merkle path |
+| `nonmember-gap:<name>` | give a private name two bracketing leaves that are not adjacent |
+| `dup-member:<name>` | duplicate a public entry |
+| `forge-env:<ndjson>` | build a consistent forged public environment (the real leaves with their own flags, plus every declaration of the given export marked axiom-clean) before pruning |
+| `force-private:<name>` / `force-public:<name>` | skip pruning and host policy; send the whole export with the named declarations forced private (empty proof) or public (real path) |
+
+Combined with `--export <ndjson> --skip-precheck --execute-only`, these drive the "B" and "G" cases
+of the matrix.
+
+## Adding an example
+
+1. Make a lake project pinned to `leanprover/lean4:v4.36.0`, with `Challenge.lean` (the statement,
+   proof `sorry`) and `MyProof.lean` (the same theorem, proved) as modules of a `lean_lib`. Put
+   definitions the statement uses in a module both files import, as `sum-list-reverse` does with
+   `Defs.lean`. For lake dependencies, pin them in `lake-manifest.json`.
+2. Run `pico-lean prove … --execute-only` and check `matches the challenge's: true` and the chunk
+   count; then a full `prove` and `verify`.
+3. Add a row to the README's example table and, once measured, to its cost table.
