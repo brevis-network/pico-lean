@@ -973,6 +973,18 @@ fn leaves_are_prepared_a_bounded_number_at_a_time() {
     assert_eq!(most(1), 1);
     assert_eq!(most(3), 3);
     assert_eq!(most(64), MOST_LEAVES_AT_ONCE);
+    // And the terminal is told the number that are in work, not the number asked for.
+    let line = |jobs| checks_line(46, jobs, true, Path::new("out/private/split"));
+    assert!(
+        line(64).contains("46 leaf run(s), 8 at a time, then"),
+        "{}",
+        line(64)
+    );
+    assert!(
+        line(3).contains("46 leaf run(s), 3 at a time, then"),
+        "{}",
+        line(3)
+    );
 }
 
 /// Refuses every leaf, and counts the leaves it was given.

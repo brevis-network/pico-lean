@@ -761,6 +761,21 @@ fn clear(dir: &Path) -> anyhow::Result<()> {
     crate::leaf::private_dir(dir).with_context(|| format!("cannot create `{}`", dir.display()))
 }
 
+/// For the terminal, before the leaves are checked: how many there are and how many are in
+/// work at once, which is what [`run_pending`] allows and not what was asked for.
+fn checks_line(leaves: usize, jobs: usize, emulated: bool, dir: &Path) -> String {
+    format!(
+        "native check of {leaves} leaf run(s), {} at a time{}; details in {} (private)",
+        jobs.clamp(1, MOST_LEAVES_AT_ONCE),
+        if emulated {
+            ", then each leaf's guest in the emulator for its exact global rows"
+        } else {
+            ""
+        },
+        dir.display()
+    )
+}
+
 /// The split precheck of `pico-lean prove`: profile the unsplit check, cut, check every leaf
 /// and the aggregator natively, and require the expected statement. The plan and the progress go
 /// to stderr without a private name; what names declarations goes to files under `a.dir`.
@@ -892,15 +907,8 @@ fn run_profiled(
     }
 
     eprintln!(
-        "native check of {} leaf run(s), {} at a time{}; details in {} (private)",
-        planned.len(),
-        a.jobs,
-        if a.counter.is_some() {
-            ", then each leaf's guest in the emulator for its exact global rows"
-        } else {
-            ""
-        },
-        a.dir.display()
+        "{}",
+        checks_line(planned.len(), a.jobs, a.counter.is_some(), a.dir)
     );
     let job = Job {
         guest_export: a.guest_export,
