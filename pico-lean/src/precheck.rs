@@ -319,6 +319,23 @@ pub(crate) fn output_within(
     }
 }
 
+/// For a child of `pico-lean`, first thing: end with the parent. A check or an emulation runs
+/// for minutes. A parent that is killed by its process id, not from the terminal (which reaches
+/// the whole group), would leave it running, and it would later write a leaf's files under
+/// another run on the same directory. On Linux the kernel is asked to kill this process when
+/// the thread that started it ends, which waits for it; elsewhere nothing is done.
+pub fn end_with_parent() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: two calls of the C library on this process's own state, with constant arguments.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        // The parent ended before the request was made: this process belongs to init now.
+        if libc::getppid() == 1 {
+            libc::_exit(1);
+        }
+    }
+}
+
 /// The child: check, then print the statement the guest would commit, as hex.
 pub fn check_in_process(
     export: &Path,
@@ -328,6 +345,7 @@ pub fn check_in_process(
     checker: Checker,
     progress: Option<&Path>,
 ) -> Result<()> {
+    end_with_parent();
     // Before the heap model starts, so a large input cannot end the child with the heap exit.
     #[cfg(feature = "test-faults")]
     if std::env::var_os(HANG_VAR).is_some() {
@@ -391,6 +409,7 @@ pub fn passes_unsealed(
 
 /// The child of [`passes_unsealed`]: success exactly when the unsealed check accepts.
 pub fn unsealed_in_process(export: &Path, request: &Path, witness: &Path) -> Result<()> {
+    end_with_parent();
     let export = std::fs::read(export)?;
     let request = stmt::decode_request(&std::fs::read(request)?)?;
     let witness = stmt::decode_witness(&std::fs::read(witness)?)?;

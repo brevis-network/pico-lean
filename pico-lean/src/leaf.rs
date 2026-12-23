@@ -495,6 +495,7 @@ impl Emulated {
 /// global row count. What the guest prints, and one line per record of the run, go to stderr,
 /// which the parent points at a private log.
 pub fn emulate_in_process(dir: &Path, chunk_log2: u8, counters: NonZeroUsize) -> Result<()> {
+    precheck::end_with_parent();
     let elf = crate::vkey::Program::Leaf.embedded_elf()?;
     let input = read_input(dir)?;
     let record = std::fs::read(dir.join(RECORD))?;
@@ -546,6 +547,7 @@ fn read_checked(record: &[u8], lists: &[u8]) -> Result<LeafChecked> {
 /// The child: the leaf's check under the allocator model, over the files of `dir`. Writes the
 /// record and the lists there, and prints what the model counted.
 pub fn check_in_process(dir: &Path, heap_limit: u64) -> Result<()> {
+    precheck::end_with_parent();
     let progress = precheck::Progress::create(&dir.join(PROGRESS))?;
     heapsim::start(heap_limit);
     // In the order the leaf guest reads them.

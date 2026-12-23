@@ -268,6 +268,7 @@ pub fn run(
 /// profile goes to `out`, the lookups of every check beside it. So a proof the leaves would
 /// refuse is refused here, before anything is cut.
 pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &Path) -> Result<()> {
+    precheck::end_with_parent();
     // One witness entry per declaration name, and at most one row per private name. Counted, and
     // the rows and the recorder reserved, before the model starts.
     let (public, private) = {
