@@ -267,9 +267,10 @@ the corpus tests over a directory of exports.
 ## Split proofs (native)
 
 A proof too large for one run of the guest is checked as several leaves and one aggregator
-(`prove --split`). This build checks a split natively: every leaf's check and the aggregator's
-function run as host code, the same code the leaf and aggregator guests will run. No guest is
-executed in these cases, so "L1" here is the leaf precheck and the native aggregator walk.
+(`prove --split`). These cases check a split natively: every leaf's check and the aggregator's
+function run as host code, the same code the leaf and aggregator guests run. No proof is made
+in them, so "L1" here is the leaf precheck and the native aggregator walk; SP7 runs the leaf
+guest in the emulator.
 
 `run_split.sh` drives the CLI (`PL` built with `test-faults`):
 
@@ -281,12 +282,14 @@ executed in these cases, so "L1" here is the leaf precheck and the native aggreg
 | SP4 | every two-leaf cut, and one unit a leaf (`--fault split-at:<positions>`) | examples/sum-list-reverse | every cut accepted with the same statement |
 | SP5 | the same split twice | examples/sum-list-reverse | same `committed.bin`, another leaf record (fresh salt per leaf) |
 | SP6 | a leaf's witness changed after the host built it (`--fault leaf-witness-flip:0`) | examples/sum-list-reverse | **the leaf's check** refuses it (the error is in that leaf's `precheck.log`); no `committed.bin` |
-| SP7 | `--split always` without `--execute-only` | examples/sum-list-reverse | non-zero exit after the native checks ("cannot make them yet"); `public/` empty |
 | SP8 | private names on the terminal in every run of this table | — | none |
 | SP9 | a proof that needs the proof of an earlier private theorem unfolded, in one run (`--split never`) and in several parts (`--split always`) | `guest/statement/tests/split/Unfold.lean` as a project | one run accepts it with the expected statement (the single run does not seal); in several parts exit 1 from the native check: the terminal says why and what to do (state that theorem as a definition; the linter option), and names no declaration; `private/refused-declaration.log` names the proof that failed |
 | SP10 | the same proof with that theorem stated as a definition, one unit a leaf | `split/UnfoldDef.lean` as a project | accepted, same statement |
 | SP12 | the leaf guests of SP3 in the emulator | examples/sum-list-reverse | every leaf's guest ran, committed the record of its native check, and left its exact count of global rows in its directory (`emulated.txt`, with the chunk size and the digest of its input) and in `plan.json` |
 | SP11 | every leaf given everything its units reach (`--fault split-whole-reach:`), against leaves given only what their checks look up (SP4) | examples/sum-list-reverse | same statement; the reduced leaves load fewer public declarations; the run's summary counts 6 of 6 inputs reduced and 0 refused when reduced (0 of 6 reduced under the fault) |
+| SP12 | the stored split of SP2 through the leaf guest in the emulator (`prove-leaf --execute-only`) | examples/quick | every leaf commits the record of its native check |
+| SP13 | `aggregate` on a split whose leaves have no proof; `prove-leaf --leaf 3` on two leaves | examples/quick | refused at once: "leaf 1 of 2 has no proof yet", with the command that proves it; "there is no leaf 3"; no `proof.bin` |
+| SP14 | a stored leaf record changed by one bit, then `prove-leaf` | examples/quick | refused when the split is read back |
 
 The rules themselves are tested in `cargo test -p pico-lean`, through the same host path with the
 leaf check run in-process (`split::tests`, which needs no Lean toolchain except where noted):

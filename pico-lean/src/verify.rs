@@ -20,7 +20,8 @@ pub struct VerifyArgs {
     pub public_dir: PathBuf,
     pub challenge: PathBuf,
     pub project: Option<PathBuf>,
-    pub vkey: String,
+    /// The program ids the verifier accepts: the proof must name one of them.
+    pub vkeys: Vec<String>,
     pub groth16_vk: Option<PathBuf>,
     pub theorem: String,
     /// The checker this verifier expects the guest to have run.
@@ -33,6 +34,8 @@ pub struct VerifyArgs {
 pub struct Verified {
     pub statement: PublicStatement,
     pub target_type: String,
+    /// The program id the proof names: the one of the accepted ids it was checked under.
+    pub vkey: String,
 }
 
 /// Why verification failed; each kind has its own exit code.
@@ -397,20 +400,23 @@ fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(b)
 }
 
-fn verify_compress(dir: &Path, expected_vkey: String, committed: &[u8]) -> Result<(), Failure> {
+/// Checks the COMPRESS proof under the one of `accepted` its bundle names, and returns that id.
+fn verify_compress(dir: &Path, accepted: &[String], committed: &[u8]) -> Result<String, Failure> {
     let envelope = read(dir, layout::PROOF)?;
     let bundle = read(dir, layout::BUNDLE)?;
-    // The bundle's vm_vk is the prover's, so it is held to --vkey here.
+    // The bundle's vm_vk is the prover's, so it is held to --vkey here: the proof is checked
+    // under the id it names only if the verifier listed that id.
     let found_vkey = vkey_of_bundle(&bundle).map_err(|e| Failure::ProofRejected(e.to_string()))?;
-    if found_vkey != expected_vkey {
+    if !accepted.contains(&found_vkey) {
         return Err(Failure::VkeyMismatch {
-            expected: expected_vkey,
+            expected: accepted.join(" or "),
             found: found_vkey,
             shown_by: IdShownBy::Bundle,
         });
     }
     pico_verifier::verify_compress(&bundle, &envelope, committed)
-        .map_err(|e| Failure::ProofRejected(e.to_string()))
+        .map_err(|e| Failure::ProofRejected(e.to_string()))?;
+    Ok(found_vkey)
 }
 
 /// The program id is a public input of a Groth16 proof, so a proof for another guest fails the
@@ -536,7 +542,11 @@ fn read_and_verify_segments(
 }
 
 pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
-    let expected_vkey = normalize_vkey(&a.vkey)?;
+    let accepted = a
+        .vkeys
+        .iter()
+        .map(|v| normalize_vkey(v))
+        .collect::<Result<Vec<String>>>()?;
     let segments_dir = a.public_dir.join(layout::SEGMENTS_DIR);
     let has_segments = std::fs::symlink_metadata(&segments_dir).is_ok();
     let has_single = [layout::COMMITTED, layout::PROOF, layout::GROTH16_PROOF]
@@ -548,13 +558,21 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
             a.public_dir.display()
         )));
     }
+    // A proof without a bundle that names its program is checked under one id.
+    let one_vkey = |what: &str| -> Result<String, Failure> {
+        match &accepted[..] {
+            [expected_vkey] => Ok(expected_vkey.clone()),
+            _ => Err(anyhow::anyhow!("{what} takes exactly one --vkey").into()),
+        }
+    };
 
     enum VerifiedBytes {
         Single(Vec<u8>),
         Segmented(Vec<Vec<u8>>),
     }
 
-    let verified_bytes = if has_segments {
+    // The bytes the proof commits, and the program id it names.
+    let (verified_bytes, vkey) = if has_segments {
         if a.groth16_vk.is_some() {
             return Err(Failure::Input(anyhow::anyhow!(
                 "--groth16 cannot verify a multi-segment COMPRESS proof directory"
@@ -565,20 +583,21 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
                 "segmented proofs require `--checker nanoda`"
             )));
         }
-        VerifiedBytes::Segmented(read_and_verify_segments(
-            &a.public_dir,
-            &segments_dir,
-            expected_vkey,
-        )?)
+        let expected_vkey = one_vkey("a segmented proof")?;
+        let segments =
+            read_and_verify_segments(&a.public_dir, &segments_dir, expected_vkey.clone())?;
+        (VerifiedBytes::Segmented(segments), expected_vkey)
     } else {
         let committed = read(&a.public_dir, layout::COMMITTED)?;
-        if let Some(vk) = &a.groth16_vk {
+        let vkey = if let Some(vk) = &a.groth16_vk {
+            let expected_vkey = one_vkey("--groth16")?;
             verify_groth16(&a.public_dir, vk, &expected_vkey, &committed)?;
+            expected_vkey
         } else {
-            verify_compress(&a.public_dir, expected_vkey, &committed)?;
-        }
+            verify_compress(&a.public_dir, &accepted, &committed)?
+        };
         refuse_contradictory_arguments(a.checker, &committed)?;
-        VerifiedBytes::Single(committed)
+        (VerifiedBytes::Single(committed), vkey)
     };
 
     // The target is the verifier's choice, never the prover's.
@@ -591,15 +610,39 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
         a.checker,
     )?;
     let target_type = crate::pretty::target_type(&e.challenge_export, &target)?;
+    // A proof made in several parts commits the single run's statement under the split
+    // checker's identity. The program `--vkey` pinned decides what its statement means, and
+    // the aggregator commits that identity and the single-run guests never do, so the committed
+    // identity says which of the two expectations the pinned program is held to.
+    let statement = match &verified_bytes {
+        VerifiedBytes::Single(committed) if commits_split_checker(committed) => {
+            if a.checker != Checker::Nanoda {
+                return Err(Failure::Input(anyhow::anyhow!(
+                    "the proof is made in several parts, which only the default checker makes: \
+                     leave out --checker {}",
+                    a.checker.name()
+                )));
+            }
+            e.statement.with_split_checker()
+        }
+        _ => e.statement,
+    };
     let expected = Verified {
-        statement: e.statement,
+        statement,
         target_type,
+        vkey,
     };
     match &verified_bytes {
         VerifiedBytes::Single(committed) => judge(&expected.statement, committed)?,
         VerifiedBytes::Segmented(segs) => judge_segment_chain(&expected.statement, segs)?,
     }
     Ok(expected)
+}
+
+/// Whether the committed statement carries the split checker's identity, as the aggregator of
+/// a proof made in several parts commits it.
+fn commits_split_checker(committed: &[u8]) -> bool {
+    PublicStatement::decode(committed).is_ok_and(|s| s.checker_id == stmt::checker_id_split())
 }
 
 #[cfg(test)]
@@ -794,7 +837,7 @@ mod tests {
             let example_dir = root.join("examples").join(example);
             let dir = example_dir.join("proof/public");
             let committed = read(&dir, layout::COMMITTED).unwrap();
-            if let Err(e) = verify_compress(&dir, id.to_string(), &committed) {
+            if let Err(e) = verify_compress(&dir, &[id.to_string()], &committed) {
                 panic!("{example}: {e}\n{REGENERATE}");
             }
             let committed = PublicStatement::decode(&committed).unwrap();
@@ -831,7 +874,7 @@ mod tests {
             public_dir: d.path().into(),
             challenge: d.path().join("C.lean"),
             project: None,
-            vkey: "00".repeat(32),
+            vkeys: vec!["00".repeat(32)],
             groth16_vk: None,
             theorem: "Foo.t".into(),
             checker: Default::default(),

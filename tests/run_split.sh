@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The split check through the CLI (tests/MATRIX.md, "Split proofs"): `prove --split always
-# --execute-only` on the two small examples. Everything here runs natively; no guest is executed.
+# --execute-only` on the two small examples, and the stored split read back by `prove-leaf` and
+# `aggregate`. Nothing is proved here.
 # Prints one line per case: <id> <PASS|FAIL> <note>. Exit status 1 if any case fails.
 #
 # Environment:
@@ -108,13 +109,35 @@ ok=0
   grep -qE '^error: ' "$L/precheck.log" && ok=1
 record SP6 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 
-# SP7: a split is checked, not proved, by this build: without --execute-only nothing is written.
-D=$W/SP7; rm -rf "$D"; mkdir -p "$D"
-(cd "$S" && "$PL" prove MyProof.lean --theorem $ST --challenge Challenge.lean --out "$D/out" \
-    --split always) >"$D/stdout" 2>"$D/stderr"; RC=$?
+# SP12: the stored split of SP2 through the leaf guest in the emulator (`prove-leaf
+# --execute-only`): every leaf commits the record of its native check. No proof is made.
+D=$W/SP12; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+"$PL" prove-leaf "$D/out" --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
 ok=0
-[[ $RC != 0 && -z $(ls -A "$D/out/public") ]] && grep -q 'cannot make them yet' "$D/stderr" && ok=1
-record SP7 $ok "rc=$RC public/: $(ls -A "$D/out/public" | tr '\n' ' ')"
+[[ $RC == 0 && $(grep -c 'commits the record of its native check' "$D/stderr") == 2 ]] && ok=1
+record SP12 $ok "rc=$RC $(grep -c 'executed in' "$D/stderr") leaf run(s) in the emulator"
+
+# SP13: the aggregator is not proved over leaves that have no proof: refused by leaf, at once.
+D=$W/SP13; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+"$PL" aggregate "$D/out" >"$D/stdout" 2>"$D/stderr"; RC=$?
+ok=0
+[[ $RC != 0 && ! -e $D/out/public/proof.bin ]] &&
+  grep -q 'leaf 1 of 2 has no proof yet' "$D/stderr" && grep -q 'prove-leaf' "$D/stderr" && ok=1
+record SP13 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+"$PL" prove-leaf "$D/out" --leaf 3 >"$D/stdout" 2>"$D/stderr"; RC=$?
+ok=0; [[ $RC != 0 ]] && grep -q 'there is no leaf 3' "$D/stderr" && ok=1
+record SP13:leaf $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+
+# SP14: a stored split is not trusted to be the one that was written: a changed record is
+# refused when the split is read back, before anything is run or proved.
+D=$W/SP14; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+python3 -I - "$D/out/private/split/leaf-000000-000001/record.bin" <<'PY'
+import sys
+b = bytearray(open(sys.argv[1], 'rb').read()); b[150] ^= 1; open(sys.argv[1], 'wb').write(b)
+PY
+"$PL" prove-leaf "$D/out" --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+ok=0; [[ $RC != 0 ]] && grep -qE 'disagree|does not hold together' "$D/stderr" && ok=1
+record SP14 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 
 # SP9, SP10: a proof that needs the proof of an earlier private theorem unfolded. The statement
 # crate's fixture `Unfold` as a project: its `Lib` part and the target's statement are the

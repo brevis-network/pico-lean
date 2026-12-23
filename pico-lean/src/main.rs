@@ -182,9 +182,11 @@ enum Cmd {
         theorem: String,
         #[arg(long)]
         project: Option<PathBuf>,
-        /// Expected guest program id, from a trusted `pico-lean vkey` or the README.
-        #[arg(long)]
-        vkey: String,
+        /// Expected guest program id, from a trusted `pico-lean vkey` or the README. Repeatable:
+        /// the proof must name one of the ids given (the single-run guest's, and the
+        /// aggregator's for a proof made in several parts).
+        #[arg(long = "vkey", required = true, value_name = "VKEY")]
+        vkeys: Vec<String>,
         /// Require a Groth16 proof. Never fall back to COMPRESS.
         #[arg(long, requires = "groth16_vk")]
         groth16: bool,
@@ -325,7 +327,7 @@ fn run(cmd: Cmd) -> ExitCode {
             challenge,
             theorem,
             project,
-            vkey,
+            vkeys,
             groth16: _,
             groth16_vk,
             checker_arg,
@@ -335,7 +337,7 @@ fn run(cmd: Cmd) -> ExitCode {
                 public_dir,
                 challenge,
                 project,
-                vkey,
+                vkeys,
                 groth16_vk,
                 theorem,
                 checker: checker_arg.checker,
@@ -532,6 +534,7 @@ fn verify_cmd(args: verify::VerifyArgs) -> ExitCode {
         Ok(v) => {
             println!("theorem {} : {}", v.statement.target, v.target_type);
             print_statement(&v.statement).unwrap();
+            println!("program id of the proof: {}", v.vkey);
             println!(
                 "VERIFIED: `{}` has a proof accepted by {}",
                 v.statement.target,
@@ -770,6 +773,12 @@ mod tests {
             "0x00",
         ];
         parse(&ok).unwrap();
+        // --vkey can be given more than once: the proof must name one of the ids.
+        let c = parse(&[&ok[..], &["--vkey", "0x01"]].concat()).unwrap();
+        let Cmd::Verify { vkeys, .. } = &c.cmd else {
+            panic!()
+        };
+        assert_eq!(vkeys, &["0x00", "0x01"]);
         // Each of --theorem, --vkey and --challenge is required.
         for missing in ["--theorem", "--vkey", "--challenge"] {
             let at = ok.iter().position(|a| *a == missing).unwrap();
