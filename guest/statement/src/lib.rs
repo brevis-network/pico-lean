@@ -2,8 +2,9 @@
 //!
 //! The verifier reads a Lean export as NDJSON and the guest reads the binary encoding of the same
 //! records. The two front ends decode into one record type and insert through one routine of the
-//! `nanoda_lib` parser (the tests compare the results field by field), and both sides hash the
-//! parsed declarations with [`canon`], so a field the checker uses is a field the digest binds.
+//! `nanoda_lib` parser (a test compares the results field by field on real exports, when it is
+//! given some), and both sides hash the parsed declarations with [`canon`], so a field the
+//! checker uses is a field the digest binds.
 
 pub mod canon;
 pub mod checker;

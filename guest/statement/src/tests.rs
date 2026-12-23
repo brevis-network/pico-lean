@@ -310,8 +310,6 @@ fn guest_input_round_trips() {
     assert!(guest_input_elements(&[7; 32], &req, b"{}", &w).is_err());
 }
 
-/// The witness encoding round-trips a real witness and refuses trailing, truncated and
-/// out-of-range input.
 /// A request followed by more bytes is refused, as a witness and a committed statement are.
 #[test]
 fn a_request_with_trailing_bytes_is_refused() {
@@ -361,6 +359,8 @@ fn a_second_metadata_record_is_refused() {
     parse_export_binary(&encode_export(&text).unwrap()).unwrap();
 }
 
+/// The witness encoding round-trips a real witness and refuses trailing, truncated and
+/// out-of-range input.
 #[test]
 fn witness_encoding_round_trips() {
     use crate::merkle::{MembershipProof, NeighborProof, NonMembershipProof};
