@@ -440,6 +440,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             // One run or none: a check over the heap is an error.
             outcome.in_one_run(limit)?;
         }
+        let too_large = one_run_does_not_fit(&outcome, elements[2].len() as u64, chunk_log2);
         if let precheck::Outcome::Passed(estimate) = &outcome {
             report_estimate(
                 estimate,
@@ -450,8 +451,14 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                 wrap.is_some(),
             );
         }
-        if mode == SplitMode::Auto {
-            split_reason = one_run_does_not_fit(&outcome, elements[2].len() as u64, chunk_log2);
+        match (mode, too_large) {
+            (SplitMode::Auto, reason) => split_reason = reason,
+            // Not refused: the estimate of the rows is a band, and only its high end is over.
+            (SplitMode::Never, Some(reason)) => eprintln!(
+                "WARNING: {reason}, and --split never proves in one run or not at all: such a \
+                 proof fails only at its end. Pass --split auto to prove it in several parts"
+            ),
+            _ => {}
         }
     } else if !can_auto_segment {
         eprintln!(
