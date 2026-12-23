@@ -282,16 +282,21 @@ executed in these cases, so "L1" here is the leaf precheck and the native aggreg
 | SP5 | the same split twice | examples/sum-list-reverse | same `committed.bin`, another leaf record (fresh salt per leaf) |
 | SP6 | a leaf's witness changed after the host built it (`--fault leaf-witness-flip:0`) | examples/sum-list-reverse | **the leaf's check** refuses it (the error is in that leaf's `precheck.log`); no `committed.bin` |
 | SP7 | `--split always` without `--execute-only` | examples/sum-list-reverse | non-zero exit after the native checks ("cannot make them yet"); `public/` empty |
-| SP8 | private names on the terminal in SP1 to SP7 | — | none |
+| SP8 | private names on the terminal in every run of this table | — | none |
+| SP9 | a proof that needs the proof of an earlier private theorem unfolded, in one run (`--split never`) and in several parts (`--split always`) | `guest/statement/tests/split/Unfold.lean` as a project | one run accepts it with the expected statement (the single run does not seal); in several parts exit 1 from the native check: the terminal says why and what to do (state that theorem as a definition; the linter option), and names no declaration; `private/refused-declaration.log` names the proof that failed |
+| SP10 | the same proof with that theorem stated as a definition, one unit a leaf | `split/UnfoldDef.lean` as a project | accepted, same statement |
+| SP11 | every leaf given everything its units reach (`--fault split-whole-reach:`), against leaves given only what their checks look up (SP4) | examples/sum-list-reverse | same statement; the reduced leaves load fewer public declarations, and none of them fell back |
 
 The rules themselves are tested in `cargo test -p pico-lean`, through the same host path with the
 leaf check run in-process (`split::tests`, which needs no Lean toolchain except where noted):
 
 | Test | What it holds |
 |---|---|
-| `every_cut_of_the_tracked_fixtures_gives_the_unsplit_statement` | every two-leaf cut, one unit a leaf, and a new leaf at every second and every third unit, of `guest/statement/tests/split/Chain` and the two accepted `upstream/staged_*` exports |
+| `every_cut_of_the_tracked_fixtures_gives_the_unsplit_statement` | every two-leaf cut, one unit a leaf, and a new leaf at every second and every third unit, of `guest/statement/tests/split/Chain`, of `split/W` (accepted because a checked theorem is an axiom from then on) and of the two accepted `upstream/staged_*` exports |
 | `every_cut_of_the_examples_and_test_projects_gives_the_unsplit_statement` | the same for both small examples, T1 (three variants), T2 and T2dup, from the exports `scripts/gen_exports.sh` writes (`PICO_LEAN_EXPORTS`; skipped when unset) |
-| `a_check_that_needs_an_earlier_proof_moves_the_cut` | `split/Unfold`: a leaf whose check needs the proof of a private theorem of an earlier leaf is refused, and with the unsplit check passed the cut moves until both are in one leaf |
+| `a_proof_that_unfolds_an_earlier_private_theorem_is_refused_in_every_cut` | `split/Unfold`: accepted by the single check and refused by every two-leaf cut, with the failing declaration's name in the private part only; `passes_without_sealing` says the advice applies |
+| `leaves_given_only_what_their_checks_look_up_give_the_unsplit_statement` | every cut again with each leaf reduced to the declarations the profile saw its checks look up (and what the target's statement reaches): same statement, no leaf needing its whole reach, shorter assumed lists |
+| `a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_reach` | a leaf whose reduced input lacks what it needs is refused by its own check, run again with its whole reach, and noted |
 | `a_tampered_leaf_input_is_refused_by_the_leaf_check` | a flipped Merkle sibling, a trailing byte, a missing witness entry: refused by `check_leaf`, with the host sending the input unexamined |
 | `a_declaration_passed_off_as_assumed_is_refused_by_the_aggregator` | a leaf told that a declaration it should check is assumed passes its own check and is refused by `aggregate` |
 | `the_aggregator_and_the_claims_refuse_lists_and_orders_no_leaf_run_gave` | a shortened list, swapped leaves, a dropped target leaf, another salt |

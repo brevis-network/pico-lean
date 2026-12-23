@@ -498,11 +498,11 @@ What the cut cannot do:
 - A declaration that is over a budget alone gets a leaf of its own. One that alone needs more
   than the guest's heap, or more global rows than one proof has, cannot be proved in any cut:
   `prove` stops, and its name is in `out/private/split/refusal.log`.
-- The checker unfolds the proofs of theorems. A declaration whose check needs the proof of an
-  earlier private theorem passes only in the leaf that establishes that theorem: every other
-  leaf has the theorem by its type alone. The leaf check finds this, and the cut is moved so
-  that both are in one leaf (`note: a cut was moved`). So whether a split is accepted can depend
-  on where the cuts are.
+- A cut changes nothing about what is accepted. A private theorem counts as an axiom of its type
+  as soon as it is checked, in one run and in every leaf alike, so a leaf that assumes an
+  earlier theorem checks against exactly what the single run checks against (see
+  [Security and limitations](#security-and-limitations): a proof that unfolds a private
+  theorem's proof).
 - Each leaf has its own salt. Unlike the salt of an unsplit run it is written to disk, with the
   leaf's other files under `out/private/split/`: it has to last until the aggregator has run.
 
@@ -768,7 +768,8 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   fails there even when the theorem is private; in one run it passes. If the theorem is one of
   yours, state it as a definition (`def`): a definition's value stays visible to the proofs
   after it. Lean's linter then suggests `theorem`; `set_option linter.defProp false` silences
-  it.
+  it. When this is why a split is refused, `prove` says so (`Why: ...`); a refusal in one run
+  or in several parts names the declaration that failed in `out/private/refused-declaration.log`.
 - Some honest proofs are rejected because of open nanoda bugs that make it panic on valid input:
   [nanoda_lib#102](https://github.com/ammkrn/nanoda_lib/issues/102) (projection `t.1` out of a
   single-constructor inductive family with indices),

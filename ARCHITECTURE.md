@@ -119,7 +119,14 @@ expected statement.
    running at `--precheck-timeout` (default 30 minutes) is killed and `prove` fails. It must
    produce exactly the expected statement. Its output is a cycle and chunk estimate (from the bytes the
    check allocates and the size of the binary export). It is only a
-   time saver: the prover controls it, so nothing relies on it.
+   time saver: the prover controls it, so nothing relies on it. When the check refuses the proof,
+   `prove` asks once more whether the same check accepts it with checked theorems left as
+   theorems (`passes_without_sealing`, host builds only) and, if so, prints the statement crate's
+   advice; the declaration whose check was running goes to `private/refused-declaration.log`.
+   The profile run, the precheck and the leaf checks call the statement crate's functions, so
+   they seal a checked theorem exactly when the guests do: never in the single run, and in a
+   leaf by a constant of that crate (`LEAF_SEALS_CHECKED_THEOREMS`), part of the split
+   checker's identity; the host has no copy of it.
 7. **Prove** with a fresh 32-byte salt from the OS RNG, in Pico whitelist mode
    (`Prover::builder(..).shipped_whitelist()`). Default: `prove_to(.., Phase::Compress)`, then a
    self-check with `pico_verifier::verify_compress`. With `--groth16`: `prove_evm`, then gnark
@@ -149,9 +156,9 @@ limit of one proof), step 6's precheck is replaced by these, all native and all 
   `LeafWitness`, and `check_leaf`, the code the leaf guest runs, is run on exactly the leaf's
   four input vectors in a child under the heap model. It returns the leaf's 173-byte record and
   the two lists the record commits to. A leaf over the heap or measured over the row limit is
-  cut in two. A leaf whose check is refused although the unsplit check passed needs the proof of
-  an earlier private theorem in its own leaf: it is joined to the leaf before it, up to the
-  declaration that failed (`split::check`).
+  cut in two. A leaf whose check is refused ends the run (`split::check`): a checked theorem is
+  an axiom from then on in every leaf, so no other cut would pass. The single run does not
+  seal, so a proof refused only for this reason passes in one run, which the advice says.
 - *Aggregator* (`split::aggregate`). `aggregate`, the code the aggregator guest runs, walks the
   leaves' lists. Its claims are compared with the SHA-256 of the records the leaf runs returned,
   which stands natively for Pico checking each claim against a leaf proof, and its statement

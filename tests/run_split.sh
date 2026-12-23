@@ -13,7 +13,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=${W:-$PWD/split-work}
 mkdir -p "$W"
 FAILS=0
-PRIVATE_RE='symm_aux|sumList_append|small_fact|_private'
+PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero'
 
 record() { # id ok note
   local verdict=PASS
@@ -100,6 +100,52 @@ D=$W/SP7; rm -rf "$D"; mkdir -p "$D"
 ok=0
 [[ $RC != 0 && -z $(ls -A "$D/out/public") ]] && grep -q 'cannot make them yet' "$D/stderr" && ok=1
 record SP7 $ok "rc=$RC public/: $(ls -A "$D/out/public" | tr '\n' ' ')"
+
+# SP9, SP10: a proof that needs the proof of an earlier private theorem unfolded. The statement
+# crate's fixture `Unfold` as a project: its `Lib` part and the target's statement are the
+# Challenge, the whole file is the proof. `UnfoldDef` states that theorem as a definition.
+unfold_project() { # name -> project dir
+  local d=$W/$1; rm -rf "$d"; mkdir -p "$d"
+  cp "$HERE/../examples/quick/lakefile.toml" "$HERE/../examples/quick/lean-toolchain" "$d/"
+  cp "$HERE/../guest/statement/tests/split/$1.lean" "$d/MyProof.lean"
+  python3 -I -c '
+import sys
+src = open(sys.argv[1] + "/MyProof.lean").read()
+lib = src[src.index("namespace Lib"):src.index("end Lib") + len("end Lib")]
+open(sys.argv[1] + "/Challenge.lean", "w").write(
+    "set_option autoImplicit false\nuniverse u\n\n" + lib
+    + "\n\ntheorem Priv.target : Lib.Same Lib.one Lib.one := sorry\n")' "$d"
+  echo "$d"
+}
+U=$(unfold_project Unfold)
+# In one run the proof passes: the single run does not seal a checked theorem.
+split SP9-never "$U" Priv.target --split never
+ok=0; [[ $RC == 0 ]] && same_statement "$D" "$U" Priv.target && ok=1
+record "SP9:never" $ok "rc=$RC: one run accepts the proof that unfolds a private theorem"
+# In several parts every leaf seals, so it is refused, with the advice.
+split SP9-always "$U" Priv.target --split always
+ok=0
+[[ $RC == 1 && ! -e $D/out/public/committed.bin ]] &&
+  grep -q 'native precheck rejected the proof' "$D/stderr" &&
+  grep -q 'state the theorem whose proof it unfolds as a definition' "$D/stderr" &&
+  grep -q 'linter.defProp' "$D/stderr" &&
+  grep -q 'depth_zero' "$D/out/private/refused-declaration.log" && ok=1
+record "SP9:always" $ok "rc=$RC $(grep -c 'Why:' "$D/stderr") advice line(s)"
+UD=$(unfold_project UnfoldDef)
+split SP10 "$UD" Priv.target --split always --fault "split-at:1,2,3,4"
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == 5 ]] && same_statement "$D" "$UD" Priv.target && ok=1
+record SP10 $ok "the theorem stated as a definition, one unit a leaf: rc=$RC leaves=$(leaves_of "$D")"
+
+# SP11: with everything its units reach in every leaf, the same statement.
+split SP11 "$S" $ST --split always --fault "split-at:$all" --fault "split-whole-reach:"
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == "$UNITS" ]] && same_statement "$D" "$S" $ST && ok=1
+more=$(python3 -I -c '
+import json, sys
+a, b = (json.load(open(p + "/out/private/split/plan.json"))["leaves"] for p in sys.argv[1:3])
+print(sum(l["public"] for l in a) > sum(l["public"] for l in b)
+      and not any(l["given_its_whole_reach"] for l in b))' "$D" "$W/SP4-all")
+[[ $more == True ]] || ok=0
+record SP11 $ok "leaves given their whole reach load more than leaves given their lookups: $more"
 
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""
