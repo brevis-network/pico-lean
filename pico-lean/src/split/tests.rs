@@ -241,14 +241,25 @@ fn tracked(dir: &str, file: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// An export `tests/scripts/gen_exports.sh` wrote, from the directory `PICO_LEAN_EXPORTS`
-/// names. The tests that read one are ignored by default, so that a run without the exports
-/// does not count them as passed: run them with `-- --include-ignored`.
-fn generated(file: &str) -> Vec<u8> {
-    let dir = std::env::var_os("PICO_LEAN_EXPORTS").expect(
-        "set PICO_LEAN_EXPORTS to the directory tests/scripts/gen_exports.sh wrote its exports to",
-    );
-    let path = PathBuf::from(dir).join(file);
+/// The directory `tests/scripts/gen_exports.sh` wrote its exports to, which
+/// `PICO_LEAN_EXPORTS` names. `None`, with a line that says what is missing, when it names
+/// none: the tests that read an export are ignored unless asked for, so that a run without
+/// the exports does not count them as passed, and asked for without the directory they end
+/// here.
+fn exports() -> Option<PathBuf> {
+    let Some(dir) = std::env::var_os("PICO_LEAN_EXPORTS") else {
+        eprintln!(
+            "not run: PICO_LEAN_EXPORTS has to name the directory tests/scripts/gen_exports.sh \
+             wrote its exports to"
+        );
+        return None;
+    };
+    Some(PathBuf::from(dir))
+}
+
+/// An export of that directory. One that is missing there fails the test.
+fn generated(exports: &Path, file: &str) -> Vec<u8> {
+    let path = exports.join(file);
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
@@ -447,6 +458,9 @@ fn every_cut_of_the_tracked_fixtures_gives_the_split_statement() {
 #[test]
 #[ignore = "needs PICO_LEAN_EXPORTS, the exports tests/scripts/gen_exports.sh writes"]
 fn every_cut_of_the_examples_and_test_projects_gives_the_split_statement() {
+    let Some(exports) = exports() else {
+        return;
+    };
     let cases = [
         ("EX-quick-MyProof.ndjson", "Quick", "Quick.eq_chain"),
         (
@@ -463,7 +477,7 @@ fn every_cut_of_the_examples_and_test_projects_gives_the_split_statement() {
     ];
     let mut tried = 0;
     for (file, namespace, target) in cases {
-        let case = Case::new(&generated(file), &[namespace], target);
+        let case = Case::new(&generated(&exports, file), &[namespace], target);
         let n = every_cut_agrees(file, &case);
         eprintln!("{file}: {} private units, {n} splits agree", case.units());
         tried += n;
@@ -648,6 +662,9 @@ fn leaves_given_only_what_their_checks_look_up_give_the_split_statement() {
 #[test]
 #[ignore = "needs PICO_LEAN_EXPORTS, the exports tests/scripts/gen_exports.sh writes"]
 fn leaves_of_the_examples_given_only_what_their_checks_look_up_give_the_unsplit_statement() {
+    let Some(exports) = exports() else {
+        return;
+    };
     let (mut tried, mut followed) = (0, 0);
     for (file, namespace, target) in [
         ("EX-quick-MyProof.ndjson", "Quick", "Quick.eq_chain"),
@@ -662,7 +679,7 @@ fn leaves_of_the_examples_given_only_what_their_checks_look_up_give_the_unsplit_
         ("T2-solution.ndjson", "Bar", "Bar.sumList_reverse"),
         ("T2dup-solution.ndjson", "Bar", "Bar.sumList_reverse"),
     ] {
-        let case = Case::new(&generated(file), &[namespace], target).by_lookups();
+        let case = Case::new(&generated(&exports, file), &[namespace], target).by_lookups();
         tried += every_cut_agrees(file, &case);
         followed += reduced_leaves_check_as_the_unsplit_run(file, &case);
     }
