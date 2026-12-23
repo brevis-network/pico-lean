@@ -504,7 +504,7 @@ mod tests {
     /// record.
     #[test]
     fn chunks_as_the_sdk_does() {
-        let Ok(elf) = crate::prove::load_elf(None) else {
+        let Ok(elf) = crate::checker::Checker::Nanoda.load_elf(None) else {
             return;
         };
         let input = small_guest_input();

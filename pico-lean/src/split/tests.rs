@@ -11,7 +11,7 @@ use std::{
 use super::*;
 use crate::{
     cutter::Budgets,
-    leaf::{InProcess, LeafInput, Outcome, Runner, QUIET},
+    leaf::{Counted, Counter, InProcess, LeafInput, Outcome, Runner, QUIET},
     precheck,
     profile::Profile,
     stmt::{
@@ -39,6 +39,7 @@ fn no_budgets() -> Budgets {
         heap: u64::MAX,
         heap_alone: u64::MAX,
         row_limit: u64::MAX,
+        row_margin_percent: 0,
         chunk_log2: 23,
     }
 }
@@ -183,6 +184,7 @@ impl Case {
             budgets: &self.budgets,
             keys: &self.built.keys,
             jobs: 4,
+            counter: None,
         }
     }
 
@@ -316,12 +318,17 @@ impl Case {
             Some(wanted),
         )
         .unwrap();
-        let request = stmt::decode_request(&input.request).unwrap();
-        let witness = stmt::decode_leaf_witness(&input.witness).unwrap();
-        trace(&names_of(&input.export_ndjson), |observe| {
-            stmt::check_leaf_observed(&request, &input.export, &witness, &input.salt, observe)
-        })
+        follow_leaf(&input)
     }
+}
+
+/// The check of a leaf on its input, followed.
+fn follow_leaf(input: &LeafInput) -> (Trace, bool) {
+    let request = stmt::decode_request(&input.request).unwrap();
+    let witness = stmt::decode_leaf_witness(&input.witness).unwrap();
+    trace(&names_of(&input.export_ndjson), |observe| {
+        stmt::check_leaf_observed(&request, &input.export, &witness, &input.salt, observe)
+    })
 }
 
 /// The argument for reducing a leaf's input, held on every leaf of every cut of `case`: given
@@ -911,7 +918,7 @@ fn a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused(
     assert!(!refused.public.contains("Priv."));
 }
 
-/// Reports every leaf as measured at a million requested bytes per unit.
+/// Reports every leaf as measured at 100 MB requested per unit, 25 MB of it while loading.
 struct Measures;
 
 impl Runner for Measures {
@@ -921,8 +928,8 @@ impl Runner for Measures {
                 checked,
                 measured: Some(precheck::Estimate {
                     heap_peak: 0,
-                    bytes: units.len() as u64 * 1_000_000,
-                    load_bytes: 250_000,
+                    bytes: units.len() as u64 * 100_000_000,
+                    load_bytes: 25_000_000,
                     ..precheck::Estimate::default()
                 }),
             },
@@ -935,10 +942,11 @@ impl Runner for Measures {
 fn a_leaf_measured_over_the_row_limit_is_cut_again() {
     let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
     let want = case.unsplit().unwrap();
-    // A limit that a leaf of one unit meets as measured (a million requested bytes and an
-    // export of a few kilobytes) and a leaf of two (two million) does not.
+    // A limit that a leaf of one unit meets as measured (its checks request 75 MB, and its
+    // export is a few kilobytes) and a leaf of two (175 MB) does not.
     let model = case.built.model;
-    case.budgets.row_limit = model.rows.estimate(model.cycles(1_500_000, 0), 0, 23).high;
+    let between = model.cycles(20_000, 125_000_000, 0);
+    case.budgets.row_limit = model.rows.estimate(between, 0, 23).high;
     let split = case.split(&[], &Measures).unwrap();
     assert_eq!(split.statement.encode(), want);
     assert_eq!(split.leaves.len(), case.units());
@@ -950,18 +958,147 @@ fn a_leaf_measured_over_the_row_limit_is_cut_again() {
     let costs = split.costs();
     assert!(costs
         .iter()
-        .all(|c| c.cycles == model.cycles(1_000_000, c.export_bytes)));
+        .all(|c| c.cycles == model.cycles(c.export_bytes, 75_000_000, 0)));
     assert!(costs
         .iter()
-        .all(|c| c.loading == model.cycles(250_000, c.export_bytes)));
-    // Below what one unit takes, no cut helps.
+        .all(|c| c.loading == model.loading(c.export_bytes) && c.export_bytes < 20_000));
+    // An estimate refuses nothing: under a limit below what one unit is estimated at, every
+    // unit still ends in a leaf of its own.
     case.budgets.row_limit = 1;
-    let refused = case.split(&[], &Measures).unwrap_err();
+    let split = case.split(&[], &Measures).unwrap();
+    assert_eq!(split.leaves.len(), case.units());
+    assert!(split.emulated_lines(1).is_empty());
+}
+
+/// Stands for the emulator: every leaf takes 1,000 units of global rows per unit it holds and
+/// a million cycles, and the counter keeps what it was asked.
+struct Counts(Mutex<Vec<(Range<usize>, Vec<u8>)>>);
+
+impl Counter for Counts {
+    fn count(
+        &self,
+        units: &Range<usize>,
+        _input: &LeafInput,
+        record: &[u8],
+    ) -> anyhow::Result<Counted> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((units.clone(), record.to_vec()));
+        Ok(Counted {
+            cycles: 1_000_000,
+            chunks: 1,
+            rows: 1_000 * units.len() as u64,
+        })
+    }
+}
+
+#[test]
+fn the_emulators_count_decides_a_cut_and_a_refusal() {
+    let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let want = case.unsplit().unwrap();
+    let n = case.units();
+    let counts = Counts(Mutex::new(Vec::new()));
+    let split_with = |case: &Case, counts: &Counts| {
+        let leaves = cutter::leaves_at(&case.built.table, &case.built.model, &case.budgets, &[]);
+        let job = Job {
+            counter: Some(counts),
+            ..case.job()
+        };
+        check(&job, leaves, &InProcess)
+    };
+    // A limit three units of a leaf meet and four do not. The estimate says nothing here (no
+    // budget binds, nothing was measured): the count alone cuts the one leaf until every leaf
+    // is within the limit.
+    case.budgets.row_limit = 3_000;
+    let split = split_with(&case, &counts).unwrap();
+    assert_eq!(split.statement.encode(), want);
+    assert!(split.leaves.len() >= n.div_ceil(3) && split.leaves.len() < n);
+    for leaf in &split.leaves {
+        let counted = leaf.counted.unwrap();
+        assert_eq!(counted.rows, 1_000 * leaf.units.len() as u64);
+        assert!(counted.rows <= 3_000);
+    }
+    assert!(!split.notes.is_empty());
+    assert!(split
+        .notes
+        .iter()
+        .all(|note| note.contains("in the emulator and was cut in two")));
+    // The counter was given each leaf's record as the native check returned it, the leaves
+    // that were cut again included.
+    let asked = counts.0.lock().unwrap().clone();
+    assert!(asked.len() > split.leaves.len());
+    for leaf in &split.leaves {
+        let record = leaf.checked.record.encode().to_vec();
+        assert!(asked.contains(&(leaf.units.clone(), record)));
+    }
+    // What the terminal is shown: a line per leaf, the highest share, the cycles against the
+    // prediction, and no name.
+    let lines = split.emulated_lines(3_000);
+    assert_eq!(lines.len(), split.leaves.len() + 2);
+    assert_eq!(
+        lines[0],
+        format!(
+            "leaf guests run in the emulator (no proof): {0} of {0}",
+            split.leaves.len()
+        )
+    );
+    let first = split.leaves[0].units.len() as u64;
+    assert_eq!(
+        lines[1],
+        format!(
+            "  leaf 1: 1.0M cycles in 1 chunk(s), global rows {} of 3000 ({})",
+            1_000 * first,
+            rows::percent(1_000 * first, 3_000)
+        )
+    );
+    let last = lines.last().unwrap();
     assert!(
-        refused.public.contains("no cut helps"),
+        last.starts_with("  the most global rows of a leaf: 100% of the limit; cycles from "),
+        "{last}"
+    );
+    assert!(lines.iter().all(|line| !line.contains("Priv")));
+    let plan = split.plan_json();
+    assert_eq!(plan["leaves"][0]["emulated"]["global_rows"], 1_000 * first);
+    // One unit alone over the limit: refused on the count, with its name in the private part.
+    case.budgets.row_limit = 999;
+    let refused = split_with(&case, &Counts(Mutex::new(Vec::new()))).unwrap_err();
+    assert!(
+        refused
+            .public
+            .contains("1000 units of global rows in the emulator")
+            && refused.public.contains("no cut helps"),
         "{}",
         refused.public
     );
+    assert!(!refused.public.contains("Priv."));
+    assert!(refused.private.unwrap().contains("Priv."));
+}
+
+/// A counter whose guest does not end as the native check did.
+struct Disagrees;
+
+impl Counter for Disagrees {
+    fn count(&self, _: &Range<usize>, _: &LeafInput, _: &[u8]) -> anyhow::Result<Counted> {
+        anyhow::bail!("the leaf guest committed other bytes than the record of the native check")
+    }
+}
+
+#[test]
+fn a_leaf_whose_guest_disagrees_with_its_native_check_ends_the_run() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let leaves = cutter::leaves_at(&case.built.table, &case.built.model, &case.budgets, &[3]);
+    let job = Job {
+        counter: Some(&Disagrees),
+        ..case.job()
+    };
+    let refused = check(&job, leaves, &InProcess).unwrap_err();
+    assert!(
+        refused.public.contains("did not end as that check did"),
+        "{}",
+        refused.public
+    );
+    assert!(refused.private.unwrap().contains("committed other bytes"));
 }
 
 /// The plan the cutter gives for an input profiled elsewhere, without running its leaves: for
@@ -972,14 +1109,20 @@ fn a_leaf_measured_over_the_row_limit_is_cut_again() {
 /// with `profile.txt.lookups`, which
 /// `pico-lean __profile guest-export.bin request.bin witness.bin profile.txt` writes.
 ///
-/// - `PICO_LEAN_PLAN_CYCLES`: the cycle budget of a leaf (default: the tool's).
+/// - `PICO_LEAN_PLAN_CYCLES`: a cycle budget for a leaf (default: none), and
+///   `PICO_LEAN_PLAN_MARGIN`: the margin under the row limit, in percent (default: the tool's).
 /// - `PICO_LEAN_PLAN_LOAD=reach`: give a leaf everything its units reach, not only what its
 ///   checks look up.
 /// - `PICO_LEAN_PLAN_CUTS`: a file of lines `<first> <end>` in declaration indices of the
 ///   export; the leaves are those and not the cutter's.
 /// - `PICO_LEAN_PLAN_RUN`: leaves to build and check natively, as indices or `first`, `middle`,
-///   `last`, separated by commas. Needs `env.json` in the directory (the public environment, as
-///   `prove` caches it) and `PICO_LEAN_BIN`, a `pico-lean` of this checkout to run as the child.
+///   `last`, separated by commas, or `all`. Needs `env.json` in the directory (the public
+///   environment, as `prove` caches it) and `PICO_LEAN_BIN`, a `pico-lean` of this checkout to
+///   run as the child. Each leaf is also followed in this process: its check of every
+///   declaration must return having looked up what the profile run's check looked up. With
+///   `PICO_LEAN_PLAN_REACH=1` each is run once more with everything its units reach. With
+///   `PICO_LEAN_PLAN_EMULATE=<counters>` the leaf guest is run in the emulator on each input,
+///   for its true cycles and its exact global row count.
 #[test]
 #[ignore = "needs PICO_LEAN_PLAN_DIR"]
 fn plan_of_a_profiled_input() {
@@ -1030,21 +1173,20 @@ fn plan_of_a_profiled_input() {
     );
     let guest_heap = crate::heapsim::guest_heap_bytes(&std::fs::read(elf).unwrap()).unwrap();
     let b = Budgets {
-        cycles: var("PICO_LEAN_PLAN_CYCLES")
-            .map_or(cutter::DEFAULT_LEAF_CYCLES, |c| c.parse().unwrap()),
+        cycles: var("PICO_LEAN_PLAN_CYCLES").map_or(u64::MAX, |c| c.parse().unwrap()),
         heap: guest_heap / 100 * cutter::DEFAULT_LEAF_HEAP_PERCENT,
         heap_alone: guest_heap,
         row_limit: rows::LIMIT,
+        row_margin_percent: var("PICO_LEAN_PLAN_MARGIN")
+            .map_or(cutter::ROW_MARGIN_PERCENT, |c| c.parse().unwrap()),
         chunk_log2: 23,
     };
     println!(
-        "{} private declarations in {} units, {} public; export {} bytes; loading scale {:.3}; \
-         a leaf is given {}",
+        "{} private declarations in {} units, {} public; export {} bytes; a leaf is given {}",
         built.position_of.len(),
         t.private.len(),
         a.keys.len() - built.position_of.len(),
         binary_len,
-        m.load_scale,
         if t.by_lookups {
             "what its checks look up"
         } else {
@@ -1054,8 +1196,12 @@ fn plan_of_a_profiled_input() {
     println!(
         "in one run: guest heap {} MiB; about {} cycles, {} of it loading",
         profile.heap_peak >> 20,
-        millions(m.cycles(profile.bytes, binary_len)),
-        millions(m.cycles(profile.ready.bytes, binary_len))
+        millions(m.cycles(
+            binary_len,
+            profile.bytes - profile.ready.bytes,
+            profile.requests - profile.ready.requests
+        )),
+        millions(m.loading(binary_len))
     );
     let leaves = match var("PICO_LEAN_PLAN_CUTS") {
         None => cutter::cut(t, m, &b).unwrap_or_else(|r| {
@@ -1135,6 +1281,7 @@ fn plan_of_a_profiled_input() {
         budgets: &b,
         keys: &built.keys,
         jobs: 1,
+        counter: None,
     };
     let children = |name: &str| crate::leaf::Children {
         exe: PathBuf::from(var("PICO_LEAN_BIN").expect("PICO_LEAN_BIN")),
@@ -1144,8 +1291,9 @@ fn plan_of_a_profiled_input() {
         corrupt: None,
     };
     println!(
-        "run\tleaf\tgiven\texport_bytes\twitness_bytes\testablished\tassumed\tbytes\t\
-         load_bytes\tcycles\tloading\theap\tprepare_s\tcheck_s\thost_peak_mib"
+        "run\tleaf\tgiven\texport_bytes\twitness_bytes\testablished\tassumed\tcheck_bytes\t\
+         check_requests\tcycles\tloading\theap\trows_low\trows_high\tprepare_s\tcheck_s\t\
+         host_peak_mib\ttrue_cycles\tchunks\ttrue_rows\temulate_s"
     );
     // The most memory this process has held, which preparing a leaf's input sets.
     let host_peak_mib = || {
@@ -1154,20 +1302,42 @@ fn plan_of_a_profiled_input() {
         line.and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
             .map_or(0, |kib| kib >> 10)
     };
-    for which in run.split(',') {
-        let i = match which {
+    // What the profile run's check of each private declaration looked up, by name.
+    let looked: HashMap<&str, BTreeSet<&str>> = profile
+        .rows
+        .iter()
+        .zip(&profile.lookups)
+        .map(|(row, found)| {
+            let found = found.iter().map(|&i| a.names[i as usize].as_str());
+            (a.names[row.index as usize].as_str(), found.collect())
+        })
+        .collect();
+    let leaf_elf = std::fs::read(format!(
+        "{}/../guest/elf/pico-lean-leaf.elf",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let chosen: Vec<usize> = if run == "all" {
+        (0..leaves.len()).collect()
+    } else {
+        let index = |which: &str| match which {
             "first" => 0,
             "middle" => leaves.len() / 2,
             "last" => leaves.len() - 1,
             n => n.parse().unwrap(),
         };
+        run.split(',').map(index).collect()
+    };
+    for i in chosen {
         let units = leaves[i].units.clone();
         let wanted = wanted(&job, &units);
         let mut inputs = vec![("lookups", wanted.as_ref())];
         if wanted.is_none() {
             inputs.clear();
         }
-        inputs.push(("reach", None));
+        if wanted.is_none() || var("PICO_LEAN_PLAN_REACH").is_some() {
+            inputs.push(("reach", None));
+        }
         for (given, wanted) in inputs {
             let started = std::time::Instant::now();
             let input =
@@ -1182,20 +1352,52 @@ fn plan_of_a_profiled_input() {
                 println!("run\t{i}\t{given}\tREFUSED");
                 continue;
             };
+            // Declaration by declaration against the profile run.
+            if given == "lookups" {
+                let (leaf, accepted) = follow_leaf(&input);
+                assert!(accepted && leaf.refused.is_none(), "leaf {i}");
+                assert_eq!(leaf.passed.len(), checked.established.len(), "leaf {i}");
+                for (name, found) in &leaf.passed {
+                    let found: BTreeSet<&str> = found.iter().map(String::as_str).collect();
+                    assert_eq!(looked[name.as_str()], found, "leaf {i}: {name}");
+                }
+            }
             let measured = measured.unwrap();
             let export_bytes = input.export.len() as u64;
+            let (check_bytes, check_requests) = measured.checks();
+            let cycles = m.cycles(export_bytes, check_bytes, check_requests);
+            let band = m.rows.estimate(cycles, measured.heap_peak, b.chunk_log2);
+            let emulated = var("PICO_LEAN_PLAN_EMULATE").map(|counters| {
+                let started = std::time::Instant::now();
+                let elements: Vec<Vec<u8>> = input.elements().iter().map(|e| e.to_vec()).collect();
+                let run = rows::execute(
+                    &leaf_elf,
+                    &elements,
+                    1 << b.chunk_log2,
+                    counters.parse().unwrap(),
+                )
+                .unwrap();
+                format!(
+                    "{}\t{}\t{}\t{:.0}",
+                    run.cycles,
+                    run.chunks,
+                    run.rows.map_or_else(|e| e, |r| r.to_string()),
+                    started.elapsed().as_secs_f64()
+                )
+            });
             println!(
-                "run\t{i}\t{given}\t{export_bytes}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t\
-                 {prepared:.1}\t{checked_in:.1}\t{}",
+                "run\t{i}\t{given}\t{export_bytes}\t{}\t{}\t{}\t{check_bytes}\t\
+                 {check_requests}\t{cycles}\t{}\t{}\t{}\t{}\t{prepared:.1}\t{checked_in:.1}\t\
+                 {}\t{}",
                 input.witness.len(),
                 checked.established.len(),
                 checked.assumed.len(),
-                measured.bytes,
-                measured.load_bytes,
-                m.cycles(measured.bytes, export_bytes),
-                m.cycles(measured.load_bytes, export_bytes),
+                m.loading(export_bytes),
                 measured.heap_peak,
-                host_peak_mib()
+                band.low,
+                band.high,
+                host_peak_mib(),
+                emulated.unwrap_or_default()
             );
         }
     }

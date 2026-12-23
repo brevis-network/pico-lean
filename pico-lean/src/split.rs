@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     cutter::{self, Budgets, CostModel, Leaf, LeafEstimate, Table},
-    leaf::{LeafInput, Outcome, Runner},
+    leaf::{Counted, Counter, LeafInput, Outcome, Runner},
     rows,
     stmt::{
         self, AggRequest, GuestRequest, LeafChecked, LeafProgram, PublicEnvTree, PublicStatement,
@@ -42,6 +42,10 @@ pub struct Job<'a> {
     pub keys: &'a [Vec<Vec<u8>>],
     /// Leaf checks to run at once.
     pub jobs: usize,
+    /// Runs the guest of every leaf whose native check passed in the emulator, for the exact
+    /// global row count of its run. Without it no leaf guest is run, and a leaf's global rows
+    /// stay an estimate.
+    pub counter: Option<&'a dyn Counter>,
 }
 
 /// What the leaf precheck measured of one leaf, with the cycles and rows that follow from it.
@@ -61,6 +65,8 @@ pub struct LeafDone {
     pub units: Range<usize>,
     pub estimate: LeafEstimate,
     pub measured: Option<Measured>,
+    /// What the leaf's guest did in the emulator, when it was run there.
+    pub counted: Option<Counted>,
     pub checked: LeafChecked,
     /// Whether the leaf was given everything its units reach, because its check did not pass
     /// with only what the profile saw its checks look up. Not expected of any leaf: see
@@ -150,7 +156,7 @@ pub fn aggregate(request: &AggRequest, leaves: &[LeafChecked]) -> Result<PublicS
 struct Slot {
     units: Range<usize>,
     estimate: LeafEstimate,
-    done: Option<(LeafChecked, Option<Measured>)>,
+    done: Option<(LeafChecked, Option<Measured>, Option<Counted>)>,
     whole_reach: bool,
 }
 
@@ -162,6 +168,8 @@ struct Ran {
     at: Option<String>,
     /// The leaf was run a second time, with everything its units reach.
     whole_reach: bool,
+    /// The leaf's guest in the emulator, when the native check passed and a counter is there.
+    counted: Option<Counted>,
 }
 
 /// The name keys of the declarations the leaf of `units` is given beside its own: those of the
@@ -215,11 +223,27 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
         _ => None,
     };
     let at = at.and_then(|index| input.name_at(index));
+    // The guest itself on the input its native check accepted. It must commit the record that
+    // check returned: the same checker on the same bytes.
+    let counted = match (&outcome, job.counter) {
+        (Outcome::Accepted { checked, .. }, Some(counter)) => {
+            let count = counter.count(units, &input, &checked.record.encode());
+            Some(count.map_err(|e| {
+                Failure::with(
+                    "a leaf's guest, run in the emulator on the input its native check \
+                     accepted, did not end as that check did",
+                    format!("the leaf of units {}..{}: {e:#}", units.start, units.end),
+                )
+            })?)
+        }
+        _ => None,
+    };
     Ok(Ran {
         outcome,
         export_bytes: input.export.len() as u64,
         at,
         whole_reach,
+        counted,
     })
 }
 
@@ -266,11 +290,13 @@ fn max_rounds(units: usize) -> usize {
 
 /// Check the split `cut` of the job's proof: every leaf through `runner`, then the aggregator.
 ///
-/// A leaf over the leaf guest's heap, or measured over the row limit, is cut in two near the
-/// middle of its check work and both halves are run. A leaf whose check is refused ends the
-/// run: a checked theorem counts as an axiom from then on in the single run and in every leaf
-/// alike, so whether a proof is accepted does not depend on where it is cut, and no other cut
-/// would pass.
+/// A leaf over the leaf guest's heap, or over the row limit, is cut in two near the middle of
+/// its check work and both halves are run. Over the row limit is what the emulator counted
+/// where `job.counter` runs the leaf's guest, and nothing else: an estimate neither cuts such
+/// a leaf nor refuses a declaration. Without a counter it is the high end of the estimate from
+/// what the native check measured. A leaf whose check is refused ends the run: a checked
+/// theorem counts as an axiom from then on in the single run and in every leaf alike, so
+/// whether a proof is accepted does not depend on where it is cut, and no other cut would pass.
 pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Checked, Failure> {
     let mut slots: Vec<Slot> = cut
         .into_iter()
@@ -304,11 +330,12 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                 export_bytes,
                 at,
                 whole_reach,
+                counted,
             } = result?;
             slots[i].whole_reach |= whole_reach;
             let units = slots[i].units.clone();
             let halves = || {
-                cutter::halve(job.table, &units, |_| true)
+                cutter::halve(job.table, job.model, &units)
                     .map(|p| [slot(units.start..p), slot(p..units.end)])
             };
             let failed_at = || match &at {
@@ -324,11 +351,13 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
             match outcome {
                 Outcome::Accepted { checked, measured } => {
                     let measured = measured.map(|m| {
-                        let cycles = job.model.cycles(m.bytes, export_bytes);
+                        let (bytes, requests) = m.checks();
+                        let loading = job.model.loading(export_bytes);
+                        let cycles = loading + job.model.checking(bytes, requests);
                         Measured {
                             export_bytes,
                             cycles,
-                            loading: job.model.cycles(m.load_bytes, export_bytes),
+                            loading,
                             heap: m.heap_peak,
                             rows: job.model.rows.estimate(
                                 cycles,
@@ -338,24 +367,35 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                         }
                     });
                     let limit = job.budgets.row_limit;
-                    match (measured, halves()) {
-                        (Some(m), None) if m.rows.low > limit => {
+                    match (counted, measured, halves()) {
+                        // The emulator's count is exact, and it decides.
+                        (Some(c), _, Some(two)) if c.rows > limit => {
+                            notes.push(format!(
+                                "a leaf took {} of the limit of global rows in the emulator \
+                                 and was cut in two",
+                                rows::percent(c.rows, limit)
+                            ));
+                            slots.splice(i..=i, two);
+                        }
+                        (Some(c), _, None) if c.rows > limit => {
                             return Err(alone(format!(
-                                "one private declaration alone takes about {} cycles to check, \
-                                 and at least {} units of global rows where one proof has \
-                                 {limit}: no cut helps",
-                                crate::prove::millions(m.cycles),
-                                m.rows.low
+                                "one private declaration alone takes {} units of global rows \
+                                 in the emulator ({} cycles), and one proof has {limit}: no \
+                                 cut helps",
+                                c.rows,
+                                crate::prove::millions(c.cycles)
                             )));
                         }
-                        (Some(m), Some(two)) if m.rows.high > limit => {
+                        // No count: the estimate from what the native check measured cuts a
+                        // leaf while it can be cut, and refuses nothing.
+                        (None, Some(m), Some(two)) if m.rows.high > limit => {
                             notes.push(
-                                "a leaf measured over the limit of global rows was cut in two"
+                                "a leaf estimated over the limit of global rows was cut in two"
                                     .to_string(),
                             );
                             slots.splice(i..=i, two);
                         }
-                        _ => slots[i].done = Some((*checked, measured)),
+                        _ => slots[i].done = Some((*checked, measured, counted)),
                     }
                 }
                 Outcome::OutOfHeap { .. } => match halves() {
@@ -407,11 +447,12 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
     let leaves: Vec<LeafDone> = slots
         .into_iter()
         .map(|s| {
-            let (checked, measured) = s.done.expect("every leaf is done");
+            let (checked, measured, counted) = s.done.expect("every leaf is done");
             LeafDone {
                 units: s.units,
                 estimate: s.estimate,
                 measured,
+                counted,
                 checked,
                 whole_reach: s.whole_reach,
             }
@@ -469,6 +510,53 @@ impl Checked {
         }
     }
 
+    /// For the terminal: what the leaves' guests did in the emulator, when they were run there.
+    /// One line per leaf with its cycles, chunks and exact global row count, then the highest
+    /// share of the limit and how the cycles compare with the prediction. No private name.
+    pub fn emulated_lines(&self, row_limit: u64) -> Vec<String> {
+        use crate::prove::millions;
+        let counted: Vec<(usize, &LeafDone, Counted)> = self
+            .leaves
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| Some((i, l, l.counted?)))
+            .collect();
+        let Some(highest) = counted.iter().map(|(_, _, c)| c.rows).max() else {
+            return Vec::new();
+        };
+        let mut out = vec![format!(
+            "leaf guests run in the emulator (no proof): {} of {}",
+            counted.len(),
+            self.leaves.len()
+        )];
+        // True cycles over predicted ones, in percent.
+        let mut spread: Option<(f64, f64)> = None;
+        for (i, leaf, c) in &counted {
+            out.push(format!(
+                "  leaf {}: {} cycles in {} chunk(s), global rows {} of {row_limit} ({})",
+                i + 1,
+                millions(c.cycles),
+                c.chunks,
+                c.rows,
+                rows::percent(c.rows, row_limit)
+            ));
+            let predicted = leaf.measured.map_or(leaf.estimate.cycles, |m| m.cycles);
+            if predicted > 0 {
+                let over = (c.cycles as f64 / predicted as f64 - 1.0) * 100.0;
+                let (low, high) = spread.unwrap_or((over, over));
+                spread = Some((low.min(over), high.max(over)));
+            }
+        }
+        let cycles = spread.map_or(String::new(), |(low, high)| {
+            format!("; cycles from {low:+.1}% to {high:+.1}% against the prediction")
+        });
+        out.push(format!(
+            "  the most global rows of a leaf: {} of the limit{cycles}",
+            rows::percent(highest, row_limit)
+        ));
+        out
+    }
+
     /// The estimated run of the aggregator on this split, from the lists it will walk.
     pub fn aggregator(&self) -> cutter::AggEstimate {
         let work = self.request.work();
@@ -515,6 +603,11 @@ impl Checked {
                         "heap": l.estimate.heap,
                         "stack": l.estimate.stack,
                     },
+                    "emulated": l.counted.map(|c| serde_json::json!({
+                        "cycles": c.cycles,
+                        "chunks": c.chunks,
+                        "global_rows": c.rows,
+                    })),
                     "measured": l.measured.map(|m| serde_json::json!({
                         "export_bytes": m.export_bytes,
                         "cycles": m.cycles,
@@ -570,6 +663,9 @@ pub struct RunArgs<'a> {
     /// Whether a leaf is given only the declarations its checks look up (the default), or
     /// everything its units reach.
     pub by_lookups: bool,
+    /// Runs every leaf's guest in the emulator once its native check has passed (see
+    /// [`Job::counter`]).
+    pub counter: Option<&'a dyn Counter>,
     /// Testing: start a new leaf at each of these positions, whatever the budgets say.
     pub cuts: Option<Vec<usize>>,
     /// Testing: flip a byte of the witness of the leaf that starts at this position.
@@ -638,13 +734,17 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
                 log.display()
             )
         })?;
-    let unsplit_cycles = built.model.cycles(profile.bytes, a.binary_len);
+    let unsplit_cycles = built.model.cycles(
+        a.binary_len,
+        profile.bytes - profile.ready.bytes,
+        profile.requests - profile.ready.requests,
+    );
     eprintln!(
         "estimate, in one run: guest heap {} of {} MiB; about {} cycles, {} of it loading",
         profile.heap_peak.div_ceil(1 << 20),
         a.guest_heap >> 20,
         millions(unsplit_cycles),
-        millions(built.model.cycles(profile.ready.bytes, a.binary_len))
+        millions(built.model.loading(a.binary_len))
     );
     let deepest = built.table.units.iter().map(|u| u.stack).max().unwrap_or(0);
     if deepest > DEEP_STACK {
@@ -656,13 +756,14 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
     }
 
     let budgets = Budgets {
-        cycles: a.cycles.unwrap_or(cutter::DEFAULT_LEAF_CYCLES),
+        cycles: a.cycles.unwrap_or(u64::MAX),
         heap: a.heap_mib.map_or(
             a.guest_heap / 100 * cutter::DEFAULT_LEAF_HEAP_PERCENT,
             |mib| mib << 20,
         ),
         heap_alone: a.guest_heap,
         row_limit: rows::LIMIT,
+        row_margin_percent: cutter::ROW_MARGIN_PERCENT,
         chunk_log2: a.chunk_log2,
     };
     let leaves = match &a.cuts {
@@ -696,9 +797,14 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
     }
 
     eprintln!(
-        "native check of {} leaf run(s), {} at a time; details in {} (private)",
+        "native check of {} leaf run(s), {} at a time{}; details in {} (private)",
         planned.len(),
         a.jobs,
+        if a.counter.is_some() {
+            ", then each leaf's guest in the emulator for its exact global rows"
+        } else {
+            ""
+        },
         a.dir.display()
     );
     let children = crate::leaf::Children {
@@ -717,6 +823,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         budgets: &budgets,
         keys: &built.keys,
         jobs: a.jobs,
+        counter: a.counter,
     };
     let checked = check(&job, leaves, &children).map_err(|f| match f.private {
         Some(private) => {
@@ -743,6 +850,9 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         eprintln!("note: {note}");
     }
     eprintln!("{}", checked.reduction_summary());
+    for line in checked.emulated_lines(budgets.row_limit) {
+        eprintln!("{line}");
+    }
     for line in cutter::describe(
         "split as checked natively",
         &checked.costs(),

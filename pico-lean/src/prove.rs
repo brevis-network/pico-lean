@@ -456,6 +456,34 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             || std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
             |n| n.get(),
         );
+        // A dry run also runs every leaf's guest in the emulator, which counts its global rows
+        // exactly. The leaf guest is the embedded one.
+        let leaf_elf = crate::vkey::Program::Leaf.embedded_elf().ok();
+        let emulated = match (a.execute_only, leaf_elf) {
+            (true, Some(_)) => {
+                let counters = EMULATION_ROW_COUNTERS.min(jobs).max(1);
+                let at_once = emulations_at_once(mem_gib, jobs);
+                eprintln!(
+                    "the dry run runs each leaf's guest in the emulator: {at_once} at a time, \
+                     {counters} row counter(s) each"
+                );
+                Some(crate::leaf::Emulated::new(
+                    std::env::current_exe()?,
+                    out.private("split"),
+                    chunk_log2,
+                    std::num::NonZeroUsize::new(counters).expect("at least one"),
+                    std::num::NonZeroUsize::new(at_once).expect("at least one"),
+                ))
+            }
+            (true, None) => {
+                eprintln!(
+                    "the leaf guest is not built into this pico-lean: no leaf is run in the \
+                     emulator, and the global rows of the leaves stay estimates"
+                );
+                None
+            }
+            (false, _) => None,
+        };
         let checked = split::run(&split::RunArgs {
             dir: &out.private("split"),
             export_bin: &guest_bin_path,
@@ -466,9 +494,9 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             tree: &tree,
             request: &request,
             expected,
-            // The leaf guest is the unsplit guest with one more class of declaration, linked
-            // the same way: until its ELF exists, its heap is taken to be this guest's.
-            guest_heap: heapsim::guest_heap_bytes(&elf)?,
+            // The leaf guest's own heap; without its ELF, that of the unsplit guest, which is
+            // linked the same way.
+            guest_heap: heapsim::guest_heap_bytes(leaf_elf.unwrap_or(elf.as_slice()))?,
             enforce_heap: !a.ignore_heap_estimate,
             cycles: a.split_cycles.map(|n| n.get()),
             heap_mib: a.split_heap_mib.map(|n| n.get()),
@@ -476,6 +504,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             limit: std::time::Duration::from_secs(a.precheck_timeout.get()),
             jobs,
             by_lookups,
+            counter: emulated.as_ref().map(|e| e as &dyn crate::leaf::Counter),
             cuts,
             corrupt_leaf,
         })
@@ -521,18 +550,24 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             );
             return Ok(());
         }
-        // `--execute-only`: here each leaf's input and then the aggregator's would be run in
-        // the emulator, once their guest programs exist.
+        // `--execute-only`: every leaf's guest has run in the emulator where the leaf guest is
+        // built in. The aggregator's guest is run where the proofs are made.
         let committed = checked.statement.encode();
         std::fs::write(out.public(layout::COMMITTED), &committed)?;
         write_statement_json(&out, &checked.statement, None)?;
+        let emulated = checked
+            .leaves
+            .iter()
+            .filter(|l| l.counted.is_some())
+            .count();
         eprintln!(
-            "the leaf and aggregator guests were not executed: this build checks a split \
-             natively only"
+            "the aggregator guest was not executed: this build checks the aggregator natively \
+             only"
         );
         println!(
             "checked in {parts} leaf run(s) and an aggregator run, natively ({} refused when \
-             reduced): they accept a statement for `{}`; matches the challenge's: {}",
+             reduced; {emulated} leaf guest(s) run in the emulator): they accept a statement \
+             for `{}`; matches the challenge's: {}",
             checked.refused_when_reduced().len(),
             checked.statement.target,
             committed == expected.encode()
@@ -721,14 +756,11 @@ fn report_estimate(
     }
 }
 
-/// Guest cycles per byte the native check requests from the allocator, plus cycles per byte of
-/// the binary export the guest decodes: the checker's work is mostly building terms and big
-/// numbers, so the first tracks it, and decoding adds a cost per input byte (fitted on 16 guest
-/// runs, within 8%; large literals can be underestimated by more). A guide only: the heap limit
-/// is what gates proving.
-use crate::cutter::{CYCLES_PER_ALLOC_BYTE, CYCLES_PER_EXPORT_BYTE};
-/// Conservative cycles/alloc_byte ratio for the compact 20B-Expr guest when sizing proof segments
-/// (calibrated on 321-chunk secp256k1 runs at 17.8 and 14,998-chunk 880-module runs at 21.5).
+/// Cycles per byte of the binary export the guest decodes, and a conservative cycles/alloc_byte
+/// ratio for the compact 20B-Expr guest, when sizing chained proof segments (calibrated on
+/// 321-chunk secp256k1 runs at 17.8 and 14,998-chunk 880-module runs at 21.5). A guide only:
+/// the heap limit is what gates proving.
+const CYCLES_PER_EXPORT_BYTE: f64 = 310.0;
 const SEGMENT_CYCLES_PER_ALLOC_BYTE: f64 = 21.5;
 /// A chunk, as `executed: ... chunk(s)` counts them, ends after about this many cycles: 8M at
 /// 2^23; 2^22 makes 1.7x as many chunks, not 2x (42 vs 25 on one 197M-cycle guest).
@@ -747,6 +779,23 @@ const CPU_SETUP_MS: u64 = 700_000;
 const CPU_MS_PER_CHUNK: u64 = 20_000;
 /// The Pico wrap phases plus gnark proving with existing keys, on a CPU host.
 const GROTH16_WRAP_MS: u64 = 120_000;
+
+/// Threads that shape the records of one emulated leaf while its emulator goes on.
+const EMULATION_ROW_COUNTERS: usize = 4;
+/// Host memory one emulated leaf is allowed for, in GiB: its emulator and the records its
+/// counters hold. Runs of 10 to 15 G cycles have peaked at 12 GiB.
+const EMULATION_GIB: u64 = 16;
+
+/// How many leaves are in the emulator at once: as many as leaf checks, within the host's
+/// memory.
+fn emulations_at_once(mem_gib: u64, jobs: usize) -> usize {
+    let by_memory = if mem_gib == 0 {
+        1
+    } else {
+        (mem_gib / EMULATION_GIB) as usize
+    };
+    by_memory.clamp(1, jobs.max(1))
+}
 
 /// The unsplit guest input and where to write, for [`explain_refusal`].
 struct Refused<'a> {
@@ -822,8 +871,13 @@ fn one_run_does_not_fit(
     }
 }
 
+/// The guest's cycles as the native check predicts them: loading the binary export, then what
+/// the checks ask of the allocator, in bytes and in requests (`cutter::CostModel`: the
+/// checker's work is mostly building terms and big numbers). A guide only: the heap limit and
+/// the row limit are what gate proving.
 fn predicted_cycles(e: &precheck::Estimate, export_bytes: u64) -> u64 {
-    (e.bytes as f64 * CYCLES_PER_ALLOC_BYTE + export_bytes as f64 * CYCLES_PER_EXPORT_BYTE) as u64
+    let (bytes, requests) = e.checks();
+    crate::cutter::CostModel::default().cycles(export_bytes, bytes, requests)
 }
 
 fn segment_predicted_cycles(e: &precheck::Estimate, export_bytes: u64) -> u64 {
@@ -1248,14 +1302,26 @@ mod tests {
             };
             super::one_run_does_not_fit(&Outcome::Passed(estimate), 0, 23)
         };
-        // 10.3 cycles a requested byte: 6 G cycles fit one proof, 9 G may not.
-        assert_eq!(fits(6_000_000_000 * 10 / 103, 1 << 30), None);
-        assert!(fits(9_000_000_000 * 10 / 103, 1 << 30)
+        // 3.57 cycles a byte the checks request: 6 G cycles fit one proof, 9 G may not.
+        assert_eq!(fits(6_000_000_000 * 100 / 357, 1 << 30), None);
+        assert!(fits(9_000_000_000 * 100 / 357, 1 << 30)
             .unwrap()
             .contains("global rows"));
         assert!(super::one_run_does_not_fit(&Outcome::OutOfHeap, 0, 23)
             .unwrap()
             .contains("heap"));
+    }
+
+    #[test]
+    fn leaves_are_emulated_as_memory_allows() {
+        let at_once = super::emulations_at_once;
+        // 16 GiB a leaf; never more than leaf checks at once, never none, one when the host's
+        // memory is unknown.
+        assert_eq!([at_once(15, 8), at_once(16, 8), at_once(47, 8)], [1, 1, 2]);
+        assert_eq!(
+            [at_once(1024, 8), at_once(1024, 1), at_once(0, 8)],
+            [8, 1, 1]
+        );
     }
 
     #[test]
@@ -1280,21 +1346,30 @@ mod tests {
 
     #[test]
     fn estimate_matches_measured_guest_runs() {
-        // (bytes the native check requested, binary export bytes, guest cycles): the T1 test
-        // fixture, a kernel-evaluated secp256k1 scalar multiplication (no longer an example), the
-        // nonce-reuse cost example.
-        for (bytes, export, cycles) in [
-            (7_242_067u64, 59_799u64, 92_580_391u64),
-            (233_705_192, 162_692, 2_643_951_474),
-            (35_023_740, 375_869, 513_561_235),
+        // What the precheck child reports (bytes and requests in all, and of them before type
+        // checking started), the binary export's bytes, and the guest's cycles: the T1 test
+        // fixture, a proof by `omega`, and a kernel evaluation.
+        for (bytes, requests, load_bytes, load_requests, export, cycles) in [
+            (
+                7_242_557u64,
+                67_512u64,
+                5_458_145u64,
+                57_284u64,
+                59_799u64,
+                92_197_583u64,
+            ),
+            (64_914_837, 436_222, 8_647_298, 72_328, 102_616, 823_596_546),
+            (52_016_636, 164_382, 615_773, 7_345, 6_612, 385_407_794),
         ] {
             let e = crate::precheck::Estimate {
                 heap_peak: 0,
                 bytes,
-                ..Default::default()
+                requests,
+                load_bytes,
+                load_requests,
             };
             let p = super::predicted_cycles(&e, export) as f64 / cycles as f64;
-            assert!((0.9..1.1).contains(&p), "{bytes} bytes: {p}");
+            assert!((0.92..1.08).contains(&p), "{bytes} bytes: {p}");
         }
         assert_eq!(super::millions(2_442_315), "2.4M");
         assert_eq!(super::millions(196_797_808), "196.8M");

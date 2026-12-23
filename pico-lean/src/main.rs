@@ -16,6 +16,10 @@ mod pretty;
 mod profile;
 mod prove;
 mod public;
+// The whole file of the precheck's estimate and count of the global rows, which is a change of
+// its own: what this build does not call yet (the count a proof publishes, the note for a
+// refusal) is called where that change lands.
+#[allow(dead_code)]
 mod rows;
 mod safety;
 mod split;
@@ -115,7 +119,8 @@ enum Cmd {
         /// and cannot prove it yet.
         #[arg(long, value_enum, value_name = "WHEN", conflicts_with = "checker")]
         split: Option<prove::SplitMode>,
-        /// Budget of predicted guest cycles per part [default: 6000000000].
+        /// A cap on the predicted guest cycles of one part [default: none: a part is filled
+        /// toward Pico's limit of global rows].
         #[arg(long, value_name = "CYCLES")]
         split_cycles: Option<std::num::NonZeroU64>,
         /// Budget of guest heap per part, in MiB [default: 85% of the guest's heap].
@@ -233,6 +238,12 @@ enum Cmd {
         dir: PathBuf,
         /// The leaf guest's heap in bytes; 0 for no limit.
         heap_limit: u64,
+    },
+    #[command(name = "__leaf-emulate", hide = true)]
+    LeafEmulate {
+        dir: PathBuf,
+        chunk_log2: u8,
+        counters: std::num::NonZeroUsize,
     },
 }
 
@@ -420,6 +431,11 @@ fn run(cmd: Cmd) -> ExitCode {
             out,
         } => profile::profile_in_process(&export, &request, &witness, &out),
         Cmd::LeafPrecheck { dir, heap_limit } => leaf::check_in_process(&dir, heap_limit),
+        Cmd::LeafEmulate {
+            dir,
+            chunk_log2,
+            counters,
+        } => leaf::emulate_in_process(&dir, chunk_log2, counters),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

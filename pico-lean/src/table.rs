@@ -11,7 +11,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 use crate::{
-    cutter::{self, CostModel, Table, Terms, Unit},
+    cutter::{CostModel, Table, Terms, Unit},
     profile::Profile,
     stmt::{self, canon::Analysis, pubenv::PrivateUnit},
 };
@@ -117,13 +117,23 @@ fn declaration_refs(b: &Value, out: &mut Vec<u32>) -> Result<()> {
 
 const DECLARATION_TAGS: [&str; 6] = ["axiom", "def", "thm", "opaque", "quot", "inductive"];
 
-/// One declaration record: how many declarations it holds, and what a leaf loads with its
-/// interface and with its proof.
+/// One declaration record: how many declarations it holds, its bytes outside references, and
+/// what a leaf loads with its interface and with its proof.
 struct DeclarationRecord {
     declarations: u32,
     bytes: u32,
     iface: Vec<u32>,
     proof: Vec<u32>,
+}
+
+/// The index a tagged reference holds.
+fn index_of(tagged: u32) -> u64 {
+    u64::from(tagged & ((1 << 30) - 1))
+}
+
+/// The bytes the given references take in the export they were read from.
+fn reference_bytes(refs: &[u32]) -> u32 {
+    refs.iter().map(|&r| leb128_len(index_of(r))).sum()
 }
 
 fn declaration_record(v: &Value, bytes: u32) -> Result<Option<DeclarationRecord>> {
@@ -164,6 +174,8 @@ fn declaration_record(v: &Value, bytes: u32) -> Result<Option<DeclarationRecord>
             push_ref(&mut record.iface, Tab::Expr, body.get("value"))?;
         }
     }
+    let referenced = reference_bytes(&record.iface) + reference_bytes(&record.proof);
+    record.bytes = record.bytes.saturating_sub(referenced);
     Ok(Some(record))
 }
 
@@ -178,8 +190,10 @@ fn leb128_len(mut n: u64) -> u32 {
 
 /// About how many bytes a record takes in nanoda's binary form: a tag, then every number as
 /// LEB128, every string with its length, every list with its count. The record's own index is
-/// not written, and a nat literal is written as its magnitude. The table scales the sum of
-/// these to the real size of the binary export, so only the proportions matter.
+/// not written, and a nat literal is written as its magnitude. A reference to another record
+/// is such a number, at the width of its index in this export: the table keeps a record's
+/// size without its references, and the cutter prices them per leaf. The table scales the sum
+/// of these to the real size of the binary export, so only the proportions matter.
 fn binary_size(v: &Value) -> u32 {
     fn value(key: &str, v: &Value) -> u32 {
         match v {
@@ -291,6 +305,7 @@ pub fn build(
     // are the units in export order.
     let mut tables: [Records; 3] = Default::default();
     let mut raw_total = 0u64;
+    let mut header_bytes = 0;
     let mut next_unit = 0;
     let mut refs = Vec::new();
     for (number, line) in guest_export
@@ -303,7 +318,8 @@ pub fn build(
         let size = binary_size(&v);
         raw_total += u64::from(size);
         if number == 0 {
-            continue; // the meta line
+            header_bytes = size; // the meta line
+            continue;
         }
         let id = [("in", Tab::Name), ("il", Tab::Level), ("ie", Tab::Expr)]
             .into_iter()
@@ -311,7 +327,8 @@ pub fn build(
         if let Some((tab, id)) = id {
             refs.clear();
             record_refs(&v, &mut refs)?;
-            tables[tab as usize].add(id, size, &refs)?;
+            let fixed = size.saturating_sub(reference_bytes(&refs));
+            tables[tab as usize].add(id, fixed, &refs)?;
             continue;
         }
         let record = declaration_record(&v, size)?
@@ -348,6 +365,7 @@ pub fn build(
         Ok(offset[tab] + id)
     };
     let mut terms = Terms::default();
+    terms.tables(offset[1], offset[2]);
     for table in &tables {
         for id in 0..table.size.len() {
             refs.clear();
@@ -377,6 +395,7 @@ pub fn build(
         let own = rank_of(declaration);
         let unit = &mut units[own as usize];
         unit.check_bytes += row.bytes;
+        unit.check_requests += row.requests;
         unit.check_live = unit
             .check_live
             .max(row.live_peak.saturating_sub(row.live_before));
@@ -444,21 +463,14 @@ pub fn build(
         private: positions,
         always,
         terms,
+        header_bytes,
         byte_scale: binary_len as f64 / raw_total.max(1) as f64,
         by_lookups: by_lookups && !profile.lookups.is_empty(),
         target,
     };
-    // What loading the whole export cost in the profile run, against what the model's figures
-    // give for it: the leaves' loading is scaled by the same factor.
-    let mut model = CostModel::default();
-    let (export_bytes, hashed_bytes, declarations) = cutter::whole_load(&table);
-    let modelled = model.load_alloc(export_bytes, hashed_bytes, declarations);
-    if modelled > 0 && profile.ready.bytes > 0 {
-        model.load_scale = (profile.ready.bytes as f64 / modelled as f64).clamp(0.25, 4.0);
-    }
     Ok(Built {
         table,
-        model,
+        model: CostModel::default(),
         position_of,
         keys,
     })
@@ -501,6 +513,12 @@ mod tests {
         assert_eq!(r.declarations, 1);
         assert_eq!(r.iface, [n(4), e(10), n(2), n(3), n(4)]);
         assert_eq!(r.proof, [e(11)]);
+        // Its size is kept without its six references, one byte each at these indices.
+        assert_eq!(r.bytes, 9 - 6);
+        assert_eq!(
+            reference_bytes(&[n(4), e(127), e(128), e(70_000)]),
+            1 + 1 + 2 + 3
+        );
         // A definition's value is part of its interface.
         let def: Value =
             serde_json::from_str(r#"{"def":{"name":4,"levelParams":[],"type":10,"value":11}}"#)

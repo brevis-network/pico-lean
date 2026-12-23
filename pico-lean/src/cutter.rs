@@ -12,42 +12,42 @@ use std::ops::Range;
 
 use crate::rows;
 
-/// The default budget of predicted cycles per leaf. At the highest density of global rows seen
-/// per predicted cycle, which allows for guest runs a quarter over the prediction, such a leaf
-/// takes about 84% of Pico's row limit before the rows its heap adds.
-pub const DEFAULT_LEAF_CYCLES: u64 = 6_000_000_000;
+/// How far below Pico's row limit a leaf is filled, in percent: a unit joins a leaf while the
+/// high end of the leaf's estimated global rows stays at or under 95% of the limit. The high end
+/// is itself the highest density of rows per predicted cycle seen over measured runs, so the
+/// margin is on top of that. A leaf's exact count is known only once its guest has run in the
+/// emulator; a leaf that is over all the same has to be cut again.
+pub const ROW_MARGIN_PERCENT: u64 = 5;
 /// The default budget of guest heap per leaf, as a share of the leaf guest's heap: the allocator
 /// model is an estimate.
 pub const DEFAULT_LEAF_HEAP_PERCENT: u64 = 85;
-/// Guest cycles per byte the native check requests from the allocator, and per byte of the
-/// binary export the guest decodes (fitted on guest runs; see `prove.rs`).
-pub const CYCLES_PER_ALLOC_BYTE: f64 = 10.3;
-pub const CYCLES_PER_EXPORT_BYTE: f64 = 310.0;
+/// Guest cycles of a run, from what its native check does: per byte and per request the checks
+/// make of the allocator once type checking has started, and per byte of the binary export the
+/// run loads (reading, decoding and hashing it, and checking its witness). Fitted on the guest
+/// runs of 58 leaves of one large proof (2.6 G to 8.5 G cycles each); see
+/// [`PREDICTION_SPREAD_PERCENT`].
+pub const CYCLES_PER_CHECK_BYTE: f64 = 3.57;
+pub const CYCLES_PER_CHECK_REQUEST: f64 = 1_329.0;
+pub const CYCLES_PER_EXPORT_BYTE: f64 = 1_225.0;
 /// Guest heap a check takes for every byte it holds live at its peak: block sizes are rounded
 /// up and freed blocks of other sizes are not reused.
 pub const CHECK_HEAP_FACTOR: f64 = 1.10;
-/// Bytes a leaf requests from the allocator while it loads its export, before any check: per
-/// byte of the export (reading and decoding it), per byte of what it also hashes (the guest
-/// computes the digest of every declaration's interface; a proof is decoded and not hashed),
-/// and per declaration (its witness entry). From the loading phases of a 58 MB export; a
-/// profile run scales the three together to its own export (`CostModel::load_scale`).
-pub const LOAD_ALLOC_PER_EXPORT_BYTE: f64 = 14.3;
-pub const LOAD_ALLOC_PER_HASHED_BYTE: f64 = 57.0;
-pub const LOAD_ALLOC_PER_DECLARATION: f64 = 3_700.0;
 /// Guest heap in use once a leaf has loaded its export, per byte of it and per declaration.
-/// Fitted on 58 measured leaves of the same input (13% under to 39% over).
+/// Fitted on 58 measured leaves of one large proof.
 pub const LOAD_HEAP_PER_EXPORT_BYTE: f64 = 15.0;
 pub const LOAD_HEAP_PER_DECLARATION: f64 = 8_500.0;
-/// How far the guest's true cycles have been from the predicted ones, in percent, over 58
-/// leaves of a large input run in the emulator: from 1% fewer to 25% more.
-pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-1, 25);
-/// The aggregator's run. Per leaf: one claim, measured at about 96,000 cycles on a test
-/// aggregator of the pinned Pico (the SDK folds each claim into the chain digest in software).
-/// Per entry of the lists it walks, and the fixed part: NOT MEASURED, placeholders until the
-/// aggregator guest exists.
-pub const AGG_CYCLES_BASE: u64 = 300_000;
-pub const AGG_CYCLES_PER_LEAF: u64 = 96_000;
-pub const AGG_CYCLES_PER_ENTRY: u64 = 4_000;
+/// How far the guest's true cycles have been from the predicted ones, in percent, over the
+/// runs above five million cycles that were measured in the emulator: the 58 leaves of the fit,
+/// 73 other leaves of the same proof, that proof in one run (280 G cycles), and 11 single runs
+/// of other proofs (9 M to 824 M cycles; kernel evaluation, `omega`, `simp`, inductive types).
+/// Runs of a few million cycles have taken up to 19% more.
+pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-8, 8);
+/// The aggregator's run, measured on the aggregator guest: a fixed part, per leaf (one claim,
+/// which the SDK folds into the chain digest in software), and per entry of the lists it walks
+/// (at keys of about 35 bytes; longer keys cost up to twice that).
+pub const AGG_CYCLES_BASE: u64 = 9_000;
+pub const AGG_CYCLES_PER_LEAF: u64 = 99_500;
+pub const AGG_CYCLES_PER_ENTRY: u64 = 1_400;
 /// Proving the aggregator's tree takes about this long per leaf on a CPU host (one deferred
 /// node and one more combine node per leaf; measured with 64 threads), beside its own run.
 pub const AGG_PROVE_MS_PER_LEAF: u64 = 10_000;
@@ -59,7 +59,8 @@ pub struct Unit {
     pub name: String,
     /// How many declarations it holds.
     pub declarations: u32,
-    /// Estimated bytes of its own records in a binary export.
+    /// Estimated bytes of its own records in a binary export, the references in them apart:
+    /// each of `iface_roots` and `proof_roots` is one reference more.
     pub record_bytes: u32,
     /// The term nodes a leaf loads with the unit's interface (its type; the value of a
     /// definition or an opaque; all of an inductive block), and the further ones it loads only
@@ -71,9 +72,10 @@ pub struct Unit {
     pub iface_deps: Vec<u32>,
     pub proof_deps: Vec<u32>,
     /// Measured by the profile run, for private units: bytes requested while the unit was
-    /// checked, the most bytes its check held live on top of what was live before it, and its
-    /// deepest native stack.
+    /// checked and in how many requests, the most bytes its check held live on top of what was
+    /// live before it, and its deepest native stack.
     pub check_bytes: u64,
+    pub check_requests: u64,
     pub check_live: u64,
     pub stack: u64,
     /// The units its checks looked up in the environment in the profile run, the unit itself
@@ -82,14 +84,28 @@ pub struct Unit {
 }
 
 /// The names, levels and expressions of the export as one graph: every node has an estimated
-/// size in a binary export and refers to other nodes. A node is loaded once per leaf however
-/// many declarations share it.
+/// size in a binary export, its references apart, and refers to other nodes. A node is loaded
+/// once per leaf however many declarations share it.
+///
+/// A reference is written as the index of a record in its table, in as many bytes as the
+/// index needs, and a leaf's tables are numbered afresh: the same reference is shorter in a
+/// leaf than in the whole export. So a node's size is kept without its references, and a
+/// leaf's references are priced at the width its own tables give them ([`Load::estimate`]).
 #[derive(Clone, Debug, Default)]
 pub struct Terms {
     size: Vec<u32>,
     first: Vec<u32>,
     refs: Vec<u32>,
+    /// The nodes are the names, then the levels from this id on, then the expressions.
+    levels_from: u32,
+    exprs_from: u32,
 }
+
+/// The three tables of an export, as indices: names, levels, expressions.
+pub const TABLES: usize = 3;
+/// References are counted by the size of the index they hold in the whole export: bucket `b`
+/// holds the indices from `2^b` to `2^(b+1) - 1`, and bucket 0 also index 0.
+const BUCKETS: usize = 32;
 
 impl Terms {
     /// Add a node and return its id. Nodes may refer to nodes added later.
@@ -101,8 +117,30 @@ impl Terms {
         id
     }
 
+    /// Say where the levels and the expressions start. Without it every node is an expression.
+    pub fn tables(&mut self, levels_from: u32, exprs_from: u32) {
+        (self.levels_from, self.exprs_from) = (levels_from, exprs_from);
+    }
+
     pub fn len(&self) -> usize {
         self.size.len()
+    }
+
+    /// The table a node is in, and its index there.
+    fn place(&self, node: u32) -> (usize, u32) {
+        if node >= self.exprs_from {
+            (2, node - self.exprs_from)
+        } else if node >= self.levels_from {
+            (1, node - self.levels_from)
+        } else {
+            (0, node)
+        }
+    }
+
+    /// How many records each table of the whole export has.
+    fn records(&self) -> [u64; TABLES] {
+        let (levels, exprs, end) = (self.levels_from, self.exprs_from, self.size.len() as u32);
+        [levels, exprs - levels, end - exprs].map(u64::from)
     }
 
     fn refs(&self, node: u32) -> &[u32] {
@@ -112,6 +150,32 @@ impl Terms {
             .get(i + 1)
             .map_or(self.refs.len(), |&e| e as usize);
         &self.refs[self.first[i] as usize..end]
+    }
+}
+
+/// The mean number of bytes of a number spread evenly from `low` up to `high`, written as
+/// LEB128: one byte below 128, two below 16,384, and so on.
+fn mean_leb_bytes(low: f64, high: f64) -> f64 {
+    if high - low < 1.0 {
+        // One number.
+        let mut bytes = 1.0;
+        let mut bound = 128.0;
+        while low >= bound {
+            bytes += 1.0;
+            bound *= 128.0;
+        }
+        return bytes;
+    }
+    let (mut total, mut bytes, mut from, mut bound) = (0.0, 1.0, 0.0f64, 128.0f64);
+    loop {
+        let (start, end) = (low.max(from), high.min(bound));
+        if end > start {
+            total += (end - start) * bytes;
+        }
+        if high <= bound {
+            return total / (high - low);
+        }
+        (from, bound, bytes) = (bound, bound * 128.0, bytes + 1.0);
     }
 }
 
@@ -126,7 +190,10 @@ pub struct Table {
     /// load everything their units reach.
     pub always: Vec<u32>,
     pub terms: Terms,
-    /// Bytes of a binary export per estimated byte of `record_bytes` and of the term sizes.
+    /// Estimated bytes every export begins with, whatever it holds.
+    pub header_bytes: u32,
+    /// Bytes of a binary export per estimated byte: the whole export's real size over the sum
+    /// of its records' estimated sizes.
     pub byte_scale: f64,
     /// How a leaf is filled. Off: with the interface of every unit its own units reach,
     /// transitively. On: with the interface of the units its checks look up
@@ -139,17 +206,12 @@ pub struct Table {
     pub target: Option<(u32, Vec<u32>)>,
 }
 
-/// How a leaf's cost follows from what it loads and checks.
+/// How a run's cost follows from what it loads and checks.
 #[derive(Clone, Copy, Debug)]
 pub struct CostModel {
-    pub cycles_per_alloc_byte: f64,
+    pub cycles_per_check_byte: f64,
+    pub cycles_per_check_request: f64,
     pub cycles_per_export_byte: f64,
-    pub load_alloc_per_export_byte: f64,
-    pub load_alloc_per_hashed_byte: f64,
-    pub load_alloc_per_declaration: f64,
-    /// What a profile run found the three figures above to be off by, together, on its own
-    /// export; 1 without a profile.
-    pub load_scale: f64,
     pub load_heap_per_export_byte: f64,
     pub load_heap_per_declaration: f64,
     pub check_heap_factor: f64,
@@ -159,12 +221,9 @@ pub struct CostModel {
 impl Default for CostModel {
     fn default() -> Self {
         CostModel {
-            cycles_per_alloc_byte: CYCLES_PER_ALLOC_BYTE,
+            cycles_per_check_byte: CYCLES_PER_CHECK_BYTE,
+            cycles_per_check_request: CYCLES_PER_CHECK_REQUEST,
             cycles_per_export_byte: CYCLES_PER_EXPORT_BYTE,
-            load_alloc_per_export_byte: LOAD_ALLOC_PER_EXPORT_BYTE,
-            load_alloc_per_hashed_byte: LOAD_ALLOC_PER_HASHED_BYTE,
-            load_alloc_per_declaration: LOAD_ALLOC_PER_DECLARATION,
-            load_scale: 1.0,
             load_heap_per_export_byte: LOAD_HEAP_PER_EXPORT_BYTE,
             load_heap_per_declaration: LOAD_HEAP_PER_DECLARATION,
             check_heap_factor: CHECK_HEAP_FACTOR,
@@ -174,43 +233,57 @@ impl Default for CostModel {
 }
 
 impl CostModel {
-    /// Predicted guest cycles of a run that requests `alloc_bytes` and decodes `export_bytes`.
-    pub fn cycles(&self, alloc_bytes: u64, export_bytes: u64) -> u64 {
-        (alloc_bytes as f64 * self.cycles_per_alloc_byte
-            + export_bytes as f64 * self.cycles_per_export_byte) as u64
+    /// Predicted guest cycles before the first check of a run that loads a binary export of
+    /// `export_bytes`.
+    pub fn loading(&self, export_bytes: u64) -> u64 {
+        (export_bytes as f64 * self.cycles_per_export_byte) as u64
     }
 
-    /// Bytes requested while loading an export of `export_bytes`, `hashed_bytes` of them in
-    /// interfaces, with `declarations` declarations.
-    pub fn load_alloc(&self, export_bytes: u64, hashed_bytes: u64, declarations: u64) -> u64 {
-        (self.load_scale
-            * (export_bytes as f64 * self.load_alloc_per_export_byte
-                + hashed_bytes as f64 * self.load_alloc_per_hashed_byte
-                + declarations as f64 * self.load_alloc_per_declaration)) as u64
+    /// Predicted guest cycles of checks that request `bytes` of the allocator in `requests`
+    /// requests.
+    pub fn checking(&self, bytes: u64, requests: u64) -> u64 {
+        (bytes as f64 * self.cycles_per_check_byte
+            + requests as f64 * self.cycles_per_check_request) as u64
+    }
+
+    /// Predicted guest cycles of a whole run: loading, then the checks.
+    pub fn cycles(&self, export_bytes: u64, check_bytes: u64, check_requests: u64) -> u64 {
+        self.loading(export_bytes) + self.checking(check_bytes, check_requests)
     }
 }
 
 /// What a leaf may cost.
 #[derive(Clone, Copy, Debug)]
 pub struct Budgets {
-    /// Predicted cycles of a leaf. A unit that is over it alone still gets a leaf of its own.
+    /// Predicted cycles of a leaf, for a user who wants smaller leaves than the row limit
+    /// allows; `u64::MAX` for none. A unit that is over it alone still gets a leaf of its own.
     pub cycles: u64,
     /// Estimated guest heap of a leaf, in bytes. The same holds for a unit alone.
     pub heap: u64,
     /// The leaf guest's whole heap: a unit estimated over it alone cannot be checked in any cut.
     pub heap_alone: u64,
-    /// Pico's limit on the global row count of one run. A leaf is planned so that even the high
-    /// end of its estimate is within it; a unit alone is refused when even the low end is over.
+    /// Pico's limit on the global row count of one run. Nothing is refused on an estimate of
+    /// it: whether one unit alone fits is what its run in the emulator tells.
     pub row_limit: u64,
+    /// A leaf is filled while the high end of its estimate is within the limit less this share
+    /// of it, in percent.
+    pub row_margin_percent: u64,
     /// log2 of the instructions per chunk the leaves will be proved with.
     pub chunk_log2: u8,
+}
+
+impl Budgets {
+    /// The global rows a leaf is filled to: the limit less the margin.
+    pub fn row_fill(&self) -> u64 {
+        self.row_limit - self.row_limit / 100 * self.row_margin_percent.min(100)
+    }
 }
 
 /// The estimated cost of one leaf.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LeafEstimate {
     /// Bytes of the leaf's binary export: its own units whole, and the interface of every
-    /// public and assumed unit they reach.
+    /// public and assumed unit it is given.
     pub export_bytes: u64,
     /// Declarations the leaf establishes, assumes, and loads from the public environment.
     pub established: u64,
@@ -237,7 +310,6 @@ pub struct Leaf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
     Heap,
-    GlobalRows,
 }
 
 /// Why no cut exists.
@@ -249,11 +321,9 @@ pub enum Refusal {
         /// Private.
         name: String,
         limit: Limit,
-        /// The estimate and the limit, in bytes or in units of 1024 rows.
+        /// The estimate and the limit, in bytes.
         needs: u64,
         allowed: u64,
-        /// The predicted cycles of a leaf that holds this unit alone.
-        cycles: u64,
     },
     /// The export has no private unit.
     NothingToCut,
@@ -274,17 +344,6 @@ impl Refusal {
                 needs.div_ceil(1 << 20),
                 allowed >> 20
             ),
-            Refusal::UnitTooLarge {
-                limit: Limit::GlobalRows,
-                needs,
-                allowed,
-                cycles,
-                ..
-            } => format!(
-                "one private declaration alone takes about {} cycles to check, and at least \
-                 {needs} units of global rows where one proof has {allowed}: no cut helps",
-                crate::prove::millions(*cycles)
-            ),
             Refusal::NothingToCut => "the export has no private declaration to check".to_string(),
         }
     }
@@ -301,27 +360,61 @@ impl Refusal {
 /// What one candidate leaf has loaded so far.
 #[derive(Clone, Copy, Default)]
 struct Load {
-    raw_bytes: u64,
-    /// The part of `raw_bytes` in interfaces: what the leaf hashes as well as decodes.
-    raw_hashed: u64,
+    /// Bytes outside references.
+    fixed: u64,
+    /// References per table, by the size of the index they hold in the whole export.
+    refs: [[u64; BUCKETS]; TABLES],
+    /// Records per table.
+    records: [u64; TABLES],
     established: u64,
     assumed: u64,
     public: u64,
     check_bytes: u64,
+    check_requests: u64,
     check_live: u64,
     stack: u64,
 }
 
 impl Load {
+    /// One reference more, to `node`.
+    fn reference(&mut self, terms: &Terms, node: u32) {
+        let (table, index) = terms.place(node);
+        self.refs[table][(index | 1).ilog2() as usize] += 1;
+    }
+
+    /// The estimated size of the leaf's export, before the table's scale. A leaf keeps some of
+    /// the whole export's records, in their order, and numbers them afresh: a record that had
+    /// index `i` among the `n` of its table has about index `i * kept / n` in the leaf, and a
+    /// reference to it is as many bytes as that index needs.
+    fn export_bytes(&self, terms: &Terms) -> f64 {
+        let whole = terms.records();
+        let mut bytes = self.fixed as f64;
+        for table in 0..TABLES {
+            let kept = if whole[table] == 0 {
+                1.0
+            } else {
+                (self.records[table] as f64 / whole[table] as f64).min(1.0)
+            };
+            for (bucket, &count) in self.refs[table].iter().enumerate() {
+                if count > 0 {
+                    let low = if bucket == 0 {
+                        0.0
+                    } else {
+                        (1u64 << bucket) as f64
+                    };
+                    let high = (1u64 << (bucket + 1)) as f64;
+                    bytes += count as f64 * mean_leb_bytes(low * kept, high * kept);
+                }
+            }
+        }
+        bytes
+    }
+
     fn estimate(&self, t: &Table, m: &CostModel, b: &Budgets) -> LeafEstimate {
-        let export_bytes = (self.raw_bytes as f64 * t.byte_scale).ceil() as u64;
-        let hashed_bytes = (self.raw_hashed as f64 * t.byte_scale).ceil() as u64;
+        let export_bytes = (self.export_bytes(&t.terms) * t.byte_scale).ceil() as u64;
         let declarations = self.established + self.assumed + self.public;
-        let loading = m.cycles(
-            m.load_alloc(export_bytes, hashed_bytes, declarations),
-            export_bytes,
-        );
-        let cycles = loading + m.cycles(self.check_bytes, 0);
+        let loading = m.loading(export_bytes);
+        let cycles = loading + m.checking(self.check_bytes, self.check_requests);
         let heap = (export_bytes as f64 * m.load_heap_per_export_byte
             + declarations as f64 * m.load_heap_per_declaration
             + self.check_live as f64 * m.check_heap_factor) as u64;
@@ -347,7 +440,6 @@ struct Walk<'t> {
     leaf: u32,
     unit_in: Vec<u32>,
     node_in: Vec<u32>,
-    node_hashed: Vec<u32>,
     stack: Vec<u32>,
 }
 
@@ -363,15 +455,17 @@ impl<'t> Walk<'t> {
             leaf: 0,
             unit_in: vec![0; t.units.len()],
             node_in: vec![0; t.terms.len()],
-            node_hashed: vec![0; t.terms.len()],
             stack: Vec::new(),
         }
     }
 
-    /// Start a leaf: nothing is loaded but the units every leaf loads.
+    /// Start a leaf: nothing is loaded but the export's header and the units every leaf loads.
     fn begin(&mut self, by_lookups: bool) -> Load {
         self.leaf += 1;
-        let mut load = Load::default();
+        let mut load = Load {
+            fixed: u64::from(self.t.header_bytes),
+            ..Load::default()
+        };
         if !by_lookups {
             for &u in &self.t.always {
                 self.load(&mut load, u, true);
@@ -380,37 +474,36 @@ impl<'t> Walk<'t> {
         load
     }
 
-    /// Load the term nodes reachable from `roots`: the estimated bytes of those this leaf had
-    /// not loaded yet go to `load.raw_bytes`. With `hashed`, the nodes are part of an interface,
-    /// and those not yet counted as hashed in this leaf go to `load.raw_hashed` as well (a node
-    /// a proof loaded first is hashed once an interface reaches it).
-    fn terms(&mut self, load: &mut Load, roots: &[u32], hashed: bool) {
+    /// Load the term nodes reachable from `roots` that this leaf had not loaded yet: their
+    /// bytes, their references and one record each go to `load`.
+    fn terms(&mut self, load: &mut Load, roots: &[u32]) {
+        let terms = &self.t.terms;
         let mut stack = std::mem::take(&mut self.stack);
         stack.extend_from_slice(roots);
         while let Some(n) = stack.pop() {
             let i = n as usize;
-            let seen = if hashed {
-                &mut self.node_hashed
-            } else {
-                &mut self.node_in
-            };
-            if seen[i] == self.leaf {
+            if self.node_in[i] == self.leaf {
                 continue;
             }
-            seen[i] = self.leaf;
-            let size = u64::from(self.t.terms.size[i]);
-            if hashed {
-                load.raw_hashed += size;
-                if self.node_in[i] != self.leaf {
-                    self.node_in[i] = self.leaf;
-                    load.raw_bytes += size;
-                }
-            } else {
-                load.raw_bytes += size;
+            self.node_in[i] = self.leaf;
+            load.fixed += u64::from(terms.size[i]);
+            load.records[terms.place(n).0] += 1;
+            let refs = terms.refs(n);
+            for &r in refs {
+                load.reference(terms, r);
             }
-            stack.extend_from_slice(self.t.terms.refs(n));
+            stack.extend_from_slice(refs);
         }
         self.stack = stack;
+    }
+
+    /// A unit's own records: their bytes, and one reference per root. A theorem the leaf does
+    /// not establish keeps a reference for its value, to its type.
+    fn records(&self, load: &mut Load, unit: &Unit) {
+        load.fixed += u64::from(unit.record_bytes);
+        for &r in unit.iface_roots.iter().chain(&unit.proof_roots) {
+            load.reference(&self.t.terms, r);
+        }
     }
 
     /// Load a unit by its interface; with `reached`, also everything its interface reaches.
@@ -422,10 +515,8 @@ impl<'t> Walk<'t> {
             }
             self.unit_in[u as usize] = self.leaf;
             let unit = &self.t.units[u as usize];
-            let record = u64::from(unit.record_bytes);
-            load.raw_bytes += record;
-            load.raw_hashed += record;
-            self.terms(load, &unit.iface_roots, true);
+            self.records(load, unit);
+            self.terms(load, &unit.iface_roots);
             if self.is_private[u as usize] {
                 load.assumed += u64::from(unit.declarations);
             } else {
@@ -456,42 +547,39 @@ impl<'t> Walk<'t> {
             }
         }
         self.unit_in[unit as usize] = self.leaf;
-        let record = u64::from(u.record_bytes);
-        load.raw_bytes += record;
-        load.raw_hashed += record;
-        self.terms(load, &u.iface_roots, true);
-        self.terms(load, &u.proof_roots, false);
+        self.records(load, u);
+        self.terms(load, &u.iface_roots);
+        self.terms(load, &u.proof_roots);
         load.established += u64::from(u.declarations);
         load.check_bytes += u.check_bytes;
+        load.check_requests += u.check_requests;
         load.check_live = load.check_live.max(u.check_live);
         load.stack = load.stack.max(u.stack);
     }
 }
 
-/// Whether a leaf's estimate is within every budget.
+/// Whether a leaf's estimate is within every budget: the high end of its global rows within
+/// the limit less the margin, its heap, and the cycles the user asked for, if any.
 pub fn within(e: &LeafEstimate, b: &Budgets) -> bool {
-    e.cycles <= b.cycles && e.heap <= b.heap.min(b.heap_alone) && e.rows.high <= b.row_limit
+    e.rows.high <= b.row_fill() && e.heap <= b.heap.min(b.heap_alone) && e.cycles <= b.cycles
 }
 
-/// The limit a leaf of one unit is over, if any: only what no cut changes.
+/// The limit a leaf of one unit is over, if any: only what no cut changes. The row limit is
+/// not among them: the estimate of a unit's rows is no bound, in either direction.
 fn over_alone(e: &LeafEstimate, b: &Budgets) -> Option<(Limit, u64, u64)> {
-    if e.heap > b.heap_alone {
-        Some((Limit::Heap, e.heap, b.heap_alone))
-    } else if e.rows.low > b.row_limit {
-        Some((Limit::GlobalRows, e.rows.low, b.row_limit))
-    } else {
-        None
-    }
+    (e.heap > b.heap_alone).then_some((Limit::Heap, e.heap, b.heap_alone))
 }
 
 /// Cut the private units into consecutive leaves.
 ///
 /// The rule: walk the units in checked order with a current leaf. A unit joins the leaf if the
-/// leaf's estimate stays within the budgets of cycles, heap and global rows; the estimate counts
-/// what the leaf loads (its own units, and the interface of every public and assumed unit they
-/// reach) as well as what it checks. Otherwise the leaf closes before the unit. A cut falls only
-/// between units. A unit that is over a budget alone gets a leaf of its own, unless it is over
-/// the whole heap or the row limit, which is a refusal.
+/// leaf's estimate stays within the budgets: the high end of its global rows at or under the
+/// row limit less the margin, its guest heap, and a number of cycles if the user set one. The
+/// estimate counts what the leaf loads (its own units, and the interface of every public and
+/// assumed unit it is given) as well as what it checks. Otherwise the leaf closes before the
+/// unit. A cut falls only between units. A unit that is over a budget alone gets a leaf of its
+/// own, unless it is over the whole heap, which is a refusal. Whether a unit alone is over the
+/// row limit is not decided here: its leaf's run in the emulator counts its rows.
 ///
 /// Every unit is in exactly one leaf, a leaf of two or more units is within the budgets, and the
 /// same table and budgets give the same cut.
@@ -525,7 +613,6 @@ pub fn cut(t: &Table, m: &CostModel, b: &Budgets) -> Result<Vec<Leaf>, Refusal> 
                     limit,
                     needs,
                     allowed,
-                    cycles: estimate.cycles,
                 });
             }
         }
@@ -570,47 +657,25 @@ pub fn estimate(t: &Table, m: &CostModel, b: &Budgets, units: Range<usize>) -> L
     load.estimate(t, m, b)
 }
 
-/// The export bytes, hashed bytes and declarations of the unsplit run: every unit loaded,
-/// the private ones whole. What a profile's loading figure is fitted against.
-pub fn whole_load(t: &Table) -> (u64, u64, u64) {
-    let mut walk = Walk::new(t);
-    let mut load = walk.begin(false);
-    for &unit in &t.private {
-        walk.establish(&mut load, unit, false);
-    }
-    // The unsplit export keeps every unit it has, reached from a private one or not.
-    for unit in 0..t.units.len() as u32 {
-        walk.load(&mut load, unit, true);
-    }
-    let scaled = |raw: u64| (raw as f64 * t.byte_scale).ceil() as u64;
-    (
-        scaled(load.raw_bytes),
-        scaled(load.raw_hashed),
-        load.established + load.assumed + load.public,
-    )
-}
-
 /// Where to cut a leaf in two: the position, strictly inside it, that puts about half of its
-/// check work on either side, or the nearest position to it that `allowed` admits. `None` when
-/// no position inside the leaf is allowed (a leaf of one unit has none).
-pub fn halve(t: &Table, leaf: &Range<usize>, allowed: impl Fn(usize) -> bool) -> Option<usize> {
+/// predicted check work on either side. `None` for a leaf of one unit.
+pub fn halve(t: &Table, m: &CostModel, leaf: &Range<usize>) -> Option<usize> {
     if leaf.len() < 2 {
         return None;
     }
-    let bytes = |p: usize| t.units[t.private[p] as usize].check_bytes;
-    let total: u64 = leaf.clone().map(bytes).sum();
+    let work = |p: usize| {
+        let u = &t.units[t.private[p] as usize];
+        m.checking(u.check_bytes, u.check_requests)
+    };
+    let total: u64 = leaf.clone().map(work).sum();
     let mut before = 0;
-    let mut middle = leaf.end - 1;
     for p in leaf.start..leaf.end - 1 {
-        before += bytes(p);
+        before += work(p);
         if before * 2 >= total {
-            middle = p + 1;
-            break;
+            return Some(p + 1);
         }
     }
-    (leaf.start + 1..leaf.end)
-        .filter(|&p| allowed(p))
-        .min_by_key(|&p| p.abs_diff(middle))
+    Some(leaf.end - 1)
 }
 
 /// The estimated run of the aggregator over given leaves.
@@ -622,8 +687,7 @@ pub struct AggEstimate {
     pub cycles: u64,
 }
 
-/// From the number of leaves and the total length of their lists. The cycle figure rests on
-/// placeholder constants (see [`AGG_CYCLES_PER_ENTRY`]).
+/// From the number of leaves and the total length of their lists.
 pub fn aggregator_estimate(leaves: u64, entries: u64) -> AggEstimate {
     AggEstimate {
         leaves,
@@ -642,23 +706,30 @@ pub fn describe(
     b: &Budgets,
 ) -> Vec<String> {
     use crate::prove::{cycles_per_chunk, millions};
+    let cycles = if b.cycles == u64::MAX {
+        String::new()
+    } else {
+        format!(", or {} cycles", millions(b.cycles))
+    };
     let mut out = vec![format!(
-        "{title}: {} leaf run(s) and one aggregator run; budget per leaf {} cycles, {} MiB heap",
+        "{title}: {} leaf run(s) and one aggregator run; a leaf is filled until the high end of \
+         its global rows reaches {}% of the limit, or {} MiB of heap{cycles}",
         leaves.len(),
-        millions(b.cycles),
+        100 - b.row_margin_percent.min(100),
         b.heap >> 20
     )];
     for (i, e) in leaves.iter().enumerate() {
         let alone = if within(e, b) {
             ""
         } else if e.rows.high > b.row_limit {
-            " (one declaration, over the budget alone: its global rows may not fit one proof)"
+            " (one declaration, over the budget alone: only its run in the emulator tells \
+             whether its global rows fit one proof)"
         } else {
             " (one declaration, over the budget alone)"
         };
         out.push(format!(
             "  leaf {}: about {} cycles ({} of it loading), {} chunk(s), guest heap {} MiB, \
-             global rows {} of the limit{alone}",
+             global rows estimated at {} of the limit{alone}",
             i + 1,
             millions(e.cycles),
             millions(e.loading),
@@ -668,8 +739,8 @@ pub fn describe(
         ));
     }
     out.push(format!(
-        "  aggregator: about {} cycles for {} list entries (cycles per entry are not measured \
-         yet); its proof takes about {} more per leaf on a CPU host",
+        "  aggregator: about {} cycles for {} list entries; its proof takes about {} more per \
+         leaf on a CPU host",
         millions(agg.cycles),
         agg.entries,
         crate::prove::seconds(AGG_PROVE_MS_PER_LEAF),
@@ -695,7 +766,8 @@ pub(crate) mod tests {
     use super::*;
 
     /// A table for tests: `units[i] = (private, check_bytes, check_live, proof_bytes, deps)`.
-    /// Every unit has one interface node of 100 bytes and a record of 10; a private unit also
+    /// Every unit has one interface node of 100 bytes and a record of 10, its references to
+    /// its nodes included (in tables this small a reference is one byte); a private unit also
     /// has a proof node of `proof_bytes`. `deps` are interface dependencies.
     pub(crate) fn table(units: &[(bool, u64, u64, u32, &[u32])]) -> Table {
         let mut t = Table {
@@ -713,12 +785,13 @@ pub(crate) mod tests {
             t.units.push(Unit {
                 name: format!("u{i}"),
                 declarations: 1,
-                record_bytes: 10,
+                record_bytes: 9 - proof_roots.len() as u32,
                 iface_roots: vec![iface],
                 proof_roots,
                 iface_deps: deps.to_vec(),
                 proof_deps: vec![],
                 check_bytes,
+                check_requests: 0,
                 check_live,
                 stack: 0,
                 lookups: vec![],
@@ -730,16 +803,14 @@ pub(crate) mod tests {
         t
     }
 
-    /// One cycle per requested byte and per export byte, no loading overhead, heap = export
-    /// bytes + live bytes: the arithmetic of a test can be done by hand.
+    /// One cycle per byte a check requests and per export byte, none per request, heap = export
+    /// bytes + live bytes, one unit of global rows per cycle: the arithmetic of a test can be
+    /// done by hand.
     pub(crate) fn unit_model() -> CostModel {
         CostModel {
-            cycles_per_alloc_byte: 1.0,
+            cycles_per_check_byte: 1.0,
+            cycles_per_check_request: 0.0,
             cycles_per_export_byte: 1.0,
-            load_alloc_per_export_byte: 0.0,
-            load_alloc_per_hashed_byte: 0.0,
-            load_alloc_per_declaration: 0.0,
-            load_scale: 1.0,
             load_heap_per_export_byte: 1.0,
             load_heap_per_declaration: 0.0,
             check_heap_factor: 1.0,
@@ -757,6 +828,7 @@ pub(crate) mod tests {
             heap,
             heap_alone: u64::MAX,
             row_limit: u64::MAX,
+            row_margin_percent: 0,
             chunk_log2: 23,
         }
     }
@@ -845,7 +917,8 @@ pub(crate) mod tests {
         t.units[0].iface_roots.push(shared);
         t.units[1].iface_roots.push(shared);
         let two = leaves_at(&t, &m, &b, &[1]);
-        assert_eq!(two[1].estimate.export_bytes, 160 + 110 + 110 + 1000);
+        // And each of the two records has one reference more, a byte.
+        assert_eq!(two[1].estimate.export_bytes, 160 + 110 + 110 + 1000 + 2);
         // A unit every leaf loads is in a leaf that does not refer to it.
         t.always.push(0);
         t.units[1].iface_deps.clear();
@@ -855,49 +928,163 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn loading_costs_follow_the_export_what_is_hashed_of_it_and_the_declarations() {
-        // 0 public; 1 private with a proof of 90 bytes; 2 private, refers to both.
-        let t = table(&[
-            (false, 0, 0, 0, &[]),
-            (true, 1000, 0, 90, &[]),
-            (true, 1000, 0, 50, &[0, 1]),
-        ]);
+    fn a_run_costs_its_export_and_what_its_checks_ask_of_the_allocator() {
+        let m = CostModel::default();
+        assert_eq!(m.loading(1_000), 1_225_000);
+        assert_eq!(m.checking(1_000_000, 0), 3_570_000);
+        assert_eq!(m.checking(0, 1_000), 1_329_000);
+        assert_eq!(
+            m.cycles(1_000, 1_000_000, 1_000),
+            1_225_000 + 3_570_000 + 1_329_000
+        );
+        // A leaf: what its export costs to load, and its units' checks by bytes and requests.
+        let mut t = table(&[(true, 1000, 0, 90, &[]), (true, 3000, 0, 90, &[])]);
+        t.units[0].check_requests = 7;
+        t.units[1].check_requests = 5;
         let m = CostModel {
-            load_alloc_per_export_byte: 2.0,
-            load_alloc_per_hashed_byte: 10.0,
-            load_alloc_per_declaration: 100.0,
+            cycles_per_check_request: 100.0,
             load_heap_per_declaration: 1000.0,
             ..unit_model()
         };
         let b = budgets(u64::MAX, u64::MAX);
-        // One leaf: 110 bytes of interface and record per unit, hashed; the two proofs, 140
-        // bytes, only decoded. Three declarations.
         let one = &leaves_at(&t, &m, &b, &[])[0].estimate;
-        assert_eq!(one.export_bytes, 330 + 140);
-        let alloc = 2 * 470 + 10 * 330 + 100 * 3;
-        assert_eq!(one.loading, alloc + 470);
-        assert_eq!(one.cycles, one.loading + 2000);
-        assert_eq!(one.heap, 470 + 3 * 1000);
-        // The leaf of unit 2 alone loads unit 1 by its interface: the proof of unit 1 is
-        // neither decoded nor hashed there.
-        let two = &leaves_at(&t, &m, &b, &[1])[1].estimate;
-        assert_eq!(two.export_bytes, 330 + 50);
-        assert_eq!(two.loading, (2 * 380 + 10 * 330 + 100 * 3) + 380);
-        // A profile that found loading twice as dear scales all three figures.
-        let dear = CostModel {
-            load_scale: 2.0,
-            ..m
+        assert_eq!(one.export_bytes, 400);
+        assert_eq!(one.loading, 400);
+        assert_eq!(one.cycles, 400 + 4000 + 12 * 100);
+        assert_eq!(one.heap, 400 + 2 * 1000);
+        let two = leaves_at(&t, &m, &b, &[1]);
+        assert_eq!(two[0].estimate.cycles, 200 + 1000 + 700);
+        assert_eq!(two[1].estimate.cycles, 200 + 3000 + 500);
+    }
+
+    /// Guest runs in the emulator: the bytes of the binary export, the bytes and the requests
+    /// the native check makes of the allocator once type checking has started, and the guest's
+    /// cycles. A proof of 13,000 private declarations in one run, then single runs of other
+    /// proofs: `omega` (two sizes), `simp`, kernel evaluation (two sizes), lemmas over lists,
+    /// inductive types, and three of a few million cycles.
+    const MEASURED: [(u64, u64, u64, u64); 14] = [
+        (58_495_839, 17_421_833_078, 110_790_227, 280_000_273_821),
+        (102_616, 56_267_539, 363_894, 823_596_546),
+        (81_265, 14_065_919, 89_912, 271_001_989),
+        (69_775, 16_919_471, 134_749, 339_269_639),
+        (6_612, 51_400_863, 157_037, 385_407_794),
+        (6_610, 6_330_847, 16_595, 49_295_486),
+        (66_034, 4_245_756, 26_375, 132_662_788),
+        (59_799, 1_784_412, 10_228, 92_197_583),
+        (37_797, 1_297_904, 8_425, 63_878_014),
+        (37_302, 837_493, 3_392, 54_700_313),
+        (6_333, 100_440, 783, 9_432_261),
+        (3_256, 11_244, 99, 4_565_824),
+        (2_361, 22_839, 273, 3_943_976),
+        (901, 26_023, 158, 1_406_425),
+    ];
+
+    #[test]
+    fn the_fitted_model_predicts_measured_guest_runs() {
+        let m = CostModel::default();
+        for (export, bytes, requests, cycles) in MEASURED {
+            let taken = cycles as f64 / m.cycles(export, bytes, requests) as f64;
+            let percent = (taken - 1.0) * 100.0;
+            // Runs of a few million cycles have a part the model does not see.
+            let (fewer, more) = if cycles < 5_000_000 {
+                (PREDICTION_SPREAD_PERCENT.0 as f64, 19.0)
+            } else {
+                (
+                    PREDICTION_SPREAD_PERCENT.0 as f64,
+                    PREDICTION_SPREAD_PERCENT.1 as f64,
+                )
+            };
+            assert!(
+                fewer <= percent && percent <= more,
+                "{cycles} cycles: {percent:.1}% over the prediction"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reference_is_priced_at_the_width_of_the_leafs_own_tables() {
+        assert_eq!(mean_leb_bytes(0.0, 128.0), 1.0);
+        assert_eq!(mean_leb_bytes(128.0, 256.0), 2.0);
+        assert_eq!(mean_leb_bytes(0.0, 256.0), 1.5);
+        assert_eq!(mean_leb_bytes(16_384.0, 32_768.0), 3.0);
+        assert_eq!(
+            mean_leb_bytes(8_192.0, 32_768.0),
+            (8_192.0 * 2.0 + 16_384.0 * 3.0) / 24_576.0
+        );
+        // Narrower than one number: that number's width.
+        assert_eq!(mean_leb_bytes(100.0, 100.5), 1.0);
+        assert_eq!(mean_leb_bytes(200.0, 200.5), 2.0);
+
+        // An export of 40,000 expressions. One unit's proof is a chain of 400 of them, at
+        // indices from 30,000 on: each refers to the one before it, three bytes in the whole
+        // export. The other 39,600 belong to a second unit's proof.
+        let mut t = Table {
+            byte_scale: 1.0,
+            header_bytes: 7,
+            ..Default::default()
         };
-        let scaled = &leaves_at(&t, &dear, &b, &[])[0].estimate;
-        assert_eq!(scaled.loading, 2 * alloc + 470);
-        // The whole export, for that fit: every unit, proofs included.
-        assert_eq!(whole_load(&t), (470, 330, 3));
-        // A term that a proof and an interface share is hashed, and counted once.
-        let mut t = t;
-        let shared = t.terms.push(1000, &[]);
-        t.units[1].proof_roots.push(shared);
-        t.units[2].iface_roots.push(shared);
-        assert_eq!(whole_load(&t), (1470, 1330, 3));
+        let mut other = Vec::new();
+        let mut chain: Vec<u32> = Vec::new();
+        for i in 0..40_000u32 {
+            if (30_000..30_400).contains(&i) {
+                let before: Vec<u32> = chain.last().copied().into_iter().collect();
+                chain.push(t.terms.push(5, &before));
+            } else {
+                other.push(t.terms.push(1, &[]));
+            }
+        }
+        for roots in [vec![*chain.last().unwrap()], other] {
+            t.units.push(Unit {
+                name: "u".into(),
+                declarations: 1,
+                record_bytes: 10,
+                proof_roots: roots,
+                ..Unit::default()
+            });
+            t.private.push(t.units.len() as u32 - 1);
+        }
+        let (m, b) = (unit_model(), budgets(u64::MAX, u64::MAX));
+        // The first unit alone: the header, its record, 400 expressions of 5 bytes, and 400
+        // references (399 between the expressions and the record's own). The leaf keeps one
+        // expression in a hundred, so an index near 30,000 becomes one near 300: two bytes.
+        let alone = leaves_at(&t, &m, &b, &[1]);
+        assert_eq!(alone[0].estimate.export_bytes, 7 + 10 + 400 * 5 + 400 * 2);
+        // Both units in one leaf: every expression is kept, and the same references take the
+        // three bytes they take in the whole export. The second unit's 39,600 references are
+        // to indices of every size.
+        let both = leaves_at(&t, &m, &b, &[]);
+        let chain_part = 400 * 5 + 400 * 3;
+        assert!(both[0].estimate.export_bytes > 7 + 10 + chain_part + 10 + 39_600 * 2);
+        assert!(both[0].estimate.export_bytes < 7 + 10 + chain_part + 10 + 39_600 * 4);
+    }
+
+    #[test]
+    fn a_leaf_is_filled_to_the_row_limit_less_the_margin() {
+        // The unit model gives one unit of global rows per cycle. A unit alone costs 300.
+        let u: (bool, u64, u64, u32, &[u32]) = (true, 100, 0, 90, &[]);
+        let t = table(&[u, u, u, u, u, u, u]);
+        let m = unit_model();
+        let mut b = budgets(u64::MAX, u64::MAX);
+        b.row_limit = 1000;
+        // No margin: three units (900) fit under 1000, four do not.
+        assert_eq!(ranges(&cut(&t, &m, &b).unwrap()), [0..3, 3..6, 6..7]);
+        // A margin of 10% fills to 900: still three. Of 11%, to 890: two.
+        b.row_margin_percent = 10;
+        assert_eq!(b.row_fill(), 900);
+        assert_eq!(ranges(&cut(&t, &m, &b).unwrap()), [0..3, 3..6, 6..7]);
+        b.row_margin_percent = 11;
+        assert_eq!(ranges(&cut(&t, &m, &b).unwrap()), [0..2, 2..4, 4..6, 6..7]);
+        // The margin is for filling, not for refusing: a unit over the fill but not over the
+        // limit gets a leaf of its own.
+        b.row_margin_percent = 80;
+        assert_eq!(b.row_fill(), 200);
+        let leaves = cut(&t, &m, &b).unwrap();
+        assert_eq!(leaves.len(), 7);
+        assert!(!within(&leaves[0].estimate, &b));
+        // A cycle budget, when the user sets one, binds as well.
+        b.row_margin_percent = 0;
+        b.cycles = 600;
+        assert_eq!(ranges(&cut(&t, &m, &b).unwrap()), [0..2, 2..4, 4..6, 6..7]);
     }
 
     #[test]
@@ -955,12 +1142,11 @@ pub(crate) mod tests {
         let with_target = leaves_at(&t, &m, &b, &[1]);
         assert_eq!(with_target[0].estimate.public, 1);
         assert_eq!(with_target[1].estimate.public, 1);
-        // The cutter plans with the same loads, and the unsplit export is whole either way.
+        // The cutter plans with the same loads.
         assert_eq!(
             cut(&t, &m, &budgets(600, u64::MAX)).unwrap(),
             leaves_at(&t, &m, &budgets(600, u64::MAX), &[1])
         );
-        assert_eq!(whole_load(&t).2, 5);
     }
 
     #[test]
@@ -981,7 +1167,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_unit_over_the_whole_heap_or_the_row_limit_alone_is_refused_by_name() {
+    fn a_unit_over_the_whole_heap_alone_is_refused_by_name_and_none_over_the_row_estimate() {
         let t = table(&[(true, 500, 0, 90, &[]), (true, 500, 9000, 90, &[])]);
         let m = unit_model();
         let mut b = budgets(u64::MAX, u64::MAX);
@@ -1008,15 +1194,22 @@ pub(crate) mod tests {
         b.heap_alone = 9200;
         assert_eq!(ranges(&cut(&t, &m, &b).unwrap()), [0..1, 1..2]);
 
-        // Rows: this model gives one unit of rows per cycle. A unit alone costs 700 cycles.
+        // Rows: this model gives one unit of rows per cycle, and a unit alone costs 700 cycles.
+        // An estimate over the row limit refuses nothing: the unit gets a leaf of its own, and
+        // the plan says where the answer comes from.
         let mut b = budgets(u64::MAX, u64::MAX);
         b.row_limit = 699;
-        match cut(&t, &m, &b).unwrap_err() {
-            Refusal::UnitTooLarge {
-                position, limit, ..
-            } => assert_eq!((position, limit), (0, Limit::GlobalRows)),
-            other => panic!("{other:?}"),
-        }
+        let leaves = cut(&t, &m, &b).unwrap();
+        assert_eq!(ranges(&leaves), [0..1, 1..2]);
+        let estimates: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
+        let lines = describe("split plan", &estimates, &aggregator_estimate(2, 2), &b);
+        assert!(
+            lines[1].ends_with(
+                "only its run in the emulator tells whether its global rows fit one proof)"
+            ),
+            "{}",
+            lines[1]
+        );
         // At the limit each unit fits alone, and two together do not.
         b.row_limit = 700;
         assert_eq!(ranges(&cut(&t, &m, &b).unwrap()), [0..1, 1..2]);
@@ -1057,7 +1250,14 @@ pub(crate) mod tests {
                 .collect();
             let t = table(&units);
             let m = unit_model();
-            let b = budgets(1000 + next(&mut seed) % 8000, 1000 + next(&mut seed) % 6000);
+            let mut b = budgets(1000 + next(&mut seed) % 8000, 1000 + next(&mut seed) % 6000);
+            // Every other round the rows bind and not the cycles; the limit itself is out of
+            // reach, so no unit is refused.
+            if round % 2 == 1 {
+                b.row_limit = 100 * b.cycles;
+                b.row_margin_percent = 99;
+                b.cycles = u64::MAX;
+            }
             let leaves = cut(&t, &m, &b).unwrap();
             // Consecutive, non-empty, covering every private unit once.
             let mut at = 0;
@@ -1089,18 +1289,23 @@ pub(crate) mod tests {
     fn a_leaf_is_halved_where_its_check_work_is() {
         let u = |bytes| -> (bool, u64, u64, u32, &'static [u32]) { (true, bytes, 0, 0, &[]) };
         let t = table(&[u(10), u(10), u(60), u(10), u(10)]);
-        let any = |_: usize| true;
-        assert_eq!(halve(&t, &(0..5), any), Some(3));
-        assert_eq!(halve(&t, &(0..2), any), Some(1));
-        assert_eq!(halve(&t, &(3..5), any), Some(4));
-        // Where the middle is not allowed, the nearest allowed position; the earlier of two.
-        assert_eq!(halve(&t, &(0..5), |p| p != 3), Some(2));
-        assert_eq!(halve(&t, &(0..5), |p| p == 1), Some(1));
-        assert_eq!(halve(&t, &(0..5), |_| false), None);
+        let m = unit_model();
+        assert_eq!(halve(&t, &m, &(0..5)), Some(3));
+        assert_eq!(halve(&t, &m, &(0..2)), Some(1));
+        assert_eq!(halve(&t, &m, &(3..5)), Some(4));
         // Both halves hold a unit even when the last unit has all the work.
         let t = table(&[u(0), u(0), u(100)]);
-        assert_eq!(halve(&t, &(0..3), any), Some(2));
-        assert_eq!(halve(&t, &(2..3), any), None);
+        assert_eq!(halve(&t, &m, &(0..3)), Some(2));
+        assert_eq!(halve(&t, &m, &(2..3)), None);
+        // Requests are work too: where they cost, the middle moves to them.
+        let mut t = table(&[u(10), u(10), u(10), u(10)]);
+        t.units[0].check_requests = 50;
+        let by_requests = CostModel {
+            cycles_per_check_request: 1.0,
+            ..unit_model()
+        };
+        assert_eq!(halve(&t, &m, &(0..4)), Some(2));
+        assert_eq!(halve(&t, &by_requests, &(0..4)), Some(1));
     }
 
     #[test]
@@ -1117,10 +1322,21 @@ pub(crate) mod tests {
         );
         let lines = describe("split plan", &estimates, &agg, &b);
         assert_eq!(lines.len(), 6);
+        assert_eq!(
+            lines[0],
+            "split plan: 2 leaf run(s) and one aggregator run; a leaf is filled until the high \
+             end of its global rows reaches 100% of the limit, or 1024 MiB of heap, or 0.0M \
+             cycles"
+        );
+        let unbounded = Budgets {
+            cycles: u64::MAX,
+            row_margin_percent: 5,
+            ..b
+        };
+        let title = &describe("split plan", &estimates, &agg, &unbounded)[0];
         assert!(
-            lines[0].starts_with("split plan: 2 leaf run(s)"),
-            "{}",
-            lines[0]
+            title.ends_with("reaches 95% of the limit, or 1024 MiB of heap"),
+            "{title}"
         );
         assert!(
             lines[1].ends_with("(one declaration, over the budget alone)"),
@@ -1133,7 +1349,12 @@ pub(crate) mod tests {
             ..b
         };
         let lines = describe("split plan", &estimates, &agg, &tight);
-        assert!(lines[1].ends_with("may not fit one proof)"), "{}", lines[1]);
+        assert!(lines[1].ends_with("fit one proof)"), "{}", lines[1]);
+        assert!(
+            lines[1].contains("global rows estimated at"),
+            "{}",
+            lines[1]
+        );
         let lines = describe("split plan", &estimates, &agg, &b);
         assert!(!lines[2].contains("over the budget"), "{}", lines[2]);
         assert!(lines[1].contains("0.0M of it loading"), "{}", lines[1]);
@@ -1143,7 +1364,7 @@ pub(crate) mod tests {
             "{}",
             lines[4]
         );
-        assert!(lines[5].contains("1% fewer to 25% more"), "{}", lines[5]);
+        assert!(lines[5].contains("8% fewer to 8% more"), "{}", lines[5]);
         assert!(lines.iter().all(|l| !l.contains("u0") && !l.contains("u1")));
     }
 }

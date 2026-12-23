@@ -1,15 +1,22 @@
-//! One leaf of a split proof on the host: its input, and the native run of its check.
+//! One leaf of a split proof on the host: its input, the native run of its check, and the run
+//! of its guest in the emulator.
 //!
 //! A leaf's input is the four byte vectors the leaf guest reads. The native run is the leaf
 //! precheck: the statement crate's `check_leaf`, the code the leaf guest runs, over exactly that
 //! input. As with the unsplit precheck, nobody trusts its result; it saves a long proof the guest
 //! would refuse, and it gives the two lists the aggregator is handed.
+//!
+//! The emulated run is the leaf guest itself on the same input, without a proof. It gives what
+//! no estimate does: the run's exact global row count, which Pico bounds for one proof, and
+//! the guest's own verdict on the bytes it will be proved on.
 
 use std::{
     collections::HashSet,
+    num::NonZeroUsize,
     ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Condvar, Mutex},
     time::Duration,
 };
 
@@ -235,7 +242,7 @@ impl Runner for Children {
             witness[last] ^= 1;
             std::fs::write(dir.join(WITNESS), witness)?;
         }
-        for stale in [RECORD, LISTS, PROGRESS] {
+        for stale in [RECORD, LISTS, PROGRESS, COUNT] {
             match std::fs::remove_file(dir.join(stale)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -282,6 +289,208 @@ impl Runner for Children {
             measured: Some(measured),
         })
     }
+}
+
+/// What a run of a leaf's guest in the emulator came to. Nothing of it is proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counted {
+    pub cycles: u64,
+    pub chunks: u32,
+    /// The run's global row count, in Pico's unit of 1024 rows: exact for a proof made at the
+    /// chunk size the run was emulated with.
+    pub rows: u64,
+}
+
+impl Counted {
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split_whitespace().map(|kv| kv.split_once('='));
+        let mut next = |key: &str| fields.next()?.filter(|(k, _)| *k == key)?.1.parse().ok();
+        Some(Counted {
+            cycles: next("cycles")?,
+            chunks: next("chunks")? as u32,
+            rows: next("rows")?,
+        })
+    }
+}
+
+/// The count of a leaf as it is kept in the leaf's directory, beside the input it was taken
+/// on: one line, `cycles=<n> chunks=<n> rows=<n> chunk_log2=<n> input=<hex>`. `input` is the
+/// SHA-256 of the leaf's four input vectors, each behind its length, so that a count is never
+/// read for another input than the one it was taken on.
+pub const COUNT: &str = "emulated.txt";
+
+fn input_digest(input: &[Vec<u8>; 4]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for element in input {
+        hasher.update((element.len() as u64).to_le_bytes());
+        hasher.update(element);
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Whether the leaf in `dir` may be proved at chunks of `2^chunk_log2` instructions, by the
+/// count its run in the emulator left there: `Ok` with the count when it is within
+/// `row_limit`. An error says what is wrong: no count (the leaf was never run in the emulator),
+/// a count taken on another input or at another chunk size, or a count over the limit. For
+/// the step that proves a leaf, before it spends a proof on a run Pico would refuse at its
+/// root; the caller decides whether a missing count stops it. Nothing in this build proves a
+/// leaf yet, so nothing calls it outside the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn count_before_proving(dir: &Path, chunk_log2: u8, row_limit: u64) -> Result<Counted> {
+    let path = dir.join(COUNT);
+    let line = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "the leaf has no count of its global rows (`{}`): run it in the emulator first",
+            path.display()
+        )
+    })?;
+    let counted = Counted::parse(&line).context("the leaf's count is not readable")?;
+    let field = |key: &str| {
+        line.split_whitespace()
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.to_string())
+    };
+    ensure!(
+        field("input") == Some(input_digest(&read_input(dir)?)),
+        "the leaf's count was taken on another input than the one in its directory"
+    );
+    ensure!(
+        field("chunk_log2") == Some(chunk_log2.to_string()),
+        "the leaf's global rows were counted at another chunk size than 2^{chunk_log2}, and \
+         the count depends on it: run it in the emulator at this chunk size"
+    );
+    ensure!(
+        counted.rows <= row_limit,
+        "the leaf's run takes {} units of global rows ({} of the limit of one proof): it \
+         cannot be proved, and has to be cut again",
+        counted.rows,
+        crate::rows::percent(counted.rows, row_limit)
+    );
+    Ok(counted)
+}
+
+/// Runs a leaf's guest in the emulator on its input, for the run's exact global row count.
+pub trait Counter: Sync {
+    /// `record` is what the native check of `input` returned. The guest must commit exactly
+    /// these bytes: an error says that it did not, or that it refused the input.
+    fn count(&self, units: &Range<usize>, input: &LeafInput, record: &[u8]) -> Result<Counted>;
+}
+
+const EMULATE_LOG: &str = "emulate.log";
+
+/// The embedded leaf guest in Pico's emulator, one child process per leaf, over the files the
+/// leaf's precheck was given. The emulator hands its records on one at a time
+/// (`rows::execute`), so a run holds `counters` of them at most, whatever its length.
+pub struct Emulated {
+    /// The `pico-lean` to run as the child.
+    pub exe: PathBuf,
+    /// `private/split/`.
+    pub root: PathBuf,
+    /// log2 of the instructions per chunk the leaves will be proved with: the count is that of
+    /// a proof at this chunk size.
+    pub chunk_log2: u8,
+    /// Threads that shape a run's records while its emulator goes on.
+    pub counters: NonZeroUsize,
+    /// How many leaves are in the emulator at once.
+    slots: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Emulated {
+    pub fn new(
+        exe: PathBuf,
+        root: PathBuf,
+        chunk_log2: u8,
+        counters: NonZeroUsize,
+        at_once: NonZeroUsize,
+    ) -> Self {
+        Emulated {
+            exe,
+            root,
+            chunk_log2,
+            counters,
+            slots: Mutex::new(at_once.get()),
+            freed: Condvar::new(),
+        }
+    }
+}
+
+impl Counter for Emulated {
+    fn count(&self, units: &Range<usize>, _input: &LeafInput, _record: &[u8]) -> Result<Counted> {
+        // Wait for one of the slots; give it back when this run is over, however it ends.
+        struct Slot<'a>(&'a Emulated);
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                *self.0.slots.lock().unwrap() += 1;
+                self.0.freed.notify_one();
+            }
+        }
+        let mut free = self.slots.lock().unwrap();
+        while *free == 0 {
+            free = self.freed.wait(free).unwrap();
+        }
+        *free -= 1;
+        drop(free);
+        let _slot = Slot(self);
+
+        // The child reads the input and the record from the leaf's directory, where the
+        // precheck left them.
+        let dir = leaf_dir(&self.root, units);
+        let log = dir.join(EMULATE_LOG);
+        let mut child = Command::new(&self.exe);
+        child
+            .arg("__leaf-emulate")
+            .arg(&dir)
+            .arg(self.chunk_log2.to_string())
+            .arg(self.counters.to_string())
+            .stdin(Stdio::null())
+            .stderr(std::fs::File::create(&log)?);
+        let output = child
+            .output()
+            .context("cannot run a leaf in the emulator")?;
+        ensure!(
+            output.status.success(),
+            "the leaf guest's run in the emulator failed ({}); details in {} (private)",
+            output.status,
+            log.display()
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout.lines().next().unwrap_or("");
+        let counted = Counted::parse(line).context("a leaf's emulation printed no count")?;
+        // Kept with the leaf, for the step that proves it, on this machine or another.
+        std::fs::write(
+            dir.join(COUNT),
+            format!(
+                "{line} chunk_log2={} input={}\n",
+                self.chunk_log2,
+                input_digest(&read_input(&dir)?)
+            ),
+        )?;
+        Ok(counted)
+    }
+}
+
+/// The child: the embedded leaf guest in the emulator over the files of `dir`. The guest must
+/// commit the record the native check wrote there. Prints the run's cycles, chunks and exact
+/// global row count. What the guest prints, and one line per record of the run, go to stderr,
+/// which the parent points at a private log.
+pub fn emulate_in_process(dir: &Path, chunk_log2: u8, counters: NonZeroUsize) -> Result<()> {
+    let elf = crate::vkey::Program::Leaf.embedded_elf()?;
+    let input = read_input(dir)?;
+    let record = std::fs::read(dir.join(RECORD))?;
+    let run = crate::rows::execute(elf, &input, 1 << chunk_log2, counters)
+        .map_err(|e| anyhow::anyhow!("the leaf guest did not accept its input: {e}"))?;
+    ensure!(
+        run.committed_bytes == record,
+        "the leaf guest committed other bytes than the record of the native check"
+    );
+    let rows = run.rows.map_err(|why| {
+        anyhow::anyhow!("a record of the run has no shape the prover takes: {why}")
+    })?;
+    println!("cycles={} chunks={} rows={rows}", run.cycles, run.chunks);
+    Ok(())
 }
 
 /// A leaf's result as its child wrote it: the record, and the lists as a one-leaf request.
@@ -381,5 +590,43 @@ mod tests {
     fn a_leaf_directory_is_named_by_its_units() {
         let d = leaf_dir(Path::new("split"), &(3..17));
         assert_eq!(d, Path::new("split/leaf-000003-000017"));
+    }
+
+    #[test]
+    fn a_stored_count_admits_its_own_input_at_its_chunk_size_within_the_limit() {
+        let dir = std::env::temp_dir().join(format!("pico-lean-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in [SALT, REQUEST, EXPORT, WITNESS]
+            .iter()
+            .zip([b"s", b"r", b"e", b"w"])
+        {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let refusal = |chunk_log2, limit| {
+            count_before_proving(&dir, chunk_log2, limit)
+                .unwrap_err()
+                .to_string()
+        };
+        // No count: the leaf was never run in the emulator.
+        assert!(refusal(23, 2000).contains("has no count"));
+        let line = Counted::parse("cycles=7000000 chunks=2 rows=1500").unwrap();
+        assert_eq!((line.cycles, line.chunks, line.rows), (7_000_000, 2, 1500));
+        assert!(Counted::parse("cycles=7000000 rows=1500").is_none());
+        let store = |input: &str| {
+            let text = format!("cycles=7000000 chunks=2 rows=1500 chunk_log2=23 input={input}\n");
+            std::fs::write(dir.join(COUNT), text).unwrap();
+        };
+        store(&input_digest(&read_input(&dir).unwrap()));
+        assert_eq!(count_before_proving(&dir, 23, 1500).unwrap(), line);
+        // Over the limit, at another chunk size, on another input.
+        assert!(refusal(23, 1499).contains("1500 units of global rows"));
+        assert!(refusal(22, 2000).contains("another chunk size"));
+        std::fs::write(dir.join(WITNESS), b"x").unwrap();
+        assert!(refusal(23, 2000).contains("another input"));
+        // The digest tells the vectors apart, not only their bytes in a row.
+        let split =
+            |a: &[u8], b: &[u8]| input_digest(&[a.to_vec(), b.to_vec(), Vec::new(), Vec::new()]);
+        assert_ne!(split(b"ab", b"c"), split(b"a", b"bc"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

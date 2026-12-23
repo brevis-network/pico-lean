@@ -69,6 +69,14 @@ impl Estimate {
         Some(e)
     }
 
+    /// What the checks asked of the allocator once type checking had started: bytes, requests.
+    pub fn checks(&self) -> (u64, u64) {
+        (
+            self.bytes.saturating_sub(self.load_bytes),
+            self.requests.saturating_sub(self.load_requests),
+        )
+    }
+
     /// The line a check child prints for [`Estimate::parse`].
     pub(crate) fn line(&self) -> String {
         format!(
