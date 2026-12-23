@@ -2718,6 +2718,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pico-lean-elf-tests"
+version = "0.1.0"
+dependencies = [
+ "elf",
+ "hex",
+ "log",
+ "pico-lean-statement",
+ "pico-mle-core",
+ "pico-prover",
+ "pico-vm",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "pico-lean-statement"
 version = "0.1.0"
 dependencies = [
