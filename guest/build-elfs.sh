@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Build the three guest ELFs from source into guest/elf/, in the order the programs need: the
 # leaf first, then the aggregator, whose source holds the leaf's program id
-# (agg/src/leaf_id.rs), then the single-run guest.
+# (agg/src/leaf_id.rs), then the single-run guest. Then run the tests of the ELFs just built
+# (guest/elf-tests): a rebuild is not done until they pass.
 #
 #   guest/build-elfs.sh           build; agg/src/leaf_id.rs is written from the leaf ELF
-#   guest/build-elfs.sh --check   build, then fail if an ELF, the leaf id or the lock file
-#                                 differs from what is committed
+#   guest/build-elfs.sh --check   build, and fail if an ELF, the leaf id or the lock file
+#                                 differs from what is committed (HEAD)
 #
 # Needs the Pico CLI and the guest toolchain of the pinned revision (README, "Do I need to
 # install Pico?"), and a command that prints the program id of an ELF: `pico-lean vkey --elf`,
@@ -50,13 +51,21 @@ for elf in pico-lean-guest.elf pico-lean-leaf.elf pico-lean-agg.elf; do
 done
 
 if $check; then
-  if ! git diff --exit-code --stat -- elf agg/src/leaf_id.rs Cargo.lock; then
+  # Against the commit, not the index: a staged file is not a committed one.
+  if ! git diff --exit-code --stat HEAD -- elf agg/src/leaf_id.rs Cargo.lock; then
     echo "the build differs from what is committed (see above)" >&2
     exit 1
   fi
-  if [[ -n $(git status --porcelain -- elf/pico-lean-guest.elf elf/pico-lean-leaf.elf elf/pico-lean-agg.elf) ]]; then
-    echo "an ELF is not committed" >&2
+  if [[ -n $(git status --porcelain -- elf/pico-lean-guest.elf elf/pico-lean-leaf.elf elf/pico-lean-agg.elf agg/src/leaf_id.rs Cargo.lock) ]]; then
+    echo "an ELF, the leaf id or the lock file is not committed" >&2
     exit 1
   fi
   echo "the three ELFs, the leaf id and the lock file are the committed ones"
 fi
+
+# The tests of these ELFs. Two of them are the condition for an aggregator id to be used: each
+# ELF commits and halts only through the SDK's halt (so a run that commits its output has also
+# committed a digest of its claims), and the digest the aggregator ELF commits in the emulator
+# is the fold of the leaf ELF's own runs (so that digest holds the claims).
+(cd .. && cargo test --release -p pico-lean-elf-tests)
+echo "the tests of the three ELFs pass"
