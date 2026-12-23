@@ -529,8 +529,9 @@ A split run:
 3. prints the plan: per leaf its estimated cycles, chunks, guest heap and global rows. No name
    and no count of declarations is printed; the cut is in `out/private/split/plan.json`;
 4. builds every leaf's input: its own declarations, and of all the others only those its
-   checks looked up in step 1 (and, for the leaf that proves the theorem, those its statement
-   needs). It runs the leaf's check natively on that input under a model of the guest's heap,
+   checks looked up in step 1, those of the names the checker treats specially (such as `Nat`,
+   `String` and `List.cons`) and, for the leaf that proves the theorem, those its statement
+   needs. It runs the leaf's check natively on that input under a model of the guest's heap,
    up to eight leaves at a time. A leaf that runs out of heap there is cut in two, and both
    halves go through this step again. One declaration that is over the heap alone cannot be
    proved in any cut: `prove` stops, and its name is in `out/private/split/failure.log`;
@@ -574,13 +575,20 @@ GPU, and a host emulates as many leaves at once as it has 16 GiB of memory for, 
 (fewer with a smaller `--threads`). `prove-leaf --execute-only` emulates one leaf at a time.
 
 **What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
-what its checks look up. That is the prover's choice of input, as the whole export is. It
-cannot make a false statement accepted: the leaf guest binds every declaration it is given,
-by a Merkle proof, by the list of what it assumes, or by its own check, and the aggregator
-holds the lists together. The leaves this tool writes accept exactly what one run accepts: a
-check that finds every declaration it found in the single run does what it did there, and the
-leaf's own check on the reduced input runs before anything is proved. The run's summary
-counts the leaves that were refused when reduced; none is expected.
+what its checks look up, and the declarations of the names the checker treats specially. That
+is the prover's choice of input, as the whole export is. It cannot make a false statement
+accepted: the leaf guest binds every declaration it is given, by a Merkle proof, by the list
+of what it assumes, or by its own check, and the aggregator holds the lists together. The
+leaves this tool writes accept exactly what one run accepts. A check depends on two things:
+the declarations it looks up, and which of about thirty special names the export holds (the
+checker reads literals and reduces arithmetic through them, and takes them from the export's
+table of names without a lookup: it can open the literal `""` only while `Char.ofNat` and
+`List.cons` are names of the export). A leaf holds every declaration its checks found in the
+single run and every special name's declaration the single run's export holds, so each check
+does what it did there. The leaf's own check on the reduced input runs before anything is
+proved. Should it refuse the leaf all the same, the leaf is checked once more with everything
+its declarations reach, and the run's summary counts such leaves: they load more than they
+need, and the proof is checked as before. None is expected.
 
 Splitting costs cycles: every leaf loads the public declarations and the assumed ones it is
 given, and checks their Merkle proofs and digests again. On the example above, cut far finer than

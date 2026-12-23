@@ -179,8 +179,9 @@ them is trusted. All are native, except that every leaf's guest is also run in P
   cutter refuses only an export without a private declaration.
 - *Leaves* (`leaf.rs`). For each leaf, `pubenv::prune_for_leaf_keeping` writes its export and
   `LeafWitness`: the leaf's own units whole, and of the other units only those its checks
-  looked up in the profile run, plus, in the leaf that establishes the target, those the
-  target's statement reaches. `check_leaf`, the code the leaf guest runs, is run on exactly
+  looked up in the profile run, the kernel-special units the unsplit export holds
+  (`KERNEL_NAMES`) and, in the leaf that establishes the target, those the target's statement
+  reaches. `check_leaf`, the code the leaf guest runs, is run on exactly
   the leaf's four input vectors in a child under the heap model. It returns the leaf's
   173-byte record and the two lists the record commits to. Then the leaf guest itself is run
   in Pico's emulator on the same four vectors, in a child (`leaf::Emulated`, `rows::execute`):
@@ -200,15 +201,23 @@ them is trusted. All are native, except that every leaf's guest is also run in P
   a false statement accepted: the guest binds every declaration it is given, and one that is
   absent is at most a constant the checker never opens. It can change which proofs are
   accepted, but only for inputs this tool does not write. The tool's leaves agree with a
-  sealed single run because a check that finds in its leaf every declaration it found in that
-  run, and none it did not, performs the same computation; the tests follow every leaf of
-  every cut of the fixtures and examples with the recorder and require the same lookups and
-  the same outcome, declaration by declaration. The leaf's own check on the reduced input is
-  the gate before any proof. Should it refuse, the leaf is run once more with everything its
-  units reach, and the run counts such leaves and warns (`Checked::refused_when_reduced`):
-  none is expected. What could make a guest run differ from the native check of the same
-  bytes is what could make it differ from today's precheck: the stack and heap limits, and
-  the build.
+  sealed single run because a check depends on two things, and both are the same in the leaf.
+  One is the declarations it looks up: it finds in its leaf every declaration it found in
+  that run, and none it did not. The other is which special names the export holds: nanoda
+  fills a cache of about thirty names (`KERNEL_NAMES`), through which it reads literals and
+  reduces arithmetic, from the export's table of names, without a lookup the recorder could
+  see. So every leaf is given the kernel-special units of the unsplit export, by their
+  interface, used or not. Not covered is a special name that the unsplit export holds only
+  inside other names or terms, with no declaration: there the leaf's own check, below, is
+  what decides. The tests follow every leaf of every cut of the fixtures and examples with
+  the recorder and require the same lookups and the same outcome, declaration by declaration,
+  and one fixture (`split/Str`) proves three facts about string literals whose checks look
+  none of those names up. The leaf's own check on the reduced input is the gate before any
+  proof. Should it refuse, the leaf is run once more with everything its units reach:
+  accepted so, it is counted and reported (`Checked::refused_when_reduced`), and if that
+  larger input is over the heap the leaf is cut in two like any other. None is expected. What
+  could make a guest run differ from the native check of the same bytes is what could make it
+  differ from the precheck of a single run: the stack and heap limits, and the build.
 - *Aggregator* (`split::aggregate`). `aggregate`, the code the aggregator guest runs, walks the
   leaves' lists. Its claims are compared with the SHA-256 of the records the leaf runs returned,
   which stands natively for Pico checking each claim against a leaf proof, and its statement
