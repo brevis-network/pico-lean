@@ -1,7 +1,9 @@
 //! What a pico-lean proof states, and how the guest and the verifier compute it the same way.
 //!
-//! Both sides parse Lean exports with the same `nanoda_lib` parser and hash the parsed
-//! declarations with [`canon`], so a field the checker uses is a field the digest binds.
+//! The verifier reads a Lean export as NDJSON and the guest reads the binary encoding of the same
+//! records. The two front ends decode into one record type and insert through one routine of the
+//! `nanoda_lib` parser (the tests compare the results field by field), and both sides hash the
+//! parsed declarations with [`canon`], so a field the checker uses is a field the digest binds.
 
 pub mod canon;
 pub mod checker;
@@ -48,8 +50,9 @@ pub const NEVER_ADMITTED: &str = "sorryAx";
 pub const LEAN_EXPORT_FORMAT: &str = "3.1.0";
 
 /// Names nanoda's kernel extensions treat specially (its `NameCache`), plus `Eq`/`Eq.refl`.
-/// A private declaration may never take one of these names, and the public environment must
-/// declare them all.
+/// The guest refuses a private declaration under one of these names. That the public environment
+/// declares them all, as clean leaves, is checked where the verifier builds its tree
+/// (`pubenv::build_public_env_with`, `strict`), not in the guest.
 pub const KERNEL_NAMES: [&str; 33] = [
     "eagerReduce",
     "Quot",
@@ -144,7 +147,9 @@ pub struct GuestRequest {
     pub target: String,
     pub axiom_whitelist: Vec<AxiomSpec>,
     pub public_env_root: Digest32,
-    /// Chosen by the verifier and committed unchanged, so a proof is not replayable elsewhere.
+    /// Chosen by the verifier and committed unchanged: a verifier who draws a fresh value and
+    /// accepts no other will not accept a proof made for another value. It names no verifier and
+    /// no prover, and does not keep the proof from being shown or passed on.
     pub verifier_challenge: Digest32,
 }
 
