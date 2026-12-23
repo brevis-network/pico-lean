@@ -589,8 +589,3 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 - Pin the exact Pico revision. COMPRESS verification checks the whitelist shipped with the
   verifier. Groth16 verification uses the whitelist bound into the circuit behind the trusted
   `--groth16-vk`. The verifier must independently select the key for the intended circuit.
-
-## Roadmap / TODO
-
-- [ ] Lower prover memory further: try another allocator; freed proving memory stays resident.
-  Streaming emulation into proving barely helps.
