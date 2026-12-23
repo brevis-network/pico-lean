@@ -101,7 +101,7 @@ The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest
 Its program id is:
 
 ```
-0x6fdfe7bf3411417b7995a78227d941f54ef6fde9649c738244c9cff619552f33
+0x001bbc3c76a4bff77618c86101117158318226e0077838727679fb195a86abc1
 ```
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
@@ -143,7 +143,7 @@ VC=0x$(openssl rand -hex 32)   # the verifier's challenge; here you play both si
 #    time (the public environment is exported and cached), a few seconds afterwards.
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
   --verifier-challenge $VC --out out --execute-only
-#    expect "executed: 1411269 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+#    expect "executed: 1406425 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
 #    after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.5M cycles, 1 chunk(s)"
 
 # 2. Full proof to COMPRESS (see Expected cost).
@@ -152,7 +152,7 @@ pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean
 
 # 3. Verify, as the verifier would, from Challenge.lean and out/public only.
 pico-lean verify out/public --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --vkey 0x6fdfe7bf3411417b7995a78227d941f54ef6fde9649c738244c9cff619552f33
+  --verifier-challenge $VC --vkey 0x001bbc3c76a4bff77618c86101117158318226e0077838727679fb195a86abc1
 ```
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
@@ -197,17 +197,17 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
 | `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `sum-list-reverse` | 133M (17) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 133M (16) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-ecdsa` | 2.64B (323) | - | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
-| `ethlib-smart-mov` | 583M (71) | - | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
-| `ethlib-nonce-reuse` | 514M (63) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
+| `ethlib-smart-mov` | 580M (71) | - | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
+| `ethlib-nonce-reuse` | 510M (62) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
-see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from the previous
-guest build, which took 6% (`ethlib-ecdsa`) to 42% (`quick`) more cycles before the guest input was
-binary-encoded, so they are upper bounds. GPU memory stays about 29 GB whatever the chunk count; CPU
-memory grows with concurrency, about 85 GiB at concurrency 1. The EthLib GPU times include about 2.5
-minutes of first public-environment export and precheck.
+see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
+guest build with 6% (`ethlib-ecdsa`) to 42% (`quick`) more cycles, so they are upper bounds. GPU
+memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about 85 GiB
+at concurrency 1. The EthLib GPU times include about 2.5 minutes of first public-environment
+export and precheck.
 
 Verify times assume the public environment is cached. The first run for a project also builds that
 cache: 17–47 s and about 1 GB for Lean core only; about 2–2.5 minutes and 5 GB more for each EthLib
