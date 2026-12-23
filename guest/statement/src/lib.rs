@@ -324,8 +324,15 @@ pub fn guest_input_elements(
     ])
 }
 
+/// Reads the encoding `bincode::serialize` writes and refuses input with bytes left over, so a
+/// request has one encoding, as the witness and the committed statement do.
 pub fn decode_request(b: &[u8]) -> Result<GuestRequest, Error> {
-    bincode::deserialize(b).map_err(|e| Error::Decode(format!("request: {e}")))
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .deserialize(b)
+        .map_err(|e| Error::Decode(format!("request: {e}")))
 }
 
 const WITNESS_MAGIC: &[u8; 4] = b"PLW\x01";

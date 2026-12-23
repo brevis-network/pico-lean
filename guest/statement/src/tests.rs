@@ -312,6 +312,28 @@ fn guest_input_round_trips() {
 
 /// The witness encoding round-trips a real witness and refuses trailing, truncated and
 /// out-of-range input.
+/// A request followed by more bytes is refused, as a witness and a committed statement are.
+#[test]
+fn a_request_with_trailing_bytes_is_refused() {
+    let req = GuestRequest {
+        target: "A.b".into(),
+        axiom_whitelist: vec![AxiomSpec {
+            name: "propext".into(),
+            digest: [3; 32],
+        }],
+        public_env_root: [9; 32],
+        verifier_challenge: [8; 32],
+    };
+    let b = bincode::serialize(&req).unwrap();
+    assert_eq!(decode_request(&b).unwrap(), req);
+    for extra in [&[0u8][..], &[0; 8], b"junk"] {
+        let mut longer = b.clone();
+        longer.extend_from_slice(extra);
+        assert!(matches!(decode_request(&longer), Err(Error::Decode(_))));
+    }
+    assert!(decode_request(&b[..b.len() - 1]).is_err());
+}
+
 #[test]
 fn witness_encoding_round_trips() {
     use crate::merkle::{MembershipProof, NeighborProof, NonMembershipProof};
