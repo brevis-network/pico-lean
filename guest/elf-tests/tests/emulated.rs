@@ -13,8 +13,15 @@
 
 mod common;
 
+use std::collections::HashSet;
+
 use common::*;
-use pico_lean_elf_tests::{emulate, host::Case, Guest, Run, CHUNK_SIZE};
+use pico_lean_elf_tests::{
+    emulate, fold_claims,
+    host::{leaf_main, salt_of, Case},
+    sha256, Guest, Run, CHUNK_SIZE,
+};
+use pico_lean_statement::{build_leaf_witness, leaf_input_elements, pubenv::LeafPruned, Claim};
 use pico_prover::{Prover, Stdin};
 
 /// The cuts the aggregator ELF is run on, of all `cuts`: every cut into at most three leaves,
@@ -82,7 +89,7 @@ fn every_cut_of_the_chain_through_the_elfs() {
 }
 
 /// Two more fixtures, cut every way. `W` passes only while a private theorem is an axiom: the
-/// guests seal a checked theorem, so the single run and every cut accept it. `UnfoldDef` is the
+/// guests seal a checked theorem, so the single run and every cut here accept it. `UnfoldDef` is the
 /// proof that unfolds a definition, which a later leaf holds with its value.
 #[test]
 fn every_cut_of_the_sealing_fixtures_through_the_elfs() {
@@ -97,6 +104,76 @@ fn every_cut_of_the_sealing_fixtures_through_the_elfs() {
         .unwrap();
         assert_eq!(leaves.lines().count() - 2, units * (units + 1) / 2);
     }
+}
+
+/// What can still make a run in several parts accept a proof the single run refuses, with
+/// sealing: a leaf that is not given a definition which a declaration it assumes refers to.
+/// `WDefs` has `reach_zero := reach_in`, `reach_in := Reach.intro zero` and a theorem `w` that is
+/// refused while both values are in reach. The ELFs do here what the native checks do: the
+/// single run and the honest second leaf are refused; the second leaf without the record of
+/// `reach_in` is accepted, and the aggregator accepts the pair. Accepted by decision (a leaf is
+/// given only what its checks look up, and what is derived with a constant of unknown value
+/// holds for any value); this test is here so that a change of it is deliberate.
+#[test]
+fn a_leaf_without_a_definition_its_assumptions_name_is_accepted_by_the_elfs() {
+    let elfs = elfs();
+    let case = Case::fixture("WDefs", "Priv.t");
+    case.single_native().expect_err("the single run");
+    refuses(
+        emulate(&elfs.single, &case.single_input()),
+        "the single-run ELF",
+    );
+
+    let (first_units, second_units) = (0..3, 3..case.units.len());
+    assert_eq!(case.unit_of("Priv.w"), 3);
+    let (first, first_run) = leaf_both_ways(&case, &first_units).expect("an honest leaf");
+    assert!(
+        leaf_both_ways(&case, &second_units).is_none(),
+        "the honest second leaf is refused, natively and by the leaf ELF"
+    );
+
+    // The second leaf's export without the record that declares `reach_in`.
+    let honest = case.leaf(&second_units);
+    let records: Vec<serde_json::Value> = honest
+        .export
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let name = records
+        .iter()
+        .find(|r| r["str"]["str"] == "reach_in")
+        .expect("the name reach_in")["in"]
+        .clone();
+    let mut export = Vec::new();
+    for record in records.iter().filter(|r| r["def"]["name"] != name) {
+        export.extend_from_slice(record.to_string().as_bytes());
+        export.push(b'\n');
+    }
+    assert!(export.len() < honest.export.len());
+    let assumed: HashSet<Vec<u8>> = first.established.iter().map(|e| e.key.clone()).collect();
+    let witness = build_leaf_witness(&case.tree, &export, &assumed).unwrap();
+    let salt = salt_of(&second_units);
+    let inputs = leaf_input_elements(&salt, &case.request, &export, &witness).unwrap();
+    let run = emulate(&elfs.leaf, &inputs).expect("the leaf ELF accepts it");
+    assert_eq!(
+        run.committed,
+        leaf_main(&inputs).expect("and so does the native check")
+    );
+
+    let second = case
+        .leaf_native(&LeafPruned { export, witness }, &salt)
+        .unwrap();
+    let request = case.agg_request(&[first, second]);
+    let agg = emulate(&elfs.agg, &[request.encode()]).expect("the aggregator ELF accepts");
+    let claims: Vec<Claim> = [&first_run, &run]
+        .iter()
+        .map(|leaf| Claim {
+            leaf_id: elfs.leaf_id,
+            record_digest: sha256(&leaf.committed),
+        })
+        .collect();
+    assert_eq!(agg.deferred_digest, fold_claims(&claims));
 }
 
 /// The same on real proofs, when their files are given: `PICO_LEAN_SPLIT_OUT` holds the `--out`
