@@ -945,11 +945,19 @@ Other commands:
 
 | Command | Prints |
 |---|---|
-| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--public-module M]... [--checker both \| --split]` | expected PublicStatement |
+| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--public-module M]... [--checker both \| --split]` | expected PublicStatement (`--split`: of a proof made in several parts) |
 | `pico-lean env-root Challenge.lean [--public-module M]...` | the public-environment root |
-| `pico-lean vkey [--elf path \| --checker both]` | the guest program id |
+| `pico-lean vkey [--elf path \| --checker both \| --program agg]` | the guest program id; with `--program agg`, the id of a proof made in several parts (`--program leaf` prints the id of its leaves, which no verifier pins) |
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
 | `pico-lean plonk-srs DIR [--unsafe-test]` | gnark's progress, while it makes the SRS directory a PLONK `--setup` reads |
+
+The prover has two more, for a proof made in several parts (see
+[Proofs too large for one run](#proofs-too-large-for-one-run)):
+
+| Command | Does |
+|---|---|
+| `pico-lean prove-leaf out [--leaf N]... [--execute-only]` | proves, or only counts, the stored leaves |
+| `pico-lean aggregate out [--groth16 \| --plonk] [--keys DIR]` | makes the proof over the stored leaf proofs |
 
 ## Security and limitations
 

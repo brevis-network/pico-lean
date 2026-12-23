@@ -75,14 +75,20 @@ This repository is one Cargo workspace (`pico-lean`, `guest/statement`, `guest/c
 
 | Command | Who runs it | What it does |
 |---|---|---|
-| `prove` | prover | The whole host pipeline below. `--execute-only` stops after one guest run without proving. |
+| `prove` | prover | The whole host pipeline below. `--execute-only` proves nothing: it stops after one run of the guest or, for a proof in several parts, after the checks and every leaf's run in the emulator. |
+| `prove-leaf` | prover | Proves the leaves of a stored split that have no proof yet; with `--execute-only` it runs them in the emulator and counts their global rows (`splitprove::prove_leaves`, `count_leaves`). |
+| `aggregate` | prover | Proves the aggregator over the stored leaf proofs and writes `public/` (`splitprove::aggregate`). |
 | `verify` | verifier | Checks a `public/` directory against the verifier's own Challenge (below). |
 | `statement` | either | Prints the `PublicStatement` a correct proof commits (`public::expectation`). |
 | `env-root` | either | Prints the public-environment root (`public::public_env`). |
-| `vkey` | either | Prints the guest program id of an ELF (`vkey::vkey_of_elf`). |
+| `vkey` | either | Prints the guest program id of an ELF (`vkey::vkey_of_elf`): the single-run guest's, or with `--program leaf` or `agg` that of the leaf or the aggregator. |
 | `decode` | either | Decodes `committed.bin` to JSON. |
 | `plonk-srs` | either | Makes the SRS directory a PLONK `--setup` reads, with the gnark backend (`plonk::build_srs`). |
 | `__precheck` | internal | Hidden. The child process the precheck runs in (`precheck::check_in_process`). |
+| `__unsealed` | internal | Hidden. The child that checks a refused proof once more with every checked theorem left a theorem, to say whether the advice on a private theorem's body applies (`precheck::unsealed_in_process`). |
+| `__profile` | internal | Hidden. The child of the profile run (`profile::profile_in_process`). |
+| `__leaf-precheck` | internal | Hidden. The child that checks one leaf under the heap model (`leaf::check_in_process`). |
+| `__leaf-emulate` | internal | Hidden. The child that runs one leaf's guest in the emulator and counts its global rows (`leaf::emulate_in_process`). |
 
 `prove`, `verify`, `statement` and `vkey` take `--checker nanoda|both` (`checker::Checker`, default
 `nanoda`). It selects the embedded ELF, the check the precheck runs, and the `checker_id` of the
@@ -417,7 +423,7 @@ guest 17, and the one difference is of that kind.
 ### Verifier (`verify::run`)
 
 1. **Check the proof.**
-   - COMPRESS: read `bundle.bin`, require its `vm_vk` digest to equal `--vkey` (exit 3; an undecodable bundle is exit 4), then
+   - COMPRESS: read `bundle.bin`, require its `vm_vk` digest to equal one of the `--vkey` values (exit 3; an undecodable bundle is exit 4), then
      `pico_verifier::verify_compress(bundle, proof.bin, committed.bin)` (exit 4).
    - Groth16 or PLONK (`wrap::Trust::verify`, to `groth16::verify` or `plonk::verify`): the
      verifying key must come from outside `public/`. The verifier builds gnark's public inputs
@@ -587,7 +593,10 @@ What a verifier relies on when it accepts:
 - **The guest program id** (`--vkey`). It names the exact guest ELF: nanoda at `7aa17cf` with the
   vendored patch, the `pico-lean-statement` crate, and `guest/src/main.rs`. Take it from a trusted
   source or from your own build of the guest, never from the prover. The second guest has its own
-  id, which also covers `guest/both`, `guest/conron` and con-ron-core at `204009c`.
+  id, which also covers `guest/both`, `guest/conron` and con-ron-core at `204009c`. For a proof
+  made in several parts it is the aggregator's id. That id names the aggregator ELF and, through
+  it, the leaf ELF: the aggregator claims leaf proofs under one leaf id only, which is compiled
+  into it (`guest/agg/src/leaf_id.rs`).
 - **Pico.** Its prover and verifier are sound, and the verifier's shipped recursion whitelist
   matches the prover's Pico revision (otherwise exit 4).
 - **For Groth16, the verifying key.** Whoever runs setup can forge proofs; `--setup` keys are for
