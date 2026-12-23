@@ -368,7 +368,8 @@ fn a_check_that_needs_an_earlier_proof_moves_the_cut() {
     if user + 1 < case.units() {
         assert_eq!(ranges, [0..user + 1, user + 1..case.units()]);
     } else {
-        assert_eq!(ranges, [0..case.units()]);
+        let whole = 0..case.units();
+        assert_eq!(ranges, [whole]);
     }
     // One unit a leaf: the cut moves back until `reach_zero` and `depth_zero` share a leaf.
     let all: Vec<usize> = (1..case.units()).collect();

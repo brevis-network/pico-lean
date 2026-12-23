@@ -473,16 +473,25 @@ A split run:
 
 ```
 $ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challenge.lean \
-    --out out --split always --split-cycles 20000000 --execute-only
-estimate, in one run: guest heap 4 of 1909 MiB; about 130.4M cycles
-split plan: 6 leaf run(s) and one aggregator run; budget per leaf 20.0M cycles, 1622 MiB heap
-  leaf 1: about 48.8M cycles, 7 chunk(s), guest heap 2 MiB, global rows 0.3% to 0.7% of the limit (one declaration, over the budget alone)
+    --out out --split always --split-cycles 60000000 --execute-only
+estimate, in one run: guest heap 4 of 1909 MiB; about 130.4M cycles, 86.6M of it loading
+split plan: 5 leaf run(s) and one aggregator run; budget per leaf 60.0M cycles, 1622 MiB heap
+  leaf 1: about 52.0M cycles (49.1M of it loading), 7 chunk(s), guest heap 4 MiB, global rows 0.3% to 0.9% of the limit
+  leaf 2: about 100.4M cycles (82.1M of it loading), 13 chunk(s), guest heap 6 MiB, global rows 0.6% to 1.6% of the limit (one declaration, over the budget alone)
   ...
-  aggregator: about 1.5M cycles for 11 list entries (not measured yet)
-  total: about 398.6M cycles
+  aggregator: about 0.8M cycles for 11 list entries (cycles per entry are not measured yet); its proof takes about 10 s more per leaf on a CPU host
+  total: about 361.1M cycles, 316.6M of it the leaves loading their public and assumed declarations
+  cycles are predicted from the native check: guest runs have taken from 1% fewer to 25% more
 ...
-checked in 6 leaf run(s) and an aggregator run, natively: they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
+checked in 5 leaf run(s) and an aggregator run, natively: they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
 ```
+
+Splitting costs cycles: every leaf loads the public declarations it uses and the interfaces it
+assumes, and checks their Merkle proofs and digests again. On the example above, cut far finer
+than it needs, the leaves take 2.6 times the cycles of one run. On a measured proof of 13,000
+private declarations over Mathlib, cut at the default budget, loading is about 70% of the total.
+A larger `--split-cycles` means fewer leaves and less loading; a leaf is never planned past what
+the limit of global rows allows, whatever the budget.
 
 What the cut cannot do:
 

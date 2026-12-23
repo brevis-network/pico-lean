@@ -239,7 +239,8 @@ pub enum Refusal {
         /// The estimate and the limit, in bytes or in units of 1024 rows.
         needs: u64,
         allowed: u64,
-        estimate: LeafEstimate,
+        /// The predicted cycles of a leaf that holds this unit alone.
+        cycles: u64,
     },
     /// The export has no private unit.
     NothingToCut,
@@ -264,12 +265,12 @@ impl Refusal {
                 limit: Limit::GlobalRows,
                 needs,
                 allowed,
-                estimate,
+                cycles,
                 ..
             } => format!(
                 "one private declaration alone takes about {} cycles to check, and at least \
                  {needs} units of global rows where one proof has {allowed}: no cut helps",
-                crate::prove::millions(estimate.cycles)
+                crate::prove::millions(*cycles)
             ),
             Refusal::NothingToCut => "the export has no private declaration to check".to_string(),
         }
@@ -495,7 +496,7 @@ pub fn cut(t: &Table, m: &CostModel, b: &Budgets) -> Result<Vec<Leaf>, Refusal> 
                     limit,
                     needs,
                     allowed,
-                    estimate,
+                    cycles: estimate.cycles,
                 });
             }
         }
@@ -749,7 +750,8 @@ pub(crate) mod tests {
         assert_eq!(ranges(&leaves), [0..1, 1..2, 2..3, 3..4]);
         // A budget for all of them gives one leaf.
         let leaves = cut(&t, &unit_model(), &budgets(4000, u64::MAX)).unwrap();
-        assert_eq!(ranges(&leaves), [0..4]);
+        let whole = 0..4;
+        assert_eq!(ranges(&leaves), [whole]);
     }
 
     #[test]
@@ -944,10 +946,12 @@ pub(crate) mod tests {
             let mut spec = Vec::new();
             let mut deps: Vec<Vec<u32>> = Vec::new();
             for i in 0..n {
-                let d: Vec<u32> = (0..i as u32).filter(|_| next(&mut seed) % 4 == 0).collect();
+                let d: Vec<u32> = (0..i as u32)
+                    .filter(|_| next(&mut seed).is_multiple_of(4))
+                    .collect();
                 deps.push(d);
                 spec.push((
-                    i == 0 || next(&mut seed) % 3 != 0,
+                    i == 0 || !next(&mut seed).is_multiple_of(3),
                     next(&mut seed) % 3000,
                     next(&mut seed) % 2000,
                     (next(&mut seed) % 500) as u32,
