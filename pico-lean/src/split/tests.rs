@@ -966,8 +966,15 @@ fn plan_of_a_profiled_input() {
     };
     println!(
         "run\tleaf\tgiven\texport_bytes\twitness_bytes\testablished\tassumed\tbytes\t\
-         load_bytes\tcycles\tloading\theap"
+         load_bytes\tcycles\tloading\theap\tprepare_s\tcheck_s\thost_peak_mib"
     );
+    // The most memory this process has held, which preparing a leaf's input sets.
+    let host_peak_mib = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:"));
+        line.and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map_or(0, |kib| kib >> 10)
+    };
     for which in run.split(',') {
         let i = match which {
             "first" => 0,
@@ -983,11 +990,15 @@ fn plan_of_a_profiled_input() {
         }
         inputs.push(("reach", None));
         for (given, wanted) in inputs {
+            let started = std::time::Instant::now();
             let input =
                 LeafInput::build(&guest_export, &tree, &request, units.clone(), wanted).unwrap();
+            let prepared = started.elapsed().as_secs_f64();
+            let started = std::time::Instant::now();
             let run = children(&format!("run-{given}"))
                 .run(&units, &input)
                 .unwrap();
+            let checked_in = started.elapsed().as_secs_f64();
             let Outcome::Accepted { checked, measured } = run else {
                 println!("run\t{i}\t{given}\tREFUSED");
                 continue;
@@ -995,7 +1006,8 @@ fn plan_of_a_profiled_input() {
             let measured = measured.unwrap();
             let export_bytes = input.export.len() as u64;
             println!(
-                "run\t{i}\t{given}\t{export_bytes}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "run\t{i}\t{given}\t{export_bytes}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t\
+                 {prepared:.1}\t{checked_in:.1}\t{}",
                 input.witness.len(),
                 checked.established.len(),
                 checked.assumed.len(),
@@ -1003,7 +1015,8 @@ fn plan_of_a_profiled_input() {
                 measured.load_bytes,
                 m.cycles(measured.bytes, export_bytes),
                 m.cycles(measured.load_bytes, export_bytes),
-                measured.heap_peak
+                measured.heap_peak,
+                host_peak_mib()
             );
         }
     }
