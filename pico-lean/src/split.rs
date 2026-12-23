@@ -647,6 +647,7 @@ impl Checked {
                         "cycles": c.cycles,
                         "chunks": c.chunks,
                         "global_rows": c.rows,
+                        "gpu_mem": crate::leaf::tier_gb(c.tier),
                     })),
                     "measured": l.measured.map(|m| serde_json::json!({
                         "export_bytes": m.export_bytes,
@@ -1032,6 +1033,12 @@ pub fn load(dir: &Path, chunk_log2: u8) -> anyhow::Result<Checked> {
                 cycles: e["cycles"].as_u64().unwrap_or(0),
                 chunks: e["chunks"].as_u64().unwrap_or(0) as u32,
                 rows: e["global_rows"].as_u64().unwrap_or(0),
+                // A plan written before the field is of the 32 GB tier, as its counts are.
+                tier: e
+                    .get("gpu_mem")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(crate::leaf::tier_of_gb)
+                    .unwrap_or(pico_vm::emulator::riscv::record::GpuMemoryTier::Tier32GB),
             }),
             checked,
             whole_reach: entry["refused_when_reduced"].as_bool().unwrap_or(false),

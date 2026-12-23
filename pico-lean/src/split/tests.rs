@@ -1338,6 +1338,7 @@ impl Counter for Counts {
             cycles: 1_000_000,
             chunks: 1,
             rows: 1_000 * units.len() as u64,
+            tier: pico_vm::emulator::riscv::record::GpuMemoryTier::Tier24GB,
         })
     }
 }
@@ -1409,6 +1410,8 @@ fn the_emulators_count_decides_a_cut_and_a_refusal() {
     assert!(lines.iter().all(|line| !line.contains("Priv")));
     let plan = split.plan_json();
     assert_eq!(plan["leaves"][0]["emulated"]["global_rows"], 1_000 * first);
+    // With the memory tier the count was taken for.
+    assert_eq!(plan["leaves"][0]["emulated"]["gpu_mem"], 24);
     // One unit alone over the limit: refused on the count, with its name in the private part.
     case.budgets.row_limit = 999;
     let refused = split_with(&case, &Counts(Mutex::new(Vec::new()))).unwrap_err();
