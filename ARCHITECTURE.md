@@ -61,7 +61,7 @@ prover.
 | `guest/both/` | The second guest program, a member of the guest workspace: the same 20 lines, calling `check_export_binary_both`. |
 | `guest/conron/` | `pico-lean-conron`: con-ron driven the tool's way (`driver.rs`), a reader of the binary export for it (`frontend.rs`), and the check of the second guest. Shared by that guest and the host. |
 | `con-ron-core` (not in the tree) | A git dependency of `guest/conron`, pinned to commit `204009c` of [con-ron](https://github.com/leanprover/con-ron) and used unmodified. |
-| `guest/elf-tests/` | Tests of the single-run, leaf and aggregator ELFs: their ids, how they halt, and runs in Pico's emulator against the native checks. |
+| `guest/elf-tests/` | Tests of the prebuilt ELFs: their ids, how they halt, and runs in Pico's emulator against the native checks. |
 | `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. Those listed in `proofs.tsv` also ship a proof in `proof/public/`, made by `regen-proofs.sh`. |
 | `env-roots/` | The recorded public-environment roots of the examples (`roots.json`) and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
 | `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 and PLONK tests, Lean fixtures and export generators. |
@@ -232,13 +232,22 @@ them is trusted. All are native, except that every leaf's guest is also run in P
   which stands natively for Pico checking each claim against a leaf proof, and its statement
   with the expected one.
 
-`split::run` ends with the checked split (`Checked`: every leaf's input is rebuilt by
-`LeafInput::build`, the aggregator's input is `Checked::request`). Files, all under
-`private/split/`: `profile.txt`, `plan.json` (the cut, estimates and measurements),
-`agg-request.bin`, `statement.bin` (the statement the aggregator must commit, held to the
-Challenge's when the split was checked), and per leaf a directory `leaf-<first>-<end>/` with
-its four input vectors (`salt.bin`, `request.bin`, `export.bin`, `witness.bin`), `record.bin`,
-`lists.bin` and `precheck.log`.
+`split::run` ends with the checked split (`Checked`: every leaf's record, lists and count, and
+the aggregator's input, `Checked::request`). A leaf's four input vectors are not built again
+when it is proved: they are read from its directory, because building them draws a new salt,
+and the record would no longer be the one the aggregator claims. Files, all under
+`private/split/`: `profile.txt`, `profile.txt.lookups` (what every check looked up) and
+`profile.log`; `plan.json` (the cut, estimates, measurements and counts); `agg-request.bin`;
+`statement.bin` (the statement the aggregator must commit, held to the Challenge's when the
+split was checked); `failure.log`, if a split check failed, with the declaration it failed at;
+and per leaf a directory `leaf-<first>-<end>/` with its four input vectors (`salt.bin`,
+`request.bin`, `export.bin`, `witness.bin`), `record.bin`, `lists.bin`, `precheck.log`,
+`progress` (the declaration its check has reached), `emulated.txt` (the count and what it
+holds for) and `emulate.log`. Proving adds to a leaf's directory `root.v3` (its proof),
+`prove.log` and, while the leaf is being proved, the lock `root.lock`; and to
+`private/split/` the files `stages.tsv` and `agg-prove.log`, and `agg-refused.log` if the
+aggregator's function refuses its input. `private/run.lock` is the lock of the output
+directory.
 
 **The proofs of a split** (`splitprove.rs`). `split::load` reads a stored split back, so the two
 steps also run as commands of their own (`prove-leaf`, `aggregate`).
@@ -281,7 +290,9 @@ the export: no plan is made over a leaf proof.
   embedded aggregator; and `pico_verifier::verify_compress` must accept the three files before
   they are written to `public/`.
 
-`private/split/stages.tsv` records the seconds and the peak resident memory of every stage.
+`private/split/stages.tsv` records the seconds of every stage, and the peak resident memory of
+every stage this process runs itself: a leaf's run in the emulator is a child process and has
+`-` there.
 
 Output that can quote private source never reaches the terminal: the private `lake build` log, the
 export and pruning errors (`prove::private_error`), the precheck child's stderr, the guest's
@@ -792,11 +803,12 @@ recorded one.
 | `pico-lean/src/profile.rs` | the profile child: the unsplit check measured per private declaration |
 | `pico-lean/src/table.rs` | the cutter's table from the guest export and a profile |
 | `pico-lean/src/cutter.rs` | cutting the private units into leaves under budgets (pure), the plan as printed |
-| `pico-lean/src/leaf.rs` | a leaf's input, and the native run of its check (child or in-process) |
+| `pico-lean/src/leaf.rs` | a leaf's input, the native run of its check and the run of its guest in the emulator (each a child), the count kept with a leaf and what admits the leaf for proving |
 | `pico-lean/src/split.rs` | the split check: leaves, re-cuts, the aggregator's walk; `--split` on the command line; a stored split read back |
 | `pico-lean/src/splitprove.rs` | the proofs of a split: a leaf to its root, the checks of stored leaf proofs against the aggregator's claims, the aggregator; `prove-leaf`, `aggregate` |
 | `pico-lean/src/aggtree.rs` | the proof of a guest that claims other proofs, from `pico-vm`'s machines: deferred nodes, combine, compress |
-| `pico-lean/src/rows.rs` | Pico's limit on global rows and an estimate of a run's count |
+| `pico-lean/src/exclusive.rs` | one `pico-lean` at a time on an output directory: the lock of a run and of a leaf, and a leaf's proof written whole |
+| `pico-lean/src/rows.rs` | Pico's limit on global rows, an estimate of a run's count, and the exact count from a run in the emulator |
 | `pico-lean/src/heapsim.rs` | global allocator that models the guest heap in the precheck child |
 | `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 prove and verify; what the PLONK wrap shares is `pub(crate)` here |
 | `pico-lean/src/plonk.rs` | the PLONK wrap: SRS directory, test keys, the backend's capability check, prove and verify |
@@ -806,7 +818,7 @@ recorded one.
 | `pico-lean/src/layout.rs` | the `public/` and `private/` directories |
 | `pico-lean/src/safety.rs` | refused debug variables, stdout/stderr redirect, open-file limit |
 | `pico-lean/src/pretty.rs` | pretty-print the target's type from the verifier's export |
-| `pico-lean/src/witness.rs` | test-only guest-input corruptions (`test-faults` feature) |
+| `pico-lean/src/witness.rs` | test-only faults (`test-faults` feature): guest-input corruptions, other leaf proofs than the aggregator claims, host-side checks left out |
 | `pico-lean/src/stmt.rs` | re-export of the statement crate, hex helper |
 | `pico-lean/src/checker.rs` | `--checker`: which embedded ELF, which native check, which `checker_id` |
 | `guest/statement/src/lib.rs` | constants (`checker_id`, axioms, kernel names), I/O types, `PublicStatement` |

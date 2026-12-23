@@ -1012,7 +1012,7 @@ Groth16 setup and no independent privacy audit.
   test keys (`--plonk-test-keys`) accepts proofs anyone can forge.
 
 **What a verified proof means.** "Some Lean export, every private declaration of which is accepted
-by **nanoda_lib at commit 7aa17cf** (plus the patch in `guest/vendor/PATCHES.md`), proves a theorem
+by **nanoda_lib at commit 7aa17cf** (plus the changes listed in `guest/vendor/PATCHES.md`), proves a theorem
 whose statement equals your Challenge's, using only whitelisted axioms, over the public environment
 whose root you computed." It does **not** mean the official Lean kernel accepted it. nanoda is an
 independent implementation with open soundness issues upstream (e.g. [nanoda_lib#95](https://github.com/ammkrn/nanoda_lib/issues/95),
