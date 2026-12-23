@@ -168,8 +168,9 @@ pub fn check_export_binary(
     }
 
     // nanoda checks a block's types and constructors with the whole block (constructors and
-    // recursors included) in scope, and accepts shapes Lean's kernel refuses (nanoda_lib#100,
-    // nanoda_lib#95, nanoda_lib#101). Hold private blocks to Lean's staging before nanoda sees them.
+    // recursors included) in scope, reduces constructor types first, and accepts shapes Lean's
+    // kernel refuses (nanoda_lib#100, nanoda_lib#95, nanoda_lib#101). Hold private blocks to
+    // what Lean's kernel requires of a block as written, before nanoda sees them.
     check_block_staging(&ef, &a, &public)?;
 
     // Target: a private theorem, type-checked; its digest is computed before anything changes.
@@ -213,10 +214,27 @@ pub fn check_export_binary(
     })
 }
 
-/// Hold a private inductive block to Lean's staging: types checked before the block, constructors
-/// with only the block's types in scope, each at exactly the block's universe parameters. Also
-/// refuses a block type inside a block type's arguments (nanoda_lib#101 loops on it), including
-/// through a `let` value or β-redex argument that mentions the block.
+/// Hold a private inductive block to what Lean's kernel requires of the block as written, before
+/// nanoda sees it:
+///
+/// - Staging. A type of the block does not refer to the block. A constructor's type refers to
+///   the block's types only, each at exactly the block's universe parameters.
+/// - A constructor's type is written out: a telescope of its parameters and fields that ends in
+///   its own inductive type. Lean's kernel reads this telescope without reducing; nanoda
+///   reduces first, so a definition or a `let` in head position could stand for the binders or
+///   for the result.
+/// - Every occurrence of a block type in a constructor's type is applied to the block's
+///   parameters, the constructor's leading binders, wherever it stands: in a field at any
+///   depth, in the arguments of another type or of a definition. Nothing declared before the
+///   block can name its types, so reduction builds no new occurrence, and one that is already
+///   applied to the parameters stays so when it is substituted into a container type. nanoda
+///   therefore meets no block type with a parameter that mentions the block, the shape
+///   nanoda_lib#101 needs.
+/// - No block type inside the arguments of a block type, and no `let` value or β-redex argument
+///   in the block's types that mentions the block. Lean's kernel accepts some blocks of each kind.
+///
+/// An inductive type's own type need not be written out. Lean's kernel reads it up to
+/// reduction as nanoda does, and accepts `inductive Foo : Arrow` for a definition `Arrow`.
 ///
 /// Names are compared as parser pointers, which is sound because the parser refuses duplicate
 /// names and declarations.
@@ -253,6 +271,11 @@ pub fn check_block_staging(
                     .collect()
             };
             let block = params(s).ok_or("a universe parameter is not a parameter")?;
+            // One parameter count for the whole block, as in Lean's declaration of it.
+            let num_params = match ef.declars.get_index(s).unwrap().1 {
+                Declar::Inductive(k) => k.num_params as usize,
+                _ => return Err("a block does not begin with an inductive type"),
+            };
             for (i, &kind) in (s..e).zip(&a.kinds[s..e]) {
                 let own = params(i).ok_or("a universe parameter is not a parameter")?;
                 // A recursor may add one leading universe for its motive.
@@ -285,9 +308,95 @@ pub fn check_block_staging(
                 }
                 false
             };
+            // Lean's `check_uniform_ind_occs`: whether every occurrence of a block type in a
+            // constructor's type is applied to the block's parameters. Under `depth` binders
+            // these are the bound variables `depth - 1` down to `depth - num_params`, the
+            // constructor's leading binders. An occurrence with more arguments has its indices
+            // after the parameters; the application of the parameters and each index are
+            // visited as its subterms. The universe levels of an occurrence are checked below.
+            let uniform = |ty| {
+                let mut stack = vec![(ty, 0usize)];
+                let mut seen = crate::DetSet::default();
+                while let Some((x, depth)) = stack.pop() {
+                    if !seen.insert((x, depth)) {
+                        continue;
+                    }
+                    match ctx.read_expr(x) {
+                        // A block type with no argument at all.
+                        Expr::Const { name, .. } if types.contains(&name) => {
+                            if num_params != 0 {
+                                return false;
+                            }
+                        }
+                        Expr::App { fun, arg, .. } => {
+                            let (f, args) = ctx.unfold_apps(x);
+                            let on_block_type = matches!(
+                                ctx.read_expr(f),
+                                Expr::Const { name, .. } if types.contains(&name)
+                            );
+                            if on_block_type && args.len() <= num_params {
+                                let applied = args.len() == num_params
+                                    && depth >= num_params
+                                    && args.iter().enumerate().all(|(i, &a)| {
+                                        matches!(
+                                            ctx.read_expr(a),
+                                            Expr::Var { dbj_idx, .. } if dbj_idx as usize == depth - 1 - i
+                                        )
+                                    });
+                                if !applied {
+                                    return false;
+                                }
+                            } else {
+                                stack.extend([(fun, depth), (arg, depth)]);
+                            }
+                        }
+                        Expr::Pi { binder_type, body, .. } | Expr::Lambda { binder_type, body, .. } => {
+                            stack.extend([(binder_type, depth), (body, depth + 1)])
+                        }
+                        Expr::Let { binder_type, val, body, .. } => {
+                            stack.extend([(binder_type, depth), (val, depth), (body, depth + 1)])
+                        }
+                        Expr::Proj { structure, .. } => stack.push((structure, depth)),
+                        _ => {}
+                    }
+                }
+                true
+            };
             for (i, &kind) in (s..e).zip(&a.kinds[s..e]) {
                 let d = ef.declars.get_index(i).unwrap().1;
                 let shaped = kind != Kind::Recursor;
+                match d {
+                    Declar::Inductive(k) if k.num_params as usize != num_params => {
+                        return Err("the block's types differ in their number of parameters");
+                    }
+                    Declar::Constructor(k) => {
+                        if k.num_params as usize != num_params {
+                            return Err("a constructor's number of parameters differs from its block's");
+                        }
+                        // nanoda reduces a constructor's type before it checks it, and the rules
+                        // here read the type as written: a type that only reduces to a telescope
+                        // would hide its fields from them. So the telescope must be written out,
+                        // as Lean's kernel (which does not reduce here) requires anyway. The
+                        // counts are the record's own, and a wrong count fails here: too few
+                        // binders leave a binder where the result should be, too many run out of
+                        // binders.
+                        let mut t = d.info().ty;
+                        for _ in 0..num_params + k.num_fields as usize {
+                            match ctx.read_expr(t) {
+                                Expr::Pi { body, .. } => t = body,
+                                _ => return Err("a constructor's type is not written out as a telescope"),
+                            }
+                        }
+                        let head = ctx.read_expr(ctx.unfold_apps_fun(t));
+                        if !matches!(head, Expr::Const { name, .. } if name == k.inductive_name) {
+                            return Err("a constructor's type does not end in its inductive type");
+                        }
+                        if !uniform(d.info().ty) {
+                            return Err("a block type is not applied to the block's parameters");
+                        }
+                    }
+                    _ => {}
+                }
                 let mut stack: Vec<(ExprPtr, bool)> = vec![(d.info().ty, false)];
                 let mut seen = crate::DetSet::default();
                 while let Some((x, in_block_arg)) = stack.pop() {

@@ -540,6 +540,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             return None
         }
         let (_f, name, _levels, args) = self.ctx.unfold_const_apps(e)?;
+        // A type of the block being declared is not a container: Lean kernel looks containers up
+        // in the environment from before the block, where these types do not exist yet.
+        if st.all_inductives_incl_specialized.iter().any(|t| t.name == name) {
+            return None
+        }
         // If this is an application of an inductive, like `Array A`
         let ind_ty_declar @ InductiveData { num_params, .. } = self.env.get_inductive(&name)?;
         if (*num_params as usize) > args.len() {

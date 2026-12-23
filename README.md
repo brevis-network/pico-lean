@@ -101,7 +101,7 @@ The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest
 Its program id is:
 
 ```
-0x6fdfe7bf3411417b7995a78227d941f54ef6fde9649c738244c9cff619552f33
+0x001bbc3c76a4bff77618c86101117158318226e0077838727679fb195a86abc1
 ```
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
@@ -143,7 +143,7 @@ VC=0x$(openssl rand -hex 32)   # the verifier's challenge; here you play both si
 #    time (the public environment is exported and cached), a few seconds afterwards.
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
   --verifier-challenge $VC --out out --execute-only
-#    expect "executed: 1411269 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+#    expect "executed: 1406425 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
 #    after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.5M cycles, 1 chunk(s)"
 
 # 2. Full proof to COMPRESS (see Expected cost).
@@ -152,7 +152,7 @@ pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean
 
 # 3. Verify, as the verifier would, from Challenge.lean and out/public only.
 pico-lean verify out/public --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --vkey 0x6fdfe7bf3411417b7995a78227d941f54ef6fde9649c738244c9cff619552f33
+  --verifier-challenge $VC --vkey 0x001bbc3c76a4bff77618c86101117158318226e0077838727679fb195a86abc1
 ```
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
@@ -197,17 +197,17 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
 | `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `sum-list-reverse` | 133M (17) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 133M (16) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-ecdsa` | 2.64B (323) | - | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
-| `ethlib-smart-mov` | 583M (71) | - | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
-| `ethlib-nonce-reuse` | 514M (63) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
+| `ethlib-smart-mov` | 580M (71) | - | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
+| `ethlib-nonce-reuse` | 510M (62) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
-see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from the previous
-guest build, which took 6% (`ethlib-ecdsa`) to 42% (`quick`) more cycles before the guest input was
-binary-encoded, so they are upper bounds. GPU memory stays about 29 GB whatever the chunk count; CPU
-memory grows with concurrency, about 85 GiB at concurrency 1. The EthLib GPU times include about 2.5
-minutes of first public-environment export and precheck.
+see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
+guest build with 6% (`ethlib-ecdsa`) to 42% (`quick`) more cycles, so they are upper bounds. GPU
+memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about 85 GiB
+at concurrency 1. The EthLib GPU times include about 2.5 minutes of first public-environment
+export and precheck.
 
 Verify times assume the public environment is cached. The first run for a project also builds that
 cache: 17–47 s and about 1 GB for Lean core only; about 2–2.5 minutes and 5 GB more for each EthLib
@@ -528,8 +528,9 @@ by **nanoda_lib at commit 7aa17cf** (plus the patch in `guest/vendor/PATCHES.md`
 whose statement equals your Challenge's, using only whitelisted axioms, over the public environment
 whose root you computed." It does **not** mean the official Lean kernel accepted it. nanoda is an
 independent implementation with open soundness issues upstream (e.g. [nanoda_lib#95](https://github.com/ammkrn/nanoda_lib/issues/95),
-[nanoda_lib#100](https://github.com/ammkrn/nanoda_lib/issues/100); the guest rejects
-the inductive shapes behind those two) and about eight accept-`False` bugs fixed in Oct–Nov 2026.
+[nanoda_lib#100](https://github.com/ammkrn/nanoda_lib/issues/100) and
+[nanoda_lib#101](https://github.com/ammkrn/nanoda_lib/issues/101); the guest rejects
+the inductive shapes behind these three) and about eight accept-`False` bugs fixed in Oct–Nov 2026.
 Any nanoda soundness bug is a bug of this tool, and its input is adversarial: a prover can
 hand-write an export.
 
@@ -572,8 +573,15 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   single-constructor inductive family with indices),
   [nanoda_lib#87](https://github.com/ammkrn/nanoda_lib/issues/87) and
   [nanoda_lib#88](https://github.com/ammkrn/nanoda_lib/issues/88). Such a proof gets no COMPRESS proof; it is never wrongly accepted.
-- A private inductive type whose type or constructor types contain a `let` value or a β-redex
-  argument that mentions the type's own block is rejected (Lean's libraries have none).
+- A private inductive type is rejected if its type or constructor types contain a `let` value
+  or a β-redex argument that mentions the type's own block, or if a type of the block occurs
+  inside an index of a type of the block. Lean's kernel accepts some such types (in the index
+  case, when reduction removes the occurrence); we found none among 3,407 inductive types of
+  Lean's core, Mathlib and EthLib that the `ethlib-ecdsa` example imports. It is also rejected,
+  as Lean's own kernel rejects it, if a constructor's type is not written out as its parameters
+  and fields followed by the type itself (a definition, or a `let` in head position, standing
+  for part of it), or if a type of the block occurs in a constructor's type without the block's
+  parameters.
 - Prover and verifier must use the same toolchain, dependency revisions and `--public-module` list;
   otherwise the public-environment roots differ and verification fails with exit 5.
 - Both sides must spell `--theorem` the same way: `foo.bar` and `«foo».bar` name the same theorem,

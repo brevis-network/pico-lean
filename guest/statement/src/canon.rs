@@ -110,7 +110,7 @@ pub fn has_unsafe_marker(export_ndjson: &[u8]) -> bool {
     false
 }
 
-/// The three-pass search `has_unsafe_marker` replaced; kept to test that both agree.
+/// A plain search for each marker in turn, to test `has_unsafe_marker` against.
 #[cfg(all(test, feature = "host"))]
 pub(crate) fn has_unsafe_marker_reference(export_ndjson: &[u8]) -> bool {
     UNSAFE_MARKERS.iter().any(|m| find(export_ndjson, m))
@@ -178,7 +178,10 @@ pub fn export_format_version(export_ndjson: &[u8]) -> Result<String, Error> {
 /// `«a.b».c`). Used for names given on the command line (targets, axioms) and the kernel's
 /// built-in names. A `«…»` component is one string component taken literally; an unescaped
 /// canonical decimal (`0`, `12`, no leading zero, fits in u64) is a numeric component; anything
-/// else is a string component. Agrees with `Canon::name_key` on every name `Canon::display` prints.
+/// else is a string component. Agrees with `Canon::name_key` on what `Canon::display` prints for
+/// every name whose string components contain neither `«` nor `»`, the anonymous name excepted
+/// (it prints as the empty string, which reads back as one empty component). Displayed names are
+/// for messages only: the checks compare structured keys.
 pub fn name_key_of_str(s: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let str_comp = |c: &str, out: &mut Vec<u8>| {

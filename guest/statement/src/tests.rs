@@ -310,6 +310,55 @@ fn guest_input_round_trips() {
     assert!(guest_input_elements(&[7; 32], &req, b"{}", &w).is_err());
 }
 
+/// A request followed by more bytes is refused, as a witness and a committed statement are.
+#[test]
+fn a_request_with_trailing_bytes_is_refused() {
+    let req = GuestRequest {
+        target: "A.b".into(),
+        axiom_whitelist: vec![AxiomSpec {
+            name: "propext".into(),
+            digest: [3; 32],
+        }],
+        public_env_root: [9; 32],
+        verifier_challenge: [8; 32],
+    };
+    let b = bincode::serialize(&req).unwrap();
+    assert_eq!(decode_request(&b).unwrap(), req);
+    for extra in [&[0u8][..], &[0; 8], b"junk"] {
+        let mut longer = b.clone();
+        longer.extend_from_slice(extra);
+        assert!(matches!(decode_request(&longer), Err(Error::Decode(_))));
+    }
+    assert!(decode_request(&b[..b.len() - 1]).is_err());
+}
+
+/// The format of an export is what its first record states. A later metadata record, which
+/// could state another format, is refused by both front ends.
+#[test]
+fn a_second_metadata_record_is_refused() {
+    let meta = String::from_utf8(META.to_vec()).unwrap();
+    let other = meta.replace(
+        r#""format":{"version":"3.1.0"}"#,
+        r#""format":{"version":"3.1.9"}"#,
+    );
+    assert_ne!(meta, other);
+    let name = "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n";
+    for second in [&meta, &other] {
+        for text in [
+            [META, second.as_bytes()].concat(),
+            [META, name.as_bytes(), second.as_bytes()].concat(),
+        ] {
+            assert!(parse_export(&text).is_err());
+            let bin = encode_export(&text).unwrap();
+            assert!(parse_export_binary(&bin).is_err());
+        }
+    }
+    // One metadata record, first: accepted.
+    let text = [META, name.as_bytes()].concat();
+    parse_export(&text).unwrap();
+    parse_export_binary(&encode_export(&text).unwrap()).unwrap();
+}
+
 /// The witness encoding round-trips a real witness and refuses trailing, truncated and
 /// out-of-range input.
 #[test]

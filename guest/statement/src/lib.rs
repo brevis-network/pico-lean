@@ -1,7 +1,10 @@
 //! What a pico-lean proof states, and how the guest and the verifier compute it the same way.
 //!
-//! Both sides parse Lean exports with the same `nanoda_lib` parser and hash the parsed
-//! declarations with [`canon`], so a field the checker uses is a field the digest binds.
+//! The verifier reads a Lean export as NDJSON and the guest reads the binary encoding of the same
+//! records. The two front ends decode into one record type and insert through one routine of the
+//! `nanoda_lib` parser (a test compares the results field by field on real exports, when it is
+//! given some), and both sides hash the parsed declarations with [`canon`], so a field the
+//! checker uses is a field the digest binds.
 
 pub mod canon;
 pub mod checker;
@@ -37,8 +40,9 @@ pub const FORMAT_VERSION: u32 = 1;
 /// The checker the guest runs: nanoda_lib at this commit, with `vendor/PATCHES.md` applied, and
 /// this guest version. Changing either changes `checker_id`.
 pub const NANODA_COMMIT: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
-pub const NANODA_PATCH: &str = "pub-inductive-fields-v1+binary-export-v1";
-pub const GUEST_VERSION: &str = "pico-lean-guest 0.2.0";
+pub const NANODA_PATCH: &str =
+    "pub-inductive-fields-v1+binary-export-v2+block-types-are-not-containers-v1";
+pub const GUEST_VERSION: &str = "pico-lean-guest 0.2.1";
 
 /// The axioms admitted by default; `sorryAx` is never admitted, whatever the whitelist says.
 pub const DEFAULT_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -48,8 +52,9 @@ pub const NEVER_ADMITTED: &str = "sorryAx";
 pub const LEAN_EXPORT_FORMAT: &str = "3.1.0";
 
 /// Names nanoda's kernel extensions treat specially (its `NameCache`), plus `Eq`/`Eq.refl`.
-/// A private declaration may never take one of these names, and the public environment must
-/// declare them all.
+/// The guest refuses a private declaration under one of these names. That the public environment
+/// declares them all, as clean leaves, is checked where the verifier builds its tree
+/// (`pubenv::build_public_env_with`, `strict`), not in the guest.
 pub const KERNEL_NAMES: [&str; 33] = [
     "eagerReduce",
     "Quot",
@@ -144,7 +149,9 @@ pub struct GuestRequest {
     pub target: String,
     pub axiom_whitelist: Vec<AxiomSpec>,
     pub public_env_root: Digest32,
-    /// Chosen by the verifier and committed unchanged, so a proof is not replayable elsewhere.
+    /// Chosen by the verifier and committed unchanged: a verifier who draws a fresh value and
+    /// accepts no other will not accept a proof made for another value. It names no verifier and
+    /// no prover, and does not keep the proof from being shown or passed on.
     pub verifier_challenge: Digest32,
 }
 
@@ -324,8 +331,15 @@ pub fn guest_input_elements(
     ])
 }
 
+/// Reads the encoding `bincode::serialize` writes and refuses input with bytes left over, so a
+/// request has one encoding, as the witness and the committed statement do.
 pub fn decode_request(b: &[u8]) -> Result<GuestRequest, Error> {
-    bincode::deserialize(b).map_err(|e| Error::Decode(format!("request: {e}")))
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .deserialize(b)
+        .map_err(|e| Error::Decode(format!("request: {e}")))
 }
 
 const WITNESS_MAGIC: &[u8; 4] = b"PLW\x01";

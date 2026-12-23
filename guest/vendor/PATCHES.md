@@ -24,5 +24,16 @@ A second change adds a binary front end to the parser, so the guest does not par
   `parse_export_binary`, which decodes each record into the same `ExportJsonVal` and hands it to
   the same `apply` and `finish`, so every check of the JSON path runs. It also refuses unsafe or
   partial records before `apply` (which would exit the process) and returns the format version
-  of the leading metadata record. `same_export` compares two parsed exports field by field for
+  of the leading metadata record. `apply` refuses a metadata record anywhere but first, for both
+  front ends. `same_export` compares two parsed exports field by field for
   tests.
+
+A third change is in the check itself, `src/inductive.rs`: `is_nested_ind_app` does not take a
+type of the block being declared for a container. Lean's kernel looks a container up in the
+environment from before the block (`is_nested_inductive_app` in its `inductive.cpp`), where the
+block's types do not exist yet. Upstream nanoda finds them, because its environment already
+holds the block, and takes `Foo (Foo Prop)` for `Foo` nested in itself: it accepts some such
+blocks and does not return on others (nanoda_lib#101). With the change its positivity check
+meets a block type that is not applied to the block's parameters, and refuses. The change can
+only make nanoda refuse more. The guest's staging rule refuses these blocks before nanoda sees
+them; this removes the cause as well.

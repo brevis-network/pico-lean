@@ -357,7 +357,7 @@ impl<'b> R<'b> {
             }
             out |= ((b & 0x7f) as u64) << shift;
             if b & 0x80 == 0 {
-                // Reject non-minimal encodings so each value has one byte form.
+                // Reject non-minimal encodings so each integer has one byte form.
                 if b == 0 && shift > 0 {
                     return Err("binary export: non-minimal varint".into());
                 }
