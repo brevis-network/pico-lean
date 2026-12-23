@@ -462,7 +462,9 @@ finish. A proof made in several parts starts from an empty `public/` too; its fi
 to the check at the end.
 
 The guest's own stdout/stderr goes to `out/private/prove.log`, not the terminal. `private/` holds
-your proof in clear: keep it or delete it, but never share it. The salt of an unsplit run is not
+your proof in clear: keep it or delete it, but never share it. `prove` makes it readable by its
+owner alone, and `prove-leaf` and `aggregate` set that again, so a directory copied to another
+machine is closed before anything is written into it. The salt of an unsplit run is not
 written anywhere.
 Errors from building, exporting or splitting your proof, the precheck and the guest can quote
 private source or declarations; they go only to the logs in `private/`. Do not forward error output
@@ -501,6 +503,16 @@ A leaf that already has its proof is skipped, so `prove-leaf` goes on where a ru
 leaves can be proved one at a time and in any order. Before the aggregator is proved, each
 stored leaf proof is held to what the aggregator will claim: a missing, stale or foreign file
 is refused in seconds, by leaf.
+
+Repeating `prove` on that directory does not go on with the run. It would plan the split again
+and delete the leaf proofs made so far, so it is refused at its start, before anything is
+changed, while a leaf proof is there. `prove-leaf` goes on. To plan again, give another `--out`
+or remove `out/private/split`.
+
+One `pico-lean` at a time works on an output directory. `prove` and `aggregate` hold it alone;
+several `prove-leaf` share it, each proving other leaves: a leaf that another run is proving
+is skipped, with a line. A run that cannot have the directory is refused at once and changes
+nothing.
 
 A leaf is proved only with its count of global rows: taken on the input in its directory, by
 this leaf program, at the chunk size and for the GPU memory tier it is proved with, and

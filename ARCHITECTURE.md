@@ -237,6 +237,15 @@ its four input vectors (`salt.bin`, `request.bin`, `export.bin`, `witness.bin`),
 **The proofs of a split** (`splitprove.rs`). `split::load` reads a stored split back, so the two
 steps also run as commands of their own (`prove-leaf`, `aggregate`).
 
+One `pico-lean` at a time works on an output directory (`exclusive.rs`). `prove` and
+`aggregate` hold `private/run.lock` alone; `prove-leaf` shares it with other `prove-leaf` runs
+and holds the `root.lock` of the leaf it is proving alone, so a leaf another run is proving is
+skipped. The locks are the operating system's: they go with the process, and the files stay.
+On a file system without locks a run warns and goes on. A leaf's proof is written whole or
+not at all, under a temporary name first. Planning a split clears `private/split/`, so
+`prove` first asks `split::refuse_over_leaf_proofs`, before `public/` is emptied and before
+the export: no plan is made over a leaf proof.
+
 - *Leaves* (`prove_leaves`, `prove_leaf`). The leaf program, whitelist mode, on the four stored
   vectors, with Pico's SDK to its complete combine root; the committed bytes must be the record
   of the native check. The root is kept as `leaf-<first>-<end>/root.v3` (the SDK's v3 envelope).
@@ -495,7 +504,7 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | `public/proof.data` | Groth16 | the gnark proof |
 | `public/proof.plonk` | PLONK | the gnark proof (610 bytes) |
 | `public/statement.json` | all | informational JSON; never read by `verify` |
-| `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700) |
+| `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700; `prove-leaf` and `aggregate` set the mode again, and `private/split/` and each leaf's directory are made with it) |
 | `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
 
 ## What is public, what is private
