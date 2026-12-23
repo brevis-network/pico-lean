@@ -7,6 +7,7 @@
 # Environment:
 #   PL  pico-lean binary built with `--features test-faults`  (required)
 #   W   scratch dir                                           (default: ./split-work)
+#   NO_SKIP=1  a case the binary cannot run fails            (default: it is skipped, with a line)
 set -uo pipefail
 ulimit -c 0
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -14,6 +15,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=${W:-$PWD/split-work}
 mkdir -p "$W"
 FAILS=0
+SKIPS=0
 PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero|harmless'
 
 record() { # id ok note
@@ -252,11 +254,181 @@ ok=0
    $(chunks "$at22") -gt $(chunks "$at23") ]] && ok=1
 record SP20 $ok "leaf 2: $(chunks "$at23") chunk(s) at 2^23, $(chunks "$at22") at 2^22"
 
+# SP21 to SP30 hold changes to the commands that work on a stored split (SP21 to SP28), to the
+# start of `prove` (SP29) and to what a leaf's count holds for (SP30). A binary that does not
+# have the change a case holds does not run the case: its line says SKIP and why, and the last
+# line counts the skipped cases. NO_SKIP=1 makes such a case fail instead, which is what a
+# binary with all the changes is to be run with.
+# A change is told in the binary by a message only it prints. `stored` stands for all the
+# changes to the commands on a stored split, told by the message of the one that lets a single
+# pico-lean work on an output directory.
+has() { LC_ALL=C grep -aqF -- "$1" "$PL"; }
+change_stored() { has 'another pico-lean is working on this output directory'; }
+change_replan() { has 'from an earlier run, and planning the split again would delete them'; }
+change_tier() { has 'were counted for cards of the '; }
+# with <id> <change>...: whether the binary has every change the case needs. If not: the case's
+# line, and nothing of an earlier run of the case left for SP8 to read.
+with() {
+  local id=$1 c; shift
+  for c in "$@"; do
+    "change_$c" && continue
+    rm -rf "${W:?}/$id"
+    if [[ ${NO_SKIP:-0} == 1 ]]; then
+      record "$id" 0 "the binary under test does not have the change this case holds ($c)"
+    else
+      SKIPS=$((SKIPS + 1))
+      printf '%-10s %-5s %s\n' "$id" SKIP "the binary under test does not have the change this case holds ($c)"
+    fi
+    return 1
+  done
+}
+L1=private/split/leaf-000000-000001
+
+# SP21: a leaf that does not exist is refused with --execute-only too.
+if with SP21 stored; then
+  D=$W/SP21; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  "$PL" prove-leaf "$D/out" --leaf 99 --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+  ok=0; [[ $RC == 1 ]] && grep -q 'there is no leaf 99: this proof has 2' "$D/stderr" && ok=1
+  record SP21 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+fi
+
+# SP22: a leaf counted at another chunk size is not proved, --uncounted does not admit
+# it, and the refusal names counting again and not the flag.
+if with SP22 stored; then
+  D=$W/SP22; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  "$PL" prove-leaf "$D/out" --leaf 1 --chunk-size-log2 22 --uncounted >"$D/stdout" 2>"$D/stderr"; RC=$?
+  ok=0
+  [[ $RC == 1 && ! -e $D/out/$L1/root.v3 ]] && grep -q 'leaf 1 of 2 is not proved' "$D/stderr" &&
+    grep -q 'counts its global rows again' "$D/stderr" && grep -q 'another chunk size' "$D/stderr" &&
+    ! grep -E '^error' "$D/stderr" | grep -q -- '--uncounted' && ! grep -q 'keygen' "$D/stderr" && ok=1
+  record SP22 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+fi
+
+# SP23: without --chunk-size-log2 a stored split is proved at the chunk size of its
+# plan, whatever the RAM of this host would choose.
+if with SP23 stored; then
+  D=$W/SP23; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  sed -i.bak 's/"chunk_log2": 23/"chunk_log2": 22/' "$D/out/private/split/plan.json"
+  "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+  "$PL" prove-leaf "$D/out" --leaf 1 --execute-only --chunk-size-log2 23 >"$D/stdout2" 2>"$D/stderr2"; r2=$?
+  ok=0
+  [[ $RC == 0 && $r2 == 0 ]] && grep -q "chunk size 2^22 (the plan's)" "$D/stderr" &&
+    grep -q 'chunk size 2^23,' "$D/stderr2" && ok=1
+  record SP23 $ok "rc=$RC $(grep -oE 'chunk size [^,]*' "$D/stderr"); with the flag rc=$r2 $(grep -oE 'chunk size [^,]*' "$D/stderr2")"
+fi
+
+# SP24: a refused `aggregate` leaves no proof of an earlier run in public/, and a
+# directory without a stored split is left as it is.
+if with SP24 stored; then
+  D=$W/SP24; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  echo earlier >"$D/out/public/proof.bin"; echo earlier >"$D/out/public/bundle.bin"
+  python3 -I - "$D/out/$L1/record.bin" <<'PY'
+import sys
+b = bytearray(open(sys.argv[1], 'rb').read()); b[150] ^= 1; open(sys.argv[1], 'wb').write(b)
+PY
+  "$PL" aggregate "$D/out" >"$D/stdout" 2>"$D/stderr"; RC=$?
+  mkdir -p "$D/none/public"; echo earlier >"$D/none/public/proof.bin"
+  "$PL" aggregate "$D/none" >"$D/stdout2" 2>"$D/stderr2"; r2=$?
+  ok=0
+  [[ $RC == 1 && ! -e $D/out/public/proof.bin && ! -e $D/out/public/bundle.bin &&
+     -e $D/out/public/committed.bin && $r2 == 1 && -e $D/none/public/proof.bin ]] && ok=1
+  record SP24 $ok "refused rc=$RC, earlier proof $([[ -e $D/out/public/proof.bin ]] && echo left || echo gone); no split rc=$r2"
+fi
+
+# SP25: private/ of a copied directory is closed to other users before anything is
+# written into it.
+if with SP25 stored; then
+  D=$W/SP25; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  chmod 755 "$D/out/private"
+  "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+  mode=$(python3 -I -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$D/out/private")
+  ok=0; [[ $RC == 0 && $mode == 0o700 ]] && ok=1
+  record SP25 $ok "rc=$RC private/ is $mode"
+fi
+
+# SP26: one pico-lean at a time on an output directory. While another process holds
+# the directory's lock, `aggregate` and `prove-leaf` are refused at once and change nothing;
+# two `prove-leaf` share it.
+if with SP26 stored; then
+  D=$W/SP26; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  if command -v flock >/dev/null; then
+    touch "$D/out/private/run.lock"
+    # Each holder ends by itself: the commands under it are refused, or take the lock, at once.
+    flock -x "$D/out/private/run.lock" sleep 4 & holder=$!
+    sleep 1
+    "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+    "$PL" aggregate "$D/out" >"$D/stdout2" 2>"$D/stderr2"; r2=$?
+    wait $holder
+    flock -s "$D/out/private/run.lock" sleep 4 & holder=$!
+    sleep 1
+    "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout3" 2>"$D/stderr3"; r3=$?
+    wait $holder
+    ok=0
+    [[ $RC == 1 && $r2 == 1 && $r3 == 0 ]] && grep -q 'another pico-lean is working on this output directory' "$D/stderr" &&
+      grep -q 'run.lock' "$D/stderr2" && ok=1
+    record SP26 $ok "held alone: prove-leaf rc=$RC, aggregate rc=$r2; shared: prove-leaf rc=$r3"
+  else
+    : >"$D/stdout"; : >"$D/stderr"
+    SKIPS=$((SKIPS + 1))
+    printf '%-10s %-5s %s\n' SP26 SKIP "no flock(1) to hold the lock with"
+  fi
+fi
+
+# SP27: --groth16 with a split is refused from the flags, before the export.
+if with SP27 stored; then
+  D=$W/SP27; rm -rf "$D"; mkdir -p "$D"
+  (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean --out "$D/out" \
+    --split always --groth16 --keys "$D/keys") >"$D/stdout" 2>"$D/stderr"; RC=$?
+  ok=0
+  [[ $RC == 1 && ! -e $D/out/private/export.ndjson && ! -e $D/out/public ]] &&
+    grep -q -- '--groth16 cannot wrap a proof made in several parts' "$D/stderr" && ok=1
+  record SP27 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+fi
+
+# SP28: `aggregate` has no --gpu and no --emulation-workers.
+if with SP28 stored; then
+  "$PL" aggregate "$W/SP2/out" --gpu >/dev/null 2>&1; r1=$?
+  "$PL" aggregate "$W/SP2/out" --emulation-workers 2 >/dev/null 2>&1; r2=$?
+  ok=0; [[ $r1 == 2 && $r2 == 2 ]] && ok=1
+  record SP28 $ok "aggregate --gpu rc=$r1, --emulation-workers rc=$r2"
+fi
+
+# SP29: a repeated `prove --split auto` over the leaf proofs of an earlier
+# run is refused at its start: public/ keeps the proof it holds, and nothing is exported.
+if with SP29 stored replan; then
+  D=$W/SP29; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  echo "a leaf proof" >"$D/out/$L1/root.v3"; echo earlier >"$D/out/public/proof.bin"
+  rm -f "$D/out/private/export.ndjson"
+  (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean --out "$D/out" \
+    --split auto --execute-only) >"$D/stdout" 2>"$D/stderr"; RC=$?
+  ok=0
+  [[ $RC == 1 && -e $D/out/public/proof.bin && -e $D/out/$L1/root.v3 && ! -e $D/out/private/export.ndjson ]] &&
+    grep -q 'holds the proof of 1 leaf(s) from an earlier run' "$D/stderr" && grep -q 'prove-leaf' "$D/stderr" && ok=1
+  record SP29 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+fi
+
+# SP30: a leaf counted for another memory tier than the one this
+# machine proves at is not proved; --uncounted does not admit it; the refusal names counting
+# again. Counting again on this machine takes its tier.
+if with SP30 stored tier; then
+  D=$W/SP30; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  PICO_GPU_MEM=24gb "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout" 2>"$D/stderr"; r1=$?
+  at24=$(cat "$D/out/$L1/emulated.txt")
+  env -u PICO_GPU_MEM "$PL" prove-leaf "$D/out" --leaf 1 --uncounted >"$D/stdout2" 2>"$D/stderr2"; RC=$?
+  env -u PICO_GPU_MEM "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout3" 2>"$D/stderr3"; r3=$?
+  at32=$(cat "$D/out/$L1/emulated.txt")
+  ok=0
+  [[ $r1 == 0 && $at24 == *" gpu_mem=24 "* && $RC == 1 && ! -e $D/out/$L1/root.v3 && $r3 == 0 && $at32 == *" gpu_mem=32 "* ]] &&
+    grep -q 'counted for cards of the 24 GB tier' "$D/stderr2" && grep -q -- '--leaf 1 --execute-only' "$D/stderr2" &&
+    ! grep -E '^error' "$D/stderr2" | grep -q -- '--uncounted' && ! grep -q 'keygen' "$D/stderr2" && ok=1
+  record SP30 $ok "counted for 24 GB rc=$r1; proved at 32 GB rc=$RC $(grep -E '^error' "$D/stderr2" | cut -c1-60); counted again rc=$r3"
+fi
+
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""
 for d in "$W"/SP*; do clean "$d" || leaks="$leaks $(basename "$d")"; done
 ok=0; [[ -z $leaks ]] && ok=1
 record SP8 $ok "terminal output${leaks:+ leaks in$leaks}"
 
-echo "---- $FAILS failed"
+echo "---- $FAILS failed$([[ $SKIPS == 0 ]] || echo ", $SKIPS skipped")"
 [[ $FAILS == 0 ]]
