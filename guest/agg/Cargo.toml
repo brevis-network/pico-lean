@@ -1,0 +1,11 @@
+[package]
+name = "pico-lean-agg"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pico guest: claims the leaf records of a proof made in several parts and commits the PublicStatement"
+
+# A member of the `guest/` workspace: its profile (overflow checks) and its `sha2` patch apply.
+[dependencies]
+pico-sdk.workspace = true
+pico-lean-statement.workspace = true
