@@ -1046,6 +1046,23 @@ impl Runner for HeapFor {
 }
 
 #[test]
+fn a_declaration_estimated_over_the_heap_is_run_and_not_refused() {
+    // Every unit is estimated over the leaf guest's whole heap. An estimate refuses nothing:
+    // each unit gets a leaf of its own, and the leaves' checks, which pass, decide.
+    let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let want = case.split_statement().unwrap();
+    (case.budgets.heap, case.budgets.heap_alone) = (1, 1);
+    let leaves = cutter::cut(&case.built.table, &case.built.model, &case.budgets).unwrap();
+    assert_eq!(leaves.len(), case.units());
+    assert!(leaves
+        .iter()
+        .all(|l| l.estimate.heap > case.budgets.heap_alone));
+    let split = check(&case.job(), leaves, &InProcess).unwrap();
+    assert_eq!(split.statement.encode(), want);
+    assert_eq!(split.leaves.len(), case.units());
+}
+
+#[test]
 fn a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused() {
     let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
     let want = case.split_statement().unwrap();
@@ -1369,13 +1386,7 @@ fn plan_of_a_profiled_input() {
         millions(m.loading(binary_len))
     );
     let leaves = match var("PICO_LEAN_PLAN_CUTS") {
-        None => cutter::cut(t, m, &b).unwrap_or_else(|r| {
-            panic!(
-                "{}; the declaration: {:?}",
-                r.public_message(),
-                r.private_name()
-            )
-        }),
+        None => cutter::cut(t, m, &b).unwrap_or_else(|r| panic!("{}", r.public_message())),
         Some(file) => {
             // A leaf starts at the unit that holds the declaration index named first.
             let position = |declaration: usize| built.position_of[&a.names[declaration]];

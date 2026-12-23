@@ -823,16 +823,10 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         }
         None => match cutter::cut(&built.table, &built.model, &budgets) {
             Ok(leaves) => leaves,
-            Err(refusal) => {
-                let name = refusal.private_name().unwrap_or("none");
-                let log = private_log("refusal.log", &format!("the declaration: {name}"));
-                bail!(
-                    "this proof cannot be split: {}. Its name is in {} (private). Nothing was \
-                     proved",
-                    refusal.public_message(),
-                    log.display()
-                );
-            }
+            Err(refusal) => bail!(
+                "this proof cannot be split: {}. Nothing was proved",
+                refusal.public_message()
+            ),
         },
     };
     let planned: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();

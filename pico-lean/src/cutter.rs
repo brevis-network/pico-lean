@@ -264,7 +264,9 @@ pub struct Budgets {
     pub cycles: u64,
     /// Estimated guest heap of a leaf, in bytes. The same holds for a unit alone.
     pub heap: u64,
-    /// The leaf guest's whole heap: a unit estimated over it alone cannot be checked in any cut.
+    /// The leaf guest's whole heap. No leaf is filled past it. A unit estimated over it alone
+    /// gets a leaf all the same: the estimate has run a fifth too high, and the leaf's check
+    /// under the allocator model is what tells whether the unit fits.
     pub heap_alone: u64,
     /// Pico's limit on the global row count of one run. Nothing is refused on an estimate of
     /// it: whether one unit alone fits is what its run in the emulator tells.
@@ -310,53 +312,18 @@ pub struct Leaf {
     pub estimate: LeafEstimate,
 }
 
-/// Which limit a unit exceeds alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Limit {
-    Heap,
-}
-
 /// Why no cut exists.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refusal {
-    /// The unit at `position` is over a limit in a leaf of its own, so no cut helps.
-    UnitTooLarge {
-        position: usize,
-        /// Private.
-        name: String,
-        limit: Limit,
-        /// The estimate and the limit, in bytes.
-        needs: u64,
-        allowed: u64,
-    },
     /// The export has no private unit.
     NothingToCut,
 }
 
 impl Refusal {
-    /// The refusal for the terminal: no private name in it.
+    /// The refusal for the terminal.
     pub fn public_message(&self) -> String {
         match self {
-            Refusal::UnitTooLarge {
-                limit: Limit::Heap,
-                needs,
-                allowed,
-                ..
-            } => format!(
-                "one private declaration alone would take about {} MiB of guest heap, more than \
-                 the {} MiB a leaf has: no cut helps",
-                needs.div_ceil(1 << 20),
-                allowed >> 20
-            ),
             Refusal::NothingToCut => "the export has no private declaration to check".to_string(),
-        }
-    }
-
-    /// The private name the refusal is about, for the private log.
-    pub fn private_name(&self) -> Option<&str> {
-        match self {
-            Refusal::UnitTooLarge { name, .. } => Some(name),
-            Refusal::NothingToCut => None,
         }
     }
 }
@@ -567,12 +534,6 @@ pub fn within(e: &LeafEstimate, b: &Budgets) -> bool {
     e.rows.high <= b.row_fill() && e.heap <= b.heap.min(b.heap_alone) && e.cycles <= b.cycles
 }
 
-/// The limit a leaf of one unit is over, if any: only what no cut changes. The row limit is
-/// not among them: the estimate of a unit's rows is no bound, in either direction.
-fn over_alone(e: &LeafEstimate, b: &Budgets) -> Option<(Limit, u64, u64)> {
-    (e.heap > b.heap_alone).then_some((Limit::Heap, e.heap, b.heap_alone))
-}
-
 /// Cut the private units into consecutive leaves.
 ///
 /// The rule: walk the units in checked order with a current leaf. A unit joins the leaf if the
@@ -581,8 +542,9 @@ fn over_alone(e: &LeafEstimate, b: &Budgets) -> Option<(Limit, u64, u64)> {
 /// estimate counts what the leaf loads (its own units, and the interface of every public and
 /// assumed unit it is given) as well as what it checks. Otherwise the leaf closes before the
 /// unit. A cut falls only between units. A unit that is over a budget alone gets a leaf of its
-/// own, unless it is over the whole heap, which is a refusal. Whether a unit alone is over the
-/// row limit is not decided here: its leaf's run in the emulator counts its rows.
+/// own. Whether such a unit can be proved at all is not decided here, on an estimate: the
+/// leaf's check under the allocator model tells whether it fits the guest's heap, and its run
+/// in the emulator counts its rows.
 ///
 /// Every unit is in exactly one leaf, a leaf of two or more units is within the budgets, and the
 /// same table and budgets give the same cut.
@@ -607,17 +569,6 @@ pub fn cut(t: &Table, m: &CostModel, b: &Budgets) -> Result<Vec<Leaf>, Refusal> 
             load = walk.begin(t.by_lookups);
             walk.establish(&mut load, unit, t.by_lookups);
             estimate = load.estimate(t, m, b);
-        }
-        if p == start {
-            if let Some((limit, needs, allowed)) = over_alone(&estimate, b) {
-                return Err(Refusal::UnitTooLarge {
-                    position: p,
-                    name: t.units[unit as usize].name.clone(),
-                    limit,
-                    needs,
-                    allowed,
-                });
-            }
         }
         closed = Some(estimate);
     }
@@ -1211,32 +1162,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_unit_over_the_whole_heap_alone_is_refused_by_name_and_none_over_the_row_estimate() {
+    fn nothing_is_refused_on_an_estimate_of_heap_or_rows() {
         let t = table(&[(true, 500, 0, 90, &[]), (true, 500, 9000, 90, &[])]);
         let m = unit_model();
+        // Heap: the second unit is estimated at 9200 bytes alone, over the whole heap. It gets
+        // a leaf of its own, marked in the plan; its native check decides.
         let mut b = budgets(u64::MAX, u64::MAX);
         b.heap_alone = 9199;
-        let refusal = cut(&t, &m, &b).unwrap_err();
-        match &refusal {
-            Refusal::UnitTooLarge {
-                position,
-                name,
-                limit,
-                needs,
-                allowed,
-                ..
-            } => assert_eq!(
-                (*position, name.as_str(), *limit, *needs, *allowed),
-                (1, "u1", Limit::Heap, 9200, 9199)
-            ),
-            other => panic!("{other:?}"),
-        }
-        // The name is for the private log; the terminal's message does not carry it.
-        assert_eq!(refusal.private_name(), Some("u1"));
-        assert!(!refusal.public_message().contains("u1"));
-        // One byte more of heap and the unit has a leaf of its own.
+        let leaves = cut(&t, &m, &b).unwrap();
+        assert_eq!(ranges(&leaves), [0..1, 1..2]);
+        assert_eq!(leaves[1].estimate.heap, 9200);
+        assert!(within(&leaves[0].estimate, &b) && !within(&leaves[1].estimate, &b));
+        let estimates: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
+        let lines = describe("split plan", &estimates, &aggregator_estimate(2, 2), &b);
+        assert!(lines[2].contains("over the budget alone"), "{}", lines[2]);
+        assert!(!lines[1].contains("over the budget alone"), "{}", lines[1]);
+        // With one byte more of heap the unit is within it alone, and no longer marked.
         b.heap_alone = 9200;
-        assert_eq!(ranges(&cut(&t, &m, &b).unwrap()), [0..1, 1..2]);
+        let leaves = cut(&t, &m, &b).unwrap();
+        assert_eq!(ranges(&leaves), [0..1, 1..2]);
+        assert!(within(&leaves[1].estimate, &b));
 
         // Rows: this model gives one unit of rows per cycle, and a unit alone costs 700 cycles.
         // An estimate over the row limit refuses nothing: the unit gets a leaf of its own, and
