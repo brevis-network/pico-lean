@@ -291,6 +291,29 @@ guest in the emulator.
 | SP13 | `aggregate` on a split whose leaves have no proof; `prove-leaf --leaf 3` on two leaves | examples/quick | refused at once: "leaf 1 of 2 has no proof yet", with the command that proves it; "there is no leaf 3"; no `proof.bin` |
 | SP14 | a stored leaf record changed by one bit, then `prove-leaf` | examples/quick | refused when the split is read back |
 
+## Split proofs (proved)
+
+`run_split_prove.sh` makes real proofs of examples/quick in two leaves (`PL` built with
+`test-faults`, without `cuda`; about 45 minutes on a 64-thread CPU host). Each wrong leaf proof is
+given to `aggregate` twice: with pico-lean's own comparison of the aggregator's claims with the
+leaf proofs, and with it off (`--fault split-unchecked:own`), where the proof system has to refuse.
+
+| ID | Case | Expected |
+|---|---|---|
+| SV1 | `prove --split always --split-cycles 1000000` | proved in 2 leaf proofs and an aggregator proof; `verify` with the aggregator's id accepts |
+| SV2 | `verify` of that proof with the single-run guest's id, with the leaf's id, with the single-run and the aggregator's ids together | exit 3, exit 3, exit 0 |
+| SV3 | `prove-leaf` on the finished run | both leaf proofs found and verified, nothing proved |
+| SV4 | the unsplit proof of the same theorem (`--split never`) | same `committed.bin`; `verify` with the aggregator's id exits 3 |
+| SR1 | leaf 1's proof replaced by a proof of another program that committed leaf 1's record (needs `OTHER_PROGRAM`) | refused at once, "leaf 1 of 2 … a proof of another program" |
+| SR2 | leaf 1's proof replaced by leaf 1's proof of a second run of the same split (other salts) | refused at once, "leaf 1 of 2 … committed another record" |
+| SR3 | the two leaf proofs exchanged | refused at once, "leaf 1 of 2 … is the proof of leaf 2" |
+| SR4 | leaf 2's proof left out | refused at once, "claims 2 leaf proof(s) and 1 are given" |
+| SR5 | leaf 1's proof replaced by leaf 1's proof under another public environment (`--public-module`) | refused at once, "leaf 1 of 2 … committed another record" |
+| SR1:proved to SR5:proved | the same five with `--fault split-unchecked:own` | the aggregator's tree is proved and **its root does not verify** ("stopped at [root verify]"); no proof is written |
+| SR6:seam, SR6:tree | exchanged leaf proofs, the aggregator's own leaves given the digest the guest committed (`split-chain:guest`); then with Pico's host-side checks off too (`split-unchecked:pico`) | Pico's check of the seam refuses before the tree; without it the tree or its root does |
+| SC | `aggregate` with no fault on the same directory | proved; `verify` accepts |
+| SV5 | a second run by its three commands: `prove --split … --execute-only`, `prove-leaf` (leaf 1 found, leaf 2 proved), `aggregate` | `verify` accepts; same `committed.bin` as SV1 |
+
 The rules themselves are tested in `cargo test -p pico-lean`, through the same host path with the
 leaf check run in-process (`split::tests`, which needs no Lean toolchain except where noted):
 
