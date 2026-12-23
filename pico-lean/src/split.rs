@@ -686,54 +686,58 @@ pub struct RunArgs<'a> {
 /// host's.
 const DEEP_STACK: u64 = 4 << 20;
 
-/// The proof of a leaf of an earlier run stored under `dir`, if any: the first leaf directory
-/// that holds one.
-fn earlier_leaf_proof(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(anyhow::Error::from(e).context(format!("cannot read `{}`", dir.display())))
-        }
+/// Fail if a leaf under `dir` (`private/split/` of an output directory) already has its proof.
+/// Planning a split clears `dir`, and a leaf proof is hours of work: whoever is about to plan,
+/// or to do anything that ends in planning, asks here first. The error names the two ways on.
+pub fn refuse_over_leaf_proofs(dir: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let leaves = match std::fs::read_dir(dir) {
+        Ok(leaves) => leaves,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read `{}`", dir.display())),
     };
-    for entry in entries {
-        let proof = entry?.path().join(crate::splitprove::ROOT);
-        if proof.is_file() {
-            return Ok(Some(proof));
+    let proved = leaves
+        .filter_map(Result::ok)
+        .filter(|leaf| leaf.file_name().to_string_lossy().starts_with("leaf-"))
+        .filter(|leaf| leaf.path().join(crate::splitprove::ROOT).is_file())
+        .count();
+    // `dir` is `<OUT>/private/split`.
+    let out = dir.parent().and_then(Path::parent);
+    let out = out.filter(|out| !out.as_os_str().is_empty());
+    let out = out.map_or("<OUT>".to_string(), |out| out.display().to_string());
+    anyhow::ensure!(
+        proved == 0,
+        "`{}` holds the proof of {proved} leaf(s) from an earlier run, and planning the split \
+         again would delete them. Nothing was changed. `pico-lean prove-leaf {out}` goes on \
+         with the leaves not yet proved. To plan again, give another --out or remove `{}`",
+        dir.display(),
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Empty `dir` for a new plan: nothing of an earlier split is reused, since its leaves were cut
+/// for another proof or budget. Refused while a leaf there has its proof.
+fn clear(dir: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    refuse_over_leaf_proofs(dir)?;
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("cannot clear `{}`", dir.display()))
         }
+        _ => {}
     }
-    Ok(None)
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create `{}`", dir.display()))
 }
 
 /// The split precheck of `pico-lean prove`: profile the unsplit check, cut, check every leaf
 /// and the aggregator natively, and require the expected statement. The plan and the progress go
 /// to stderr without a private name; what names declarations goes to files under `a.dir`.
 pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
-    use anyhow::{bail, ensure, Context};
+    use anyhow::{bail, ensure};
 
     use crate::prove::millions;
-    // Nothing of an earlier split is reused: its leaves were cut for another proof or budget.
-    // But a leaf proof already made is not deleted without a word: it took a run of the prover.
-    if let Some(proof) = earlier_leaf_proof(a.dir)? {
-        let out = a.dir.ancestors().nth(2).unwrap_or(a.dir);
-        bail!(
-            "`{}` holds a leaf proof of an earlier run ({}), which `prove` would delete with the \
-             whole stored split. To go on with that split, run `pico-lean prove-leaf {out}` and \
-             `pico-lean aggregate {out}`; to start again, pass another --out or delete the \
-             directory",
-            a.dir.display(),
-            proof.display(),
-            out = out.display()
-        );
-    }
-    match std::fs::remove_dir_all(a.dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("cannot clear `{}`", a.dir.display()))
-        }
-        _ => {}
-    }
-    std::fs::create_dir_all(a.dir)
-        .with_context(|| format!("cannot create `{}`", a.dir.display()))?;
+    clear(a.dir)?;
     let private_log = |name: &str, text: &str| -> PathBuf {
         let path = a.dir.join(name);
         // Best effort: the error that follows names the path either way.

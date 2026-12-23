@@ -851,6 +851,49 @@ fn a_leaf_whose_whole_reach_is_over_the_heap_is_cut_and_not_refused() {
     }
 }
 
+#[test]
+fn a_plan_is_not_made_over_leaf_proofs() {
+    let out = std::env::temp_dir().join(format!("pico-lean-replan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let dir = out.join("private/split");
+    // No directory, an empty one, and leaves that were checked but not proved: cleared.
+    refuse_over_leaf_proofs(&dir).unwrap();
+    clear(&dir).unwrap();
+    let leaf = dir.join("leaf-000000-000002");
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(leaf.join("record.bin"), b"r").unwrap();
+    // A proof file that belongs to no leaf does not count.
+    std::fs::write(dir.join(crate::splitprove::ROOT), b"p").unwrap();
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    std::fs::write(dir.join("other").join(crate::splitprove::ROOT), b"p").unwrap();
+    refuse_over_leaf_proofs(&dir).unwrap();
+    clear(&dir).unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // One leaf with its proof: refused, with the two ways on, and nothing is removed.
+    for name in ["leaf-000000-000002", "leaf-000002-000005"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let proof = dir.join("leaf-000002-000005").join(crate::splitprove::ROOT);
+    std::fs::write(&proof, b"p").unwrap();
+    for refused in [refuse_over_leaf_proofs(&dir), clear(&dir)] {
+        let message = refused.unwrap_err().to_string();
+        assert!(message.contains("the proof of 1 leaf(s)"), "{message}");
+        assert!(
+            message.contains(&format!("`pico-lean prove-leaf {}`", out.display())),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("give another --out or remove `{}`", dir.display())),
+            "{message}"
+        );
+    }
+    assert!(proof.is_file() && dir.join("leaf-000000-000002").is_dir());
+    // Removing the directory is how one starts over.
+    std::fs::remove_dir_all(&dir).unwrap();
+    clear(&dir).unwrap();
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
 /// Changes a leaf's input before its check runs: what a dishonest host would send.
 struct Tamper<F>(F);
 
