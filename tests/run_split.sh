@@ -143,8 +143,10 @@ more=$(python3 -I -c '
 import json, sys
 a, b = (json.load(open(p + "/out/private/split/plan.json"))["leaves"] for p in sys.argv[1:3])
 print(sum(l["public"] for l in a) > sum(l["public"] for l in b)
-      and not any(l["given_its_whole_reach"] for l in b))' "$D" "$W/SP4-all")
+      and not any(l["given_its_whole_reach"] or l["refused_when_reduced"] for l in b))' "$D" "$W/SP4-all")
 [[ $more == True ]] || ok=0
+grep -q "^$UNITS of $UNITS leaf input(s) reduced to what their checks look up; 0 refused when reduced" "$W/SP4-all/stderr" || ok=0
+grep -q "^0 of $UNITS leaf input(s) reduced" "$D/stderr" || ok=0
 record SP11 $ok "leaves given their whole reach load more than leaves given their lookups: $more"
 
 # SP8: no private name on the terminal in any of the runs above.

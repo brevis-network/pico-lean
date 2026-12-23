@@ -1,8 +1,12 @@
-//! The split check on real exports: every cut gives the statement of the unsplit check, the
-//! cut moves where a check needs an earlier proof, and what is not an honest split is refused
-//! by the leaf check or by the aggregator, never by the host.
+//! The split check on real exports: every cut gives the statement of the unsplit check, a leaf
+//! reduced to what its checks look up checks each declaration as the unsplit run does, and what
+//! is not an honest split is refused by the leaf check or by the aggregator, never by the host.
 
-use std::{ops::Range, path::PathBuf};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    path::PathBuf,
+};
 
 use super::*;
 use crate::{
@@ -11,8 +15,8 @@ use crate::{
     precheck,
     profile::Profile,
     stmt::{
-        pubenv::{build_public_env_with, private_units, prune_for_guest},
-        AxiomSpec, EnvLeaf, PublicWitness,
+        pubenv::{build_public_env_with, lookup::Lookups, private_units, prune_for_guest},
+        AxiomSpec, CheckEvent, EnvLeaf, PublicWitness,
     },
     table::{self, Built},
 };
@@ -117,7 +121,7 @@ impl Case {
     /// is run once with the checker's recorder, as the profile run does, and the table built
     /// from the lookups of every check. Nothing else of a profile is measured.
     fn by_lookups(mut self) -> Self {
-        use crate::{profile::Row, stmt::pubenv::lookup::Lookups, stmt::CheckEvent};
+        use crate::profile::Row;
         let binary = stmt::encode_export(&self.guest_export).unwrap();
         let declarations = self.witness.public.len() + self.witness.private.len();
         let profile = std::thread::scope(|scope| {
@@ -220,14 +224,9 @@ fn generated(file: &str) -> Option<Vec<u8>> {
     Some(std::fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}")))
 }
 
-/// Every way of cutting `case` into two leaves, then finer cuts: one unit a leaf, and a new
-/// leaf at every second and at every third unit. Each must be accepted with the statement of
-/// the unsplit check. Returns the number of splits tried.
-fn every_cut_agrees(name: &str, case: &Case) -> usize {
-    let want = case
-        .unsplit()
-        .unwrap_or_else(|e| panic!("{name}: unsplit: {e}"));
-    let n = case.units();
+/// The cuts the tests try on `n` units: none, every way of cutting into two leaves, one unit a
+/// leaf, and a new leaf at every second and at every third unit.
+fn cuts_of(n: usize) -> Vec<Vec<usize>> {
     let mut cuts: Vec<Vec<usize>> = vec![vec![]];
     cuts.extend((1..n).map(|c| vec![c]));
     cuts.push((1..n).collect());
@@ -235,6 +234,133 @@ fn every_cut_agrees(name: &str, case: &Case) -> usize {
     cuts.push((1..n).filter(|c| c % 3 == 0).collect());
     cuts.sort();
     cuts.dedup();
+    cuts
+}
+
+/// What a check did, by name: the declarations whose check returned, in order, each with the
+/// declarations its check looked up in the environment; and the declaration whose check did not
+/// return, if the run ended in one, with what it had looked up by then.
+#[derive(Debug, Default, PartialEq)]
+struct Trace {
+    passed: Vec<(String, BTreeSet<String>)>,
+    refused: Option<(String, BTreeSet<String>)>,
+}
+
+/// The names of an export's declarations, by index.
+fn names_of(export_ndjson: &[u8]) -> Vec<String> {
+    let ef = stmt::parse_export(export_ndjson).unwrap();
+    stmt::canon::Analysis::new(&ef).unwrap().names.clone()
+}
+
+/// Follow `check`, a check of an export whose declarations are `names`, with the checker's
+/// recorder. Also whether the check accepted.
+fn trace<T: Send, E: Send>(
+    names: &[String],
+    check: impl FnOnce(&mut dyn FnMut(CheckEvent)) -> Result<T, E> + Send,
+) -> (Trace, bool) {
+    let by_name = |found: &[u32]| -> BTreeSet<String> {
+        found.iter().map(|&i| names[i as usize].clone()).collect()
+    };
+    let follow = || {
+        let mut lookups = Lookups::new(names.len());
+        let mut trace = Trace::default();
+        let mut current = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lookups.record(|| {
+                check(&mut |event| match event {
+                    CheckEvent::Before(i) => {
+                        Lookups::take(|_| {});
+                        current = Some(i);
+                    }
+                    CheckEvent::After(i) => Lookups::take(|found| {
+                        trace.passed.push((names[i].clone(), by_name(found)));
+                        current = None;
+                    }),
+                    _ => {}
+                })
+            })
+        }));
+        if let Some(i) = current {
+            trace.refused = Some((names[i].clone(), by_name(lookups.pending())));
+        }
+        (trace, matches!(result, Ok(Ok(_))))
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name(QUIET.into())
+            .stack_size(256 << 20)
+            .spawn_scoped(scope, follow)
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
+impl Case {
+    /// The unsplit check, followed.
+    fn trace(&self) -> (Trace, bool) {
+        let binary = stmt::encode_export(&self.guest_export).unwrap();
+        trace(&names_of(&self.guest_export), |observe| {
+            stmt::check_export_binary_observed(&self.request, &binary, &self.witness, observe)
+        })
+    }
+
+    /// The check of the leaf of `units`, given of what its units reach only the declarations
+    /// with a name key in `wanted`, followed.
+    fn trace_leaf(&self, units: Range<usize>, wanted: &HashSet<Vec<u8>>) -> (Trace, bool) {
+        let input = LeafInput::build(
+            &self.guest_export,
+            &self.tree,
+            &self.request,
+            units,
+            Some(wanted),
+        )
+        .unwrap();
+        let request = stmt::decode_request(&input.request).unwrap();
+        let witness = stmt::decode_leaf_witness(&input.witness).unwrap();
+        trace(&names_of(&input.export_ndjson), |observe| {
+            stmt::check_leaf_observed(&request, &input.export, &witness, &input.salt, observe)
+        })
+    }
+}
+
+/// The argument for reducing a leaf's input, held on every leaf of every cut of `case`: given
+/// only what the tool gives it ([`wanted`]), the leaf's check of each declaration returns as
+/// the unsplit check's does, having looked up the same declarations. Returns the leaves run.
+fn reduced_leaves_check_as_the_unsplit_run(name: &str, case: &Case) -> usize {
+    let (whole, accepted) = case.trace();
+    assert!(accepted && whole.refused.is_none(), "{name}: unsplit");
+    // The recorder was on: some check looked something up.
+    assert!(whole.passed.iter().any(|(_, found)| !found.is_empty()));
+    let mut leaves = 0;
+    for cuts in cuts_of(case.units()) {
+        let mut bounds = vec![0];
+        bounds.extend(&cuts);
+        bounds.push(case.units());
+        // Every declaration the leaves check, in the order of the leaves.
+        let mut passed = Vec::new();
+        for w in bounds.windows(2) {
+            let units = w[0]..w[1];
+            let wanted = wanted(&case.job(), &units).expect("the case's leaves are reduced");
+            let (leaf, accepted) = case.trace_leaf(units.clone(), &wanted);
+            assert!(accepted, "{name}, cuts {cuts:?}, leaf {units:?}: {leaf:?}");
+            assert_eq!(leaf.refused, None);
+            passed.extend(leaf.passed);
+            leaves += 1;
+        }
+        // The same declarations, each once, in the same order, each with the same lookups.
+        assert_eq!(passed, whole.passed, "{name}, cuts {cuts:?}");
+    }
+    leaves
+}
+
+/// Every cut of [`cuts_of`]: each must be accepted with the statement of the unsplit check.
+/// Returns the number of splits tried.
+fn every_cut_agrees(name: &str, case: &Case) -> usize {
+    let want = case
+        .unsplit()
+        .unwrap_or_else(|e| panic!("{name}: unsplit: {e}"));
+    let cuts = cuts_of(case.units());
     for c in &cuts {
         let split = case
             .split(c, &InProcess)
@@ -253,6 +379,7 @@ fn every_cut_agrees(name: &str, case: &Case) -> usize {
             "{name}, cuts {c:?}"
         );
         assert!(split.notes.is_empty());
+        assert_eq!(split.refused_when_reduced(), [0usize; 0]);
     }
     cuts.len()
 }
@@ -437,16 +564,25 @@ fn loaded(case: &Case, split: &Checked) -> (u64, usize) {
 fn leaves_given_only_what_their_checks_look_up_give_the_unsplit_statement() {
     // Every cut again, with every leaf reduced to what the profile saw its checks look up, the
     // target's statement apart. `every_cut_agrees` requires that no leaf had to be given its
-    // whole reach: each reduced leaf passed its own check.
-    let mut tried = 0;
+    // whole reach: each reduced leaf passed its own check. And each reduced leaf is followed
+    // declaration by declaration against the unsplit check.
+    let (mut tried, mut followed) = (0, 0);
+    let mut both = |name: &str, case: &Case| {
+        tried += every_cut_agrees(name, case);
+        followed += reduced_leaves_check_as_the_unsplit_run(name, case);
+    };
     let chain = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target").by_lookups();
-    tried += every_cut_agrees("Chain", &chain);
+    both("Chain", &chain);
+    for (file, target) in [("W", "Priv.w"), ("UnfoldDef", "Priv.target")] {
+        let case = Case::new(&tracked("split", file), &["Priv"], target).by_lookups();
+        both(file, &case);
+    }
     for (file, target) in [
         ("staged_containers", "Staged.c"),
         ("staged_private_inductives", "Staged.t"),
     ] {
         let case = Case::all_private(&tracked("upstream", file), target).by_lookups();
-        tried += every_cut_agrees(file, &case);
+        both(file, &case);
     }
     for (file, namespace, target) in [
         ("EX-quick-MyProof.ndjson", "Quick", "Quick.eq_chain"),
@@ -466,9 +602,12 @@ fn leaves_given_only_what_their_checks_look_up_give_the_unsplit_statement() {
             break;
         };
         let case = Case::new(&export, &[namespace], target).by_lookups();
-        tried += every_cut_agrees(file, &case);
+        both(file, &case);
     }
-    eprintln!("{tried} splits with leaves given only what their checks look up");
+    eprintln!(
+        "{tried} splits with leaves given only what their checks look up; {followed} leaves \
+         followed declaration by declaration"
+    );
 
     // What it saves, one unit a leaf: fewer public declarations loaded, and assumed lists that
     // hold only what is used. The lists a leaf commits to are those of its reduced export.
@@ -487,6 +626,56 @@ fn leaves_given_only_what_their_checks_look_up_give_the_unsplit_statement() {
         assert!(!leaf.whole_reach);
     }
     assert_eq!(by_lookups.statement, by_reach.statement);
+}
+
+#[test]
+fn a_reduced_leaf_refuses_the_declaration_the_unsplit_run_refuses() {
+    // The same argument on a refusal. The unsplit check refuses `depth_zero` (it needs the
+    // proof of a checked theorem). A leaf that ends with it, given only what the unsplit run's
+    // checks looked up, what the refused check had looked up included, checks the declarations
+    // before it the same way and refuses the same one at the same point.
+    let case = Case::new(&tracked("split", "Unfold"), &["Priv"], "Priv.target");
+    let (whole, accepted) = case.trace();
+    assert!(!accepted);
+    let failed = whole.refused.clone().expect("refused in a check").0;
+    assert_eq!(failed, "Priv.depth_zero");
+    let position = &case.built.position_of;
+    let end = position[&failed] + 1;
+    let looked: HashMap<&str, &BTreeSet<String>> = whole
+        .passed
+        .iter()
+        .chain(&whole.refused)
+        .map(|(name, found)| (name.as_str(), found))
+        .collect();
+    let wanted = |units: &Range<usize>| -> HashSet<Vec<u8>> {
+        looked
+            .iter()
+            .filter(|(name, _)| units.contains(&position[**name]))
+            .flat_map(|(_, found)| found.iter().map(|n| stmt::name_key_of_str(n)))
+            .collect()
+    };
+    // One leaf, and every cut into two.
+    for cut in 0..end {
+        let bounds = if cut == 0 {
+            vec![0, end]
+        } else {
+            vec![0, cut, end]
+        };
+        let (mut passed, mut refused) = (Vec::new(), None);
+        for w in bounds.windows(2) {
+            let units = w[0]..w[1];
+            let (leaf, accepted) = case.trace_leaf(units.clone(), &wanted(&units));
+            assert_eq!(accepted, units.end != end, "cut {cut}, leaf {units:?}");
+            passed.extend(leaf.passed);
+            if units.end == end {
+                refused = leaf.refused;
+            } else {
+                assert_eq!(leaf.refused, None);
+            }
+        }
+        assert_eq!(passed, whole.passed, "cut {cut}");
+        assert_eq!(refused, whole.refused, "cut {cut}");
+    }
 }
 
 #[test]
@@ -513,20 +702,32 @@ fn a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_
         matches!(run, Outcome::Refused { .. }),
         "the reduced leaf was not refused"
     );
-    // The split notices and gives that leaf its whole reach; the other leaf stays reduced.
+    // The split notices and gives that leaf its whole reach; the other leaf stays reduced. The
+    // run counts the leaf and says so loudly: with the tool's own table this does not happen.
     let split = case.split(&[cut], &InProcess).unwrap();
     assert_eq!(split.statement.encode(), want);
-    assert_eq!(split.notes.len(), 1, "{:?}", split.notes);
-    assert!(split.notes[0].contains("leaf 2 was given every declaration"));
     assert!(!split.leaves[0].whole_reach && split.leaves[1].whole_reach);
-    assert_eq!(
-        split.plan_json()["leaves"][1]["given_its_whole_reach"],
-        true
+    assert_eq!(split.refused_when_reduced(), [2]);
+    let summary = split.reduction_summary();
+    assert!(
+        summary.starts_with("WARNING: 1 of 2 leaf(s) REFUSED WHEN REDUCED")
+            && summary.contains("(leaf 2)"),
+        "{summary}"
     );
+    let plan = split.plan_json();
+    assert_eq!(plan["leaves_refused_when_reduced"], 1);
+    assert_eq!(plan["leaves"][1]["refused_when_reduced"], true);
+    assert_eq!(plan["leaves"][0]["refused_when_reduced"], false);
+    assert_eq!(plan["leaves"][1]["given_its_whole_reach"], true);
+    assert_eq!(plan["leaves"][0]["given_its_whole_reach"], false);
+    // Without the damage: every leaf reduced, none refused.
+    let sound = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target").by_lookups();
+    let split = sound.split(&[cut], &InProcess).unwrap();
     assert_eq!(
-        split.plan_json()["leaves"][0]["given_its_whole_reach"],
-        false
+        split.reduction_summary(),
+        "2 of 2 leaf input(s) reduced to what their checks look up; 0 refused when reduced"
     );
+    assert_eq!(split.plan_json()["leaves_refused_when_reduced"], 0);
 }
 
 /// Changes a leaf's input before its check runs: what a dishonest host would send.

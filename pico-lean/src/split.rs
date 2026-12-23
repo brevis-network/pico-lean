@@ -63,7 +63,8 @@ pub struct LeafDone {
     pub measured: Option<Measured>,
     pub checked: LeafChecked,
     /// Whether the leaf was given everything its units reach, because its check did not pass
-    /// with only what the profile saw its checks look up.
+    /// with only what the profile saw its checks look up. Not expected of any leaf: see
+    /// [`Checked::refused_when_reduced`].
     pub whole_reach: bool,
 }
 
@@ -197,9 +198,10 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
     let mut input = build(wanted.as_ref())?;
     let mut outcome = runner.run(units, &input)?;
     // The leaf's check on its reduced input is the gate: the guest will run the same check on
-    // the same bytes. If it is refused, the leaf is tried with everything its units reach,
-    // which the reduction may have cut into (the check can differ from the profile's where an
-    // earlier private theorem is an axiom here).
+    // the same bytes. The reduced input holds every declaration each of the leaf's checks
+    // looked up in the profile run, so each check performs the computation it performed there
+    // and passes. Should one be refused all the same, the leaf is tried with everything its
+    // units reach, and the run says so.
     let mut whole_reach = false;
     if wanted.is_some() && matches!(outcome, Outcome::Refused { .. }) {
         let whole = build(None)?;
@@ -303,14 +305,7 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                 at,
                 whole_reach,
             } = result?;
-            if whole_reach {
-                notes.push(format!(
-                    "leaf {} was given every declaration its own reach: with only those its \
-                     checks looked up in the profile run, its check did not pass",
-                    i + 1
-                ));
-                slots[i].whole_reach = true;
-            }
+            slots[i].whole_reach |= whole_reach;
             let units = slots[i].units.clone();
             let halves = || {
                 cutter::halve(job.table, &units, |_| true)
@@ -435,6 +430,45 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
 }
 
 impl Checked {
+    /// The leaves, counted from 1, whose check did not pass on the input reduced to what their
+    /// checks looked up in the profile run, and passed with everything their units reach. None
+    /// is expected: a check that finds every declaration it found in the profile run performs
+    /// the same computation. One that turns up is a difference between the profile run and the
+    /// leaf check that the argument does not know of.
+    pub fn refused_when_reduced(&self) -> Vec<usize> {
+        let fell_back = |(i, l): (usize, &LeafDone)| l.whole_reach.then_some(i + 1);
+        self.leaves
+            .iter()
+            .enumerate()
+            .filter_map(fell_back)
+            .collect()
+    }
+
+    /// For the terminal: how the leaves' inputs were reduced, and loudly if a reduced leaf was
+    /// refused.
+    pub fn reduction_summary(&self) -> String {
+        let n = self.leaves.len();
+        let refused = self.refused_when_reduced();
+        if !self.by_lookups {
+            format!("0 of {n} leaf input(s) reduced: each holds everything its declarations reach")
+        } else if refused.is_empty() {
+            format!(
+                "{n} of {n} leaf input(s) reduced to what their checks look up; 0 refused when \
+                 reduced"
+            )
+        } else {
+            let which: Vec<String> = refused.iter().map(|i| i.to_string()).collect();
+            format!(
+                "WARNING: {} of {n} leaf(s) REFUSED WHEN REDUCED to what their checks looked up \
+                 in the profile run (leaf {}), and accepted with everything their declarations \
+                 reach. The proof is checked, but this is not expected: a check that finds the \
+                 declarations it found in the single run does what it did there. Please report it",
+                refused.len(),
+                which.join(", ")
+            )
+        }
+    }
+
     /// The estimated run of the aggregator on this split, from the lists it will walk.
     pub fn aggregator(&self) -> cutter::AggEstimate {
         let work = self.request.work();
@@ -472,6 +506,7 @@ impl Checked {
                     "assumed": l.checked.assumed.len(),
                     "reports_target": l.checked.record.target.is_some(),
                     "given_its_whole_reach": l.whole_reach || !self.by_lookups,
+                    "refused_when_reduced": l.whole_reach,
                     "public": l.estimate.public,
                     "estimated": {
                         "export_bytes": l.estimate.export_bytes,
@@ -499,6 +534,7 @@ impl Checked {
                 "request_bytes": work.request_bytes,
                 "estimated_cycles": self.aggregator().cycles,
             },
+            "leaves_refused_when_reduced": self.refused_when_reduced().len(),
             "notes": self.notes,
         })
     }
@@ -706,6 +742,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
     for note in &checked.notes {
         eprintln!("note: {note}");
     }
+    eprintln!("{}", checked.reduction_summary());
     for line in cutter::describe(
         "split as checked natively",
         &checked.costs(),

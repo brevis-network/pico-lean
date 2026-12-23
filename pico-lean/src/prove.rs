@@ -531,8 +531,9 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
              natively only"
         );
         println!(
-            "checked in {parts} leaf run(s) and an aggregator run, natively: they accept a \
-             statement for `{}`; matches the challenge's: {}",
+            "checked in {parts} leaf run(s) and an aggregator run, natively ({} refused when \
+             reduced): they accept a statement for `{}`; matches the challenge's: {}",
+            checked.refused_when_reduced().len(),
             checked.statement.target,
             committed == expected.encode()
         );

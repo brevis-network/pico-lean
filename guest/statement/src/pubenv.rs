@@ -355,16 +355,22 @@ pub fn prune_for_leaf(
 }
 
 /// [`prune_for_leaf`], keeping of what the range's units reach only the units that have a name
-/// key in `wanted`. For a host that knows which declarations the leaf's checks look up
-/// ([`lookup`]): a leaf without the others checks the same. A dropped private unit is not
-/// assumed by the leaf: it is in neither its export nor its witness, so not in its assumed list.
+/// key in `wanted`. A dropped private unit is not assumed by the leaf: it is in neither its
+/// export nor its witness, so not in its assumed list.
 ///
-/// Which declarations a leaf is given is the prover's choice of input, as the whole export is,
-/// and gives the prover no power. The guest binds every declaration it is given (a Merkle
-/// proof, the assumed list, or its own check) whatever else is absent; a leaf that lacks a
-/// declaration its checks need is refused by the guest (the checker panics on a missing
-/// constant, leaves a term stuck, or the statement digest lacks a unit); and nothing the
-/// guest accepts depends on `wanted` or on how the host arrived at it.
+/// Which declarations a leaf is given is the prover's choice of input, as the whole export is.
+/// The choice cannot make a false statement accepted: the guest binds every declaration it is
+/// given (a Merkle proof, the assumed list, or its own check) whatever else is absent, and a
+/// declaration that is absent is at most a constant the checker never opens, so what checks
+/// without it holds whatever its value. The choice can change which proofs are accepted, but
+/// only for inputs this tool does not write: a leaf that lacks a definition some check would
+/// unfold can pass where the whole environment makes the checker refuse.
+///
+/// What makes the tool's own leaves agree with the single run is the `wanted` it passes: every
+/// declaration that each check of the leaf looked up in the unsplit run ([`lookup`]). A check
+/// that finds in the leaf every declaration it found there, and none it did not, performs the
+/// same computation and ends the same way. Nothing the guest accepts depends on how the host
+/// arrived at `wanted`.
 pub fn prune_for_leaf_keeping(
     export: &[u8],
     tree: &PublicEnvTree,

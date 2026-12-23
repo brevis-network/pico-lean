@@ -48,6 +48,12 @@ impl Lookups {
         f()
     }
 
+    /// The declarations looked up since the last [`Lookups::take`], each once: what a check that
+    /// did not return had looked up by then.
+    pub fn pending(&self) -> &[u32] {
+        &self.found
+    }
+
     /// Give `each` the declarations looked up since the last call, each once, and start the next
     /// batch. For the code being recorded (an observer of the check): outside [`Lookups::record`]
     /// `each` is not called.
