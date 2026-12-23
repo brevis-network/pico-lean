@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# The split check through the CLI (tests/MATRIX.md, "Split proofs"): `prove --split always
+# --execute-only` on the two small examples. Everything here runs natively; no guest is executed.
+# Prints one line per case: <id> <PASS|FAIL> <note>. Exit status 1 if any case fails.
+#
+# Environment:
+#   PL  pico-lean binary built with `--features test-faults`  (required)
+#   W   scratch dir                                           (default: ./split-work)
+set -uo pipefail
+ulimit -c 0
+HERE=$(cd "$(dirname "$0")" && pwd)
+: "${PL:?set PL to the pico-lean binary}"
+W=${W:-$PWD/split-work}
+mkdir -p "$W"
+FAILS=0
+PRIVATE_RE='symm_aux|sumList_append|small_fact|_private'
+
+record() { # id ok note
+  local verdict=PASS
+  if [[ $2 != 1 ]]; then verdict=FAIL; FAILS=$((FAILS + 1)); fi
+  printf '%-10s %-5s %s\n' "$1" "$verdict" "$3"
+}
+norm_json() { python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin), sort_keys=True))'; }
+
+# split <id> <project> <theorem> <prove args...>: run in $W/<id>; sets RC and D.
+split() {
+  local id=$1 proj=$2 thm=$3; shift 3
+  D=$W/$id; rm -rf "$D"; mkdir -p "$D"
+  (cd "$proj" && "$PL" prove MyProof.lean --theorem "$thm" --challenge Challenge.lean \
+      --out "$D/out" --execute-only "$@") >"$D/stdout" 2>"$D/stderr"
+  RC=$?
+}
+# The committed statement is the one the Challenge implies.
+same_statement() { # dir project theorem
+  "$PL" decode "$1/out/public/committed.bin" 2>/dev/null | norm_json >"$1/got.json"
+  (cd "$2" && "$PL" statement Challenge.lean --theorem "$3" 2>/dev/null) | norm_json >"$1/want.json"
+  [[ -s $1/want.json ]] && cmp -s "$1/got.json" "$1/want.json"
+}
+leaves_of() { grep -oE 'checked in [0-9]+ leaf' "$1/stdout" | grep -oE '[0-9]+'; }
+units_of() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["leaves"][-1]["units"][1])' "$1/out/private/split/plan.json"; }
+clean() { ! cat "$1/stdout" "$1/stderr" | grep -qE "$PRIVATE_RE"; }
+
+for p in quick sum-list-reverse; do
+  rm -rf "$W/$p"; cp -r "$HERE/../examples/$p" "$W/$p"
+done
+Q=$W/quick; QT=Quick.eq_chain
+S=$W/sum-list-reverse; ST=Bar.sumList_reverse
+
+# SP1: a proof that fits one leaf, split on request: one leaf, the unsplit statement.
+split SP1 "$Q" $QT --split always
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == 1 ]] && same_statement "$D" "$Q" $QT && ok=1
+record SP1 $ok "quick, default budgets: rc=$RC leaves=$(leaves_of "$D")"
+
+# SP2: a budget below one declaration: every declaration a leaf of its own.
+split SP2 "$Q" $QT --split always --split-cycles 1000000
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT && ok=1
+record SP2 $ok "quick, 1M cycles a leaf: rc=$RC leaves=$(leaves_of "$D")"
+
+# SP3: sum-list-reverse under a small budget.
+split SP3 "$S" $ST --split always --split-cycles 20000000
+n=$(leaves_of "$D"); ok=0
+[[ $RC == 0 && ${n:-0} -ge 2 ]] && same_statement "$D" "$S" $ST && ok=1
+record SP3 $ok "sum-list-reverse, 20M cycles a leaf: rc=$RC leaves=$n"
+UNITS=$(units_of "$D")
+
+# SP4: every way of cutting it in two, and one unit a leaf.
+bad=""
+for ((c = 1; c < UNITS; c++)); do
+  split "SP4-$c" "$S" $ST --split always --fault "split-at:$c"
+  [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$S" $ST || bad="$bad $c"
+done
+ok=0; [[ -z $bad ]] && ok=1
+record SP4 $ok "every two-leaf cut of $UNITS units${bad:+; failed at$bad}"
+all=$(seq -s, 1 $((UNITS - 1)))
+split SP4-all "$S" $ST --split always --fault "split-at:$all"
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == "$UNITS" ]] && same_statement "$D" "$S" $ST && ok=1
+record SP4:all $ok "one unit a leaf: rc=$RC leaves=$(leaves_of "$D")"
+
+# SP5: two runs of one split give the same statement and other leaf records (fresh salts).
+split SP5 "$S" $ST --split always --fault "split-at:$all"
+ok=0
+cmp -s "$D/out/public/committed.bin" "$W/SP4-all/out/public/committed.bin" &&
+  ! cmp -s "$D/out/private/split/leaf-000000-000001/record.bin" \
+           "$W/SP4-all/out/private/split/leaf-000000-000001/record.bin" && ok=1
+record SP5 $ok "same statement, another record for the same leaf"
+
+# SP6: a leaf input changed after the host built it is refused by the leaf's check.
+split SP6 "$S" $ST --split always --fault "split-at:1" --fault "leaf-witness-flip:0"
+L=$D/out/private/split/leaf-000000-000001
+ok=0
+[[ $RC != 0 && ! -e $D/out/public/committed.bin && ! -e $L/record.bin ]] &&
+  grep -q 'the check of leaf 1 of 2 did not pass' "$D/stderr" &&
+  grep -qE '^error: ' "$L/precheck.log" && ok=1
+record SP6 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+
+# SP7: a split is checked, not proved, by this build: without --execute-only nothing is written.
+D=$W/SP7; rm -rf "$D"; mkdir -p "$D"
+(cd "$S" && "$PL" prove MyProof.lean --theorem $ST --challenge Challenge.lean --out "$D/out" \
+    --split always) >"$D/stdout" 2>"$D/stderr"; RC=$?
+ok=0
+[[ $RC != 0 && -z $(ls -A "$D/out/public") ]] && grep -q 'cannot make them yet' "$D/stderr" && ok=1
+record SP7 $ok "rc=$RC public/: $(ls -A "$D/out/public" | tr '\n' ' ')"
+
+# SP8: no private name on the terminal in any of the runs above.
+leaks=""
+for d in "$W"/SP*; do clean "$d" || leaks="$leaks $(basename "$d")"; done
+ok=0; [[ -z $leaks ]] && ok=1
+record SP8 $ok "terminal output${leaks:+ leaks in$leaks}"
+
+echo "---- $FAILS failed"
+[[ $FAILS == 0 ]]

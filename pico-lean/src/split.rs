@@ -547,6 +547,13 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
     use anyhow::{bail, ensure, Context};
 
     use crate::prove::millions;
+    // Nothing of an earlier split is reused: its leaves were cut for another proof or budget.
+    match std::fs::remove_dir_all(a.dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("cannot clear `{}`", a.dir.display()))
+        }
+        _ => {}
+    }
     std::fs::create_dir_all(a.dir)
         .with_context(|| format!("cannot create `{}`", a.dir.display()))?;
     let private_log = |name: &str, text: &str| -> PathBuf {

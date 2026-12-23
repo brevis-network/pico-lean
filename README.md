@@ -403,8 +403,9 @@ Steps, in order:
    tracked: after changing them, pass `--refresh-env`.
 4. Split the closure for the guest and run the native precheck. It replays the check's memory
    requests through a model of the guest's allocator; if the guest would run out of heap, it
-   stops before the guest runs, and nothing is proved (`--ignore-heap-estimate` runs the guest
-   anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
+   stops before the guest runs, and the proof is checked in several parts instead (see
+   [Proofs too large for one run](#proofs-too-large-for-one-run); with `--split never` nothing is
+   proved, and `--ignore-heap-estimate` runs the guest anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
    time. Only the heap limit gates proving; the cycle estimate is a guide, within about 10% on
    the examples, but large literals can be underestimated by up to about 30%. The estimate is
    fitted to the default guest. With `--checker both` it is within 12% from 35M cycles up and up
@@ -433,10 +434,68 @@ out/private/   exports, guest input, lake/precheck/prove logs          <- never 
 `statement.json` is informational; `verify` ignores it.
 
 The guest's own stdout/stderr goes to `out/private/prove.log`, not the terminal. `private/` holds
-your proof in clear: keep it or delete it, but never share it. The salt is not written anywhere.
+your proof in clear: keep it or delete it, but never share it. The salt of an unsplit run is not
+written anywhere.
 Errors from building, exporting or splitting your proof, the precheck and the guest can quote
 private source or declarations; they go only to the logs in `private/`. Do not forward error output
 or logs to the verifier.
+
+### Proofs too large for one run
+
+One run of the guest is limited: about 1.9 GiB of heap, and Pico's bound on the rows that tie
+the chunks of one proof together, which this guest reaches somewhere between 9 and 14 G cycles.
+A larger proof is checked in several parts: **leaves**, each a run that checks a consecutive
+segment of the private declarations and takes the earlier private declarations it uses as
+assumed, and one **aggregator** run that ties the leaves together and commits the statement an
+unsplit proof commits, byte for byte.
+
+> **This build checks a split natively and cannot prove it yet**: it has no leaf or aggregator
+> guest program. With `--execute-only` a split run does every check below and prints the
+> statement. Without it, `prove` stops after those checks with an error.
+
+- `--split auto` (the default): one run when the precheck passes within the guest's heap and its
+  estimate of the global rows is within the limit of one proof; several parts otherwise.
+  `--split never`: one run or none. `--split always`: several parts whatever the size (testing).
+- `--split-cycles N` (default 6000000000) and `--split-heap-mib N` (default 85% of the guest's
+  heap): the budgets of one leaf.
+
+A split run:
+
+1. checks the whole proof natively once more, without a heap limit and on a deep stack, and
+   measures every private declaration (so it needs host memory beyond the guest's 1.9 GiB);
+2. cuts the private declarations, in the order they are checked, into consecutive leaves within
+   the budgets. A leaf's cost includes loading the public declarations and the assumed ones it
+   uses, so cutting finer than the budgets need costs cycles;
+3. prints the plan: per leaf its estimated cycles, chunks, guest heap and global rows. No name
+   and no count of declarations is printed; the cut is in `out/private/split/plan.json`;
+4. builds every leaf's input and runs its check natively under the guest's heap, several at a
+   time, then runs the aggregator's check over the leaves and requires the Challenge's statement.
+
+```
+$ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challenge.lean \
+    --out out --split always --split-cycles 20000000 --execute-only
+estimate, in one run: guest heap 4 of 1909 MiB; about 130.4M cycles
+split plan: 6 leaf run(s) and one aggregator run; budget per leaf 20.0M cycles, 1622 MiB heap
+  leaf 1: about 48.8M cycles, 7 chunk(s), guest heap 2 MiB, global rows 0.3% to 0.7% of the limit (one declaration, over the budget alone)
+  ...
+  aggregator: about 1.5M cycles for 11 list entries (not measured yet)
+  total: about 398.6M cycles
+...
+checked in 6 leaf run(s) and an aggregator run, natively: they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
+```
+
+What the cut cannot do:
+
+- A declaration that is over a budget alone gets a leaf of its own. One that alone needs more
+  than the guest's heap, or more global rows than one proof has, cannot be proved in any cut:
+  `prove` stops, and its name is in `out/private/split/refusal.log`.
+- The checker unfolds the proofs of theorems. A declaration whose check needs the proof of an
+  earlier private theorem passes only in the leaf that establishes that theorem: every other
+  leaf has the theorem by its type alone. The leaf check finds this, and the cut is moved so
+  that both are in one leaf (`note: a cut was moved`). So whether a split is accepted can depend
+  on where the cuts are.
+- Each leaf has its own salt. Unlike the salt of an unsplit run it is written to disk, with the
+  leaf's other files under `out/private/split/`: it has to last until the aggregator has run.
 
 ### Optional Groth16 wrap
 
@@ -733,7 +792,9 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   auxiliary names, and an honest proof is rejected.
 - A proof is not bound to a verifier, a prover or a time: whoever holds `public/` can show it to
   anyone.
-- The guest has about 1.9 GiB of memory: very large proof closures cannot be checked.
+- The guest has about 1.9 GiB of memory, and one proof has a bound on its global rows: a
+  proof over either is chained in segments, or with `--split` checked in several parts, which
+  this build cannot prove yet. A single declaration over either cannot be checked at all.
 - The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
   with either checker.
 - Heavy computation must go through public lemmas. A direct kernel evaluation of a curve

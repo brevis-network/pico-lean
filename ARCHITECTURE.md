@@ -126,6 +126,44 @@ expected statement.
    (`groth16::Plan::prove`) and a self-check of the proof file. Either way the committed bytes
    must equal the expected statement before anything is written to `public/`.
 
+**In several parts** (`--split`, `split::run`). When one run of the guest does not fit (the
+precheck ends over the guest's heap, or the estimate of the run's global rows reaches past the
+limit of one proof), step 6's precheck is replaced by these, all native and all untrusted:
+
+- *Profile* (`profile.rs`). The unsplit check once more in a child, without a heap limit and on
+  a deep stack. Through the observer the statement crate gives host builds
+  (`check_export_binary_observed`) it reads the allocator model's counters around the check of
+  every private declaration: bytes requested, live bytes and their peak, the model's bump
+  pointer, the stack depth. The observer is told an index only, so the run requests what the
+  guest requests.
+- *Table* (`table.rs`). Per unit of the guest export: what the profile measured, the units it
+  refers to (from `Analysis`), and what loading it costs. The export's names, levels and
+  expressions are one graph with an estimated binary size per record, so a term shared by
+  several declarations counts once per leaf.
+- *Cut* (`cutter.rs`, pure). Walk the private units in checked order with a current leaf; a unit
+  joins it while the leaf's estimate stays within the budgets of cycles, heap and global rows.
+  The estimate counts the leaf's own units whole and the interface of every public and assumed
+  unit they reach. A unit over a budget alone gets a leaf of its own; one over the whole heap or
+  the row limit alone is refused.
+- *Leaves* (`leaf.rs`). For each leaf, `pubenv::prune_for_leaf` writes its export and
+  `LeafWitness`, and `check_leaf`, the code the leaf guest runs, is run on exactly the leaf's
+  four input vectors in a child under the heap model. It returns the leaf's 173-byte record and
+  the two lists the record commits to. A leaf over the heap or measured over the row limit is
+  cut in two. A leaf whose check is refused although the unsplit check passed needs the proof of
+  an earlier private theorem in its own leaf: it is joined to the leaf before it, up to the
+  declaration that failed (`split::check`).
+- *Aggregator* (`split::aggregate`). `aggregate`, the code the aggregator guest runs, walks the
+  leaves' lists. Its claims are compared with the SHA-256 of the records the leaf runs returned,
+  which stands natively for Pico checking each claim against a leaf proof, and its statement
+  with the expected one.
+
+The leaf and aggregator guests and their proofs are not in this build: `split::run` ends with
+the checked split (`Checked`: every leaf's input is rebuilt by `LeafInput::build`, the
+aggregator's input is `Checked::request`). Files, all under `private/split/`: `profile.txt`,
+`plan.json` (the cut, estimates and measurements), `agg-request.bin`, and per leaf a directory
+`leaf-<first>-<end>/` with its four input vectors (`salt.bin`, `request.bin`, `export.bin`,
+`witness.bin`), `record.bin`, `lists.bin` and `precheck.log`.
+
 Output that can quote private source never reaches the terminal: the private `lake build` log, the
 export and pruning errors (`prove::private_error`), the precheck child's stderr, the guest's
 stdout/stderr (`safety::Redirect`) and gnark's output all go to logs in `private/`.
@@ -394,8 +432,9 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | `Challenge.lean` and any project-local module it imports | `MyProof.lean` and the proof terms |
 | theorem name, `--public-module` list, toolchain and dependency revisions | private helper lemmas and definitions |
 | the guest program id | the exports in `private/`, the guest input |
-| the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | the salt (never written to disk) |
+| the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | the salt (never written to disk; a leaf's salt is, under `private/split/`) |
 | | logs, which can quote private source |
+| | for a split: the cut, the number of private declarations, every leaf's record and lists |
 
 COMPRESS is not zero-knowledge: its public values reveal the chunk count and other size
 information. See the README's "Security and limitations" for what leaks.
@@ -587,6 +626,12 @@ recorded one.
 | `pico-lean/src/public.rs` | the public environment and its cache, Challenge export, `expected_statement` |
 | `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lean --deps`, `leanexport` |
 | `pico-lean/src/precheck.rs` | the native precheck child and its estimate |
+| `pico-lean/src/profile.rs` | the profile child: the unsplit check measured per private declaration |
+| `pico-lean/src/table.rs` | the cutter's table from the guest export and a profile |
+| `pico-lean/src/cutter.rs` | cutting the private units into leaves under budgets (pure), the plan as printed |
+| `pico-lean/src/leaf.rs` | a leaf's input, and the native run of its check (child or in-process) |
+| `pico-lean/src/split.rs` | the split check: leaves, re-cuts, the aggregator's walk; `--split` on the command line |
+| `pico-lean/src/rows.rs` | Pico's limit on global rows and an estimate of a run's count |
 | `pico-lean/src/heapsim.rs` | global allocator that models the guest heap in the precheck child |
 | `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 verify |
 | `pico-lean/src/gnark_build.rs` | default `pico-gnark`: from `PATH`, or built once from the linked Pico source and cached |
@@ -599,9 +644,10 @@ recorded one.
 | `pico-lean/src/checker.rs` | `--checker`: which embedded ELF, which native check, which `checker_id` |
 | `guest/statement/src/lib.rs` | constants (`checker_id`, axioms, kernel names), I/O types, `PublicStatement` |
 | `guest/statement/src/canon.rs` | export parsing (binary in the guest, NDJSON on the host), canonical digests, units, statement digest, whitelist digest |
-| `guest/statement/src/checker.rs` | `check_export_binary` (the guest's check), `check_block_staging`, `build_witness` |
+| `guest/statement/src/checker.rs` | `check_export_binary` (the guest's check), `check_leaf` (a leaf's), `check_block_staging`, `build_witness` |
+| `guest/statement/src/split.rs` | the leaf record and witness, the list commitments, `aggregate` (the aggregator's walk) |
 | `guest/statement/src/merkle.rs` | the public-environment tree, membership and non-membership proofs |
-| `guest/statement/src/pubenv.rs` | building the tree from a full export; `prune_for_guest` (host only) |
+| `guest/statement/src/pubenv.rs` | building the tree from a full export; `prune_for_guest`, `prune_for_leaf` (host only) |
 | `guest/vendor/nanoda_lib/src/parser/binary.rs` | the binary export encoder (host) and decoder (guest) |
 | `guest/src/main.rs`, `guest/leaf/src/main.rs`, `guest/agg/src/main.rs` | entry points of the single-run guest, the leaf and the aggregator |
 | `guest/both/src/main.rs` | entry point of the second guest |
@@ -751,6 +797,9 @@ gives only the second guest a new id leaves them valid.
   `pico-lean` built with `--features test-faults` (below). `PL_CHECKER=both` runs the same cases,
   except EP, against the second guest.
 - **Accepted proofs, per checker:** `tests/run_features.sh` (dry runs only).
+- **Split proofs:** `tests/run_split.sh` drives `prove --split always --execute-only` on the two
+  small examples (natively; needs the `test-faults` build); the rules are in the CLI's unit tests
+  (`split::tests`, `cutter::tests`). See "Split proofs" in the matrix.
 - **Groth16:** `tests/run_groth16.sh` (slow; builds `pico-gnark` unless a backend is set).
 - **Recorded roots:** `python3 env-roots/check.py` recomputes every root in
   `env-roots/roots.json` from a clean copy of its project. It needs a `pico-lean` installed from
@@ -777,6 +826,8 @@ the feature, `--fault` is hidden and refused. The kinds (`witness.rs`):
 | `forge-env:<ndjson>` | build a consistent forged public environment (the real leaves with their own flags, plus every declaration of the given export marked axiom-clean) before pruning |
 | `force-private:<name>` / `force-public:<name>` | skip pruning and host policy; send the whole export with the named declarations forced private (empty proof) or public (real path) |
 | `precheck-hang:` | make the precheck child echo its input to its log and never return, to exercise `--precheck-timeout` |
+| `split-at:<p>,<q>,...` | check the proof in several parts with a new leaf at each of these positions of the private units, whatever the budgets say |
+| `leaf-witness-flip:<p>` | flip a byte of the witness of the leaf that starts at position `p`, after the host built it |
 
 Combined with `--export <ndjson> --skip-precheck --execute-only`, these drive the "B" and "G" cases
 of the matrix.

@@ -17,6 +17,7 @@ out-test-keys/
 pico-lean-out*/
 bench-out/
 /tests/matrix-work/
+split-work/
 
 # Lean exports are generated (tests/scripts/gen_exports.sh); only the upstream regression inputs,
 # the second checker's fixtures and the fixtures of the split tests are tracked

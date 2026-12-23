@@ -264,13 +264,47 @@ of a private theorem unfolded).
 `guest/statement/tests/upstream` that Lean's kernel refuses, runs with a public environment, and
 the corpus tests over a directory of exports.
 
+## Split proofs (native)
+
+A proof too large for one run of the guest is checked as several leaves and one aggregator
+(`prove --split`). This build checks a split natively: every leaf's check and the aggregator's
+function run as host code, the same code the leaf and aggregator guests will run. No guest is
+executed in these cases, so "L1" here is the leaf precheck and the native aggregator walk.
+
+`run_split.sh` drives the CLI (`PL` built with `test-faults`):
+
+| ID | Case | Input | Expected |
+|---|---|---|---|
+| SP1 | `--split always` on a proof that fits one leaf | examples/quick | 1 leaf; committed statement == `statement` |
+| SP2 | a cycle budget below one declaration (`--split-cycles 1000000`) | examples/quick | 2 leaves, each one declaration over the budget alone; same statement |
+| SP3 | a small budget (`--split-cycles 20000000`) | examples/sum-list-reverse | 2 or more leaves; same statement |
+| SP4 | every two-leaf cut, and one unit a leaf (`--fault split-at:<positions>`) | examples/sum-list-reverse | every cut accepted with the same statement |
+| SP5 | the same split twice | examples/sum-list-reverse | same `committed.bin`, another leaf record (fresh salt per leaf) |
+| SP6 | a leaf's witness changed after the host built it (`--fault leaf-witness-flip:0`) | examples/sum-list-reverse | **the leaf's check** refuses it (the error is in that leaf's `precheck.log`); no `committed.bin` |
+| SP7 | `--split always` without `--execute-only` | examples/sum-list-reverse | non-zero exit after the native checks ("cannot make them yet"); `public/` empty |
+| SP8 | private names on the terminal in SP1 to SP7 | — | none |
+
+The rules themselves are tested in `cargo test -p pico-lean`, through the same host path with the
+leaf check run in-process (`split::tests`, which needs no Lean toolchain except where noted):
+
+| Test | What it holds |
+|---|---|
+| `every_cut_of_the_tracked_fixtures_gives_the_unsplit_statement` | every two-leaf cut, one unit a leaf, and a new leaf at every second and every third unit, of `guest/statement/tests/split/Chain` and the two accepted `upstream/staged_*` exports |
+| `every_cut_of_the_examples_and_test_projects_gives_the_unsplit_statement` | the same for both small examples, T1 (three variants), T2 and T2dup, from the exports `scripts/gen_exports.sh` writes (`PICO_LEAN_EXPORTS`; skipped when unset) |
+| `a_check_that_needs_an_earlier_proof_moves_the_cut` | `split/Unfold`: a leaf whose check needs the proof of a private theorem of an earlier leaf is refused, and with the unsplit check passed the cut moves until both are in one leaf |
+| `a_tampered_leaf_input_is_refused_by_the_leaf_check` | a flipped Merkle sibling, a trailing byte, a missing witness entry: refused by `check_leaf`, with the host sending the input unexamined |
+| `a_declaration_passed_off_as_assumed_is_refused_by_the_aggregator` | a leaf told that a declaration it should check is assumed passes its own check and is refused by `aggregate` |
+| `the_aggregator_and_the_claims_refuse_lists_and_orders_no_leaf_run_gave` | a shortened list, swapped leaves, a dropped target leaf, another salt |
+| `a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused`, `a_leaf_measured_over_the_row_limit_is_cut_again` | the re-cut after a leaf precheck, and the refusal when one declaration alone is over a limit |
+| `cutter::tests` | the cutting rule on hand-made tables: budgets, the cost of loaded interfaces, shared terms, refusals by name, and that every unit is in exactly one leaf |
+
 ## Leak checks
 
 | ID | Check | Expected |
 |---|---|---|
 | X1 | stdout + stderr of every `prove` (all cases), after removing the text of the runner's own `--fault` arguments (which name private declarations on purpose) | no private name (`helper`, `sumList_append`, `small_fact`, `_private`, `Tok`, `evil…`) |
 | X2 | `out/public/` of S-P1 | exactly `proof.bin bundle.bin committed.bin statement.json`; no private name inside |
-| X3 | committed bytes | decode to the 8 `PublicStatement` fields, no trailing bytes, so no salt (unit test `public_statement_round_trips_and_rejects_trailing_bytes`, not the runner) |
+| X3 | committed bytes | decode to the 7 `PublicStatement` fields, no trailing bytes, so no salt (unit test `public_statement_round_trips_and_rejects_trailing_bytes`, not the runner) |
 
 ## Not covered yet
 
