@@ -1,8 +1,11 @@
-//! Test-only corruption of the guest input (the honest split is `pubenv::prune_for_guest` in the
-//! statement crate).
+//! Test-only faults, so that a negative case reaches the layer it is meant for instead of
+//! stopping at the host (the honest split is `pubenv::prune_for_guest` in the statement crate).
+//! Three kinds: the input of a guest is corrupted, or cut where the test says; the leaf proofs
+//! an aggregator is given are exchanged, replaced or left out; and checks of the host are left
+//! out, pico-lean's own and those of Pico's machines, so that a wrong proof reaches the
+//! circuits.
 
-/// Test-only corruptions of the guest input, so negative cases reach the guest instead of stopping
-/// at the host. Compiled only with the `test-faults` feature.
+/// The faults a test can ask for with `--fault`. Compiled only with the `test-faults` feature.
 #[cfg(feature = "test-faults")]
 pub mod faults {
     use anyhow::{bail, Context, Result};
