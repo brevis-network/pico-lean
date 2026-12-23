@@ -192,15 +192,15 @@ reductions with k ≤ 100 only.
 
 ## Expected cost
 
-Reference values measured on a shared machine; expect them to vary. TBD means not measured yet.
+Reference values measured on a shared machine; expect them to vary. `-` means not measured yet.
 
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
 | `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
 | `sum-list-reverse` | 133M (17) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
-| `ethlib-ecdsa` | 2.64B (323) | not measured | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
-| `ethlib-smart-mov` | 583M (71) | not measured | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
-| `ethlib-nonce-reuse` | 514M (63) | not measured | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
+| `ethlib-ecdsa` | 2.64B (323) | - | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
+| `ethlib-smart-mov` | 583M (71) | - | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
+| `ethlib-nonce-reuse` | 514M (63) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
 see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from the previous
