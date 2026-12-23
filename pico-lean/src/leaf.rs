@@ -387,11 +387,20 @@ impl Counted {
 }
 
 /// The count of a leaf as it is kept in the leaf's directory, beside the input it was taken
-/// on: one line, `cycles=<n> chunks=<n> rows=<n> gpu_mem=<24|32> chunk_log2=<n> input=<hex>`.
-/// `input` is the SHA-256 of the leaf's four input vectors, each behind its length, so that a
-/// count is never read for another input than the one it was taken on. `gpu_mem` is the
-/// memory tier the run was emulated for.
+/// on: one line, `cycles=<n> chunks=<n> rows=<n> gpu_mem=<24|32> chunk_log2=<n> input=<hex>
+/// leaf=<hex>`. `input` is the SHA-256 of the leaf's four input vectors, each behind its
+/// length, so that a count is never read for another input than the one it was taken on.
+/// `gpu_mem` is the memory tier the run was emulated for. `leaf` is the SHA-256 of the leaf
+/// guest's ELF that was run: a count is of one program.
 pub const COUNT: &str = "emulated.txt";
+
+/// The SHA-256 of the leaf guest's ELF this `pico-lean` holds, in hex; `None` in a build
+/// without the guests.
+fn leaf_program() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let elf = crate::vkey::Program::Leaf.embedded_elf().ok()?;
+    Some(hex::encode(Sha256::digest(elf)))
+}
 
 fn input_digest(input: &[Vec<u8>; 4]) -> String {
     use sha2::{Digest, Sha256};
@@ -406,8 +415,9 @@ fn input_digest(input: &[Vec<u8>; 4]) -> String {
 /// Whether the leaf in `dir` may be proved at chunks of `2^chunk_log2` instructions on cards
 /// of the memory tier `tier`, by the count its run in the emulator left there: `Ok` with the
 /// count when it is within `row_limit`. An error says what is wrong: no count (the leaf was
-/// never run in the emulator), a count taken on another input, at another chunk size or for
-/// another tier (that one is a [`TierMismatch`]), or a count over the limit. For the step that
+/// never run in the emulator), a count taken on another input, by another leaf program, at
+/// another chunk size or for another tier (that one is a [`TierMismatch`]), or a count over
+/// the limit. A count without a program is taken as this one's. For the step that
 /// proves a leaf, before it spends a proof on a run Pico would refuse at its root; the caller
 /// decides whether a missing count stops it.
 pub fn count_before_proving(
@@ -434,6 +444,13 @@ pub fn count_before_proving(
         field("input") == Some(input_digest(&read_input(dir)?)),
         "the leaf's count was taken on another input than the one in its directory"
     );
+    if let (Some(counted), Some(held)) = (field("leaf"), leaf_program()) {
+        ensure!(
+            counted == held,
+            "the leaf's global rows were counted with another leaf program than the one this \
+             pico-lean holds: run it in the emulator again"
+        );
+    }
     ensure!(
         field("chunk_log2") == Some(chunk_log2.to_string()),
         "the leaf's global rows were counted at another chunk size than 2^{chunk_log2}, and \
@@ -571,10 +588,12 @@ impl Emulated {
             tier_gb(self.tier)
         );
         // Kept with the leaf, for the step that proves it, on this machine or another.
+        // The child is this program: the leaf guest it ran is the one held here.
+        let leaf = leaf_program().map_or(String::new(), |elf| format!(" leaf={elf}"));
         std::fs::write(
             dir.join(COUNT),
             format!(
-                "{line} chunk_log2={} input={}\n",
+                "{line} chunk_log2={} input={}{leaf}\n",
                 self.chunk_log2,
                 input_digest(&read_input(&dir)?)
             ),
@@ -903,6 +922,17 @@ mod tests {
         assert!(over.downcast_ref::<TierMismatch>().is_none());
         store(" gpu_mem=16", &input);
         assert!(refusal(23, 2000, Tier32GB).contains("not readable"));
+        // By another leaf program than the one this build holds; by this one.
+        #[cfg(pico_lean_embedded_elf)]
+        {
+            store("", &format!("{input} leaf={}", "00".repeat(32)));
+            assert!(refusal(23, 2000, Tier32GB).contains("another leaf program"));
+            store("", &format!("{input} leaf={}", leaf_program().unwrap()));
+            assert_eq!(
+                count_before_proving(&dir, 23, 1500, Tier32GB).unwrap(),
+                line
+            );
+        }
         // On another input.
         store("", &input);
         std::fs::write(dir.join(WITNESS), b"x").unwrap();
