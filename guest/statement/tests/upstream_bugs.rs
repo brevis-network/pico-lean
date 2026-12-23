@@ -260,3 +260,168 @@ fn block_free_let_and_beta_redex_pass_staging() {
     );
     staging_only(with_redex).unwrap();
 }
+
+/// nanoda reduces a constructor's type before it checks it; Lean's kernel takes it as written. A
+/// type that only reduces to a telescope, through a definition or a `let` in head position,
+/// hides its fields from a rule that reads the type as written. These four blocks declare
+/// `Foo (α : Type) : Type` with `mk : {α : Type} → K Foo α`, where `K F α` unfolds to
+/// `F α → F α`, to the self-nested `F (F Prop) → F α`, or to `F (F α) → F α`. Without the
+/// written-out rule the first two are accepted as they stand, and on the last two the check does
+/// not return.
+#[test]
+fn constructor_type_behind_a_definition_is_refused() {
+    assert_not_written_out("ctor_behind_def_101.ndjson");
+}
+
+#[test]
+fn constructor_type_behind_a_let_in_head_position_is_refused() {
+    assert_not_written_out("ctor_behind_head_let_101.ndjson");
+}
+
+#[test]
+fn self_nested_constructor_behind_a_definition_is_refused() {
+    assert_not_written_out("self_nested_behind_def_101.ndjson");
+}
+
+#[test]
+fn looping_self_nested_constructor_behind_a_definition_is_refused() {
+    assert_not_written_out("self_nested_loop_behind_def_101.ndjson");
+}
+
+/// The self-nested shape behind a definition again, hand-written with the flags and the recursor
+/// under which the whole check accepted it.
+#[test]
+fn self_nested_constructor_that_was_accepted_is_refused() {
+    assert_not_written_out("self_nested_behind_def_as_accepted_101.ndjson");
+}
+
+fn assert_not_written_out(file: &str) {
+    match run(file, "Evil.t") {
+        Err(Error::Policy(m)) => assert!(
+            m.contains("staged form") && m.contains("written out"),
+            "{file}: {m}"
+        ),
+        other => panic!("{file}: expected a staging refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn constructor_type_with_too_few_binders_is_refused() {
+    // {α : Sort u} → Evil.Foo α, for a constructor declared with one field
+    let e = with_ctor_type(
+        &[r#"{"forallE":{"binderInfo":"implicit","body":9,"name":4,"type":0},"ie":46}"#],
+        46,
+    );
+    assert_refused_with(e, "written out");
+}
+
+#[test]
+fn constructor_type_that_ends_elsewhere_is_refused() {
+    // {α : Sort u} → (a : α) → α
+    let e = with_ctor_type(
+        &[
+            r#"{"forallE":{"binderInfo":"default","body":5,"name":10,"type":3},"ie":46}"#,
+            r#"{"forallE":{"binderInfo":"implicit","body":46,"name":4,"type":0},"ie":47}"#,
+        ],
+        47,
+    );
+    assert_refused_with(e, "does not end in its inductive type");
+}
+
+/// Ordinary private inductive types, as Lean v4.36.0 exports them, pass the whole check: no
+/// field and recursive fields, a parameter, indexed families in a mutual block, nesting through
+/// another inductive type, and a structure. Every declaration is private here.
+#[test]
+fn ordinary_private_inductives_pass() {
+    run("staged_private_inductives.ndjson", "Staged.t").unwrap();
+}
+
+/// The rule accepts every inductive block Lean itself exports, even when all of them are held to
+/// it as if private. Reads the `T1-*` and `T2*-*` exports in `PICO_LEAN_EXPORTS` (written by
+/// `tests/scripts/gen_exports.sh`) and, if set, every export in the directory
+/// `PICO_LEAN_ETHLIB_EXPORTS`.
+#[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
+fn every_block_lean_exports_is_in_staged_form() {
+    use pico_lean_statement::canon::{has_unsafe_marker, Analysis, Kind};
+    let dir = |var: &str| std::env::var_os(var).map(std::path::PathBuf::from);
+    let fixtures = dir("PICO_LEAN_EXPORTS")
+        .expect("set PICO_LEAN_EXPORTS to the directory tests/scripts/gen_exports.sh wrote");
+    let mut files = Vec::new();
+    for (d, all) in [
+        (Some(fixtures), false),
+        (dir("PICO_LEAN_ETHLIB_EXPORTS"), true),
+    ] {
+        let Some(d) = d else { continue };
+        let entries = std::fs::read_dir(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let sample = name.starts_with("T1-") || name.starts_with("T2");
+            if name.ends_with(".ndjson") && (all || sample) {
+                files.push(e.path());
+            }
+        }
+    }
+    assert!(!files.is_empty());
+    let (mut blocks, mut checked) = (0, 0);
+    for f in files {
+        let export = std::fs::read(&f).unwrap();
+        // The parser ends the process on an unsafe record.
+        if has_unsafe_marker(&export) {
+            continue;
+        }
+        let bin = pico_lean_statement::encode_export(&export).unwrap();
+        let (ef, _) = pico_lean_statement::parse_export_binary(&bin)
+            .unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        let a = Analysis::new(&ef).unwrap();
+        let public = vec![false; a.keys.len()];
+        pico_lean_statement::checker::check_block_staging(&ef, &a, &public)
+            .unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        blocks += a
+            .units
+            .iter()
+            .filter(|u| a.kinds[u.0] == Kind::Inductive)
+            .count();
+        checked += 1;
+    }
+    eprintln!("{blocks} inductive blocks in {checked} exports are in staged form");
+}
+
+/// The private inductives of the T1 fixtures (plain, mutual with indices, and nested through
+/// `List`: the matrix's P7a and P7b) still pass the whole guest check. The public environment is
+/// the export minus the sample's own namespace.
+#[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
+fn private_inductives_from_lean_pass_the_guest_check() {
+    use pico_lean_statement::pubenv::{build_public_env_with, prune_for_guest};
+    let dir = std::env::var_os("PICO_LEAN_EXPORTS")
+        .expect("set PICO_LEAN_EXPORTS to the directory tests/scripts/gen_exports.sh wrote");
+    for sample in ["T1-posinductives", "T1-privinductive"] {
+        let path = std::path::Path::new(&dir).join(format!("{sample}.ndjson"));
+        let export = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let env = build_public_env_with(&export, None, false).unwrap();
+        let library = env
+            .tree
+            .leaves()
+            .iter()
+            .filter(|l| !l.name.split('.').any(|c| c == "Foo"))
+            .cloned()
+            .collect();
+        let tree = PublicEnvTree::new(library).unwrap();
+        let pruned = prune_for_guest(&export, &tree).unwrap();
+        assert!(pruned.witness.private.len() > 2, "{sample}");
+        let req = GuestRequest {
+            target: "Foo.my_add_comm".into(),
+            axiom_whitelist: env.whitelist,
+            public_env_root: tree.root(),
+            verifier_challenge: [0; 32],
+        };
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || check_export(&req, &pruned.export, &pruned.witness).map(|_| ()))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{sample}: {e}"));
+    }
+}

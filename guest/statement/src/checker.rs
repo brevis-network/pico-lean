@@ -168,8 +168,9 @@ pub fn check_export_binary(
     }
 
     // nanoda checks a block's types and constructors with the whole block (constructors and
-    // recursors included) in scope, and accepts shapes Lean's kernel refuses (nanoda_lib#100,
-    // nanoda_lib#95, nanoda_lib#101). Hold private blocks to Lean's staging before nanoda sees them.
+    // recursors included) in scope, reduces constructor types first, and accepts shapes Lean's
+    // kernel refuses (nanoda_lib#100, nanoda_lib#95, nanoda_lib#101). Hold private blocks to
+    // Lean's staging, with constructor types written out, before nanoda sees them.
     check_block_staging(&ef, &a, &public)?;
 
     // Target: a private theorem, type-checked; its digest is computed before anything changes.
@@ -215,8 +216,13 @@ pub fn check_export_binary(
 
 /// Hold a private inductive block to Lean's staging: types checked before the block, constructors
 /// with only the block's types in scope, each at exactly the block's universe parameters. Also
-/// refuses a block type inside a block type's arguments (nanoda_lib#101 loops on it), including
-/// through a `let` value or β-redex argument that mentions the block.
+/// refuses a block type inside a block type's arguments (nanoda_lib#101 loops on it).
+///
+/// The rule reads types as written, while nanoda reduces a constructor's type before it checks
+/// it. Two requirements keep reduction from building a shape the rule did not see. A
+/// constructor's type must be a written-out telescope of its parameters and fields that ends in
+/// its own inductive type, so neither a definition nor a `let` in head position can stand for the
+/// fields. And no `let` value or β-redex argument in the block's types may mention the block.
 ///
 /// Names are compared as parser pointers, which is sound because the parser refuses duplicate
 /// names and declarations.
@@ -288,6 +294,25 @@ pub fn check_block_staging(
             for (i, &kind) in (s..e).zip(&a.kinds[s..e]) {
                 let d = ef.declars.get_index(i).unwrap().1;
                 let shaped = kind != Kind::Recursor;
+                // nanoda reduces a constructor's type before it checks it, and the rules below
+                // read the type as written: a type that only reduces to a telescope would hide
+                // its fields from them. So the telescope must be written out, as Lean's kernel
+                // (which does not reduce here) requires anyway. The counts are the record's own,
+                // and a wrong count fails here: too few binders leave a binder where the result
+                // should be, too many run out of binders.
+                if let Declar::Constructor(k) = d {
+                    let mut t = d.info().ty;
+                    for _ in 0..k.num_params as usize + k.num_fields as usize {
+                        match ctx.read_expr(t) {
+                            Expr::Pi { body, .. } => t = body,
+                            _ => return Err("a constructor's type is not written out as a telescope"),
+                        }
+                    }
+                    let head = ctx.read_expr(ctx.unfold_apps_fun(t));
+                    if !matches!(head, Expr::Const { name, .. } if name == k.inductive_name) {
+                        return Err("a constructor's type does not end in its inductive type");
+                    }
+                }
                 let mut stack: Vec<(ExprPtr, bool)> = vec![(d.info().ty, false)];
                 let mut seen = crate::DetSet::default();
                 while let Some((x, in_block_arg)) = stack.pop() {
