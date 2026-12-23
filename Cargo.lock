@@ -2696,6 +2696,7 @@ dependencies = [
  "libc",
  "pico-lean-conron",
  "pico-lean-statement",
+ "pico-mle-core",
  "pico-prover",
  "pico-verifier",
  "pico-vm",
