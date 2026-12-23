@@ -592,3 +592,16 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 - Pin the exact Pico revision. COMPRESS verification checks the whitelist shipped with the
   verifier. Groth16 verification uses the whitelist bound into the circuit behind the trusted
   `--groth16-vk`. The verifier must independently select the key for the intended circuit.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
+at your option.
+
+Third-party code keeps its own license:
+
+- `guest/vendor/nanoda_lib`: [nanoda_lib](https://github.com/ammkrn/nanoda_lib), Apache-2.0
+  (`guest/vendor/nanoda_lib/LICENSE`), modified as listed in `guest/vendor/PATCHES.md`.
+- `tests/fixtures/comparator`: test projects from
+  [leanprover/comparator](https://github.com/leanprover/comparator), Apache-2.0
+  (`tests/fixtures/comparator/LICENSE`); see `tests/fixtures/comparator/SOURCE.md`.
