@@ -76,4 +76,11 @@ for p in "$HERE"/fixtures/comparator/*/; do
     printf '%-40s %10s bytes\n' "C-$n-$v" "$(stat -c %s "$out")"
   done
 done
+# The two small examples: the split tests of pico-lean and of the statement crate read these.
+for e in quick:Quick.eq_chain sum-list-reverse:Bar.sumList_reverse; do
+  p=$HERE/../examples/${e%%:*}; out=$OUT/EX-${e%%:*}-MyProof.ndjson
+  (cd "$p" && lake build MyProof 2>&1 | tail -1)
+  LEAN_PATH=$p/.lake/build/lib/lean leanexport MyProof -- "${e##*:}" >"$out"
+  printf '%-40s %10s bytes\n' "EX-${e%%:*}-MyProof" "$(stat -c %s "$out")"
+done
 (cd "$OUT" && sha256sum ./*.ndjson >SHA256SUMS)
