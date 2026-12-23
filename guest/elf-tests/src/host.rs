@@ -1,7 +1,7 @@
 //! An honest host for the tests: an export cut into leaves with the statement crate's own host
 //! functions, the inputs each guest reads, and the native checks the guests are compared with.
 
-use std::ops::Range;
+use std::{ops::Range, path::Path};
 
 use pico_lean_statement::{
     aggregate, check_export, check_export_binary, check_leaf, check_leaf_ndjson, checker_id,
@@ -35,6 +35,43 @@ pub fn library(export: &[u8], private: &str) -> (PublicEnvTree, Vec<AxiomSpec>) 
         .cloned()
         .collect();
     (PublicEnvTree::new(leaves).unwrap(), env.whitelist)
+}
+
+/// The public environment with the root `root`, from the files `env-*.json` that `pico-lean`
+/// keeps in its cache directory: `leaves` there is a list of (name, key, unit digest, whether
+/// the axioms the unit uses are admitted), the last three as the tree holds them.
+pub fn cached_tree(cache: &Path, root: &[u8; 32]) -> PublicEnvTree {
+    let digest =
+        |hex_digest: &str| -> [u8; 32] { hex::decode(hex_digest).unwrap().try_into().unwrap() };
+    for entry in std::fs::read_dir(cache).unwrap_or_else(|e| panic!("{}: {e}", cache.display())) {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !(name.starts_with("env-") && name.ends_with(".json")) {
+            continue;
+        }
+        let env: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let leaves: Vec<EnvLeaf> = env["leaves"]
+            .as_array()
+            .expect("the leaves of a cached environment")
+            .iter()
+            .map(|leaf| EnvLeaf {
+                name: leaf[0].as_str().unwrap().into(),
+                key: hex::decode(leaf[1].as_str().unwrap()).unwrap(),
+                digest: digest(leaf[2].as_str().unwrap()),
+                axioms_ok: leaf[3].as_bool().unwrap(),
+            })
+            .collect();
+        let tree = PublicEnvTree::new(leaves).unwrap();
+        if tree.root() == *root {
+            return tree;
+        }
+    }
+    panic!(
+        "no public environment with the root {} in {}",
+        hex::encode(root),
+        cache.display()
+    )
 }
 
 /// Run a native check on a thread with a deep stack, as the guest has. A panic of the checker
@@ -101,6 +138,29 @@ impl Case {
         let export = fixture(name);
         let (tree, whitelist) = library(&export, "Priv");
         Self::new(&export, tree, whitelist, target)
+    }
+
+    /// The proof of a finished `pico-lean prove --execute-only` run: the single-run guest's
+    /// request, export and witness as the run left them under `<out>/private/`, and the public
+    /// environment of that request from the cache directory the run used.
+    pub fn from_cli_run(out: &Path, cache: &Path) -> Self {
+        let read = |name: &str| {
+            let path = out.join("private").join(name);
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        let request = decode_request(&read("request.bin")).unwrap();
+        let tree = cached_tree(cache, &request.public_env_root);
+        let pruned = Pruned {
+            export: read("guest-export.ndjson"),
+            witness: decode_witness(&read("witness.bin")).unwrap(),
+        };
+        let units = private_units(&pruned.export, &tree).unwrap();
+        Self {
+            tree,
+            request,
+            pruned,
+            units: units.into_iter().map(|unit| unit.names).collect(),
+        }
     }
 
     /// The index of the private unit that holds `name`.

@@ -261,6 +261,16 @@ pub fn write_cycles(name: &str, single: &Run, leaves: &Leaves, cuts: &[String]) 
     eprintln!("{name}: cycles of every run in {}", dir.display());
 }
 
+/// The runs given to the tests through the environment: the directories of
+/// `PICO_LEAN_SPLIT_OUT` and the cache directory of `PICO_LEAN_CACHE`. `None` when the first is
+/// not set.
+pub fn given_runs() -> Option<(Vec<std::path::PathBuf>, std::path::PathBuf)> {
+    let outs = std::env::var_os("PICO_LEAN_SPLIT_OUT")?;
+    let cache = std::env::var_os("PICO_LEAN_CACHE")
+        .expect("PICO_LEAN_CACHE: the cache directory of the runs in PICO_LEAN_SPLIT_OUT");
+    Some((std::env::split_paths(&outs).collect(), cache.into()))
+}
+
 /// A refusal by an ELF: the run ended with a non-zero exit code, so nothing it wrote counts
 /// as committed.
 pub fn refuses(run: Result<Run, Refused>, what: &str) -> Refused {

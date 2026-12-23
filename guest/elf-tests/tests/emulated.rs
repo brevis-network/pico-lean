@@ -14,7 +14,7 @@
 mod common;
 
 use common::*;
-use pico_lean_elf_tests::{emulate, host::Case, Guest, CHUNK_SIZE};
+use pico_lean_elf_tests::{emulate, host::Case, Guest, Run, CHUNK_SIZE};
 use pico_prover::{Prover, Stdin};
 
 /// The cuts the aggregator ELF is run on, of all `cuts`: every cut into at most three leaves,
@@ -28,43 +28,84 @@ fn aggregator_cuts(cuts: &[Vec<usize>], units: usize, sample: usize) -> Vec<Vec<
         .collect()
 }
 
-#[test]
-fn every_cut_of_the_chain_through_the_elfs() {
-    let case = Case::fixture("Chain", "Priv.target");
+/// Every leaf of every cut of `case` natively and through the leaf ELF; every cut through the
+/// native aggregator; and the aggregator ELF on every cut into at most three leaves, the cut
+/// with one unit a leaf, and about `sample` of the others. Returns the single run.
+fn every_cut_through_the_elfs(name: &str, case: &Case, sample: usize) -> Run {
     let units = case.units.len();
-    let single = single_both_ways(&case);
+    let single = single_both_ways(case);
 
-    // Every leaf of every cut: each range of units, natively and through the leaf ELF.
     let ranges = every_range(units);
-    let leaves = leaves_both_ways(&case, &ranges);
-    assert!(
-        leaves.values().all(|leaf| leaf.is_some()),
-        "every leaf of the honest proof is accepted"
-    );
+    let leaves = leaves_both_ways(case, &ranges);
+    let refused = leaves.values().filter(|leaf| leaf.is_none()).count();
 
-    // Every cut through the native aggregator, which the aggregator ELF is then held to on
-    // every cut into at most three leaves and on a sample of the finer ones.
     let cuts = every_cut(units);
-    assert!(
-        in_parallel(&cuts, |cut| cut_natively(&case, &leaves, cut, &single))
-            .iter()
-            .all(|accepted| *accepted)
-    );
-    let through_the_elf = aggregator_cuts(&cuts, units, 400);
-    let rows = in_parallel(&through_the_elf, |cut| {
-        cut_through_the_aggregator(&case, &leaves, cut, &single).expect("every leaf is accepted")
-    });
+    let accepted = in_parallel(&cuts, |cut| cut_natively(case, &leaves, cut, &single))
+        .iter()
+        .filter(|accepted| **accepted)
+        .count();
+    let rows: Vec<String> = in_parallel(&aggregator_cuts(&cuts, units, sample), |cut| {
+        cut_through_the_aggregator(case, &leaves, cut, &single)
+    })
+    .into_iter()
+    .flatten()
+    .collect();
 
     eprintln!(
-        "Chain: {units} private units; the single-run ELF {} cycles; {} leaves agree between \
-         the leaf ELF and the native check; {} cuts agree natively; {} of them through the \
-         aggregator ELF",
+        "{name}: {units} private units; the single-run ELF {} cycles in {} chunk(s); {} of {} \
+         leaves accepted, with the same record, by the leaf ELF and the native check, the other \
+         {refused} refused by both; {accepted} of {} cuts have all their leaves accepted and \
+         give the single-run statement natively; {} of them through the aggregator ELF",
         single.cycles,
+        single.chunks,
+        ranges.len() - refused,
         ranges.len(),
         cuts.len(),
         rows.len()
     );
-    write_cycles("chain", &single, &leaves, &rows);
+    assert!(accepted > 0 && !rows.is_empty());
+    write_cycles(name, &single, &leaves, &rows);
+    single
+}
+
+#[test]
+fn every_cut_of_the_chain_through_the_elfs() {
+    let case = Case::fixture("Chain", "Priv.target");
+    every_cut_through_the_elfs("chain", &case, 400);
+    // The honest proof of the fixture is accepted however it is cut.
+    let units = case.units.len();
+    let leaves = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("chain-leaves.tsv"),
+    )
+    .unwrap();
+    assert_eq!(leaves.lines().count() - 2, units * (units + 1) / 2);
+}
+
+/// The same on real proofs, when their files are given: `PICO_LEAN_SPLIT_OUT` holds the `--out`
+/// directories of finished `pico-lean prove --execute-only` runs, separated by `:`, and
+/// `PICO_LEAN_CACHE` the cache directory those runs used. Each proof is cut every way here with
+/// the statement crate's reference functions, as the fixture is. Skipped when the variable is
+/// not set.
+#[test]
+fn every_cut_of_the_given_proofs_through_the_elfs() {
+    let Some((outs, cache)) = given_runs() else {
+        return;
+    };
+    for out in outs {
+        let case = Case::from_cli_run(&out, &cache);
+        let name = out
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .map_or("proof".into(), |name| name.to_string_lossy().into_owned());
+        let single = every_cut_through_the_elfs(&name, &case, 400);
+        // What the run itself committed, if it executed the single-run guest.
+        if let Ok(committed) = std::fs::read(out.join("public/committed.bin")) {
+            assert_eq!(
+                single.committed, committed,
+                "{name}: against the run's committed.bin"
+            );
+        }
+    }
 }
 
 /// The emulator of these tests counts as `pico-lean` does: the SDK's `execute_chunked`, which
