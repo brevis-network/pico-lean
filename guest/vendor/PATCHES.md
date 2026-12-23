@@ -37,3 +37,10 @@ blocks and does not return on others (nanoda_lib#101). With the change its posit
 meets a block type that is not applied to the block's parameters, and refuses. The change can
 only make nanoda refuse more. The guest's staging rule refuses these blocks before nanoda sees
 them; this removes the cause as well.
+
+A fourth change is for host builds only and is not in the guest: `src/lookup.rs` (new, behind
+the feature `lookups`, which the statement crate's `host` feature turns on) records which
+declarations a check looks up, and `Env::get_old_declar` in `src/env.rs` tells it, in a statement
+that the guest's build compiles out. It is added at the end of an existing line, and the module's
+declaration at the end of `src/lib.rs`, so no line of the guest's code moves. The host uses it to
+give a leaf of a split proof only the declarations its checks look up.

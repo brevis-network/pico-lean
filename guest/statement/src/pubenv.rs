@@ -351,6 +351,32 @@ pub fn prune_for_leaf(
     tree: &PublicEnvTree,
     units: std::ops::Range<usize>,
 ) -> Result<LeafPruned, Error> {
+    prune_leaf(export, tree, units, None)
+}
+
+/// [`prune_for_leaf`], keeping of what the range's units reach only the units that have a name
+/// key in `wanted`. For a host that knows which declarations the leaf's checks look up
+/// ([`lookup`]): a leaf without the others checks the same, and the guest refuses a leaf that
+/// lacks one it needs, so a wrong `wanted` costs a proof and never soundness. A dropped
+/// private unit is not assumed by the leaf: it is in neither its export nor its witness.
+pub fn prune_for_leaf_keeping(
+    export: &[u8],
+    tree: &PublicEnvTree,
+    units: std::ops::Range<usize>,
+    wanted: &HashSet<Vec<u8>>,
+) -> Result<LeafPruned, Error> {
+    prune_leaf(export, tree, units, Some(wanted))
+}
+
+/// The recorder of the checker's environment lookups, for a profile run on the host.
+pub use nanoda_lib::lookup;
+
+fn prune_leaf(
+    export: &[u8],
+    tree: &PublicEnvTree,
+    units: std::ops::Range<usize>,
+    wanted: Option<&HashSet<Vec<u8>>>,
+) -> Result<LeafPruned, Error> {
     let a = Analysis::new(&parse_export(export)?)?;
     let (public, private) = split_units(&a, tree);
     if units.start > units.end || units.end > private.len() {
@@ -392,6 +418,15 @@ pub fn prune_for_leaf(
             )));
         }
         stack.extend(deps.into_iter().filter(|&d| !keep[d]));
+    }
+
+    if let Some(wanted) = wanted {
+        for u in 0..n {
+            if keep[u] && !established(u) {
+                let (s, e, _) = a.units[u];
+                keep[u] = a.keys[s..e].iter().any(|k| wanted.contains(k));
+            }
+        }
     }
 
     // Per kept name: whether its theorem value is replaced by a placeholder.

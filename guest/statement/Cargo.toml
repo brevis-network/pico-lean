@@ -17,4 +17,4 @@ bincode = "=1.3.3"
 default = ["host"]
 # Host-side code: NDJSON parsing and encoding, the public-environment builder and pruner, witness
 # building, the expected statement. The guest builds without it, so none of it is guest code.
-host = []
+host = ["nanoda_lib/lookups"]
