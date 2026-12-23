@@ -424,6 +424,29 @@ if with SP30 stored tier; then
   record SP30 $ok "counted for 24 GB rc=$r1; proved at 32 GB rc=$RC $(grep -E '^error' "$D/stderr2" | cut -c1-60); counted again rc=$r3"
 fi
 
+# SP31: a plan on an output directory that holds an earlier one leaves nothing of it, and is
+# not made over a leaf proof: that run is refused and removes nothing.
+split SP31 "$Q" $QT --split always --split-cycles 1000000; r1=$RC
+# The leaf directories of the plan that is there, and how many they are.
+plan() { (cd "$D/out/private/split" 2>/dev/null && ls -d leaf-* 2>/dev/null | tr '\n' ' '); }
+leaves() { set -- $(plan); echo $#; }
+again() { # <suffix of the output files> <prove args...>: one more `prove` on the same directory
+  local to=$1; shift
+  (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+      --out "$D/out" --execute-only "$@") >"$D/stdout$to" 2>"$D/stderr$to"
+}
+first=$(plan); n1=$(leaves)
+again 2 --split always; r2=$?
+second=$(plan); n2=$(leaves)
+proved=$D/out/private/split/${second%% *}/root.v3
+echo "a leaf proof" >"$proved"
+again 3 --split always --split-cycles 1000000; r3=$?
+ok=0
+[[ $r1 == 0 && $r2 == 0 && $n1 == 2 && $n2 == 1 && $first != *"$second"* && $r3 == 1 &&
+   $(plan) == "$second" && -s $proved ]] &&
+  grep -q 'holds the proof of 1 leaf(s) from an earlier run' "$D/stderr3" && ok=1
+record SP31 $ok "leaves planned: $n1, then $n2; over a leaf proof rc=$r3, leaves left: $(leaves)"
+
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""
 for d in "$W"/SP*; do clean "$d" || leaks="$leaks $(basename "$d")"; done
