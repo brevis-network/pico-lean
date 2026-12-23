@@ -12,6 +12,26 @@ guest, which `--checker both` selects, first checks every private declaration wi
 [con-ron](https://github.com/leanprover/con-ron) and then runs the whole check of the default
 guest, so a proof passes only if both checkers accept it. See [Two checkers](#two-checkers).
 
+```mermaid
+flowchart LR
+    P["Private proof<br/>(Lean export)"]
+
+    subgraph D["Default guest"]
+        N1["nanoda_lib<br/>checks every private declaration"]
+    end
+
+    subgraph B["Second guest: --checker both"]
+        C["con-ron<br/>checks every private declaration"]
+        N2["nanoda_lib<br/>the whole check of the default guest"]
+        C --> N2
+    end
+
+    P --> N1
+    P --> C
+    N1 --> S1["Statement committed<br/>if nanoda accepts"]
+    N2 --> S2["Statement committed<br/>only if both accept"]
+```
+
 By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` checks it.
 **COMPRESS provides no zero-knowledge guarantee.** Both parties can opt into the
 [Groth16 wrap](#optional-groth16-wrap) with gnark. Read
