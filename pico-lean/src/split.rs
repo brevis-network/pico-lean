@@ -218,9 +218,14 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
     let mut whole_reach = false;
     if wanted.is_some() && matches!(outcome, Outcome::Refused { .. }) {
         let whole = build(None)?;
-        let again = runner.run(units, &whole)?;
-        if matches!(again, Outcome::Accepted { .. }) {
-            (input, outcome, whole_reach) = (whole, again, true);
+        match runner.run(units, &whole)? {
+            again @ Outcome::Accepted { .. } => {
+                (input, outcome, whole_reach) = (whole, again, true);
+            }
+            // The larger input does not fit the leaf guest's heap. That is not a refusal of
+            // the proof: the leaf is cut in two, and each half is tried reduced first.
+            again @ Outcome::OutOfHeap { .. } => (input, outcome) = (whole, again),
+            _ => {}
         }
     }
     let at = match &outcome {

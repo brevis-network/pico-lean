@@ -797,6 +797,60 @@ fn a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_
     assert_eq!(split.plan_json()["leaves_refused_when_reduced"], 0);
 }
 
+/// Runs a leaf's check, but lets an input that holds everything its units reach run out of
+/// heap when the leaf has more than `most` units.
+struct WholeOverHeap<'a> {
+    case: &'a Case,
+    most: usize,
+}
+
+impl Runner for WholeOverHeap<'_> {
+    fn run(&self, units: &Range<usize>, input: &LeafInput) -> anyhow::Result<Outcome> {
+        let c = self.case;
+        let whole = LeafInput::build(&c.guest_export, &c.tree, &c.request, units.clone(), None)?;
+        if units.len() > self.most && input.export.len() == whole.export.len() {
+            return Ok(Outcome::OutOfHeap { at: None });
+        }
+        InProcess.run(units, input)
+    }
+}
+
+#[test]
+fn a_leaf_whose_whole_reach_is_over_the_heap_is_cut_and_not_refused() {
+    // Every reduced input lacks what its checks need (the table has forgotten the lookups),
+    // so every leaf is refused when reduced and tried with its whole reach. With its whole
+    // reach a leaf of more than two units is over the heap.
+    let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target").by_lookups();
+    let want = case.split_statement().unwrap();
+    for unit in &mut case.built.table.units {
+        unit.lookups.clear();
+    }
+    let runner = WholeOverHeap {
+        case: &case,
+        most: 2,
+    };
+    // The proof is not refused: the one leaf is cut until every part fits, and each part is
+    // checked with its whole reach.
+    let split = case.split(&[], &runner).unwrap();
+    assert_eq!(split.statement.encode(), want);
+    assert!(split.leaves.len() >= case.units().div_ceil(2));
+    assert!(split.leaves.iter().all(|l| l.units.len() <= 2));
+    assert!(split
+        .notes
+        .iter()
+        .all(|note| note.contains("ran out of guest heap")));
+    assert!(!split.notes.is_empty());
+    // A leaf that holds one unit and nothing else needs no fallback.
+    let fell_back = split.refused_when_reduced();
+    assert!(!fell_back.is_empty());
+    for (i, leaf) in split.leaves.iter().enumerate() {
+        assert!(
+            leaf.units.len() == 1 || fell_back.contains(&(i + 1)),
+            "leaf {i}"
+        );
+    }
+}
+
 /// Changes a leaf's input before its check runs: what a dishonest host would send.
 struct Tamper<F>(F);
 
