@@ -1747,3 +1747,138 @@ fn plan_of_a_profiled_input() {
         }
     }
 }
+
+// A stored split read back, and what admits a leaf for proving. No proof is made: every case
+// of the second test ends in a refusal before the leaf program's keys are generated.
+
+/// `split` under `dir` as `run` and the leaf checks leave it, with one byte vector per input
+/// file of a leaf (the tests below never run a leaf).
+fn store(case: &Case, split: &Checked, dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for leaf in &split.leaves {
+        let of_leaf = crate::leaf::leaf_dir(dir, &leaf.units);
+        std::fs::create_dir_all(&of_leaf).unwrap();
+        let lists = AggRequest::from_leaves(0, &case.request, std::slice::from_ref(&leaf.checked));
+        std::fs::write(of_leaf.join("record.bin"), leaf.checked.record.encode()).unwrap();
+        std::fs::write(of_leaf.join("lists.bin"), lists.encode()).unwrap();
+        for file in ["salt.bin", "request.bin", "export.bin", "witness.bin"] {
+            std::fs::write(of_leaf.join(file), file).unwrap();
+        }
+    }
+    std::fs::write(dir.join(AGG_REQUEST), split.request.encode()).unwrap();
+    std::fs::write(dir.join(STATEMENT), split.statement.encode()).unwrap();
+    std::fs::write(dir.join(PLAN), split.plan_json().to_string()).unwrap();
+}
+
+#[test]
+fn a_stored_split_reads_back_and_a_changed_one_is_refused() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let cut = case.units() / 2;
+    let split = case.split(&[cut], &InProcess).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("split");
+    let refusal = || load(&dir, 23).unwrap_err().to_string();
+
+    store(&case, &split, &dir);
+    let read = load(&dir, 23).unwrap();
+    assert_eq!(read.statement, split.statement);
+    assert_eq!(read.leaves.len(), 2);
+    for (a, b) in read.leaves.iter().zip(&split.leaves) {
+        assert_eq!((&a.units, &a.checked), (&b.units, &b.checked));
+    }
+
+    // The statement stored beside the split is another one.
+    let mut other = split.statement.clone();
+    other.statement_digest[0] ^= 1;
+    std::fs::write(dir.join(STATEMENT), other.encode()).unwrap();
+    assert!(refusal().contains("for another statement"), "{}", refusal());
+
+    // The plan has lost a leaf.
+    store(&case, &split, &dir);
+    let mut plan = split.plan_json();
+    plan["leaves"].as_array_mut().unwrap().pop();
+    std::fs::write(dir.join(PLAN), plan.to_string()).unwrap();
+    assert!(
+        refusal().contains("disagree on the number of leaves"),
+        "{}",
+        refusal()
+    );
+
+    // A record that is not the one its lists give: every byte of it but the ones the lists
+    // carry themselves is held by the aggregator's walk.
+    store(&case, &split, &dir);
+    let record = crate::leaf::leaf_dir(&dir, &split.leaves[0].units).join("record.bin");
+    let mut bytes = std::fs::read(&record).unwrap();
+    bytes[40] ^= 1;
+    std::fs::write(&record, bytes).unwrap();
+    assert!(
+        refusal().contains("does not hold together"),
+        "{}",
+        refusal()
+    );
+
+    // A split that is not there: the message says how to make one.
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(refusal().contains("no checked split here"), "{}", refusal());
+}
+
+#[test]
+fn a_leaf_is_not_proved_without_its_own_count_within_the_limit() {
+    use crate::{leaf, safety::Terminal, splitprove};
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let split = case.split(&[case.units() / 2], &InProcess).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("split");
+    store(&case, &split, &dir);
+    let of_leaf = leaf::leaf_dir(&dir, &split.leaves[0].units);
+    let digest = {
+        let mut hasher = Sha256::new();
+        for element in leaf::read_input(&of_leaf).unwrap() {
+            hasher.update((element.len() as u64).to_le_bytes());
+            hasher.update(element);
+        }
+        hex::encode(hasher.finalize())
+    };
+    let count = |rows: u64, chunk_log2: u8, input: &str| {
+        let line = format!("cycles=1 chunks=1 rows={rows} chunk_log2={chunk_log2} input={input}\n");
+        std::fs::write(of_leaf.join(leaf::COUNT), line).unwrap();
+    };
+    let one = std::num::NonZeroUsize::MIN;
+    let refusal = |uncounted: bool| {
+        let settings = splitprove::Settings {
+            chunk_log2: 23,
+            concurrency: one,
+            emulation_workers: Some(one),
+            uncounted,
+            unchecked: Default::default(),
+        };
+        let term = Terminal::stderr().unwrap();
+        let e = splitprove::prove_leaves(&split, &dir, &settings, Some(&[1]), &term).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("leaf 1 of 2 is not proved"), "{text}");
+        text
+    };
+    // Never run in the emulator.
+    assert!(refusal(false).contains("has no count"));
+    // Over the limit, at another chunk size, on another input: refused, and `--uncounted`,
+    // which is for a leaf without a count, admits none of them.
+    for uncounted in [false, true] {
+        count(rows::LIMIT + 1, 23, &digest);
+        assert!(refusal(uncounted).contains("cannot be proved"));
+        count(1, 22, &digest);
+        assert!(refusal(uncounted).contains("another chunk size"));
+        count(1, 23, &"00".repeat(32));
+        assert!(refusal(uncounted).contains("another input"));
+    }
+    // A leaf that does not exist.
+    let settings = splitprove::Settings {
+        chunk_log2: 23,
+        concurrency: one,
+        emulation_workers: None,
+        uncounted: false,
+        unchecked: Default::default(),
+    };
+    let term = Terminal::stderr().unwrap();
+    let e = splitprove::prove_leaves(&split, &dir, &settings, Some(&[3]), &term).unwrap_err();
+    assert!(e.to_string().contains("there is no leaf 3"), "{e}");
+}
