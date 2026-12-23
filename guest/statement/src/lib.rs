@@ -39,7 +39,8 @@ pub const FORMAT_VERSION: u32 = 1;
 /// The checker the guest runs: nanoda_lib at this commit, with `vendor/PATCHES.md` applied, and
 /// this guest version. Changing either changes `checker_id`.
 pub const NANODA_COMMIT: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
-pub const NANODA_PATCH: &str = "pub-inductive-fields-v1+binary-export-v1";
+pub const NANODA_PATCH: &str =
+    "pub-inductive-fields-v1+binary-export-v2+block-types-are-not-containers-v1";
 pub const GUEST_VERSION: &str = "pico-lean-guest 0.2.1";
 
 /// The axioms admitted by default; `sorryAx` is never admitted, whatever the whitelist says.

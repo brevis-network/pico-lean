@@ -399,6 +399,38 @@ fn block_type_applied_to_a_variable_that_is_not_the_parameter_is_refused() {
     staging_only(e).unwrap();
 }
 
+/// nanoda alone on every declaration of an export, with none of the guest's own rules. `Err`
+/// carries the message it refused with.
+fn nanoda_alone(file: &str) -> Result<(), String> {
+    let export = read(file);
+    on_thread(move || {
+        let ef = pico_lean_statement::canon::parse_export(&export).unwrap();
+        for (_, d) in ef.declars.iter() {
+            ef.check_declar(d);
+        }
+    })
+}
+
+/// The vendored nanoda does not take a type of the block being declared for a container (see
+/// `vendor/PATCHES.md`), so its positivity check sees the self-nested `Foo (Foo …)` as a block
+/// type applied to something else than the block's parameters. Upstream nanoda accepts the
+/// second and the fourth of these exports, does not return on the first, the third and the
+/// fifth, and stops on the last only because the file carries no recursor.
+#[test]
+fn nanoda_alone_refuses_a_block_type_as_its_own_container() {
+    for file in [
+        "self_nested_101.ndjson",
+        "self_nested_behind_def_as_accepted_101.ndjson",
+        "self_nested_loop_behind_def_101.ndjson",
+        "self_nested_through_container_101.ndjson",
+        "self_nested_loop_through_container_101.ndjson",
+        "self_nested_through_container_mutual_101.ndjson",
+    ] {
+        let m = nanoda_alone(file).expect_err(file);
+        assert!(m.contains("which_valid_ind_app"), "{file}: {m}");
+    }
+}
+
 /// What Lean v4.36.0 accepts and exports around containers, all private here. `Box F α` has a
 /// type constructor for its first parameter. `Rose α` is nested through `Box Opt (Rose α)`.
 /// `Ix : Type → Type`, with an index and no parameter, is itself handed to `Box`; so is
