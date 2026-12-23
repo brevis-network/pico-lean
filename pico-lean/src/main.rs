@@ -3,6 +3,7 @@
 //! without the Lean proof leaving the prover's machine. The default COMPRESS proof is not
 //! zero-knowledge. See README.md.
 
+mod aggtree;
 mod checker;
 mod cutter;
 mod gnark_build;
