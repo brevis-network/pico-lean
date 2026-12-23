@@ -37,11 +37,14 @@ pub const CHECK_HEAP_FACTOR: f64 = 1.10;
 pub const LOAD_HEAP_PER_EXPORT_BYTE: f64 = 15.0;
 pub const LOAD_HEAP_PER_DECLARATION: f64 = 8_500.0;
 /// How far the guest's true cycles have been from the predicted ones, in percent, over the
-/// runs above five million cycles that were measured in the emulator: the 58 leaves of the fit,
-/// 73 other leaves of the same proof, that proof in one run (280 G cycles), and 11 single runs
-/// of other proofs (9 M to 824 M cycles; kernel evaluation, `omega`, `simp`, inductive types).
-/// Runs of a few million cycles have taken up to 19% more.
-pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-8, 8);
+/// runs above five million cycles that were measured in the emulator and whose work is not
+/// mostly arithmetic on large numerals: the 58 leaves of the fit, 73 other leaves of the same
+/// proof, that proof in one run (280 G cycles), and 20 single runs of other proofs (9 M to
+/// 15 G cycles; structural recursion, `omega`, `simp`, lists, inductive types). Runs of a few
+/// million cycles have taken up to 19% more. Where the kernel computes with large numerals
+/// the prediction is further off, in both directions: multiplying numbers of 100,000 bytes
+/// took 32% more, and adding or xoring them took less than half.
+pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-10, 13);
 /// The aggregator's run, measured on the aggregator guest: a fixed part, per leaf (one claim,
 /// which the SDK folds into the chain digest in software), and per entry of the lists it walks
 /// (at keys of about 35 bytes; longer keys cost up to twice that).
@@ -755,7 +758,7 @@ pub fn describe(
     ));
     out.push(format!(
         "  cycles are predicted from the native check: guest runs have taken from {}% fewer to \
-         {}% more",
+         {}% more, and further off where the kernel computes with large numerals",
         -PREDICTION_SPREAD_PERCENT.0, PREDICTION_SPREAD_PERCENT.1
     ));
     out
@@ -960,45 +963,79 @@ pub(crate) mod tests {
     /// Guest runs in the emulator: the bytes of the binary export, the bytes and the requests
     /// the native check makes of the allocator once type checking has started, and the guest's
     /// cycles. A proof of 13,000 private declarations in one run, then single runs of other
-    /// proofs: `omega` (two sizes), `simp`, kernel evaluation (two sizes), lemmas over lists,
-    /// inductive types, and three of a few million cycles.
-    const MEASURED: [(u64, u64, u64, u64); 14] = [
+    /// proofs: `omega` (three sizes), `simp`, structural recursion (six sizes), `Nat.gcd`,
+    /// lists, lemmas over lists, inductive types, three with one operation on a large
+    /// numeral, and three of a few million cycles.
+    const MEASURED: [(u64, u64, u64, u64); 25] = [
         (58_495_839, 17_421_833_078, 110_790_227, 280_000_273_821),
+        (755_466, 1_125_356_195, 7_316_394, 14_852_040_405),
         (102_616, 56_267_539, 363_894, 823_596_546),
         (81_265, 14_065_919, 89_912, 271_001_989),
         (69_775, 16_919_471, 134_749, 339_269_639),
         (6_612, 51_400_863, 157_037, 385_407_794),
         (6_610, 6_330_847, 16_595, 49_295_486),
+        (12_418, 127_197_519, 359_409, 895_498_859),
+        (9_378, 126_199_583, 328_074, 812_443_878),
+        (12_418, 33_141_375, 124_964, 308_364_958),
+        (6_917, 51_444_735, 158_096, 391_115_756),
+        (22_316, 13_936_219, 69_787, 180_378_828),
+        (10_723, 51_338_359, 173_019, 478_191_637),
         (66_034, 4_245_756, 26_375, 132_662_788),
         (59_799, 1_784_412, 10_228, 92_197_583),
         (37_797, 1_297_904, 8_425, 63_878_014),
         (37_302, 837_493, 3_392, 54_700_313),
+        (19_746, 3_258_651, 9_278, 48_656_274),
+        (23_372, 939_407, 4_573, 40_062_073),
+        (10_049, 939_375, 4_571, 23_609_133),
         (6_333, 100_440, 783, 9_432_261),
         (3_256, 11_244, 99, 4_565_824),
         (2_361, 22_839, 273, 3_943_976),
         (901, 26_023, 158, 1_406_425),
+        // The same on numerals of 100,000 bytes, which the model does not see: a squaring
+        // modulo a number is dearer than its bytes say, an addition or an xor far cheaper.
+        (19_746, 781_101_571, 783_499, 5_015_360_525),
+    ];
+    /// Runs like the last one above, with the cycles they took over the prediction, in
+    /// percent: squarings (two sizes), additions, xors (two sizes).
+    const LARGE_NUMERALS: [(u64, u64, u64, u64); 4] = [
+        (19_745, 4_858_651, 23_264, 95_485_530),
+        (10_733, 18_854_927, 6_746, 58_406_647),
+        (23_375, 34_859_439, 7_068, 88_069_064),
+        (49_487, 2_345_910_295, 463_675, 4_023_350_673),
     ];
 
     #[test]
     fn the_fitted_model_predicts_measured_guest_runs() {
         let m = CostModel::default();
-        for (export, bytes, requests, cycles) in MEASURED {
-            let taken = cycles as f64 / m.cycles(export, bytes, requests) as f64;
-            let percent = (taken - 1.0) * 100.0;
+        let over = |(export, bytes, requests, cycles): (u64, u64, u64, u64)| {
+            (cycles as f64 / m.cycles(export, bytes, requests) as f64 - 1.0) * 100.0
+        };
+        let (numerals, ordinary) = MEASURED.split_last().unwrap();
+        for &run in ordinary {
+            let cycles = run.3;
             // Runs of a few million cycles have a part the model does not see.
-            let (fewer, more) = if cycles < 5_000_000 {
-                (PREDICTION_SPREAD_PERCENT.0 as f64, 19.0)
+            let more = if cycles < 5_000_000 {
+                19.0
             } else {
-                (
-                    PREDICTION_SPREAD_PERCENT.0 as f64,
-                    PREDICTION_SPREAD_PERCENT.1 as f64,
-                )
+                PREDICTION_SPREAD_PERCENT.1 as f64
             };
+            let percent = over(run);
             assert!(
-                fewer <= percent && percent <= more,
+                PREDICTION_SPREAD_PERCENT.0 as f64 <= percent && percent <= more,
                 "{cycles} cycles: {percent:.1}% over the prediction"
             );
         }
+        // Large numerals, the model's known gap: from less than half to a third more.
+        let gap: Vec<f64> = LARGE_NUMERALS
+            .iter()
+            .chain([numerals])
+            .map(|&r| over(r))
+            .collect();
+        assert!(gap.iter().all(|p| (-56.0..=32.0).contains(p)), "{gap:?}");
+        assert!(
+            gap.iter().any(|&p| p < -50.0) && gap.iter().any(|&p| p > 30.0),
+            "{gap:?}"
+        );
     }
 
     #[test]
@@ -1364,7 +1401,7 @@ pub(crate) mod tests {
             "{}",
             lines[4]
         );
-        assert!(lines[5].contains("8% fewer to 8% more"), "{}", lines[5]);
+        assert!(lines[5].contains("10% fewer to 13% more"), "{}", lines[5]);
         assert!(lines.iter().all(|l| !l.contains("u0") && !l.contains("u1")));
     }
 }

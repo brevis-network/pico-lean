@@ -303,7 +303,9 @@ leaf check run in-process (`split::tests`, which needs no Lean toolchain except 
 | `the_aggregator_and_the_claims_refuse_lists_and_orders_no_leaf_run_gave` | a shortened list, swapped leaves, a dropped target leaf, another salt |
 | `a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused`, `a_leaf_measured_over_the_row_limit_is_cut_again` | the re-cut after a leaf precheck, and the refusal when one declaration alone is over a limit |
 | `cutter::tests` | the cutting rule on hand-made tables: a leaf filled to the row limit less the margin, the heap budget and the optional cap on cycles, the cost of loaded interfaces, shared terms, a reference priced at the width of the leaf's own tables, refusals by name, and that every unit is in exactly one leaf |
-| `cutter::tests::the_fitted_model_predicts_measured_guest_runs`, `prove::tests::estimate_matches_measured_guest_runs` | the cycle model against 14 guest runs measured in the emulator (1.4 M to 280 G cycles): within 8% above five million cycles |
+| `cutter::tests::the_fitted_model_predicts_measured_guest_runs`, `prove::tests::estimate_matches_measured_guest_runs` | the cycle model against 24 guest runs measured in the emulator (1.4 M to 280 G cycles): from 10% fewer to 13% more cycles than predicted above five million cycles; and against five runs of arithmetic on large numerals, where it is known to be off by up to a factor of two |
+| `the_emulators_count_decides_a_cut_and_a_refusal`, `a_leaf_whose_guest_disagrees_with_its_native_check_ends_the_run` | with a counter in place of the emulator: a leaf over the row limit by its count is cut until every leaf is within it, the counter is given each leaf's native record, one declaration alone over the limit is refused by name on the count, and a guest that does not commit the native record ends the run |
+| `leaf::tests::a_stored_count_admits_its_own_input_at_its_chunk_size_within_the_limit` | the count kept in a leaf's directory admits the leaf for proving only for the input it was taken on, at the chunk size it was taken at, and within the limit |
 
 ## Leak checks
 
