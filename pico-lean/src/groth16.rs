@@ -503,7 +503,8 @@ mod tests {
     #[test]
     fn backend_resolution_order() {
         let tmp = tempfile::tempdir().unwrap();
-        let t = tmp.path();
+        // Canonical: macOS links /var to /private/var, and the helpers return canonical paths.
+        let t = &tmp.path().canonicalize().unwrap();
         let explicit = executable(&t.join("explicit/pico-gnark"));
         let on_path = executable(&t.join("bin/pico-gnark"));
         fs::create_dir(t.join("empty")).unwrap();
