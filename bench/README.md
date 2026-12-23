@@ -5,13 +5,14 @@
 
 ```
 bench/run.sh --bin <pico-lean> --file Proof.lean --challenge Challenge.lean --theorem Name \
-             [--project <lake project>] [--verifier-challenge HEX32] [--elf ELF] [--vkey ID] \
-             [--public-module M]... [--gpu <index>] [--skip-prove] [--out DIR] [--interval 30]
+             [--project <lake project>] [--verifier-challenge HEX32] [--checker nanoda|both] \
+             [--elf ELF] [--vkey ID] [--public-module M]... [--gpu <index>] [--skip-prove] \
+             [--out DIR] [--interval 30]
 ```
 
 Without `--verifier-challenge` the script draws a random 32-byte challenge, passes it to both `prove` and
-`verify`, and saves it in `verifier-challenge.txt`. `--public-module` (repeatable) goes to both as well;
-`--elf` goes to `prove` only. `verify` pins `--vkey` when given, otherwise the id `prove` printed, which only
+`verify`, and saves it in `verifier-challenge.txt`. `--public-module` (repeatable) and `--checker` go to
+both as well; `--elf` goes to `prove` only. `verify` pins `--vkey` when given, otherwise the id `prove` printed, which only
 shows the run is self-consistent.
 
 It runs `pico-lean prove --execute-only` (lake build/export, native precheck, guest execute), then the

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Slow CLI test. With no argument, make disposable local keys. Pass a setup directory
 # to exercise reuse. The gnark backend is chosen as by pico-lean (see the README).
+# PL_CHECKER=both runs it with the second guest (the same keys serve both guests).
 set -euo pipefail
 umask 077
 PL=${PL:-pico-lean}
@@ -27,16 +28,23 @@ mkdir "$tmp/prover" "$tmp/verifier"
 cp "$quick"/{lean-toolchain,lakefile.toml,Challenge.lean,MyProof.lean} "$tmp/prover/"
 cp "$quick"/{lean-toolchain,lakefile.toml,Challenge.lean} "$tmp/verifier/"
 vc=$(printf '42%.0s' {1..32})
-vk=$("$PL" vkey)
+checker=${PL_CHECKER:-nanoda}
+other=both; [[ $checker == both ]] && other=nanoda
+ck=(--checker "$checker")
+vk=$("$PL" vkey "${ck[@]}")
+other_vk=$("$PL" vkey --checker "$other")
 pub="$tmp/out/public"
 mkdir -p "$pub"
 touch "$pub/proof.bin" "$pub/bundle.bin"
 "$PL" prove "$tmp/prover/MyProof.lean" --theorem Quick.eq_chain \
     --challenge "$tmp/prover/Challenge.lean" --verifier-challenge "$vc" \
-    --out "$tmp/out" --groth16 "${key_args[@]}"
+    --out "$tmp/out" --groth16 "${key_args[@]}" "${ck[@]}"
 [[ $(LC_ALL=C ls -A1 "$pub") == $'committed.bin\nproof.data\nstatement.json' ]]
 cp "$keys/vk" "$tmp/trusted-vk"
 verify=("$PL" verify "$pub" --theorem Quick.eq_chain --challenge "$tmp/verifier/Challenge.lean")
+verify_own=("${verify[@]}" "${ck[@]}")
+verify_other=("${verify[@]}" --checker "$other")
+verify=("${verify_own[@]}")
 trust=(--groth16 --groth16-vk "$tmp/trusted-vk")
 inputs=(--vkey "$vk" --verifier-challenge "$vc")
 
@@ -52,6 +60,13 @@ if [[ -n ${PICO_GNARK_IMAGE:-} ]]; then
 fi
 expect 1 "${verify[@]}" "${inputs[@]}"
 expect 4 "${verify[@]}" "${trust[@]}" --vkey "$(printf '11%.0s' {1..32})" --verifier-challenge "$vc"
+# The proof verified as the other guest: with that guest's id it verifies under another program's
+# id, which the message names (exit 3); with its own id, --vkey and --checker disagree (exit 1).
+expect 3 "${verify_other[@]}" "${trust[@]}" --vkey "$other_vk" --verifier-challenge "$vc"
+grep -Fq "the proof verifies under the id of this build's \`--checker $checker\` guest" "$tmp/result" \
+    || { cat "$tmp/result" >&2; exit 1; }
+expect 1 "${verify_other[@]}" "${inputs[@]}" "${trust[@]}"
+grep -Fq -- '--vkey and --checker disagree' "$tmp/result" || { cat "$tmp/result" >&2; exit 1; }
 expect 5 "${verify[@]}" "${trust[@]}" --vkey "$vk" --no-verifier-challenge
 cp "$tmp/trusted-vk" "$pub/vk"
 expect 1 "${verify[@]}" "${inputs[@]}" --groth16 --groth16-vk "$pub/vk"
