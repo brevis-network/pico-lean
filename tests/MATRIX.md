@@ -2,7 +2,8 @@
 
 Every case names its input, how it is driven, the layer that must reject it and why. A case passes
 when the named layer rejects it; a negative case accepted anywhere is a **blocker**. `run_matrix.sh`
-implements this table (case IDs match).
+implements the tables of this file (case IDs match), except those of the two sections on split
+proofs, which `run_split.sh` and `run_split_prove.sh` implement.
 
 ## Layers
 
@@ -22,7 +23,8 @@ re-run with them bypassed ("Bxx": `prove --export X --skip-precheck --execute-on
 Tiers: **fast** = precheck + guest execute, no proof. **slow** = full COMPRESS prove + verify ("S-", "N17"–"N24").
 
 Fixtures: Lean sources in `fixtures/lean/{T1,T2,T2dup}` and `fixtures/comparator/*`; exports by
-`scripts/gen_exports.sh`, hand-corrupted exports (`M-*`) by `scripts/gen_mutations.sh` (generated on the
+`scripts/gen_exports.sh` (which also writes the proof exports of the two small examples, `EX-*`),
+hand-corrupted exports (`M-*`) by `scripts/gen_mutations.sh` (generated on the
 machine that runs the matrix, not committed; `gen_exports.sh` writes their checksums to `SHA256SUMS`). T1 = `Foo.my_add_comm (a b : Nat) : a + b = b + a`. T2 =
 `Bar.sumList_reverse`, with `Bar.sumList` in a shared `Defs` module that the Challenge and every solution
 import. T2dup = the old T2 layout (the def written out in each module).
@@ -261,7 +263,11 @@ function run as host code, the same code the leaf and aggregator guests run. No 
 in them, so "L1" here is the leaf precheck and the native aggregator walk; the leaf guests run in the
 emulator only.
 
-`run_split.sh` drives the CLI (`PL` built with `test-faults`):
+`run_split.sh` drives the CLI (`PL` built with `test-faults`; several minutes). It prints one
+line per case, 34 in all. SP21 to SP30 hold behaviours of `prove-leaf`, `aggregate` and the start
+of `prove`; the script looks in the binary for the message of each behaviour, and a case whose
+behaviour the binary does not have prints SKIP with the reason, counted in the last line. Run
+it with `NO_SKIP=1`, which makes such a case fail.
 
 | ID | Case | Input | Expected |
 |---|---|---|---|
@@ -280,6 +286,21 @@ emulator only.
 | SP14 | `aggregate` on a split whose leaves have no proof; `prove-leaf --leaf 3` on two leaves | examples/quick | refused at once: "leaf 1 of 2 has no proof yet", with the command that proves it; "there is no leaf 3"; no `proof.bin` |
 | SP15 | a stored leaf record changed by one bit, then `prove-leaf` | examples/quick | refused when the split is read back |
 | SP16 | a stored leaf whose count of global rows was deleted, then `prove-leaf` | examples/quick | refused before any keygen: the leaf has no count; `--execute-only` counts it again |
+| SP17 | a valid proof of another statement than the Challenge's, in several parts | examples/quick with the theorem's conclusion changed in `MyProof.lean` | refused by the comparison of statements and not by the check: exit 1, no `committed.bin`, no leaf directory |
+| SP18 | a proof the checker refuses for another reason than a private theorem's body, in one run (`--split never`) and in several parts | `split/Forged.lean` as a project | exit 1 from the native check in both, without the advice of SP9 |
+| SP19 | `--elf` with `--split always` | examples/quick | refused: `--elf` names the single-run guest; no `proof.bin` |
+| SP20 | leaf 2 of a split counted at 2^23, then again with `prove-leaf --leaf 2 --execute-only --chunk-size-log2 22` | examples/sum-list-reverse | each count is kept with the chunk size it was taken at; the leaf takes more chunks at 2^22 |
+| SP21 | `prove-leaf --leaf 99 --execute-only` on the stored split of SP2 | examples/quick | exit 1: "there is no leaf 99: this proof has 2" |
+| SP22 | a leaf counted at 2^23, then `prove-leaf --leaf 1 --chunk-size-log2 22 --uncounted` | examples/quick | not proved, before any keygen; the refusal names counting again, not `--uncounted` |
+| SP23 | the chunk size of the plan set to 2^22 in `plan.json`; `prove-leaf --execute-only` without `--chunk-size-log2`, then with 23 | examples/quick | counted at 2^22, "the plan's", without the flag, and at 2^23 with it |
+| SP24 | `aggregate` refused (a leaf record changed by one bit) on a directory whose `public/` holds an earlier `proof.bin` and `bundle.bin`; `aggregate` on a directory without a split | examples/quick | the earlier proof files are removed and `committed.bin` stays; the directory without a stored split is left as it is |
+| SP25 | `private/` of a copied directory set to 0755, then `prove-leaf --execute-only` | examples/quick | `private/` is 0700 again |
+| SP26 | another process holds `private/run.lock` alone, then shared (`flock`) | examples/quick | held alone: `prove-leaf` and `aggregate` exit 1 at once with "another pico-lean is working on this output directory"; shared: `prove-leaf` runs. A SKIP line without `flock` |
+| SP27 | `--groth16` with `--split always` | examples/quick | refused from the flags: no export, no `public/` |
+| SP28 | `aggregate --gpu`, `aggregate --emulation-workers 2` | examples/quick | usage errors, exit 2 |
+| SP29 | `prove` again on a directory that holds a leaf proof | examples/quick | refused at its start, naming `prove-leaf`: the earlier `proof.bin` and the leaf proof stay, nothing is exported |
+| SP30 | a leaf counted under `PICO_GPU_MEM=24gb`, then `prove-leaf --leaf 1 --uncounted` without the variable, then counted again | examples/quick | the count says `gpu_mem=24`; at the 32 GB tier the leaf is not proved, before any keygen, and the refusal names counting again, not `--uncounted`; counted again, it says `gpu_mem=32` |
+| SP31 | a second `prove --split always --execute-only` on one output directory, with other budgets; a third over a leaf proof | examples/quick | the second plan leaves no leaf directory of the first; over a leaf proof the run is refused and removes nothing |
 
 ## Split proofs (proved)
 
@@ -293,8 +314,9 @@ leaf proofs, and with it off (`--fault split-unchecked:own`), where the proof sy
 | SV1 | `prove --split always --split-cycles 1000000` | proved in 2 leaf proofs and an aggregator proof; `verify` with the aggregator's id accepts |
 | SV2 | `verify` of that proof with the single-run guest's id, with the leaf's id, with the single-run and the aggregator's ids together | exit 3, exit 3, exit 0 |
 | SV3 | `prove-leaf` on the finished run | both leaf proofs found and verified, nothing proved |
-| SV4 | the unsplit proof of the same theorem (`--split never`) | the same `committed.bin` but for `checker_id`; `verify` with the aggregator's id exits 3 |
-| SR1 | leaf 1's proof replaced by a proof of another program that committed leaf 1's record (needs `OTHER_PROGRAM`) | refused at once, "leaf 1 of 2 … a proof of another program" |
+| SV3:cut | `prove-leaf --leaf 1` on a copy of the run with leaf 2's `root.v3` cut to 1,000 bytes | ends with "1 of 2 leaf proof(s)", names the file that is not a proof, does not name `aggregate` |
+| SV4 | the unsplit proof of the same theorem (`--split never`), whose run is counted in the emulator first (`--fault one-run-band:`) | proved on its count; the same `committed.bin` but for `checker_id`; `verify` with the aggregator's id exits 3 |
+| SR1 | leaf 1's proof replaced by a proof of another program that committed leaf 1's record (needs `OTHER_PROGRAM`; without it the case prints a SKIP line) | refused at once, "leaf 1 of 2 … a proof of another program" |
 | SR2 | leaf 1's proof replaced by leaf 1's proof of a second run of the same split (other salts) | refused at once, "leaf 1 of 2 … committed another record" |
 | SR3 | the two leaf proofs exchanged | refused at once, "leaf 1 of 2 … is the proof of leaf 2" |
 | SR4 | leaf 2's proof left out | refused at once, "claims 2 leaf proof(s) and 1 are given" |
@@ -303,26 +325,50 @@ leaf proofs, and with it off (`--fault split-unchecked:own`), where the proof sy
 | SR6:seam, SR6:tree | exchanged leaf proofs, the aggregator's own leaves given the digest the guest committed (`split-chain:guest`); then with Pico's host-side checks off too (`split-unchecked:pico`) | Pico's check of the seam refuses before the tree; without it the tree or its root does |
 | SC | `aggregate` with no fault on the same directory | proved; `verify` accepts |
 | SV5 | a second run by its three commands: `prove --split … --execute-only`, `prove-leaf` (leaf 1 found, leaf 2 proved), `aggregate` | `verify` accepts; same `committed.bin` as SV1 |
+| SU | `cargo test --release -p pico-lean -- --ignored real_leaf_proofs` with `PICO_LEAN_PROVED_SPLIT` set to the directory of SV1 | every refusal of `check_leaf_roots` for its own reason, on real leaf proofs with one public value changed; a leaf's directory holds only its own proof; the tree stops at its claims on exchanged, missing and self-claiming leaf proofs. A SKIP line without `cargo` |
 
 The rules themselves are tested in `cargo test -p pico-lean`, through the same host path with the
-leaf check run in-process (`split::tests`, which needs no Lean toolchain except where noted):
+leaf check run in-process (`split::tests`, which needs no Lean toolchain except where noted).
+A test that needs what a clone does not hold is ignored by default and says what it needs:
+the two over generated exports (`PICO_LEAN_EXPORTS`, the directory `scripts/gen_exports.sh`
+wrote to) and the two over real leaf proofs (`PICO_LEAN_PROVED_SPLIT`, case SU above).
+`cargo test -p pico-lean -- --include-ignored` runs them; without its variable each prints
+what it needs and ends. In a build without the guest ELFs the tests that run a guest show as
+ignored, with that reason.
 
 | Test | What it holds |
 |---|---|
 | `every_cut_of_the_tracked_fixtures_gives_the_split_statement` | every two-leaf cut, one unit a leaf, and a new leaf at every second and every third unit, of `guest/statement/tests/split/Chain`, of `split/W` (accepted because a checked theorem is an axiom from then on) and of the two accepted `upstream/staged_*` exports |
-| `every_cut_of_the_examples_and_test_projects_gives_the_split_statement` | the same for both small examples, T1 (three variants), T2 and T2dup, from the exports `scripts/gen_exports.sh` writes (`PICO_LEAN_EXPORTS`; skipped when unset) |
-| `a_proof_that_unfolds_an_earlier_private_theorem_is_refused_in_every_cut` | `split/Unfold`: accepted by the single check and refused by every two-leaf cut, with the failing declaration's name in the private part only; `passes_without_sealing` says the advice applies |
-| `leaves_given_only_what_their_checks_look_up_give_the_split_statement` | every cut again with each leaf reduced to the declarations the profile saw its checks look up (and what the target's statement reaches): same statement, no reduced leaf refused, shorter assumed lists. And every such leaf followed with the checker's recorder: its check of each declaration returns as the unsplit check's does, having looked up the same declarations (the leaves of a cut, in order, give the unsplit run's list of declarations and lookups) |
+| `every_cut_of_the_examples_and_test_projects_gives_the_split_statement` | the same for both small examples, T1 (the solution and three variants), T2 and T2dup, from the exports `scripts/gen_exports.sh` writes (ignored by default; needs `PICO_LEAN_EXPORTS`) |
+| `the_table_of_a_real_export_estimates_what_each_leaf_loads`, `a_cut_from_budgets_is_checked_like_any_other` | on `split/Chain`: the cutter's table has a row for every unit the guest's code finds, under the same names; its estimate of a leaf's export is within a fifth of the export the pruner writes, and its estimate of the lengths of the leaf's lists is exact. A cut the cutter makes from a cycle budget passes the same check, and the aggregator's estimate counts every entry of every list |
+| `a_proof_that_unfolds_an_earlier_private_theorem_passes_one_run_and_is_refused_in_every_cut` | `split/Unfold`: accepted by the single check, which does not seal, and refused by every two-leaf cut, with the failing declaration's name in the private part only; `passes_without_sealing` says the advice applies |
+| `leaves_given_only_what_their_checks_look_up_give_the_split_statement`, `leaves_of_the_examples_given_only_what_their_checks_look_up_give_the_unsplit_statement` (the generated exports; ignored by default) | every cut again with each leaf reduced to the declarations the profile saw its checks look up (and what the target's statement reaches): same statement, no reduced leaf refused, shorter assumed lists. And every such leaf followed with the checker's recorder: its check of each declaration returns as the unsplit check's does, having looked up the same declarations (the leaves of a cut, in order, give the unsplit run's list of declarations and lookups) |
 | `a_reduced_leaf_refuses_the_declaration_a_sealed_run_refuses` | `split/Unfold`, which a check that seals refuses at one declaration (the single run does not seal, and accepts it): a reduced leaf that ends with it accepts the declarations before it with the same lookups as the whole run and refuses the same declaration, having looked up the same ones |
-| `a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_reach` | a table damaged so that a leaf's reduced input lacks what it needs: the leaf is refused by its own check, run again with its whole reach, counted (`refused_when_reduced`, `plan.json`) and reported with a warning; the undamaged run reports 0 |
+| `a_reduced_leaf_holds_the_special_names_the_checker_reads_without_a_lookup` | `split/Str`, three facts about string literals: their checks look up none of the names the checker reads a literal through, and every reduced leaf holds those names' declarations and is accepted as reduced |
+| `a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_reach`, `a_leaf_whose_whole_reach_is_over_the_heap_is_cut_and_not_refused` | a table damaged so that a leaf's reduced input lacks what it needs: the leaf is refused by its own check, run again with its whole reach, counted (`refused_when_reduced`, `plan.json`) and reported in the run's summary; the undamaged run reports 0. If the whole reach is over the heap, the leaf is cut in two and the run goes on |
+| `a_split_run_holds_the_statement_to_the_challenges_twice` | a split run compares the statement with the Challenge's twice: after the unsplit check, where a proof of another statement ends the run before any leaf is checked, and after the aggregator's walk. In both cases nothing of the split is stored |
+| `a_plan_is_not_made_over_leaf_proofs`, `prove::tests::prove_is_refused_over_leaf_proofs_before_anything_is_touched` | a directory that holds a leaf's `root.v3` is not cleared for a new plan, and the refusal names the two ways on; without a leaf proof it is cleared and made 0700; `prove` asks before it empties `public/` or exports |
+| `leaves_are_prepared_a_bounded_number_at_a_time`, `no_leaf_is_started_after_one_has_ended_the_run` | at most 8 leaves are in work at once whatever `--threads` says, and the terminal names that number; after a leaf's error, refusal or crash no further leaf is started |
+| `a_stored_split_reads_back_and_a_changed_one_is_refused` | `split::load` returns the stored split, and refuses another statement beside it, a plan that has lost a leaf, a record that is not the one its lists give, and a directory that holds no split |
+| `a_leaf_is_not_proved_without_its_own_count_within_the_limit` | `prove_leaves` does not prove a leaf that was never run in the emulator, nor one whose count is over the limit, of another chunk size or of another input; `--uncounted` admits none of the last three; a leaf number that does not exist is an error |
 | `a_tampered_leaf_input_is_refused_by_the_leaf_check` | a flipped Merkle sibling, a trailing byte, a missing witness entry: refused by `check_leaf`, with the host sending the input unexamined |
 | `a_declaration_passed_off_as_assumed_is_refused_by_the_aggregator` | a leaf told that a declaration it should check is assumed passes its own check and is refused by `aggregate` |
 | `the_aggregator_and_the_claims_refuse_lists_and_orders_no_leaf_run_gave` | a shortened list, swapped leaves, a dropped target leaf, another salt |
-| `a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused`, `a_leaf_measured_over_the_row_limit_is_cut_again` | the re-cut after a leaf precheck, and the refusal when one declaration alone is over a limit |
-| `cutter::tests` | the cutting rule on hand-made tables: a leaf filled to the row limit less the margin, the heap budget and the optional cap on cycles, the cost of loaded interfaces, shared terms, a reference priced at the width of the leaf's own tables, refusals by name, and that every unit is in exactly one leaf |
+| `a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused`, `a_leaf_measured_over_the_row_limit_is_cut_again`, `a_declaration_estimated_over_the_heap_is_run_and_not_refused` | the re-cut after a leaf precheck, the refusal when one declaration alone is over a limit in its own check, and that a declaration only estimated over the heap is run and accepted |
+| `cutter::tests` | the cutting rule on hand-made tables: a leaf filled to the row limit less the margin, the heap budget and the optional cap on cycles, the cost of loaded interfaces, shared terms, a reference priced at the width of the leaf's own tables, that no estimate of heap or rows refuses a unit, that every unit is in exactly one leaf, and that the printed plan names no declaration and gives no count of list entries |
 | `cutter::tests::the_fitted_model_predicts_measured_guest_runs`, `prove::tests::estimate_matches_measured_guest_runs` | the cycle model against 24 guest runs measured in the emulator (1.4 M to 280 G cycles): from 10% fewer to 13% more cycles than predicted above five million cycles; and against five runs of arithmetic on large numerals, where it is known to be off by up to a factor of two |
 | `the_emulators_count_decides_a_cut_and_a_refusal`, `a_leaf_whose_guest_disagrees_with_its_native_check_ends_the_run` | with a counter in place of the emulator: a leaf over the row limit by its count is cut until every leaf is within it, the counter is given each leaf's native record, one declaration alone over the limit is refused by name on the count, and a guest that does not commit the native record ends the run |
-| `leaf::tests::a_stored_count_admits_its_own_input_at_its_chunk_size_within_the_limit` | the count kept in a leaf's directory admits the leaf for proving only for the input it was taken on, at the chunk size it was taken at, and within the limit |
+| `leaf::tests::a_stored_count_admits_its_own_input_at_its_chunk_size_and_tier_within_the_limit`, `the_emulation_child_is_told_the_tier_to_count_for` | the count kept in a leaf's directory admits the leaf for proving only for the input it was taken on, by the leaf program that was run, at the chunk size and for the GPU memory tier it was taken at, and within the limit; another tier is an error of its own kind; the counting child is started with `PICO_GPU_MEM` set to the tier asked for |
+| `leaf::tests::a_leaf_is_checked_on_its_own_files_and_nothing_of_an_earlier_check_is_left`, `the_directories_of_a_split_are_their_owners_alone` | before a leaf is checked again its record, lists and count are removed; `private/split/` and every leaf's directory are 0700 |
+| `pico-lean/tests/leaf_children.rs`, `leaf_emulate.rs` | the real children on a fixture leaf: the leaf check passes at the heap it measured and ends with the heap model's exit at half of it; the leaf guest in the emulator commits the native record, fails against a changed one, and counts for the tier `PICO_GPU_MEM` names |
+| `pico-lean/tests/orphans.rs` | the precheck child, told to hang, ends when the process that started it is killed (Linux, `test-faults`) |
+| `rows::tests::chunks_as_the_sdk_does` | the counted run against the SDK's `execute_chunked`: the same committed bytes, cycles and chunk ends |
+| `prove::tests`: `a_split_refuses_elf_before_any_work`, `the_plan_of_a_split_names_the_two_commands_that_go_on`, `a_stored_split_keeps_the_chunk_size_of_its_plan`, `a_refused_aggregate_leaves_no_file_of_an_earlier_run`, `a_stored_split_is_opened_with_private_closed`, `a_split_that_commits_another_statement_writes_no_public_file`, `leaves_are_emulated_as_memory_allows` | what `prove`, `prove-leaf` and `aggregate` do around a split, each as its name says |
+| `prove::tests`: `without_split_the_tool_chooses_for_the_default_checker`, `the_estimate_decides_at_either_end_and_the_count_in_between`, `the_choice_is_stated_with_its_case_and_its_figures`, `a_dry_run_says_its_rows_or_why_they_were_not_counted`, `the_second_guest_is_allowed_a_multiple_of_the_default_guests_rows`; `onerun::tests`: `a_count_is_held_only_for_the_run_it_was_taken_on`, `the_kept_line_names_what_the_count_was_taken_on`; `rows::tests::the_count_stops_once_it_has_passed_its_limit` | the choice between one run and several parts: the three cases of the estimate of one run's global rows on both sides of each bound, the count where the estimate does not decide (always where a split is excluded), the line that states the choice, the count's record refused for another input, program, chunk size or memory tier, and a count that stops once it is over its limit |
+| `splitprove::tests`: `a_named_leaf_must_exist`, `a_file_that_is_no_proof_is_not_counted_as_a_leaf_proof`, `uncounted_is_offered_only_to_a_leaf_without_a_count`, `a_stage_run_in_a_child_has_no_peak_memory` | a leaf number that does not exist is an error; the leaf proofs counted are those that verify; the advice after a refused count; `stages.tsv` |
+| `exclusive::tests` (four) | the lock of an output directory, alone and shared; the lock of a leaf; a file written whole |
+| `splitprove::tests::picos_refusals_name_the_leaf`, `real_leaf_proofs_pico_refuses_what_the_aggregator_does_not_claim` (ignored by default; needs a proved split) | Pico's SDK refuses a run whose sub-proofs are not the aggregator's claims before anything is proved, and this tool's message names the leaf, counted from 1. Nothing in this repository gives Pico's circuits a wrong leaf proof: the SDK refuses first, and what the circuits refuse is held by Pico's own tests |
+| `verify::tests::a_proof_is_checked_only_under_an_id_the_verifier_gave`, `a_wrapped_proof_is_checked_under_each_id_given`, `a_wrapped_proof_of_another_program_of_this_build_is_named`; `main::tests::aggregate_offers_only_the_settings_it_uses`; `vkey::tests::only_the_single_run_guest_is_offered_elf` | `verify` with several `--vkey`; the flags of `aggregate`; `--elf` is named only for the single-run guest |
 
 ## Leak checks
 

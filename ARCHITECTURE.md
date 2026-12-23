@@ -956,10 +956,13 @@ gives only the second guest a new id leaves them valid.
 
 ## Tests
 
-- **Unit tests:** `cargo test` at the repository root runs the CLI's tests and the statement crate's
+- **Unit tests:** `cargo test` at the repository root runs the CLI's tests, the statement crate's
   tests (`guest/statement/src/tests.rs` and `guest/statement/tests/`, whose `upstream/` directory holds
-  reproducers of nanoda upstream issues). One CLI test checks every shipped example proof against
-  the program id the README states and against the recorded digest of its example's inputs.
+  reproducers of nanoda upstream issues) and the tests of the prebuilt ELFs (`guest/elf-tests`,
+  which run the guests in the emulator: give `--release`). One CLI test checks every shipped
+  example proof against the program id the README states and against the recorded digest of its
+  example's inputs. A test that needs generated exports or a proved split is ignored by default
+  and says what it needs (the matrix, "Split proofs").
 - **The second checker:** `cargo test` also runs `guest/conron/tests/both.rs`. Of the twelve
   inductive blocks of `guest/statement/tests/upstream` that Lean's kernel refuses, con-ron
   refuses nine for the block itself, among them the five that the vendored nanoda alone
@@ -976,9 +979,15 @@ gives only the second guest a new id leaves them valid.
   `pico-lean` built with `--features test-faults` (below). `PL_CHECKER=both` runs the same cases,
   except EP, against the second guest.
 - **Accepted proofs, per checker:** `tests/run_features.sh` (dry runs only).
-- **Split proofs:** `tests/run_split.sh` drives `prove --split always --execute-only` on the two
-  small examples (natively; needs the `test-faults` build); the rules are in the CLI's unit tests
-  (`split::tests`, `cutter::tests`). See "Split proofs" in the matrix.
+- **Split proofs:** `tests/run_split.sh` drives `prove --execute-only` with and without
+  `--split`, `prove-leaf --execute-only` and the refusals of `prove-leaf` and `aggregate` on the
+  two small examples (natively and with the guests in the emulator, no proof; needs the
+  `test-faults` build; run it with `NO_SKIP=1`). `tests/run_split_prove.sh` makes real proofs of
+  `examples/quick` in two leaves and gives the aggregator wrong leaf proofs (a build with
+  `test-faults` and without `cuda`; about 45 minutes on a 64-thread CPU host); its last case
+  runs the unit tests that need real leaf proofs (`PICO_LEAN_PROVED_SPLIT`). The rules are in
+  the CLI's unit tests (`split::tests`, `cutter::tests`, `leaf::tests`, `onerun::tests`). See
+  "Split proofs" in the matrix.
 - **Groth16:** `tests/run_groth16.sh` (slow; builds `pico-gnark` unless a backend is set).
 - **PLONK:** `tests/run_plonk.sh` (slow; the same backend; makes the unsafe test SRS and keys
   from it).
@@ -992,7 +1001,8 @@ gives only the second guest a new id leaves them valid.
 ### Test faults
 
 A `pico-lean` built with `--features test-faults` accepts `prove --fault <kind>:<arg>`
-(repeatable), so a negative case can reach the guest instead of being refused by the host. Without
+(repeatable), so a negative case can reach the guest instead of being refused by the host;
+`prove-leaf` and `aggregate` take the kinds that concern leaf proofs. Without
 the feature, `--fault` is hidden and refused. The kinds (`witness.rs`):
 
 | Kind | Effect |
@@ -1006,8 +1016,11 @@ the feature, `--fault` is hidden and refused. The kinds (`witness.rs`):
 | `dup-member:<name>` | duplicate a public entry |
 | `forge-env:<ndjson>` | build a consistent forged public environment (the real leaves with their own flags, plus every declaration of the given export marked axiom-clean) before pruning |
 | `force-private:<name>` / `force-public:<name>` | skip pruning and host policy; send the whole export with the named declarations forced private (empty proof) or public (real path) |
+| `raw-export:<ndjson>` | as `force-private` / `force-public`, but the guest gets that file's records unpruned and unparsed, only encoded to its binary form; the witness still comes from `--export` |
+| `no-expect:` | the target need not be in the Challenge: `prove` skips the expected statement and reports what the guest committed (`--execute-only --skip-precheck` only) |
 | `precheck-hang:` | make the precheck child echo its input to its log and never return, to exercise `--precheck-timeout` |
 | `split-at:<p>,<q>,...` | check the proof in several parts with a new leaf at each of these positions of the private units, whatever the budgets say |
+| `split-whole-reach:` | give every leaf all the declarations its units reach, not only those its checks look up |
 | `leaf-witness-flip:<p>` | flip a byte of the witness of the leaf that starts at position `p`, after the host built it |
 | `leaf-root:<n>=<file>`, `leaf-roots-swap:<n>,<m>`, `leaf-root-drop:<n>` | give the aggregator this file as the proof of leaf `n`, two leaf proofs exchanged, or one left out |
 | `split-unchecked:own`, `split-unchecked:pico` | leave out pico-lean's comparison of the aggregator's claims with the leaf proofs, so that a wrong leaf proof reaches Pico; with `pico`, Pico's host-side checks too, so that it reaches the circuits |
