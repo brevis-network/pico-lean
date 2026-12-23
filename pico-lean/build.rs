@@ -6,8 +6,9 @@ use std::{
 
 fn main() {
     // Embed the committed guest ELFs when they exist, so an installed `pico-lean` carries the
-    // programs whose vkeys verifiers pin: the default guest, and the guest of `--checker both`.
-    // Without one, `prove` and `vkey` need `--elf` for that checker.
+    // programs whose ids verifiers pin: the default guest, the guest of `--checker both`, and
+    // the leaf and the aggregator of a proof made in several parts. Without one, `prove` and
+    // `vkey` need `--elf` for that program.
     for (file, cfg, var) in [
         (
             "pico-lean-guest.elf",
@@ -18,6 +19,16 @@ fn main() {
             "pico-lean-guest-both.elf",
             "pico_lean_embedded_elf_both",
             "PICO_LEAN_GUEST_BOTH_ELF",
+        ),
+        (
+            "pico-lean-leaf.elf",
+            "pico_lean_embedded_elf_leaf",
+            "PICO_LEAN_LEAF_ELF",
+        ),
+        (
+            "pico-lean-agg.elf",
+            "pico_lean_embedded_elf_agg",
+            "PICO_LEAN_AGG_ELF",
         ),
     ] {
         let elf = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

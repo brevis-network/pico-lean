@@ -516,15 +516,28 @@ mod tests {
     }
 
     #[test]
-    fn heap_size_of_the_shipped_guest() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../guest/elf/pico-lean-guest.elf");
-        let Ok(elf) = std::fs::read(p) else { return };
-        // `_heap_start` 0x2ce050 to `_heap_end` 0x777f0000 in the shipped ELF.
-        assert_eq!(guest_heap_bytes(&elf).unwrap(), 0x777f_0000 - 0x2c_e050);
-        // Program headers past the end of the file are an error, not a panic.
-        let mut bad = elf[..64].to_vec();
-        bad[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(guest_heap_bytes(&bad).is_err());
+    fn heap_size_of_the_shipped_guests() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../guest/elf");
+        for name in [
+            "pico-lean-guest.elf",
+            "pico-lean-leaf.elf",
+            "pico-lean-agg.elf",
+        ] {
+            let Ok(elf) = std::fs::read(dir.join(name)) else {
+                continue;
+            };
+            // The heap runs from `_heap_start`, where the image ends (2 to 4 MiB up), to
+            // `_heap_end` 0x777f0000. `guest/elf-tests` holds each ELF's `_heap_start` to the end
+            // of its image, so no address of one build is written here.
+            let heap = guest_heap_bytes(&elf).unwrap();
+            assert!(
+                (0x777f_0000 - 0x40_0000..=0x777f_0000 - 0x20_0000).contains(&heap),
+                "{name}: {heap:#x}"
+            );
+            // Program headers past the end of the file are an error, not a panic.
+            let mut bad = elf[..64].to_vec();
+            bad[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(guest_heap_bytes(&bad).is_err());
+        }
     }
 }

@@ -171,11 +171,16 @@ enum Cmd {
     },
     /// Print the guest program id (vkey) verifiers pin: the whitelist-mode `vm_vk` digest of the ELF.
     Vkey {
-        /// An ELF to print the id of, instead of the embedded guest `--checker` selects.
-        #[arg(long, conflicts_with = "checker")]
+        /// An ELF to print the id of, instead of the embedded program `--checker` or `--program`
+        /// selects.
+        #[arg(long, conflicts_with_all = ["checker", "program"])]
         elf: Option<PathBuf>,
         #[command(flatten)]
         checker_arg: CheckerArg,
+        /// Which embedded program: the single-run guest of `--checker`, or the leaf or the
+        /// aggregator of a proof made in several parts, which exist for the default checker only.
+        #[arg(long, value_enum, default_value = "single", conflicts_with = "checker")]
+        program: vkey::Program,
     },
     /// Decode a committed.bin into PublicStatement JSON.
     Decode { committed: PathBuf },
@@ -307,9 +312,16 @@ fn run(cmd: Cmd) -> ExitCode {
             );
             Ok(())
         })(),
-        Cmd::Vkey { elf, checker_arg } => (|| {
+        Cmd::Vkey {
+            elf,
+            checker_arg,
+            program,
+        } => (|| {
             let given = elf.is_some();
-            let elf = checker_arg.checker.load_elf(elf.as_deref())?;
+            let elf = match program {
+                vkey::Program::Single => checker_arg.checker.load_elf(elf.as_deref())?,
+                other => other.embedded_elf()?.to_vec(),
+            };
             let vkey = vkey::vkey_of_elf(&elf)?;
             println!("{vkey}");
             eprintln!("(BN254 form: {})", vkey::vkey_hash_bn254(&vkey)?);
@@ -601,6 +613,12 @@ mod tests {
         assert_eq!(env_args.public_modules, ["A.B", "C"]);
         parse(&["vkey"]).unwrap();
         parse(&["vkey", "--elf", "g.elf"]).unwrap();
+        for program in ["single", "leaf", "agg"] {
+            parse(&["vkey", "--program", program]).unwrap();
+        }
+        assert!(parse(&["vkey", "--program", "other"]).is_err());
+        assert!(parse(&["vkey", "--program", "leaf", "--elf", "g.elf"]).is_err());
+        assert!(parse(&["vkey", "--program", "leaf", "--checker", "both"]).is_err());
         parse(&["decode", "committed.bin"]).unwrap();
         assert!(parse(&["statement", "C.lean"]).is_err());
     }
