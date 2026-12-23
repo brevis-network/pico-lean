@@ -257,19 +257,27 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
     })
 }
 
-/// Run the leaves at `pending`, `job.jobs` at a time; results in the order of `pending`.
+/// Run the leaves at `pending`, `job.jobs` at a time; results in the order of `pending`. Once
+/// a leaf has ended the run (an error, a refusal or a crash), no further leaf is started: a
+/// leaf's check and its emulation can take minutes each, and the run fails either way. A leaf
+/// that was not started has no result.
 fn run_pending(
     job: &Job<'_>,
     runner: &dyn Runner,
     slots: &[Slot],
     pending: &[usize],
-) -> Vec<Result<Ran, Failure>> {
+) -> Vec<Option<Result<Ran, Failure>>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let next = Mutex::new(0);
+    let over = AtomicBool::new(false);
     let results: Vec<Mutex<Option<Result<Ran, Failure>>>> =
         pending.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..job.jobs.clamp(1, pending.len().max(1)) {
             scope.spawn(|| loop {
+                if over.load(Ordering::Relaxed) {
+                    break;
+                }
                 let k = {
                     let mut next = next.lock().unwrap();
                     *next += 1;
@@ -277,13 +285,23 @@ fn run_pending(
                 };
                 let Some(&slot) = pending.get(k) else { break };
                 let ran = run_one(job, runner, &slots[slot].units);
+                let ends_the_run = match &ran {
+                    Ok(ran) => matches!(
+                        ran.outcome,
+                        Outcome::Refused { .. } | Outcome::Crashed { .. }
+                    ),
+                    Err(_) => true,
+                };
+                if ends_the_run {
+                    over.store(true, Ordering::Relaxed);
+                }
                 *results[k].lock().unwrap() = Some(ran);
             });
         }
     });
     results
         .into_iter()
-        .map(|r| r.into_inner().unwrap().expect("every pending leaf was run"))
+        .map(|r| r.into_inner().unwrap())
         .collect()
 }
 
@@ -335,6 +353,9 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
         // From the last leaf to the first, so that cutting one in two moves no leaf that is
         // still to be looked at.
         for (&i, result) in pending.iter().zip(ran).rev() {
+            // A leaf that was not started: another one has ended the run, and its result
+            // comes up in this loop.
+            let Some(result) = result else { continue };
             let Ran {
                 outcome,
                 export_bytes,

@@ -894,6 +894,40 @@ fn a_plan_is_not_made_over_leaf_proofs() {
     std::fs::remove_dir_all(&out).unwrap();
 }
 
+/// Refuses every leaf, and counts the leaves it was given.
+struct RefusesAll(std::sync::atomic::AtomicUsize);
+
+impl Runner for RefusesAll {
+    fn run(&self, _units: &Range<usize>, _input: &LeafInput) -> anyhow::Result<Outcome> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Outcome::Refused {
+            at: None,
+            why: "refused".into(),
+        })
+    }
+}
+
+#[test]
+fn no_leaf_is_started_after_one_has_ended_the_run() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let all: Vec<usize> = (1..case.units()).collect();
+    let leaves = cutter::leaves_at(&case.built.table, &case.built.model, &case.budgets, &all);
+    assert!(leaves.len() > 4);
+    // One leaf at a time: the first is refused, and the others are never run.
+    let job = Job {
+        jobs: 1,
+        ..case.job()
+    };
+    let runner = RefusesAll(Default::default());
+    let refused = check(&job, leaves, &runner).unwrap_err();
+    assert!(
+        refused.public.contains("the check of leaf 1 of"),
+        "{}",
+        refused.public
+    );
+    assert_eq!(runner.0.into_inner(), 1);
+}
+
 /// Changes a leaf's input before its check runs: what a dishonest host would send.
 struct Tamper<F>(F);
 
