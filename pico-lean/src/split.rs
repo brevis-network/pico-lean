@@ -11,7 +11,7 @@
 //! aggregator guest is given `Checked::request`.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -40,6 +40,8 @@ pub struct Job<'a> {
     pub budgets: &'a Budgets,
     /// The position, in checked order, of the private unit that holds each private name.
     pub position_of: &'a HashMap<String, usize>,
+    /// The name keys of every unit's declarations, by the unit's index in the table.
+    pub keys: &'a [Vec<Vec<u8>>],
     /// Leaf checks to run at once.
     pub jobs: usize,
     /// Whether a leaf whose check is refused is joined to the leaf before it and tried again.
@@ -66,6 +68,9 @@ pub struct LeafDone {
     pub estimate: LeafEstimate,
     pub measured: Option<Measured>,
     pub checked: LeafChecked,
+    /// Whether the leaf was given everything its units reach, because its check did not pass
+    /// with only what the profile saw its checks look up.
+    pub whole_reach: bool,
 }
 
 /// A split whose leaves and aggregator all accept.
@@ -78,6 +83,8 @@ pub struct Checked {
     pub statement: PublicStatement,
     /// What happened to the cut on the way, for the terminal: no private name in it.
     pub notes: Vec<String>,
+    /// Whether the leaves were given only what their checks look up.
+    pub by_lookups: bool,
 }
 
 /// Why a split check stopped. `private` can name declarations and goes to the private log.
@@ -149,6 +156,7 @@ struct Slot {
     units: Range<usize>,
     estimate: LeafEstimate,
     done: Option<(LeafChecked, Option<Measured>)>,
+    whole_reach: bool,
 }
 
 /// What one run of a leaf came to, with the failed declaration already placed.
@@ -157,11 +165,55 @@ struct Ran {
     export_bytes: u64,
     /// The declaration whose check did not return: its name, and its unit's position.
     at: Option<(String, Option<usize>)>,
+    /// The leaf was run a second time, with everything its units reach.
+    whole_reach: bool,
+}
+
+/// The name keys of the declarations the leaf of `units` is given beside its own: those of the
+/// units its checks looked up in the profile run and, in the leaf that establishes the target,
+/// of the units the target's statement reaches. `None` when leaves are given everything their
+/// units reach.
+pub fn wanted(job: &Job<'_>, units: &Range<usize>) -> Option<HashSet<Vec<u8>>> {
+    let t = job.table;
+    if !t.by_lookups {
+        return None;
+    }
+    let mut wanted = HashSet::new();
+    for &unit in &t.private[units.clone()] {
+        let statement = t.target.as_ref().filter(|(target, _)| *target == unit);
+        let statement = statement.map_or(&[][..], |(_, reached)| reached);
+        for &given in t.units[unit as usize].lookups.iter().chain(statement) {
+            wanted.extend(job.keys[given as usize].iter().cloned());
+        }
+    }
+    Some(wanted)
 }
 
 fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<Ran, Failure> {
-    let input = LeafInput::build(job.guest_export, job.tree, job.request, units.clone())?;
-    let outcome = runner.run(units, &input)?;
+    let build = |wanted: Option<&HashSet<Vec<u8>>>| {
+        LeafInput::build(
+            job.guest_export,
+            job.tree,
+            job.request,
+            units.clone(),
+            wanted,
+        )
+    };
+    let wanted = wanted(job, units);
+    let mut input = build(wanted.as_ref())?;
+    let mut outcome = runner.run(units, &input)?;
+    // The leaf's check on its reduced input is the gate: the guest will run the same check on
+    // the same bytes. If it is refused, the leaf is tried with everything its units reach,
+    // which the reduction may have cut into (the check can differ from the profile's where an
+    // earlier private theorem is an axiom here).
+    let mut whole_reach = false;
+    if wanted.is_some() && matches!(outcome, Outcome::Refused { .. }) {
+        let whole = build(None)?;
+        let again = runner.run(units, &whole)?;
+        if matches!(again, Outcome::Accepted { .. }) {
+            (input, outcome, whole_reach) = (whole, again, true);
+        }
+    }
     let at = match &outcome {
         Outcome::OutOfHeap { at } | Outcome::Refused { at, .. } => *at,
         _ => None,
@@ -174,6 +226,7 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
         outcome,
         export_bytes: input.export.len() as u64,
         at,
+        whole_reach,
     })
 }
 
@@ -234,6 +287,7 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
             units: l.units,
             estimate: l.estimate,
             done: None,
+            whole_reach: false,
         })
         .collect();
     // Positions where no new leaf may start.
@@ -243,6 +297,7 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
         estimate: cutter::estimate(job.table, job.model, job.budgets, units.clone()),
         units,
         done: None,
+        whole_reach: false,
     };
     for _ in 0..max_rounds(job.table.private.len()) {
         let pending: Vec<usize> = (0..slots.len())
@@ -267,7 +322,16 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                 outcome,
                 export_bytes,
                 at,
+                whole_reach,
             } = result?;
+            if whole_reach {
+                notes.push(format!(
+                    "leaf {} was given every declaration its own reach: with only those its \
+                     checks looked up in the profile run, its check did not pass",
+                    i + 1
+                ));
+                slots[i].whole_reach = true;
+            }
             let units = slots[i].units.clone();
             let halves = |glued: &BTreeSet<usize>| {
                 cutter::halve(job.table, &units, |p| !glued.contains(&p))
@@ -427,6 +491,7 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                 estimate: s.estimate,
                 measured,
                 checked,
+                whole_reach: s.whole_reach,
             }
         })
         .collect();
@@ -438,6 +503,7 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
         request,
         statement,
         notes,
+        by_lookups: job.table.by_lookups,
     })
 }
 
@@ -478,6 +544,7 @@ impl Checked {
                     "established": l.checked.established.len(),
                     "assumed": l.checked.assumed.len(),
                     "reports_target": l.checked.record.target.is_some(),
+                    "given_its_whole_reach": l.whole_reach || !self.by_lookups,
                     "public": l.estimate.public,
                     "estimated": {
                         "export_bytes": l.estimate.export_bytes,
@@ -537,6 +604,9 @@ pub struct RunArgs<'a> {
     pub limit: Duration,
     /// Leaf checks to run at once.
     pub jobs: usize,
+    /// Whether a leaf is given only the declarations its checks look up (the default), or
+    /// everything its units reach.
+    pub by_lookups: bool,
     /// Testing: start a new leaf at each of these positions, whatever the budgets say.
     pub cuts: Option<Vec<usize>>,
     /// Testing: flip a byte of the witness of the leaf that starts at this position.
@@ -587,7 +657,16 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
     );
     let built = stmt::pubenv::private_units(a.guest_export, a.tree)
         .map_err(anyhow::Error::from)
-        .and_then(|private| crate::table::build(a.guest_export, a.binary_len, private, &profile))
+        .and_then(|private| {
+            crate::table::build(
+                a.guest_export,
+                a.binary_len,
+                private,
+                &profile,
+                &a.request.target,
+                a.by_lookups,
+            )
+        })
         .map_err(|e| {
             let log = private_log("table.log", &format!("{e:#}"));
             anyhow::anyhow!(
@@ -660,6 +739,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         a.dir.display()
     );
     let children = crate::leaf::Children {
+        exe: std::env::current_exe()?,
         root: a.dir.to_path_buf(),
         heap_limit: if a.enforce_heap { a.guest_heap } else { 0 },
         limit: a.limit,
@@ -673,6 +753,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         model: &built.model,
         budgets: &budgets,
         position_of: &built.position_of,
+        keys: &built.keys,
         jobs: a.jobs,
         // The profile run above is the unsplit check, and it accepted this proof.
         move_cuts: true,

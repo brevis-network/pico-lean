@@ -66,6 +66,9 @@ pub mod faults {
             .map(Some)
     }
 
+    // `split-whole-reach:` (no argument): give every leaf all the declarations its units reach,
+    // not only those its checks look up. Read where the split is set up (`prove.rs`).
+
     /// `leaf-witness-flip:<p>`: flip a byte of the witness of the leaf that starts at position
     /// `p`, after the host has built it.
     pub fn leaf_witness_flip(faults: &[String]) -> Result<Option<usize>> {
@@ -188,7 +191,7 @@ pub mod faults {
             // applied before/instead of pruning, or to the expected statement
             "forge-env" | "force-private" | "force-public" | "raw-export" | "no-expect" => {}
             // applied to the split of the proof into leaves
-            "split-at" | "leaf-witness-flip" => {}
+            "split-at" | "leaf-witness-flip" | "split-whole-reach" => {}
             "env-root" => req.public_env_root = crate::public::decode32(arg)?,
             "whitelist-add" => {
                 let mut extra = stmt::axiom_whitelist_from(export, &[arg])?;

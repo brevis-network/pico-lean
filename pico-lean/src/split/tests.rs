@@ -95,6 +95,8 @@ impl Case {
             binary.len() as u64,
             private_units(&pruned.export, &tree).unwrap(),
             &Profile::default(),
+            target,
+            false,
         )
         .unwrap();
         Case {
@@ -111,6 +113,57 @@ impl Case {
         }
     }
 
+    /// The same case with its leaves given only what their checks look up: the unsplit check
+    /// is run once with the checker's recorder, as the profile run does, and the table built
+    /// from the lookups of every check. Nothing else of a profile is measured.
+    fn by_lookups(mut self) -> Self {
+        use crate::{profile::Row, stmt::pubenv::lookup::Lookups, stmt::CheckEvent};
+        let binary = stmt::encode_export(&self.guest_export).unwrap();
+        let declarations = self.witness.public.len() + self.witness.private.len();
+        let profile = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name(QUIET.into())
+                .stack_size(256 << 20)
+                .spawn_scoped(scope, || {
+                    let mut profile = Profile::default();
+                    Lookups::new(declarations).record(|| {
+                        stmt::check_export_binary_observed(
+                            &self.request,
+                            &binary,
+                            &self.witness,
+                            &mut |event| match event {
+                                CheckEvent::Before(_) => Lookups::take(|_| {}),
+                                CheckEvent::After(index) => Lookups::take(|found| {
+                                    profile.rows.push(Row {
+                                        index: index as u64,
+                                        ..Row::default()
+                                    });
+                                    profile.lookups.push(found.to_vec());
+                                }),
+                                _ => {}
+                            },
+                        )
+                        .unwrap()
+                    });
+                    profile
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        self.built = table::build(
+            &self.guest_export,
+            binary.len() as u64,
+            private_units(&self.guest_export, &self.tree).unwrap(),
+            &profile,
+            &self.request.target,
+            true,
+        )
+        .unwrap();
+        assert!(self.built.table.by_lookups);
+        self
+    }
+
     /// The number of private units.
     fn units(&self) -> usize {
         self.built.table.private.len()
@@ -125,6 +178,7 @@ impl Case {
             model: &self.built.model,
             budgets: &self.budgets,
             position_of: &self.built.position_of,
+            keys: &self.built.keys,
             jobs: 4,
             move_cuts,
         }
@@ -284,6 +338,7 @@ fn the_table_of_a_real_export_estimates_what_each_leaf_loads() {
                 &case.tree,
                 &case.request,
                 leaf.units.clone(),
+                None,
             )
             .unwrap();
             let (real, estimated) = (input.export.len() as f64, leaf.estimate.export_bytes as f64);
@@ -388,6 +443,111 @@ fn a_check_that_needs_an_earlier_proof_moves_the_cut() {
     let kept = case.split(&[theorem], &InProcess, true).unwrap();
     assert!(kept.notes.is_empty());
     assert_eq!(kept.leaves.len(), 2);
+}
+
+/// What the leaves of a split load in all: their exports' declarations beside their own, and
+/// the entries of their assumed lists.
+fn loaded(case: &Case, split: &Checked) -> (u64, usize) {
+    let public: u64 = split.leaves.iter().map(|l| l.estimate.public).sum();
+    let assumed: usize = split.leaves.iter().map(|l| l.checked.assumed.len()).sum();
+    let _ = case;
+    (public, assumed)
+}
+
+#[test]
+fn leaves_given_only_what_their_checks_look_up_give_the_unsplit_statement() {
+    // Every cut again, with every leaf reduced to what the profile saw its checks look up, the
+    // target's statement apart. `every_cut_agrees` requires that no leaf had to be given its
+    // whole reach: each reduced leaf passed its own check.
+    let mut tried = 0;
+    let chain = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target").by_lookups();
+    tried += every_cut_agrees("Chain", &chain);
+    for (file, target) in [
+        ("staged_containers", "Staged.c"),
+        ("staged_private_inductives", "Staged.t"),
+    ] {
+        let case = Case::all_private(&tracked("upstream", file), target).by_lookups();
+        tried += every_cut_agrees(file, &case);
+    }
+    for (file, namespace, target) in [
+        ("EX-quick-MyProof.ndjson", "Quick", "Quick.eq_chain"),
+        (
+            "EX-sum-list-reverse-MyProof.ndjson",
+            "Bar",
+            "Bar.sumList_reverse",
+        ),
+        ("T1-solution.ndjson", "Foo", "Foo.my_add_comm"),
+        ("T1-posinductives.ndjson", "Foo", "Foo.my_add_comm"),
+        ("T1-privinductive.ndjson", "Foo", "Foo.my_add_comm"),
+        ("T2-solution.ndjson", "Bar", "Bar.sumList_reverse"),
+        ("T2dup-solution.ndjson", "Bar", "Bar.sumList_reverse"),
+    ] {
+        let Some(export) = generated(file) else {
+            eprintln!("generated exports skipped: set PICO_LEAN_EXPORTS");
+            break;
+        };
+        let case = Case::new(&export, &[namespace], target).by_lookups();
+        tried += every_cut_agrees(file, &case);
+    }
+    eprintln!("{tried} splits with leaves given only what their checks look up");
+
+    // What it saves, one unit a leaf: fewer public declarations loaded, and assumed lists that
+    // hold only what is used. The lists a leaf commits to are those of its reduced export.
+    let whole = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let all: Vec<usize> = (1..whole.units()).collect();
+    let by_reach = whole.split(&all, &InProcess, false).unwrap();
+    let by_lookups = chain.split(&all, &InProcess, false).unwrap();
+    let (reach, lookups) = (loaded(&whole, &by_reach), loaded(&chain, &by_lookups));
+    eprintln!("Chain, one unit a leaf: {reach:?} by reach, {lookups:?} by lookups");
+    assert!(
+        lookups.0 < reach.0 && lookups.1 <= reach.1,
+        "{reach:?} {lookups:?}"
+    );
+    for leaf in &by_lookups.leaves {
+        assert_eq!(leaf.checked.assumed.len() as u64, leaf.estimate.assumed);
+        assert!(!leaf.whole_reach);
+    }
+    assert_eq!(by_lookups.statement, by_reach.statement);
+}
+
+#[test]
+fn a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_reach() {
+    let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target").by_lookups();
+    let want = case.unsplit().unwrap();
+    let cut = case.units() / 2;
+    // The table forgets everything the second leaf's checks look up: its reduced export holds
+    // its own declarations and nothing else, and its check cannot pass.
+    for position in cut..case.units() {
+        let unit = case.built.table.private[position] as usize;
+        case.built.table.units[unit].lookups.clear();
+    }
+    let alone = LeafInput::build(
+        &case.guest_export,
+        &case.tree,
+        &case.request,
+        cut..case.units(),
+        wanted(&case.job(false), &(cut..case.units())).as_ref(),
+    )
+    .unwrap();
+    let run = InProcess.run(&(cut..case.units()), &alone).unwrap();
+    assert!(
+        matches!(run, Outcome::Refused { .. }),
+        "the reduced leaf was not refused"
+    );
+    // The split notices and gives that leaf its whole reach; the other leaf stays reduced.
+    let split = case.split(&[cut], &InProcess, false).unwrap();
+    assert_eq!(split.statement.encode(), want);
+    assert_eq!(split.notes.len(), 1, "{:?}", split.notes);
+    assert!(split.notes[0].contains("leaf 2 was given every declaration"));
+    assert!(!split.leaves[0].whole_reach && split.leaves[1].whole_reach);
+    assert_eq!(
+        split.plan_json()["leaves"][1]["given_its_whole_reach"],
+        true
+    );
+    assert_eq!(
+        split.plan_json()["leaves"][0]["given_its_whole_reach"],
+        false
+    );
 }
 
 /// Changes a leaf's input before its check runs: what a dishonest host would send.
@@ -623,25 +783,34 @@ fn a_leaf_measured_over_the_row_limit_is_cut_again() {
     );
 }
 
-/// The plan the cutter gives for an input profiled elsewhere, without running a leaf: for
+/// The plan the cutter gives for an input profiled elsewhere, without running its leaves: for
 /// looking at inputs too large to check in a test.
 ///
 /// `PICO_LEAN_PLAN_DIR` holds the unsplit guest input as `prove` leaves it in `private/`
-/// (`guest-export.ndjson`, `guest-export.bin`, `witness.bin`) and `profile.txt`, which
+/// (`guest-export.ndjson`, `guest-export.bin`, `request.bin`, `witness.bin`) and `profile.txt`
+/// with `profile.txt.lookups`, which
 /// `pico-lean __profile guest-export.bin request.bin witness.bin profile.txt` writes.
-/// `PICO_LEAN_PLAN_CYCLES` is the cycle budget of a leaf (default: the tool's). With
-/// `PICO_LEAN_PLAN_CUTS`, a file of lines `<first> <end>` in declaration indices of the export,
-/// the leaves are those and not the cutter's.
+///
+/// - `PICO_LEAN_PLAN_CYCLES`: the cycle budget of a leaf (default: the tool's).
+/// - `PICO_LEAN_PLAN_LOAD=reach`: give a leaf everything its units reach, not only what its
+///   checks look up.
+/// - `PICO_LEAN_PLAN_CUTS`: a file of lines `<first> <end>` in declaration indices of the
+///   export; the leaves are those and not the cutter's.
+/// - `PICO_LEAN_PLAN_RUN`: leaves to build and check natively, as indices or `first`, `middle`,
+///   `last`, separated by commas. Needs `env.json` in the directory (the public environment, as
+///   `prove` caches it) and `PICO_LEAN_BIN`, a `pico-lean` of this checkout to run as the child.
 #[test]
 #[ignore = "needs PICO_LEAN_PLAN_DIR"]
 fn plan_of_a_profiled_input() {
     use crate::prove::millions;
-    let dir = PathBuf::from(std::env::var_os("PICO_LEAN_PLAN_DIR").expect("PICO_LEAN_PLAN_DIR"));
+    let var = |name: &str| std::env::var(name).ok();
+    let dir = PathBuf::from(var("PICO_LEAN_PLAN_DIR").expect("PICO_LEAN_PLAN_DIR"));
     let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     let guest_export = read("guest-export.ndjson");
     let binary_len = std::fs::metadata(dir.join("guest-export.bin"))
         .unwrap()
         .len();
+    let request = stmt::decode_request(&read("request.bin")).unwrap();
     let profile = Profile::read(&dir.join("profile.txt")).unwrap();
     // The private units, in checked order: those the witness lists as private.
     let witness = stmt::decode_witness(&read("witness.bin")).unwrap();
@@ -662,7 +831,16 @@ fn plan_of_a_profiled_input() {
             keys: a.keys[s..e].to_vec(),
         })
         .collect();
-    let built = table::build(&guest_export, binary_len, private, &profile).unwrap();
+    let by_lookups = var("PICO_LEAN_PLAN_LOAD").as_deref() != Some("reach");
+    let built = table::build(
+        &guest_export,
+        binary_len,
+        private,
+        &profile,
+        &request.target,
+        by_lookups,
+    )
+    .unwrap();
     let (t, m) = (&built.table, &built.model);
 
     let elf = format!(
@@ -670,22 +848,27 @@ fn plan_of_a_profiled_input() {
         env!("CARGO_MANIFEST_DIR")
     );
     let guest_heap = crate::heapsim::guest_heap_bytes(&std::fs::read(elf).unwrap()).unwrap();
-    let cycles = std::env::var("PICO_LEAN_PLAN_CYCLES")
-        .map_or(cutter::DEFAULT_LEAF_CYCLES, |c| c.parse().unwrap());
     let b = Budgets {
-        cycles,
+        cycles: var("PICO_LEAN_PLAN_CYCLES")
+            .map_or(cutter::DEFAULT_LEAF_CYCLES, |c| c.parse().unwrap()),
         heap: guest_heap / 100 * cutter::DEFAULT_LEAF_HEAP_PERCENT,
         heap_alone: guest_heap,
         row_limit: rows::LIMIT,
         chunk_log2: 23,
     };
     println!(
-        "{} private declarations in {} units, {} public; export {} bytes; loading scale {:.3}",
+        "{} private declarations in {} units, {} public; export {} bytes; loading scale {:.3}; \
+         a leaf is given {}",
         built.position_of.len(),
         t.private.len(),
         a.keys.len() - built.position_of.len(),
         binary_len,
-        m.load_scale
+        m.load_scale,
+        if t.by_lookups {
+            "what its checks look up"
+        } else {
+            "everything its units reach"
+        }
     );
     println!(
         "in one run: guest heap {} MiB; about {} cycles, {} of it loading",
@@ -693,7 +876,7 @@ fn plan_of_a_profiled_input() {
         millions(m.cycles(profile.bytes, binary_len)),
         millions(m.cycles(profile.ready.bytes, binary_len))
     );
-    let leaves = match std::env::var_os("PICO_LEAN_PLAN_CUTS") {
+    let leaves = match var("PICO_LEAN_PLAN_CUTS") {
         None => cutter::cut(t, m, &b).unwrap_or_else(|r| {
             panic!(
                 "{}; the declaration: {:?}",
@@ -748,5 +931,80 @@ fn plan_of_a_profiled_input() {
             e.loading,
             e.heap
         );
+    }
+
+    // Build and check the leaves asked for, each as planned and, where the plan gives a leaf
+    // only what its checks look up, once more with everything its units reach.
+    let Some(run) = var("PICO_LEAN_PLAN_RUN") else {
+        return;
+    };
+    let env: crate::public::PublicEnv = serde_json::from_slice(&read("env.json")).unwrap();
+    let tree = env.tree().unwrap();
+    assert_eq!(
+        tree.root(),
+        request.public_env_root,
+        "env.json is another environment"
+    );
+    let job = Job {
+        guest_export: &guest_export,
+        tree: &tree,
+        request: &request,
+        table: t,
+        model: m,
+        budgets: &b,
+        position_of: &built.position_of,
+        keys: &built.keys,
+        jobs: 1,
+        move_cuts: false,
+    };
+    let children = |name: &str| crate::leaf::Children {
+        exe: PathBuf::from(var("PICO_LEAN_BIN").expect("PICO_LEAN_BIN")),
+        root: dir.join(name),
+        heap_limit: guest_heap,
+        limit: std::time::Duration::from_secs(3600),
+        corrupt: None,
+    };
+    println!(
+        "run\tleaf\tgiven\texport_bytes\twitness_bytes\testablished\tassumed\tbytes\t\
+         load_bytes\tcycles\tloading\theap"
+    );
+    for which in run.split(',') {
+        let i = match which {
+            "first" => 0,
+            "middle" => leaves.len() / 2,
+            "last" => leaves.len() - 1,
+            n => n.parse().unwrap(),
+        };
+        let units = leaves[i].units.clone();
+        let wanted = wanted(&job, &units);
+        let mut inputs = vec![("lookups", wanted.as_ref())];
+        if wanted.is_none() {
+            inputs.clear();
+        }
+        inputs.push(("reach", None));
+        for (given, wanted) in inputs {
+            let input =
+                LeafInput::build(&guest_export, &tree, &request, units.clone(), wanted).unwrap();
+            let run = children(&format!("run-{given}"))
+                .run(&units, &input)
+                .unwrap();
+            let Outcome::Accepted { checked, measured } = run else {
+                println!("run\t{i}\t{given}\tREFUSED");
+                continue;
+            };
+            let measured = measured.unwrap();
+            let export_bytes = input.export.len() as u64;
+            println!(
+                "run\t{i}\t{given}\t{export_bytes}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                input.witness.len(),
+                checked.established.len(),
+                checked.assumed.len(),
+                measured.bytes,
+                measured.load_bytes,
+                m.cycles(measured.bytes, export_bytes),
+                m.cycles(measured.load_bytes, export_bytes),
+                measured.heap_peak
+            );
+        }
     }
 }

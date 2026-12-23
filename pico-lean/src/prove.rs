@@ -433,12 +433,13 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         eprintln!("checking the proof in several parts: {reason}");
         let expected = expected.as_ref().context("no expected statement")?;
         #[cfg(feature = "test-faults")]
-        let (cuts, corrupt_leaf) = (
+        let (cuts, corrupt_leaf, by_lookups) = (
             crate::witness::faults::split_at(&a.faults)?,
             crate::witness::faults::leaf_witness_flip(&a.faults)?,
+            !a.faults.iter().any(|f| f == "split-whole-reach:"),
         );
         #[cfg(not(feature = "test-faults"))]
-        let (cuts, corrupt_leaf) = (None, None);
+        let (cuts, corrupt_leaf, by_lookups) = (None, None, true);
         let jobs = a.threads.map_or_else(
             || std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
             |n| n.get(),
@@ -462,6 +463,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             chunk_log2,
             limit: std::time::Duration::from_secs(a.precheck_timeout.get()),
             jobs,
+            by_lookups,
             cuts,
             corrupt_leaf,
         })?;

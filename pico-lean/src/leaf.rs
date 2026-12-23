@@ -6,6 +6,7 @@
 //! would refuse, and it gives the two lists the aggregator is handed.
 
 use std::{
+    collections::HashSet,
     ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -34,14 +35,22 @@ pub struct LeafInput {
 
 impl LeafInput {
     /// The input of the leaf that establishes the private units `units` of `guest_export` (the
-    /// unsplit guest export, as NDJSON) and assumes the earlier ones they reach.
+    /// unsplit guest export, as NDJSON). With `wanted`, of what its units reach the leaf is
+    /// given only the declarations with these name keys; without, all of it. An earlier private
+    /// declaration it is given, it assumes.
     pub fn build(
         guest_export: &[u8],
         tree: &PublicEnvTree,
         request: &GuestRequest,
         units: Range<usize>,
+        wanted: Option<&HashSet<Vec<u8>>>,
     ) -> Result<Self> {
-        let pruned = stmt::pubenv::prune_for_leaf(guest_export, tree, units)?;
+        let pruned = match wanted {
+            Some(wanted) => {
+                stmt::pubenv::prune_for_leaf_keeping(guest_export, tree, units, wanted)?
+            }
+            None => stmt::pubenv::prune_for_leaf(guest_export, tree, units)?,
+        };
         let mut salt = [0u8; 32];
         getrandom::getrandom(&mut salt).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
         let [_, request, export, witness]: [Vec<u8>; 4] =
@@ -191,6 +200,8 @@ pub fn read_input(dir: &Path) -> Result<[Vec<u8>; 4]> {
 /// The check in a child process under the allocator model, as the unsplit precheck runs: one
 /// child per leaf, each with the leaf guest's heap as its limit.
 pub struct Children {
+    /// The `pico-lean` to run as the child.
+    pub exe: PathBuf,
     /// `private/split/`.
     pub root: PathBuf,
     /// The leaf guest's heap in bytes; 0 for no limit.
@@ -226,7 +237,7 @@ impl Runner for Children {
             }
         }
         let log = dir.join(LOG);
-        let mut child = Command::new(std::env::current_exe()?);
+        let mut child = Command::new(&self.exe);
         child
             .arg("__leaf-precheck")
             .arg(&dir)

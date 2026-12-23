@@ -76,6 +76,9 @@ pub struct Unit {
     pub check_bytes: u64,
     pub check_live: u64,
     pub stack: u64,
+    /// The units its checks looked up in the environment in the profile run, the unit itself
+    /// apart.
+    pub lookups: Vec<u32>,
 }
 
 /// The names, levels and expressions of the export as one graph: every node has an estimated
@@ -119,11 +122,21 @@ pub struct Table {
     pub units: Vec<Unit>,
     /// The private units in checked order, as indices into `units`.
     pub private: Vec<u32>,
-    /// Units every leaf loads whatever it checks (the kernel's special names).
+    /// Units every leaf loads whatever it checks (the kernel's special names), when leaves
+    /// load everything their units reach.
     pub always: Vec<u32>,
     pub terms: Terms,
     /// Bytes of a binary export per estimated byte of `record_bytes` and of the term sizes.
     pub byte_scale: f64,
+    /// How a leaf is filled. Off: with the interface of every unit its own units reach,
+    /// transitively. On: with the interface of the units its checks look up
+    /// ([`Unit::lookups`]) and no others; a declaration nothing looks up costs its leaf loading,
+    /// hashing and a Merkle proof for nothing.
+    pub by_lookups: bool,
+    /// The unit that holds the target, and the units the target's statement reaches. The leaf
+    /// that establishes the target is given them whatever its checks look up: the statement
+    /// digest is computed from them.
+    pub target: Option<(u32, Vec<u32>)>,
 }
 
 /// How a leaf's cost follows from what it loads and checks.
@@ -356,11 +369,13 @@ impl<'t> Walk<'t> {
     }
 
     /// Start a leaf: nothing is loaded but the units every leaf loads.
-    fn begin(&mut self) -> Load {
+    fn begin(&mut self, by_lookups: bool) -> Load {
         self.leaf += 1;
         let mut load = Load::default();
-        for &u in &self.t.always {
-            self.load(&mut load, u);
+        if !by_lookups {
+            for &u in &self.t.always {
+                self.load(&mut load, u, true);
+            }
         }
         load
     }
@@ -398,8 +413,8 @@ impl<'t> Walk<'t> {
         self.stack = stack;
     }
 
-    /// Load a unit by its interface, with everything its interface reaches.
-    fn load(&mut self, load: &mut Load, unit: u32) {
+    /// Load a unit by its interface; with `reached`, also everything its interface reaches.
+    fn load(&mut self, load: &mut Load, unit: u32, reached: bool) {
         let mut todo = vec![unit];
         while let Some(u) = todo.pop() {
             if self.unit_in[u as usize] == self.leaf {
@@ -416,15 +431,29 @@ impl<'t> Walk<'t> {
             } else {
                 load.public += u64::from(unit.declarations);
             }
-            todo.extend_from_slice(&unit.iface_deps);
+            if reached {
+                todo.extend_from_slice(&unit.iface_deps);
+            }
         }
     }
 
-    /// Add a unit the leaf establishes: the unit whole, and the interface of what it reaches.
-    fn establish(&mut self, load: &mut Load, unit: u32) {
+    /// Add a unit the leaf establishes: the unit whole, and the interface of what it reaches or,
+    /// `by_lookups`, of what its checks look up.
+    fn establish(&mut self, load: &mut Load, unit: u32, by_lookups: bool) {
         let u = &self.t.units[unit as usize];
-        for &d in u.iface_deps.iter().chain(&u.proof_deps) {
-            self.load(load, d);
+        if by_lookups {
+            for &d in &u.lookups {
+                self.load(load, d, false);
+            }
+            if let Some((_, statement)) = self.t.target.as_ref().filter(|(t, _)| *t == unit) {
+                for &d in statement {
+                    self.load(load, d, false);
+                }
+            }
+        } else {
+            for &d in u.iface_deps.iter().chain(&u.proof_deps) {
+                self.load(load, d, true);
+            }
         }
         self.unit_in[unit as usize] = self.leaf;
         let record = u64::from(u.record_bytes);
@@ -473,10 +502,10 @@ pub fn cut(t: &Table, m: &CostModel, b: &Budgets) -> Result<Vec<Leaf>, Refusal> 
     let mut walk = Walk::new(t);
     let mut leaves = Vec::new();
     let mut start = 0;
-    let mut load = walk.begin();
+    let mut load = walk.begin(t.by_lookups);
     let mut closed = None;
     for (p, &unit) in t.private.iter().enumerate() {
-        walk.establish(&mut load, unit);
+        walk.establish(&mut load, unit, t.by_lookups);
         let mut estimate = load.estimate(t, m, b);
         if p > start && !within(&estimate, b) {
             leaves.push(Leaf {
@@ -484,8 +513,8 @@ pub fn cut(t: &Table, m: &CostModel, b: &Budgets) -> Result<Vec<Leaf>, Refusal> 
                 estimate: closed.take().expect("the leaf held a unit"),
             });
             start = p;
-            load = walk.begin();
-            walk.establish(&mut load, unit);
+            load = walk.begin(t.by_lookups);
+            walk.establish(&mut load, unit, t.by_lookups);
             estimate = load.estimate(t, m, b);
         }
         if p == start {
@@ -519,9 +548,9 @@ pub fn leaves_at(t: &Table, m: &CostModel, b: &Budgets, cuts: &[usize]) -> Vec<L
     bounds
         .windows(2)
         .map(|w| {
-            let mut load = walk.begin();
+            let mut load = walk.begin(t.by_lookups);
             for &unit in &t.private[w[0]..w[1]] {
-                walk.establish(&mut load, unit);
+                walk.establish(&mut load, unit, t.by_lookups);
             }
             Leaf {
                 units: w[0]..w[1],
@@ -534,9 +563,9 @@ pub fn leaves_at(t: &Table, m: &CostModel, b: &Budgets, cuts: &[usize]) -> Vec<L
 /// The estimate of the leaf that establishes the private units at `units`.
 pub fn estimate(t: &Table, m: &CostModel, b: &Budgets, units: Range<usize>) -> LeafEstimate {
     let mut walk = Walk::new(t);
-    let mut load = walk.begin();
+    let mut load = walk.begin(t.by_lookups);
     for &unit in &t.private[units] {
-        walk.establish(&mut load, unit);
+        walk.establish(&mut load, unit, t.by_lookups);
     }
     load.estimate(t, m, b)
 }
@@ -545,13 +574,13 @@ pub fn estimate(t: &Table, m: &CostModel, b: &Budgets, units: Range<usize>) -> L
 /// the private ones whole. What a profile's loading figure is fitted against.
 pub fn whole_load(t: &Table) -> (u64, u64, u64) {
     let mut walk = Walk::new(t);
-    let mut load = walk.begin();
+    let mut load = walk.begin(false);
     for &unit in &t.private {
-        walk.establish(&mut load, unit);
+        walk.establish(&mut load, unit, false);
     }
     // The unsplit export keeps every unit it has, reached from a private one or not.
     for unit in 0..t.units.len() as u32 {
-        walk.load(&mut load, unit);
+        walk.load(&mut load, unit, true);
     }
     let scaled = |raw: u64| (raw as f64 * t.byte_scale).ceil() as u64;
     (
@@ -692,6 +721,7 @@ pub(crate) mod tests {
                 check_bytes,
                 check_live,
                 stack: 0,
+                lookups: vec![],
             });
             if private {
                 t.private.push(i as u32);
@@ -868,6 +898,69 @@ pub(crate) mod tests {
         t.units[1].proof_roots.push(shared);
         t.units[2].iface_roots.push(shared);
         assert_eq!(whole_load(&t), (1470, 1330, 3));
+    }
+
+    #[test]
+    fn by_lookups_a_leaf_loads_what_its_checks_look_up_and_the_targets_statement() {
+        // 0, 1, 2 public, each referring to the one before; 3 and 4 private. 4 refers to 2 and
+        // to 3, so everything is in its reach.
+        let mut t = table(&[
+            (false, 0, 0, 0, &[]),
+            (false, 0, 0, 0, &[0]),
+            (false, 0, 0, 0, &[1]),
+            (true, 100, 0, 90, &[]),
+            (true, 100, 0, 90, &[2, 3]),
+        ]);
+        t.always.push(0);
+        let m = unit_model();
+        let b = budgets(u64::MAX, u64::MAX);
+        let by_reach = leaves_at(&t, &m, &b, &[1]);
+        assert_eq!(
+            (by_reach[1].estimate.public, by_reach[1].estimate.assumed),
+            (3, 1)
+        );
+        assert_eq!(by_reach[1].estimate.export_bytes, 200 + 4 * 110);
+        // The check of unit 4 looked up unit 2 only: its leaf is given neither 0 nor 1, which
+        // unit 2 reaches, nor unit 3, which unit 4 names and never looks up.
+        t.by_lookups = true;
+        t.units[4].lookups = vec![2];
+        let by_lookups = leaves_at(&t, &m, &b, &[1]);
+        assert_eq!(
+            (
+                by_lookups[1].estimate.public,
+                by_lookups[1].estimate.assumed
+            ),
+            (1, 0)
+        );
+        assert_eq!(by_lookups[1].estimate.export_bytes, 200 + 110);
+        // The first leaf looked nothing up, and is not given the unit every leaf was given.
+        assert_eq!(by_lookups[0].estimate.export_bytes, 200);
+        assert_eq!(by_lookups[0].estimate.public, 0);
+        // A unit of the same leaf that is looked up is there already, whole.
+        t.units[4].lookups = vec![2, 3];
+        assert_eq!(leaves_at(&t, &m, &b, &[])[0].estimate.assumed, 0);
+        assert_eq!(leaves_at(&t, &m, &b, &[1])[1].estimate.assumed, 1);
+        // The leaf that establishes the target is given what the target's statement reaches.
+        t.units[4].lookups = vec![2];
+        t.target = Some((4, vec![0, 3]));
+        let with_target = leaves_at(&t, &m, &b, &[1]);
+        assert_eq!(
+            (
+                with_target[1].estimate.public,
+                with_target[1].estimate.assumed
+            ),
+            (2, 1)
+        );
+        t.target = Some((3, vec![0]));
+        let with_target = leaves_at(&t, &m, &b, &[1]);
+        assert_eq!(with_target[0].estimate.public, 1);
+        assert_eq!(with_target[1].estimate.public, 1);
+        // The cutter plans with the same loads, and the unsplit export is whole either way.
+        assert_eq!(
+            cut(&t, &m, &budgets(600, u64::MAX)).unwrap(),
+            leaves_at(&t, &m, &budgets(600, u64::MAX), &[1])
+        );
+        assert_eq!(whole_load(&t).2, 5);
     }
 
     #[test]

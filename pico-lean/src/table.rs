@@ -22,6 +22,8 @@ pub struct Built {
     pub model: CostModel,
     /// Position in [`Table::private`] of the unit that holds each private declaration name.
     pub position_of: HashMap<String, usize>,
+    /// The name keys of every unit's declarations, by the unit's index in [`Table::units`].
+    pub keys: Vec<Vec<Vec<u8>>>,
 }
 
 /// Which of the export's three tables a record or a reference is in.
@@ -238,12 +240,15 @@ impl Records {
 /// Build the table of `guest_export` (NDJSON, as the pruner wrote it for the unsplit guest),
 /// whose binary form has `binary_len` bytes, from the rows of its profile run. `private` are
 /// its private units in checked order (`pubenv::private_units`), the numbering the pruner cuts
-/// leaves by.
+/// leaves by. `target` is the theorem to prove. With `by_lookups`, leaves are filled with what
+/// the profile saw their checks look up.
 pub fn build(
     guest_export: &[u8],
     binary_len: u64,
     private: Vec<PrivateUnit>,
     profile: &Profile,
+    target: &str,
+    by_lookups: bool,
 ) -> Result<Built> {
     let a = Analysis::new(&stmt::parse_export(guest_export)?)?;
     // Units in export order; the analysis lists inductive blocks first.
@@ -356,20 +361,62 @@ pub fn build(
         }
     }
 
-    // What the profile measured, per unit.
-    for row in &profile.rows {
+    // What the profile measured, per unit, and what the unit's checks looked up.
+    ensure!(
+        profile.lookups.is_empty() || profile.lookups.len() == profile.rows.len(),
+        "the profile's lookups do not line up with its rows"
+    );
+    for (k, row) in profile.rows.iter().enumerate() {
         let declaration = row.index as usize;
         ensure!(
             declaration < a.unit_of.len(),
             "the profile has a row for a declaration the export does not have"
         );
-        let unit = &mut units[rank_of(declaration) as usize];
+        let own = rank_of(declaration);
+        let unit = &mut units[own as usize];
         unit.check_bytes += row.bytes;
         unit.check_live = unit
             .check_live
             .max(row.live_peak.saturating_sub(row.live_before));
         unit.stack = unit.stack.max(row.stack);
+        for &found in profile.lookups.get(k).into_iter().flatten() {
+            ensure!(
+                (found as usize) < a.unit_of.len(),
+                "the profile has a lookup of a declaration the export does not have"
+            );
+            unit.lookups.push(rank_of(found as usize));
+        }
+        unit.lookups.sort_unstable();
+        unit.lookups.dedup();
+        unit.lookups.retain(|&u| u != own);
     }
+
+    // The units the target's statement reaches: its type's, then theirs through types and
+    // values, as the statement digest walks them.
+    let target = a.find_key(&stmt::name_key_of_str(target)).map(|t| {
+        let mut reached = vec![false; a.units.len()];
+        let mut todo: Vec<usize> = a.type_deps[t].iter().flatten().copied().collect();
+        while let Some(d) = todo.pop() {
+            let u = a.unit_of[d];
+            if d == t || std::mem::replace(&mut reached[u], true) {
+                continue;
+            }
+            let (s, e, _) = a.units[u];
+            for m in s..e {
+                todo.extend(a.type_deps[m].iter().chain(&a.meaning_deps[m]).flatten());
+            }
+        }
+        let own = rank_of(t);
+        let statement: Vec<u32> = (0..a.units.len())
+            .filter(|&u| reached[u] && rank[u] != own)
+            .map(|u| rank[u])
+            .collect();
+        (own, statement)
+    });
+    let keys: Vec<Vec<Vec<u8>>> = order
+        .iter()
+        .map(|&u| a.keys[a.units[u].0..a.units[u].1].to_vec())
+        .collect();
 
     // The private units in checked order, as the statement crate's pruner numbers them.
     let mut positions = Vec::new();
@@ -396,6 +443,8 @@ pub fn build(
         always,
         terms,
         byte_scale: binary_len as f64 / raw_total.max(1) as f64,
+        by_lookups: by_lookups && !profile.lookups.is_empty(),
+        target,
     };
     // What loading the whole export cost in the profile run, against what the model's figures
     // give for it: the leaves' loading is scaled by the same factor.
@@ -409,6 +458,7 @@ pub fn build(
         table,
         model,
         position_of,
+        keys,
     })
 }
 
