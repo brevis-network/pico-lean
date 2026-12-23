@@ -443,61 +443,97 @@ or logs to the verifier.
 ### Proofs too large for one run
 
 One run of the guest is limited: about 1.9 GiB of heap, and Pico's bound on the rows that tie
-the chunks of one proof together, which this guest reaches somewhere between 9 and 14 G cycles.
-A larger proof is checked in several parts: **leaves**, each a run that checks a consecutive
-segment of the private declarations and takes the earlier private declarations it uses as
-assumed, and one **aggregator** run that ties the leaves together and commits the statement an
-unsplit proof commits, byte for byte.
+the chunks of one proof together (the global rows), which this guest reaches somewhere between
+6 and 20 G cycles, depending on what the proof does. A larger proof is checked in several
+parts: **leaves**, each a run that checks a consecutive segment of the private declarations and
+takes the earlier private declarations it uses as assumed, and one **aggregator** run that ties
+the leaves together and commits the statement an unsplit proof commits, byte for byte.
 
-> **This build checks a split natively and cannot prove it yet**: it has no leaf or aggregator
-> guest program. With `--execute-only` a split run does every check below and prints the
-> statement. Without it, `prove` stops after those checks with an error.
+> **This build checks a split and cannot prove it yet.** With `--execute-only` a split run does
+> every check below and prints the statement. Without it, `prove` stops after the native checks
+> with an error.
 
-- `--split auto` (the default): one run when the precheck passes within the guest's heap and its
-  estimate of the global rows is within the limit of one proof; several parts otherwise.
-  `--split never`: one run or none. `--split always`: several parts whatever the size (testing).
-- `--split-cycles N` (default 6000000000) and `--split-heap-mib N` (default 85% of the guest's
-  heap): the budgets of one leaf.
+- `--split auto` (the default): one run when the precheck passes within the guest's heap and
+  even the high end of its estimate of the global rows is within the limit of one proof;
+  several parts otherwise. `--split never`: one run or none. `--split always`: several parts
+  whatever the size (testing).
+- `--split-heap-mib N` (default 85% of the guest's heap): the heap budget of one leaf.
+  `--split-cycles N` (no default): a cap on the predicted cycles of one leaf, for leaves
+  smaller than the row limit allows.
 
 A split run:
 
-1. checks the whole proof natively once more, without a heap limit and on a deep stack, and
-   measures every private declaration (so it needs host memory beyond the guest's 1.9 GiB);
-2. cuts the private declarations, in the order they are checked, into consecutive leaves within
-   the budgets. A leaf's cost includes loading the public declarations and the assumed ones it
-   uses, so cutting finer than the budgets need costs cycles;
+1. checks the whole proof natively once more, without a heap limit and on a deep stack. It
+   measures every private declaration and records which declarations each check looks up (so
+   it needs host memory beyond the guest's 1.9 GiB);
+2. cuts the private declarations, in the order they are checked, into consecutive leaves. A
+   leaf is filled until the high end of its estimated global rows reaches 95% of the limit, or
+   its heap budget. A leaf's cost includes loading the public and assumed declarations it is
+   given, so cutting finer than the limits need costs cycles;
 3. prints the plan: per leaf its estimated cycles, chunks, guest heap and global rows. No name
    and no count of declarations is printed; the cut is in `out/private/split/plan.json`;
-4. builds every leaf's input and runs its check natively under the guest's heap, several at a
-   time, then runs the aggregator's check over the leaves and requires the Challenge's statement.
+4. builds every leaf's input: its own declarations, and of all the others only those its
+   checks looked up in step 1 (and, for the leaf that proves the theorem, those its statement
+   needs). It runs the leaf's check natively on that input under the guest's heap, several
+   leaves at a time;
+5. with `--execute-only`, runs every leaf's guest in the emulator on the same input. The guest
+   must commit what the native check returned, and the run gives the leaf's **exact** global
+   row count. A leaf over the limit is cut in two and both halves go through steps 4 and 5
+   again. One declaration that is over the limit alone cannot be proved in any cut: `prove`
+   stops, and its name is in `out/private/split/failure.log`;
+6. runs the aggregator's check over the leaves and requires the Challenge's statement.
 
 ```
 $ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challenge.lean \
-    --out out --split always --split-cycles 60000000 --execute-only
-estimate, in one run: guest heap 4 of 1909 MiB; about 130.4M cycles, 86.6M of it loading
-split plan: 5 leaf run(s) and one aggregator run; budget per leaf 60.0M cycles, 1622 MiB heap
-  leaf 1: about 52.0M cycles (49.1M of it loading), 7 chunk(s), guest heap 4 MiB, global rows 0.3% to 0.9% of the limit
-  leaf 2: about 100.4M cycles (82.1M of it loading), 13 chunk(s), guest heap 6 MiB, global rows 0.6% to 1.6% of the limit (one declaration, over the budget alone)
+    --out out --split always --split-cycles 20000000 --execute-only
+estimate, in one run: guest heap 4 of 1909 MiB; about 131.1M cycles, 80.9M of it loading
+split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the high end of its global rows reaches 95% of the limit, or 1622 MiB of heap, or 20.0M cycles
+  leaf 1: about 11.4M cycles (8.3M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.05% to 0.3% of the limit
+  leaf 2: about 63.6M cycles (41.5M of it loading), 8 chunk(s), guest heap 4 MiB, global rows estimated at 0.3% to 1.0% of the limit (one declaration, over the budget alone)
   ...
-  aggregator: about 0.8M cycles for 11 list entries (cycles per entry are not measured yet); its proof takes about 10 s more per leaf on a CPU host
-  total: about 361.1M cycles, 316.6M of it the leaves loading their public and assumed declarations
-  cycles are predicted from the native check: guest runs have taken from 1% fewer to 25% more
+  aggregator: about 0.5M cycles for 11 list entries; its proof takes about 10 s more per leaf on a CPU host
+  total: about 160.9M cycles, 110.2M of it the leaves loading their public and assumed declarations
+  cycles are predicted from the native check: guest runs have taken from 10% fewer to 13% more, and further off where the kernel computes with large numerals
+5 of 5 leaf input(s) reduced to what their checks look up; 0 refused when reduced
+leaf guests run in the emulator (no proof): 5 of 5
+  leaf 1: 12.4M cycles in 2 chunk(s), global rows 3344 of 2076672 (0.2%)
+  leaf 2: 63.4M cycles in 8 chunk(s), global rows 13240 of 2076672 (0.6%)
+  ...
+  the most global rows of a leaf: 0.6% of the limit; cycles from -1.4% to +2.4% against the prediction
 ...
-checked in 5 leaf run(s) and an aggregator run, natively: they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
+checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced; 5 leaf guest(s) run in the emulator): they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
 ```
 
-Splitting costs cycles: every leaf loads the public declarations it uses and the interfaces it
-assumes, and checks their Merkle proofs and digests again. On the example above, cut far finer
-than it needs, the leaves take 2.6 times the cycles of one run. On a measured proof of 13,000
-private declarations over Mathlib, cut at the default budget, loading is about 70% of the total.
-A larger `--split-cycles` means fewer leaves and less loading; a leaf is never planned past what
-the limit of global rows allows, whatever the budget.
+**The estimate plans, the emulator decides.** The global rows of a run follow from the shapes
+of its chunks, and no figure the native check gives bounds them: per million cycles they have
+been measured from about 100 to over 300 units, and the cycle prediction has an error of its
+own. So the plan's figures are estimates, and nothing is refused on them. The count of step 5
+is Pico's own, taken at the chunk size the proof will use (`--chunk-size-log2`; a run takes
+more rows at 2^22 than at 2^23), and it is kept in each leaf's directory with the input it
+was taken on. Emulating a leaf with the count is slower than emulating it alone; it needs no
+GPU, and a host emulates as many leaves at once as it has 16 GiB of memory for.
+
+**What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
+what its checks look up. That is the prover's choice of input, as the whole export is. It
+cannot make a false statement accepted: the leaf guest binds every declaration it is given,
+by a Merkle proof, by the list of what it assumes, or by its own check, and the aggregator
+holds the lists together. The leaves this tool writes accept exactly what one run accepts: a
+check that finds every declaration it found in the single run does what it did there, and the
+leaf's own check on the reduced input runs before anything is proved. The run's summary
+counts the leaves that were refused when reduced; none is expected.
+
+Splitting costs cycles: every leaf loads the public declarations and the assumed ones it is
+given, and checks their Merkle proofs and digests again. On the example above, cut far finer
+than it needs, the five leaves take 162 M cycles against 133 M in one run. A proof of 13,000
+private declarations over Mathlib is planned as 46 leaves and an estimated 337 G cycles
+against 281 G in one run, 38% of them loading.
 
 What the cut cannot do:
 
-- A declaration that is over a budget alone gets a leaf of its own. One that alone needs more
-  than the guest's heap, or more global rows than one proof has, cannot be proved in any cut:
-  `prove` stops, and its name is in `out/private/split/refusal.log`.
+- A declaration that alone needs more than the guest's heap, or more global rows than one
+  proof has, cannot be proved in any cut. `prove` stops with its name in a private log
+  (`out/private/split/refusal.log` for the heap, which is estimated before the leaves are
+  built; `failure.log` for the rows, which the emulator counts).
 - A cut changes nothing about what is accepted. A private theorem counts as an axiom of its type
   as soon as it is checked, in one run and in every leaf alike, so a leaf that assumes an
   earlier theorem checks against exactly what the single run checks against (see
