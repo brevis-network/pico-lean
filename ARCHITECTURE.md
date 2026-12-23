@@ -516,7 +516,7 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | the guest program id | the exports in `private/`, the guest input |
 | the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | the salt (never written to disk; a leaf's salt is, under `private/split/`) |
 | | logs, which can quote private source |
-| | for a split: the cut, the exact number of private declarations, every leaf's record and lists |
+| | for a split: the cut, the exact number of private declarations (the proof shows roughly how many: the README's "Scale"), every leaf's record and lists |
 
 COMPRESS is not zero-knowledge: its public values reveal the chunk count and other size
 information. The two wraps expose two public inputs, the guest id and a digest of

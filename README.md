@@ -555,7 +555,10 @@ A split run:
    cost includes loading the public and assumed declarations it is given, so cutting finer
    than the limits need costs cycles;
 3. prints the plan: per leaf its estimated cycles, chunks, guest heap and global rows. No name
-   and no count of declarations is printed; the cut is in `out/private/split/plan.json`;
+   is printed, and no count of declarations: only a leaf that is one declaration over a budget
+   is marked as one. The cut is in `out/private/split/plan.json`. The figures still describe
+   your proof: its size, the number of leaves and, through the aggregator's cycles, roughly
+   how many private declarations it has. Share the output only as you would share that;
 4. builds every leaf's input: its own declarations, and of all the others only those its
    checks looked up in step 1, those of the names the checker treats specially (such as `Nat`,
    `String` and `List.cons`) and, for the leaf that proves the theorem, those its statement
@@ -573,20 +576,24 @@ A split run:
 ```
 $ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challenge.lean \
     --out out --split always --split-cycles 20000000 --execute-only
+...
+each leaf's guest is run in the emulator, for its exact count of global rows on GPU cards of the 32 GB tier (PICO_GPU_MEM=24gb counts for cards under 30 GiB): 8 at a time, 4 row counter(s) each
+...
 estimate, in one run: guest heap 4 of 1909 MiB; about 131.1M cycles, 80.9M of it loading
 split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the high end of its global rows reaches 95% of the limit, or 1622 MiB of heap, or 20.0M cycles
-  leaf 1: about 11.4M cycles (8.3M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.05% to 0.3% of the limit
-  leaf 2: about 63.6M cycles (41.5M of it loading), 8 chunk(s), guest heap 4 MiB, global rows estimated at 0.3% to 1.0% of the limit (one declaration, over the budget alone)
+  leaf 1: about 14.4M cycles (11.4M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.06% to 0.3% of the limit
+  leaf 2: about 66.2M cycles (44.1M of it loading), 9 chunk(s), guest heap 4 MiB, global rows estimated at 0.3% to 1.0% of the limit (one declaration, over the budget alone)
   ...
   aggregator: about 0.5M cycles; its proof takes about 10 s more per leaf on a CPU host
   total: about 160.9M cycles, 110.2M of it the leaves loading their public and assumed declarations
   cycles are predicted from the native check: guest runs have taken from 10% fewer to 13% more, and further off where the kernel computes with large numerals
+...
 5 of 5 leaf input(s) reduced to what their checks look up; 0 refused when reduced
 leaf guests run in the emulator (no proof): 5 of 5
-  leaf 1: 12.4M cycles in 2 chunk(s), global rows 3344 of 2076672 (0.2%)
-  leaf 2: 63.4M cycles in 8 chunk(s), global rows 13240 of 2076672 (0.6%)
+  leaf 1: 15.2M cycles in 2 chunk(s), global rows 3856 of 2076672 (0.2%)
+  leaf 2: 65.7M cycles in 8 chunk(s), global rows 13560 of 2076672 (0.7%)
   ...
-  the most global rows of a leaf: 0.6% of the limit; cycles from -1.4% to +2.4% against the prediction
+  the most global rows of a leaf: 0.7% of the limit; cycles from -5.7% to -1.5% against the prediction
 ...
 checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced; 5 leaf guest(s) run in the emulator): they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
 ```
@@ -951,10 +958,12 @@ round polynomials unmasked. The COMPRESS proof does not contain the Lean proof a
 RISC-V cells, but there is no argument that nothing can be extracted from it. It reveals at least:
 
 - **Scale.** Its public values carry the chunk count, final pc, memory high-water marks and a global
-  row count: roughly how large and how hard to check the private proof is. Nothing pads this. A
-  proof made in several parts shows that it was (its program id is the aggregator's) and, in the
-  aggregator's memory high-water mark, the byte length of the aggregator's input: roughly the
-  number of private declarations and the length of their names, not the number of parts.
+  row count: roughly how large and how hard to check the private proof is. Nothing pads this.
+  For a proof made in several parts these values are the aggregator's, and the program id is
+  the aggregator's too. Together they show that the proof was made in parts, and the memory
+  mark gives the byte length of the aggregator's input. From it one can estimate how many
+  private declarations the proof has and how often a leaf assumes one of another leaf, not how
+  long they took to check.
 - **Guess confirmation.** A deterministic commitment to the execution trace is public. Without a
   salt, anyone holding a candidate proof could re-run it and confirm it is the one used. Every
   `prove` mixes a fresh 32-byte salt into the guest input to prevent this (by design; not tested).
