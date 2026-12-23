@@ -16,13 +16,21 @@ use nanoda_lib::{
 use crate::canon::{encode_export, parse_export};
 #[cfg(feature = "host")]
 use crate::merkle::PublicEnvTree;
+#[cfg(feature = "host")]
+use crate::SegmentWitness;
 use crate::{
     axiom_whitelist_digest,
-    canon::{name_key_of_str, parse_export_binary, Analysis, Kind},
-    checker_id,
-    merkle::{verify_membership, verify_non_membership},
-    DetMap, DetSet, Error, GuestRequest, PublicStatement, PublicWitness, FORMAT_VERSION,
-    KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED,
+    canon::{name_key_of_str, parse_export_binary, Analysis, GuestDigests, GuestIndex, Kind},
+    chain_commitment, checker_id,
+    merkle::{
+        verify_membership, verify_membership_raw, verify_non_membership,
+        verify_non_membership_raw, RawNeighbor,
+    },
+    priv_env::{priv_key, verify_and_insert_priv_raw, verify_priv_membership_raw},
+    AnyRequest, CheckedOutput, DetMap, DetSet, Digest32, Error, GuestRequest, PublicStatement,
+    PublicWitness, Reader, SegmentRequest, SegmentStatement, FORMAT_VERSION, KERNEL_NAMES,
+    LEAN_EXPORT_FORMAT, NEVER_ADMITTED, SEGMENT_FORMAT_VERSION, SEGMENT_WITNESS_MAGIC,
+    WITNESS_MAGIC,
 };
 
 /// Build the witness the guest needs (host side). A unit is public when every member name is in
@@ -69,23 +77,413 @@ pub fn check_export(
     check_export_binary(request, &encode_export(export_ndjson)?, witness)
 }
 
-/// Check a binary export against the request and witness; on success, the statement to commit.
-/// This is what the guest runs.
+/// Check a binary export against the request and decoded witness; on success, the statement to
+/// commit. Uses on-demand canonical digests so private proofs and unreachable private definitions
+/// are not SHA-256 hashed.
 pub fn check_export_binary(
     request: &GuestRequest,
     export_bin: &[u8],
     witness: &PublicWitness,
 ) -> Result<PublicStatement, Error> {
-    // An unsafe or partial record is refused while decoding, before nanoda would exit on it.
-    let (mut ef, format) = parse_export_binary(export_bin)?;
+    let (ef, format) = parse_export_binary(export_bin)?;
+    check_parsed_export_with_witness(request, ef, &format, |root, index, digests| {
+        verify_decoded_witness(root, witness, index, digests)
+    })
+}
+
+/// Check a binary export against the request and raw `PLW\x01` witness bytes without allocating a
+/// `PublicWitness`.
+pub fn check_export_binary_raw_witness(
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness_raw: Vec<u8>,
+) -> Result<PublicStatement, Error> {
+    let (ef, format) = parse_export_binary(export_bin)?;
+    check_parsed_export_raw_witness(request, ef, &format, witness_raw)
+}
+
+/// Guest entry point after `parse_export_binary` has finished and the raw export buffer has
+/// already been dropped. Stream-verifies `witness_raw` in zero-copy fashion, drops `witness_raw`
+/// and all digest/index state before `nanoda_lib` type-checking begins, and commits the resulting
+/// `PublicStatement`.
+pub fn check_parsed_export_raw_witness(
+    request: &GuestRequest,
+    ef: ExportFile<'static>,
+    format: &str,
+    witness_raw: Vec<u8>,
+) -> Result<PublicStatement, Error> {
+    let mut opt_witness = Some(witness_raw);
+    check_parsed_export_with_witness(request, ef, format, |root, index, digests| {
+        let raw = opt_witness.take().unwrap();
+        let res = verify_raw_witness(root, &raw, index, digests);
+        drop(raw);
+        res
+    })
+}
+
+/// Guest entry point supporting either a single-proof [`GuestRequest`] (`PLW\x01`) or a chained
+/// [`SegmentRequest`] (`PLW\x02`).
+pub fn check_any_parsed_export_raw_witness(
+    request: &AnyRequest,
+    ef: ExportFile<'static>,
+    format: &str,
+    witness_raw: Vec<u8>,
+) -> Result<CheckedOutput, Error> {
+    match request {
+        AnyRequest::Single(req) => {
+            check_parsed_export_raw_witness(req, ef, format, witness_raw).map(CheckedOutput::Single)
+        }
+        AnyRequest::Segment(req) => check_parsed_segment_raw_witness(req, ef, format, witness_raw)
+            .map(CheckedOutput::Segment),
+    }
+}
+
+/// Host precheck entry point that also records the bytes allocated while kernel-checking each
+/// private unit in export order (used to slice large proofs into balanced segments).
+#[cfg(feature = "host")]
+pub fn check_any_parsed_export_raw_witness_profiled<M>(
+    request: &AnyRequest,
+    ef: ExportFile<'static>,
+    format: &str,
+    witness_raw: Vec<u8>,
+    meter: Option<M>,
+) -> Result<(CheckedOutput, Vec<u64>), Error>
+where
+    M: Fn() -> u64,
+{
+    match request {
+        AnyRequest::Single(req) => {
+            let mut opt_witness = Some(witness_raw);
+            let (stmt, unit_costs) = check_parsed_export_with_witness_inner(
+                req,
+                ef,
+                format,
+                |root, index, digests| {
+                    let raw = opt_witness.take().unwrap();
+                    let res = verify_raw_witness(root, &raw, index, digests);
+                    drop(raw);
+                    res
+                },
+                meter,
+            )?;
+            Ok((CheckedOutput::Single(stmt), unit_costs))
+        }
+        AnyRequest::Segment(req) => {
+            let stmt = check_parsed_segment_raw_witness(req, ef, format, witness_raw)?;
+            Ok((CheckedOutput::Segment(stmt), Vec::new()))
+        }
+    }
+}
+
+/// [`check_segment_export_binary`] on the binary encoding of an NDJSON segment export.
+#[cfg(feature = "host")]
+pub fn check_segment_export(
+    request: &SegmentRequest,
+    export_ndjson: &[u8],
+    witness: &SegmentWitness,
+) -> Result<SegmentStatement, Error> {
+    check_segment_export_binary(
+        request,
+        &encode_export(export_ndjson)?,
+        crate::encode_segment_witness(witness),
+    )
+}
+
+/// Check a binary segment export against a [`SegmentRequest`] and raw `PLW\x02` witness bytes.
+pub fn check_segment_export_binary(
+    request: &SegmentRequest,
+    export_bin: &[u8],
+    witness_raw: Vec<u8>,
+) -> Result<SegmentStatement, Error> {
+    let (ef, format) = parse_export_binary(export_bin)?;
+    check_parsed_segment_raw_witness(request, ef, &format, witness_raw)
+}
+
+fn check_parsed_export_with_witness<F>(
+    request: &GuestRequest,
+    ef: ExportFile<'static>,
+    format: &str,
+    verify_witness: F,
+) -> Result<PublicStatement, Error>
+where
+    F: FnOnce(&Digest32, &GuestIndex, &mut GuestDigests<'_, '_, 'static>) -> Result<Vec<bool>, Error>,
+{
+    let (stmt, _) = check_parsed_export_with_witness_inner::<F, fn() -> u64>(
+        request,
+        ef,
+        format,
+        verify_witness,
+        None,
+    )?;
+    Ok(stmt)
+}
+
+fn check_parsed_export_with_witness_inner<F, M>(
+    request: &GuestRequest,
+    mut ef: ExportFile<'static>,
+    format: &str,
+    verify_witness: F,
+    meter: Option<M>,
+) -> Result<(PublicStatement, Vec<u64>), Error>
+where
+    F: FnOnce(&Digest32, &GuestIndex, &mut GuestDigests<'_, '_, 'static>) -> Result<Vec<bool>, Error>,
+    M: Fn() -> u64,
+{
     if format != LEAN_EXPORT_FORMAT {
         return Err(Error::Policy("unsupported export format".into()));
     }
-    let a = Analysis::new(&ef)?;
-    let root = &request.public_env_root;
-    let n = witness.leaf_count;
 
-    // Every declaration needs exactly one witness entry, and every entry must be used.
+    let (public, units, statement_digest) =
+        ef.with_ctx(|ctx| -> Result<(Vec<bool>, Vec<(u32, u32)>, Digest32), Error> {
+            let index = GuestIndex::new(&ef, ctx)?;
+            let mut digests = GuestDigests::new(&ef, &index, ctx);
+            let public = verify_witness(&request.public_env_root, &index, &mut digests)?;
+
+            // Axioms and Quot come only from the public environment; public axioms must be whitelisted.
+            if request
+                .axiom_whitelist
+                .iter()
+                .any(|w| w.name == NEVER_ADMITTED)
+            {
+                return Err(Error::Policy("sorryAx in the whitelist".into()));
+            }
+            let never = name_key_of_str(NEVER_ADMITTED);
+            for i in 0..index.len() {
+                match index.kinds[i] {
+                    Kind::Axiom if !public[i] => return Err(Error::Policy("private axiom".into())),
+                    Kind::Axiom => {
+                        let d = digests.decl_digest(i)?;
+                        let ok = index.key(i) != never
+                            && request.axiom_whitelist.iter().any(|w| w.digest == d);
+                        if !ok {
+                            return Err(Error::Policy("axiom outside the whitelist".into()));
+                        }
+                    }
+                    Kind::Quot if !public[i] => {
+                        return Err(Error::Policy("private Quot declaration".into()))
+                    }
+                    _ => {}
+                }
+            }
+            // Names the kernel treats specially may only come from the public environment.
+            let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
+            for i in 0..index.len() {
+                if !public[i] && kernel.contains(index.key(i)) {
+                    return Err(Error::Policy(
+                        "a kernel-special name is declared privately".into(),
+                    ));
+                }
+            }
+
+            // Hold private inductive blocks to what Lean's kernel requires of a block as written.
+            check_block_staging_ranges(
+                &ef,
+                &index.kinds,
+                index.units.iter().map(|&(s, e)| (s as usize, e as usize)),
+                &public,
+            )?;
+
+            // Target: a private theorem, type-checked; its digest is computed before anything changes.
+            let t = index
+                .find_key(&name_key_of_str(&request.target))
+                .ok_or_else(|| Error::Policy("target not found".into()))?;
+            if index.kinds[t] != Kind::Theorem || public[t] {
+                return Err(Error::Policy("target must be a private theorem".into()));
+            }
+            let statement_digest = digests.statement_digest(t)?;
+            let units = if meter.is_some() {
+                index.units.clone()
+            } else {
+                Vec::new()
+            };
+            Ok((public, units, statement_digest))
+        })?;
+
+    // A public theorem's leaf binds its type, not its proof, and nanoda unfolds theorem values:
+    // the prover's proof body is never used. Trusted theorems enter as axioms of the same type.
+    for (i, &is_pub) in public.iter().enumerate() {
+        if is_pub {
+            let (_, d) = ef.declars.get_index_mut(i).unwrap();
+            if let Declar::Theorem { info, .. } = d {
+                *d = Declar::Axiom { info: *info };
+            }
+        }
+    }
+
+    // Type-check every private declaration in export order (an inductive checks its block).
+    let mut unit_costs = Vec::new();
+    if let Some(meter) = meter {
+        for (s_u32, e_u32) in units {
+            let (s, e) = (s_u32 as usize, e_u32 as usize);
+            if !public[s] {
+                let before = meter();
+                for i in s..e {
+                    let (_, d) = ef.declars.get_index(i).unwrap();
+                    ef.check_declar(d);
+                }
+                let after = meter();
+                unit_costs.push(after.saturating_sub(before));
+            }
+        }
+    } else {
+        for (i, &is_pub) in public.iter().enumerate() {
+            if !is_pub {
+                let (_, d) = ef.declars.get_index(i).unwrap();
+                ef.check_declar(d);
+            }
+        }
+    }
+
+    Ok((
+        PublicStatement {
+            format_version: FORMAT_VERSION,
+            checker_id: checker_id(),
+            lean_export_format: LEAN_EXPORT_FORMAT.to_string(),
+            target: request.target.clone(),
+            statement_digest,
+            public_env_root: request.public_env_root,
+            axiom_whitelist_digest: axiom_whitelist_digest(&request.axiom_whitelist),
+            verifier_challenge: request.verifier_challenge,
+        },
+        unit_costs,
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitOrigin {
+    Public,
+    PriorPrivate,
+    NewPrivate,
+}
+
+fn check_parsed_segment_raw_witness(
+    request: &SegmentRequest,
+    mut ef: ExportFile<'static>,
+    format: &str,
+    witness_raw: Vec<u8>,
+) -> Result<SegmentStatement, Error> {
+    if format != LEAN_EXPORT_FORMAT {
+        return Err(Error::Policy("unsupported export format".into()));
+    }
+
+    let mut opt_witness = Some(witness_raw);
+    let (origins, statement_digest) =
+        ef.with_ctx(|ctx| -> Result<(Vec<UnitOrigin>, Digest32), Error> {
+            let index = GuestIndex::new(&ef, ctx)?;
+            let mut digests = GuestDigests::new(&ef, &index, ctx);
+            let raw = opt_witness.take().unwrap();
+            let origins = verify_raw_segment_witness(request, &raw, &index, &mut digests)?;
+            drop(raw);
+
+            if request
+                .axiom_whitelist
+                .iter()
+                .any(|w| w.name == NEVER_ADMITTED)
+            {
+                return Err(Error::Policy("sorryAx in the whitelist".into()));
+            }
+            let never = name_key_of_str(NEVER_ADMITTED);
+            for i in 0..index.len() {
+                match index.kinds[i] {
+                    Kind::Axiom if origins[i] != UnitOrigin::Public => {
+                        return Err(Error::Policy("private axiom".into()))
+                    }
+                    Kind::Axiom => {
+                        let d = digests.decl_digest(i)?;
+                        let ok = index.key(i) != never
+                            && request.axiom_whitelist.iter().any(|w| w.digest == d);
+                        if !ok {
+                            return Err(Error::Policy("axiom outside the whitelist".into()));
+                        }
+                    }
+                    Kind::Quot if origins[i] != UnitOrigin::Public => {
+                        return Err(Error::Policy("private Quot declaration".into()))
+                    }
+                    _ => {}
+                }
+            }
+
+            let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
+            for i in 0..index.len() {
+                if origins[i] != UnitOrigin::Public && kernel.contains(index.key(i)) {
+                    return Err(Error::Policy(
+                        "a kernel-special name is declared privately".into(),
+                    ));
+                }
+            }
+
+            let trusted: Vec<bool> = origins
+                .iter()
+                .map(|&o| o != UnitOrigin::NewPrivate)
+                .collect();
+            check_block_staging_ranges(
+                &ef,
+                &index.kinds,
+                index.units.iter().map(|&(s, e)| (s as usize, e as usize)),
+                &trusted,
+            )?;
+
+            let statement_digest = if request.is_final {
+                let t = index
+                    .find_key(&name_key_of_str(&request.target))
+                    .ok_or_else(|| Error::Policy("target not found".into()))?;
+                if index.kinds[t] != Kind::Theorem || origins[t] == UnitOrigin::Public {
+                    return Err(Error::Policy("target must be a private theorem".into()));
+                }
+                digests.statement_digest(t)?
+            } else {
+                if !request.target.is_empty() {
+                    return Err(Error::Policy(
+                        "non-final segment must have an empty target".into(),
+                    ));
+                }
+                [0u8; 32]
+            };
+
+            Ok((origins, statement_digest))
+        })?;
+
+    // Both public theorems and prior-segment private theorems enter as axioms of their verified
+    // type (their proof bodies were checked when published or in an earlier segment).
+    for (i, &orig) in origins.iter().enumerate() {
+        if orig != UnitOrigin::NewPrivate {
+            let (_, d) = ef.declars.get_index_mut(i).unwrap();
+            if let Declar::Theorem { info, .. } = d {
+                *d = Declar::Axiom { info: *info };
+            }
+        }
+    }
+
+    for (i, &orig) in origins.iter().enumerate() {
+        if orig == UnitOrigin::NewPrivate {
+            let (_, d) = ef.declars.get_index(i).unwrap();
+            ef.check_declar(d);
+        }
+    }
+
+    Ok(SegmentStatement {
+        format_version: SEGMENT_FORMAT_VERSION,
+        checker_id: checker_id(),
+        lean_export_format: LEAN_EXPORT_FORMAT.to_string(),
+        is_final: request.is_final,
+        target: request.target.clone(),
+        statement_digest,
+        public_env_root: request.public_env_root,
+        axiom_whitelist_digest: axiom_whitelist_digest(&request.axiom_whitelist),
+        verifier_challenge: request.verifier_challenge,
+        chain_commitment: chain_commitment(&request.chain_salt),
+        priv_root_in: request.priv_root_in,
+        priv_root_out: request.priv_root_out,
+    })
+}
+
+fn verify_decoded_witness(
+    root: &Digest32,
+    witness: &PublicWitness,
+    index: &GuestIndex,
+    digests: &mut GuestDigests<'_, '_, 'static>,
+) -> Result<Vec<bool>, Error> {
+    let n = witness.leaf_count;
     let mut pub_proofs: DetMap<&[u8], _> = DetMap::default();
     for (k, p) in &witness.public {
         if pub_proofs.insert(k.as_slice(), p).is_some() {
@@ -98,16 +496,22 @@ pub fn check_export_binary(
             return Err(Error::Witness("duplicate private entry".into()));
         }
     }
-    let mut public = vec![false; a.keys.len()];
-    for &(s, e, digest) in &a.units {
-        let claimed_public = pub_proofs.contains_key(a.keys[s].as_slice());
+    let mut public = vec![false; index.len()];
+    for (u, &(s, e)) in index.units.iter().enumerate() {
+        let (s, e) = (s as usize, e as usize);
+        let claimed_public = pub_proofs.contains_key(index.key(s));
+        let digest = if claimed_public {
+            Some(digests.unit_digest(u)?)
+        } else {
+            None
+        };
         for i in s..e {
-            let k = a.keys[i].as_slice();
-            if claimed_public {
+            let k = index.key(i);
+            if let Some(ref digest) = digest {
                 let p = pub_proofs
                     .remove(k)
                     .ok_or_else(|| Error::Witness("unit is partly public".into()))?;
-                if !verify_membership(root, n, k, &digest, true, p) {
+                if !verify_membership(root, n, k, digest, true, p) {
                     return Err(Error::Witness(
                         "a unit claimed public is not a loadable public unit".into(),
                     ));
@@ -128,135 +532,468 @@ pub fn check_export_binary(
     if !pub_proofs.is_empty() || !priv_proofs.is_empty() {
         return Err(Error::Witness("unused witness entries".into()));
     }
+    Ok(public)
+}
 
-    // Axioms and Quot come only from the public environment; public axioms must be whitelisted.
-    if request
-        .axiom_whitelist
-        .iter()
-        .any(|w| w.name == NEVER_ADMITTED)
-    {
-        return Err(Error::Policy("sorryAx in the whitelist".into()));
+const SEEN_PUB: u8 = 1;
+const SEEN_PRIV: u8 = 2;
+
+fn read_count(r: &mut Reader<'_>) -> Result<usize, Error> {
+    let n = r.u32()? as usize;
+    if n > r.b.len() - r.pos {
+        return Err(Error::Decode("witness: count past end".into()));
     }
-    let never = name_key_of_str(NEVER_ADMITTED);
-    for i in 0..a.keys.len() {
-        match a.kinds[i] {
-            Kind::Axiom if !public[i] => return Err(Error::Policy("private axiom".into())),
-            Kind::Axiom => {
-                let ok = a.keys[i] != never
-                    && request
-                        .axiom_whitelist
-                        .iter()
-                        .any(|w| w.digest == a.decl_digests[i]);
-                if !ok {
-                    return Err(Error::Policy("axiom outside the whitelist".into()));
+    Ok(n)
+}
+
+fn read_raw_path<'a>(r: &mut Reader<'a>) -> Result<(u64, usize, &'a [u8]), Error> {
+    let index = r.u64()?;
+    let n = read_count(r)?;
+    let bytes_len = n
+        .checked_mul(32)
+        .ok_or_else(|| Error::Decode("truncated".into()))?;
+    let siblings_bytes = r.take(bytes_len)?;
+    Ok((index, n, siblings_bytes))
+}
+
+fn read_raw_neighbor<'a>(r: &mut Reader<'a>) -> Result<Option<RawNeighbor<'a>>, Error> {
+    if !r.flag()? {
+        return Ok(None);
+    }
+    let key = r.byte_slice()?;
+    let digest = r.digest_ref()?;
+    let axioms_ok = r.flag()?;
+    let (index, siblings_count, siblings_bytes) = read_raw_path(r)?;
+    Ok(Some(RawNeighbor {
+        key,
+        digest,
+        axioms_ok,
+        index,
+        siblings_count,
+        siblings_bytes,
+    }))
+}
+
+fn verify_raw_witness(
+    root: &Digest32,
+    witness_raw: &[u8],
+    index: &GuestIndex,
+    digests: &mut GuestDigests<'_, '_, 'static>,
+) -> Result<Vec<bool>, Error> {
+    let mut r = Reader {
+        b: witness_raw,
+        pos: 0,
+    };
+    if r.take(4)? != WITNESS_MAGIC {
+        return Err(Error::Decode("witness: bad magic".into()));
+    }
+    let leaf_count = r.u64()?;
+    let pub_count = read_count(&mut r)?;
+
+    let num_decls = index.len();
+    let mut seen = vec![0u8; num_decls];
+    let mut pub_pos = vec![0u32; num_decls];
+    let mut priv_pos = vec![0u32; num_decls];
+    let mut extra_pub: DetSet<&[u8]> = DetSet::default();
+    let mut extra_priv: DetSet<&[u8]> = DetSet::default();
+    let mut dup_pub = false;
+    let mut dup_priv = false;
+
+    for _ in 0..pub_count {
+        let k = r.byte_slice()?;
+        let proof_start = r.pos;
+        let _ = read_raw_path(&mut r)?;
+        if let Some(i) = index.find_key(k) {
+            if (seen[i] & SEEN_PUB) != 0 {
+                dup_pub = true;
+            } else {
+                seen[i] |= SEEN_PUB;
+                pub_pos[i] = u32::try_from(proof_start)
+                    .map_err(|_| Error::Decode("witness: offset overflow".into()))?;
+            }
+        } else if !extra_pub.insert(k) {
+            dup_pub = true;
+        }
+    }
+
+    let priv_count = read_count(&mut r)?;
+    for _ in 0..priv_count {
+        let k = r.byte_slice()?;
+        let proof_start = r.pos;
+        let _ = read_raw_neighbor(&mut r)?;
+        let _ = read_raw_neighbor(&mut r)?;
+        if let Some(i) = index.find_key(k) {
+            if (seen[i] & SEEN_PRIV) != 0 {
+                dup_priv = true;
+            } else {
+                seen[i] |= SEEN_PRIV;
+                priv_pos[i] = u32::try_from(proof_start)
+                    .map_err(|_| Error::Decode("witness: offset overflow".into()))?;
+            }
+        } else if !extra_priv.insert(k) {
+            dup_priv = true;
+        }
+    }
+
+    if r.pos != witness_raw.len() {
+        return Err(Error::Decode("witness: trailing bytes".into()));
+    }
+    if dup_pub {
+        return Err(Error::Witness("duplicate public entry".into()));
+    }
+    if dup_priv {
+        return Err(Error::Witness("duplicate private entry".into()));
+    }
+
+    let mut public = vec![false; num_decls];
+    let mut used_pub = 0usize;
+    let mut used_priv = 0usize;
+
+    for (u, &(s_u32, e_u32)) in index.units.iter().enumerate() {
+        let (s, e) = (s_u32 as usize, e_u32 as usize);
+        let claimed_public = (seen[s] & SEEN_PUB) != 0;
+        if claimed_public {
+            let digest = digests.unit_digest(u)?;
+            for i in s..e {
+                if (seen[i] & SEEN_PUB) == 0 {
+                    return Err(Error::Witness("unit is partly public".into()));
+                }
+                let mut pr = Reader {
+                    b: witness_raw,
+                    pos: pub_pos[i] as usize,
+                };
+                let (idx, sib_cnt, sib_bytes) = read_raw_path(&mut pr)?;
+                if !verify_membership_raw(
+                    root,
+                    leaf_count,
+                    index.key(i),
+                    &digest,
+                    true,
+                    idx,
+                    sib_cnt,
+                    sib_bytes,
+                ) {
+                    return Err(Error::Witness(
+                        "a unit claimed public is not a loadable public unit".into(),
+                    ));
+                }
+                public[i] = true;
+                used_pub += 1;
+            }
+        } else {
+            for i in s..e {
+                if (seen[i] & SEEN_PRIV) == 0 {
+                    return Err(Error::Witness("missing witness entry".into()));
+                }
+                let mut pr = Reader {
+                    b: witness_raw,
+                    pos: priv_pos[i] as usize,
+                };
+                let left = read_raw_neighbor(&mut pr)?;
+                let right = read_raw_neighbor(&mut pr)?;
+                if !verify_non_membership_raw(root, leaf_count, index.key(i), left, right) {
+                    return Err(Error::Witness(
+                        "a private declaration's name is in the public environment".into(),
+                    ));
+                }
+                used_priv += 1;
+            }
+        }
+    }
+
+    if used_pub != pub_count
+        || used_priv != priv_count
+        || !extra_pub.is_empty()
+        || !extra_priv.is_empty()
+    {
+        return Err(Error::Witness("unused witness entries".into()));
+    }
+
+    Ok(public)
+}
+
+const SEEN_PRIOR: u8 = 2;
+const SEEN_NEW: u8 = 4;
+
+fn read_raw_priv_siblings<'a>(r: &mut Reader<'a>) -> Result<(usize, &'a [u8]), Error> {
+    let n = read_count(r)?;
+    if n > 256 {
+        return Err(Error::Decode("segment witness: SMT path > 256".into()));
+    }
+    let bytes_len = n
+        .checked_mul(32)
+        .ok_or_else(|| Error::Decode("truncated".into()))?;
+    let siblings_bytes = r.take(bytes_len)?;
+    Ok((n, siblings_bytes))
+}
+
+fn verify_raw_segment_witness(
+    request: &SegmentRequest,
+    witness_raw: &[u8],
+    index: &GuestIndex,
+    digests: &mut GuestDigests<'_, '_, 'static>,
+) -> Result<Vec<UnitOrigin>, Error> {
+    let mut r = Reader {
+        b: witness_raw,
+        pos: 0,
+    };
+    if r.take(4)? != SEGMENT_WITNESS_MAGIC {
+        return Err(Error::Decode("segment witness: bad magic".into()));
+    }
+    let public_leaf_count = r.u64()?;
+    let pub_count = read_count(&mut r)?;
+
+    let num_decls = index.len();
+    let mut seen = vec![0u8; num_decls];
+    let mut entry_pos = vec![0u32; num_decls];
+    let mut extra_keys = false;
+    let mut dup_entry = false;
+
+    for _ in 0..pub_count {
+        let k = r.byte_slice()?;
+        let proof_start = r.pos;
+        let _ = read_raw_path(&mut r)?;
+        if let Some(i) = index.find_key(k) {
+            if seen[i] != 0 {
+                dup_entry = true;
+            } else {
+                seen[i] = SEEN_PUB;
+                entry_pos[i] = u32::try_from(proof_start)
+                    .map_err(|_| Error::Decode("segment witness: offset overflow".into()))?;
+            }
+        } else {
+            extra_keys = true;
+        }
+    }
+
+    let prior_count = read_count(&mut r)?;
+    for _ in 0..prior_count {
+        let k = r.byte_slice()?;
+        let proof_start = r.pos;
+        let _ = read_raw_priv_siblings(&mut r)?;
+        if let Some(i) = index.find_key(k) {
+            if seen[i] != 0 {
+                dup_entry = true;
+            } else {
+                seen[i] = SEEN_PRIOR;
+                entry_pos[i] = u32::try_from(proof_start)
+                    .map_err(|_| Error::Decode("segment witness: offset overflow".into()))?;
+            }
+        } else {
+            extra_keys = true;
+        }
+    }
+
+    let new_count = read_count(&mut r)?;
+    let mut last_new_idx: Option<usize> = None;
+    for _ in 0..new_count {
+        let k = r.byte_slice()?;
+        let proof_start = r.pos;
+        let _ = read_raw_neighbor(&mut r)?;
+        let _ = read_raw_neighbor(&mut r)?;
+        if r.flag()? {
+            let _ = r.digest_ref()?;
+            let _ = r.digest_ref()?;
+        }
+        let _ = read_raw_priv_siblings(&mut r)?;
+        if let Some(i) = index.find_key(k) {
+            if seen[i] != 0 {
+                dup_entry = true;
+            } else {
+                if let Some(prev) = last_new_idx {
+                    if i <= prev {
+                        return Err(Error::Witness(
+                            "new_private entries are not in export declaration order".into(),
+                        ));
+                    }
+                }
+                last_new_idx = Some(i);
+                seen[i] = SEEN_NEW;
+                entry_pos[i] = u32::try_from(proof_start)
+                    .map_err(|_| Error::Decode("segment witness: offset overflow".into()))?;
+            }
+        } else {
+            extra_keys = true;
+        }
+    }
+
+    if r.pos != witness_raw.len() {
+        return Err(Error::Decode("segment witness: trailing bytes".into()));
+    }
+    if dup_entry {
+        return Err(Error::Witness("duplicate witness entry".into()));
+    }
+    if extra_keys {
+        return Err(Error::Witness("unused witness entries".into()));
+    }
+
+    let mut origins = vec![UnitOrigin::NewPrivate; num_decls];
+    let mut used_pub = 0usize;
+    let mut used_prior = 0usize;
+    let mut used_new = 0usize;
+    let mut cur_priv_root = request.priv_root_in;
+
+    for (u, &(s_u32, e_u32)) in index.units.iter().enumerate() {
+        let (s, e) = (s_u32 as usize, e_u32 as usize);
+        let tag = seen[s];
+        if tag == 0 {
+            return Err(Error::Witness("missing witness entry".into()));
+        }
+        for i in (s + 1)..e {
+            if seen[i] != tag {
+                return Err(Error::Witness("unit has mixed witness origins".into()));
+            }
+        }
+        let digest = digests.unit_digest(u)?;
+        match tag {
+            SEEN_PUB => {
+                for i in s..e {
+                    let mut pr = Reader {
+                        b: witness_raw,
+                        pos: entry_pos[i] as usize,
+                    };
+                    let (idx, sib_cnt, sib_bytes) = read_raw_path(&mut pr)?;
+                    if !verify_membership_raw(
+                        &request.public_env_root,
+                        public_leaf_count,
+                        index.key(i),
+                        &digest,
+                        true,
+                        idx,
+                        sib_cnt,
+                        sib_bytes,
+                    ) {
+                        return Err(Error::Witness(
+                            "a unit claimed public is not a loadable public unit".into(),
+                        ));
+                    }
+                    origins[i] = UnitOrigin::Public;
+                    used_pub += 1;
                 }
             }
-            Kind::Quot if !public[i] => {
-                return Err(Error::Policy("private Quot declaration".into()))
+            SEEN_PRIOR => {
+                for i in s..e {
+                    let mut pr = Reader {
+                        b: witness_raw,
+                        pos: entry_pos[i] as usize,
+                    };
+                    let (sib_cnt, sib_bytes) = read_raw_priv_siblings(&mut pr)?;
+                    let pk = priv_key(&request.chain_salt, index.key(i));
+                    if !verify_priv_membership_raw(
+                        &request.priv_root_in,
+                        &pk,
+                        &digest,
+                        sib_cnt,
+                        sib_bytes,
+                    ) {
+                        return Err(Error::Witness(
+                            "a unit claimed prior-private is not in priv_root_in".into(),
+                        ));
+                    }
+                    origins[i] = UnitOrigin::PriorPrivate;
+                    used_prior += 1;
+                }
             }
-            _ => {}
-        }
-    }
-    // Names the kernel treats specially may only come from the public environment.
-    let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
-    for i in 0..a.keys.len() {
-        if kernel.contains(&a.keys[i]) && !public[i] {
-            return Err(Error::Policy(
-                "a kernel-special name is declared privately".into(),
-            ));
-        }
-    }
-
-    // nanoda checks a block's types and constructors with the whole block (constructors and
-    // recursors included) in scope, reduces constructor types first, and accepts shapes Lean's
-    // kernel refuses (nanoda_lib#100, nanoda_lib#95, nanoda_lib#101). Hold private blocks to
-    // what Lean's kernel requires of a block as written, before nanoda sees them.
-    check_block_staging(&ef, &a, &public)?;
-
-    // Target: a private theorem, type-checked; its digest is computed before anything changes.
-    let t = a
-        .find_key(&name_key_of_str(&request.target))
-        .ok_or_else(|| Error::Policy("target not found".into()))?;
-    if a.kinds[t] != Kind::Theorem || public[t] {
-        return Err(Error::Policy("target must be a private theorem".into()));
-    }
-    let (statement_digest, _) = a.statement(&request.target)?;
-
-    // A public theorem's leaf binds its type, not its proof, and nanoda unfolds theorem values:
-    // the prover's proof body is never used. Trusted theorems enter as axioms of the same type.
-    for (i, &is_pub) in public.iter().enumerate() {
-        if is_pub {
-            let (_, d) = ef.declars.get_index_mut(i).unwrap();
-            if let Declar::Theorem { info, .. } = d {
-                *d = Declar::Axiom { info: *info };
+            SEEN_NEW => {
+                for i in s..e {
+                    let mut pr = Reader {
+                        b: witness_raw,
+                        pos: entry_pos[i] as usize,
+                    };
+                    let left = read_raw_neighbor(&mut pr)?;
+                    let right = read_raw_neighbor(&mut pr)?;
+                    if !verify_non_membership_raw(
+                        &request.public_env_root,
+                        public_leaf_count,
+                        index.key(i),
+                        left,
+                        right,
+                    ) {
+                        return Err(Error::Witness(
+                            "a private declaration's name is in the public environment".into(),
+                        ));
+                    }
+                    let existing = if pr.flag()? {
+                        let ok = pr.digest_ref()?;
+                        let ov = pr.digest_ref()?;
+                        Some((ok, ov))
+                    } else {
+                        None
+                    };
+                    let (sib_cnt, sib_bytes) = read_raw_priv_siblings(&mut pr)?;
+                    let pk = priv_key(&request.chain_salt, index.key(i));
+                    cur_priv_root = verify_and_insert_priv_raw(
+                        &cur_priv_root,
+                        &pk,
+                        &digest,
+                        existing,
+                        sib_cnt,
+                        sib_bytes,
+                    )
+                    .ok_or_else(|| {
+                        Error::Witness(
+                            "private declaration already exists or has invalid SMT insertion proof"
+                                .into(),
+                        )
+                    })?;
+                    origins[i] = UnitOrigin::NewPrivate;
+                    used_new += 1;
+                }
             }
-        }
-    }
-    drop(a);
-
-    // Type-check every private declaration in export order (an inductive checks its block).
-    for (i, &is_pub) in public.iter().enumerate() {
-        if !is_pub {
-            let (_, d) = ef.declars.get_index(i).unwrap();
-            ef.check_declar(d);
+            _ => unreachable!(),
         }
     }
 
-    Ok(PublicStatement {
-        format_version: FORMAT_VERSION,
-        checker_id: checker_id(),
-        lean_export_format: LEAN_EXPORT_FORMAT.to_string(),
-        target: request.target.clone(),
-        statement_digest,
-        public_env_root: request.public_env_root,
-        axiom_whitelist_digest: axiom_whitelist_digest(&request.axiom_whitelist),
-        verifier_challenge: request.verifier_challenge,
-    })
+    if used_pub != pub_count || used_prior != prior_count || used_new != new_count {
+        return Err(Error::Witness("unused witness entries".into()));
+    }
+    if cur_priv_root != request.priv_root_out {
+        return Err(Error::Witness(
+            "computed priv_root_out does not match request.priv_root_out".into(),
+        ));
+    }
+
+    Ok(origins)
 }
 
 /// Hold a private inductive block to what Lean's kernel requires of the block as written, before
-/// nanoda sees it:
-///
-/// - Staging. A type of the block does not refer to the block. A constructor's type refers to
-///   the block's types only, each at exactly the block's universe parameters.
-/// - A constructor's type is written out: a telescope of its parameters and fields that ends in
-///   its own inductive type. Lean's kernel reads this telescope without reducing; nanoda
-///   reduces first, so a definition or a `let` in head position could stand for the binders or
-///   for the result.
-/// - Every occurrence of a block type in a constructor's type is applied to the block's
-///   parameters, the constructor's leading binders, wherever it stands: in a field at any
-///   depth, in the arguments of another type or of a definition. Nothing declared before the
-///   block can name its types, so reduction builds no new occurrence, and one that is already
-///   applied to the parameters stays so when it is substituted into a container type. nanoda
-///   therefore meets no block type with a parameter that mentions the block, the shape
-///   nanoda_lib#101 needs.
-/// - No block type inside the arguments of a block type, and no `let` value or β-redex argument
-///   in the block's types that mentions the block. Lean's kernel accepts some blocks of each kind.
-///
-/// An inductive type's own type need not be written out. Lean's kernel reads it up to
-/// reduction as nanoda does, and accepts `inductive Foo : Arrow` for a definition `Arrow`.
-///
-/// Names are compared as parser pointers, which is sound because the parser refuses duplicate
-/// names and declarations.
+/// nanoda sees it.
 pub fn check_block_staging(
     ef: &ExportFile<'_>,
     a: &Analysis,
     public: &[bool],
 ) -> Result<(), Error> {
+    check_block_staging_ranges(
+        ef,
+        &a.kinds,
+        a.units.iter().map(|&(s, e, _)| (s, e)),
+        public,
+    )
+}
+
+fn check_block_staging_ranges<I>(
+    ef: &ExportFile<'_>,
+    kinds: &[Kind],
+    units: I,
+    public: &[bool],
+) -> Result<(), Error>
+where
+    I: IntoIterator<Item = (usize, usize)>,
+{
     let err = |m: &str| {
         Err(Error::Policy(format!(
             "inductive block not in Lean's staged form: {m}"
         )))
     };
-    for &(s, e, _) in &a.units {
-        if a.kinds[s] != Kind::Inductive || public[s] {
+    for (s, e) in units {
+        if kinds[s] != Kind::Inductive || public[s] {
             continue;
         }
         let names: Vec<NamePtr> = (s..e)
             .map(|i| *ef.declars.get_index(i).unwrap().0)
             .collect();
         let types: Vec<NamePtr> = (s..e)
-            .filter(|&i| a.kinds[i] == Kind::Inductive)
+            .filter(|&i| kinds[i] == Kind::Inductive)
             .map(|i| names[i - s])
             .collect();
         let ok = ef.with_ctx(|ctx| -> Result<(), &'static str> {
@@ -271,22 +1008,20 @@ pub fn check_block_staging(
                     .collect()
             };
             let block = params(s).ok_or("a universe parameter is not a parameter")?;
-            // One parameter count for the whole block, as in Lean's declaration of it.
             let num_params = match ef.declars.get_index(s).unwrap().1 {
                 Declar::Inductive(k) => k.num_params as usize,
                 _ => return Err("a block does not begin with an inductive type"),
             };
-            for (i, &kind) in (s..e).zip(&a.kinds[s..e]) {
+            for (i, &kind) in (s..e).zip(&kinds[s..e]) {
                 let own = params(i).ok_or("a universe parameter is not a parameter")?;
-                // A recursor may add one leading universe for its motive.
                 let same = own == block
-                    || (kind == Kind::Recursor && own.len() == block.len() + 1 && own[1..] == block[..]);
+                    || (kind == Kind::Recursor
+                        && own.len() == block.len() + 1
+                        && own[1..] == block[..]);
                 if !same {
                     return Err("a member's universe parameters differ from the block's");
                 }
             }
-            // Whether an expression mentions a name of the block (only asked of let values and
-            // β-redex arguments, which are rare).
             let mentions = |x| {
                 let mut stack = vec![x];
                 let mut seen = crate::DetSet::default();
@@ -298,22 +1033,24 @@ pub fn check_block_staging(
                         Expr::Const { name, .. } if names.contains(&name) => return true,
                         Expr::Proj { ty_name, .. } if names.contains(&ty_name) => return true,
                         Expr::App { fun, arg, .. } => stack.extend([fun, arg]),
-                        Expr::Pi { binder_type, body, .. } | Expr::Lambda { binder_type, body, .. } => {
-                            stack.extend([binder_type, body])
+                        Expr::Pi {
+                            binder_type, body, ..
                         }
-                        Expr::Let { binder_type, val, body, .. } => stack.extend([binder_type, val, body]),
+                        | Expr::Lambda {
+                            binder_type, body, ..
+                        } => stack.extend([binder_type, body]),
+                        Expr::Let {
+                            binder_type,
+                            val,
+                            body,
+                            ..
+                        } => stack.extend([binder_type, val, body]),
                         Expr::Proj { structure, .. } => stack.push(structure),
                         _ => {}
                     }
                 }
                 false
             };
-            // Lean's `check_uniform_ind_occs`: whether every occurrence of a block type in a
-            // constructor's type is applied to the block's parameters. Under `depth` binders
-            // these are the bound variables `depth - 1` down to `depth - num_params`, the
-            // constructor's leading binders. An occurrence with more arguments has its indices
-            // after the parameters; the application of the parameters and each index are
-            // visited as its subterms. The universe levels of an occurrence are checked below.
             let uniform = |ty| {
                 let mut stack = vec![(ty, 0usize)];
                 let mut seen = crate::DetSet::default();
@@ -322,7 +1059,6 @@ pub fn check_block_staging(
                         continue;
                     }
                     match ctx.read_expr(x) {
-                        // A block type with no argument at all.
                         Expr::Const { name, .. } if types.contains(&name) => {
                             if num_params != 0 {
                                 return false;
@@ -350,19 +1086,29 @@ pub fn check_block_staging(
                                 stack.extend([(fun, depth), (arg, depth)]);
                             }
                         }
-                        Expr::Pi { binder_type, body, .. } | Expr::Lambda { binder_type, body, .. } => {
-                            stack.extend([(binder_type, depth), (body, depth + 1)])
+                        Expr::Pi {
+                            binder_type, body, ..
                         }
-                        Expr::Let { binder_type, val, body, .. } => {
-                            stack.extend([(binder_type, depth), (val, depth), (body, depth + 1)])
-                        }
+                        | Expr::Lambda {
+                            binder_type, body, ..
+                        } => stack.extend([(binder_type, depth), (body, depth + 1)]),
+                        Expr::Let {
+                            binder_type,
+                            val,
+                            body,
+                            ..
+                        } => stack.extend([
+                            (binder_type, depth),
+                            (val, depth),
+                            (body, depth + 1),
+                        ]),
                         Expr::Proj { structure, .. } => stack.push((structure, depth)),
                         _ => {}
                     }
                 }
                 true
             };
-            for (i, &kind) in (s..e).zip(&a.kinds[s..e]) {
+            for (i, &kind) in (s..e).zip(&kinds[s..e]) {
                 let d = ef.declars.get_index(i).unwrap().1;
                 let shaped = kind != Kind::Recursor;
                 match d {
@@ -371,20 +1117,19 @@ pub fn check_block_staging(
                     }
                     Declar::Constructor(k) => {
                         if k.num_params as usize != num_params {
-                            return Err("a constructor's number of parameters differs from its block's");
+                            return Err(
+                                "a constructor's number of parameters differs from its block's",
+                            );
                         }
-                        // nanoda reduces a constructor's type before it checks it, and the rules
-                        // here read the type as written: a type that only reduces to a telescope
-                        // would hide its fields from them. So the telescope must be written out,
-                        // as Lean's kernel (which does not reduce here) requires anyway. The
-                        // counts are the record's own, and a wrong count fails here: too few
-                        // binders leave a binder where the result should be, too many run out of
-                        // binders.
                         let mut t = d.info().ty;
                         for _ in 0..num_params + k.num_fields as usize {
                             match ctx.read_expr(t) {
                                 Expr::Pi { body, .. } => t = body,
-                                _ => return Err("a constructor's type is not written out as a telescope"),
+                                _ => {
+                                    return Err(
+                                        "a constructor's type is not written out as a telescope",
+                                    )
+                                }
                             }
                         }
                         let head = ctx.read_expr(ctx.unfold_apps_fun(t));
@@ -407,13 +1152,19 @@ pub fn check_block_staging(
                         Expr::Const { name, levels, .. } => {
                             let is_type = types.contains(&name);
                             match kind {
-                                Kind::Inductive if names.contains(&name) => return Err("a type refers to its own block"),
+                                Kind::Inductive if names.contains(&name) => {
+                                    return Err("a type refers to its own block")
+                                }
                                 Kind::Constructor if names.contains(&name) && !is_type => {
-                                    return Err("a constructor refers to a constructor or recursor of its block")
+                                    return Err(
+                                        "a constructor refers to a constructor or recursor of its block",
+                                    )
                                 }
                                 Kind::Constructor if is_type => {
                                     if in_block_arg {
-                                        return Err("a block type occurs inside the arguments of a block type");
+                                        return Err(
+                                            "a block type occurs inside the arguments of a block type",
+                                        );
                                     }
                                     let ls = ctx.read_levels(levels);
                                     let same = ls.len() == block.len()
@@ -421,7 +1172,9 @@ pub fn check_block_staging(
                                             matches!(ctx.read_level(l), Level::Param(n, _) if n == p)
                                         });
                                     if !same {
-                                        return Err("a block type is used at other levels than the declared parameters");
+                                        return Err(
+                                            "a block type is used at other levels than the declared parameters",
+                                        );
                                     }
                                 }
                                 _ => {}
@@ -430,20 +1183,34 @@ pub fn check_block_staging(
                         Expr::App { .. } => {
                             let (f, args) = ctx.unfold_apps(x);
                             let f_expr = ctx.read_expr(f);
-                            if shaped && matches!(f_expr, Expr::Lambda { .. }) && args.iter().any(|&x| mentions(x)) {
+                            if shaped
+                                && matches!(f_expr, Expr::Lambda { .. })
+                                && args.iter().any(|&x| mentions(x))
+                            {
                                 return Err("a beta-redex over the block in a block's types");
                             }
-                            let head_is_type = matches!(f_expr, Expr::Const { name, .. } if types.contains(&name));
+                            let head_is_type =
+                                matches!(f_expr, Expr::Const { name, .. } if types.contains(&name));
                             stack.push((f, in_block_arg));
                             for arg in args {
                                 stack.push((arg, in_block_arg || head_is_type));
                             }
                         }
-                        Expr::Pi { binder_type, body, .. } | Expr::Lambda { binder_type, body, .. } => {
+                        Expr::Pi {
+                            binder_type, body, ..
+                        }
+                        | Expr::Lambda {
+                            binder_type, body, ..
+                        } => {
                             stack.push((binder_type, in_block_arg));
                             stack.push((body, in_block_arg));
                         }
-                        Expr::Let { binder_type, val, body, .. } => {
+                        Expr::Let {
+                            binder_type,
+                            val,
+                            body,
+                            ..
+                        } => {
                             if shaped && mentions(val) {
                                 return Err("a let over the block in a block's types");
                             }
@@ -451,7 +1218,9 @@ pub fn check_block_staging(
                             stack.push((val, in_block_arg));
                             stack.push((body, in_block_arg));
                         }
-                        Expr::Proj { ty_name, structure, .. } => {
+                        Expr::Proj {
+                            ty_name, structure, ..
+                        } => {
                             if kind != Kind::Recursor && names.contains(&ty_name) {
                                 return Err("a projection out of a block type inside the block");
                             }

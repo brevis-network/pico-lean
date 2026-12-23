@@ -144,6 +144,10 @@ enum Cmd {
         /// program id is the same for both [default: from RAM, see the README].
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
         chunk_size_log2: Option<u8>,
+        /// Target chunk budget per COMPRESS proof segment (`0` disables automatic segmentation)
+        /// [default: 450, safely below Pico's single-proof Global LogUp limit].
+        #[arg(long, value_name = "CHUNKS", default_value_t = prove::DEFAULT_SEGMENT_CHUNKS)]
+        segment_chunks: u64,
     },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
     #[command(mut_group("verifier-challenge", |g| g.required(true)))]
@@ -280,6 +284,7 @@ fn run(cmd: Cmd) -> ExitCode {
             threads,
             emulation_workers,
             chunk_size_log2,
+            segment_chunks,
         } => challenge_arg.resolve().and_then(|verifier_challenge| {
             prove::run(prove::ProveArgs {
                 verifier_challenge,
@@ -287,6 +292,7 @@ fn run(cmd: Cmd) -> ExitCode {
                 threads,
                 emulation_workers,
                 chunk_size_log2,
+                segment_chunks,
                 file,
                 theorem,
                 challenge,
@@ -362,7 +368,16 @@ fn run(cmd: Cmd) -> ExitCode {
         })(),
         Cmd::Decode { committed } => (|| {
             let b = std::fs::read(&committed)?;
-            print_statement(&stmt::PublicStatement::decode(&b)?)
+            if let Ok(s) = stmt::PublicStatement::decode(&b) {
+                print_statement(&s)
+            } else {
+                let seg = stmt::SegmentStatement::decode(&b)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&vkey::segment_statement_json(&seg))?
+                );
+                Ok(())
+            }
         })(),
         Cmd::Precheck {
             export,

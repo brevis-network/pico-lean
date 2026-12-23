@@ -98,6 +98,74 @@ pub fn verify_membership(
     root_of(leaf_count, &h) == *root
 }
 
+/// Zero-copy membership verification over a packed 32-byte-aligned `siblings_bytes` slice.
+pub(crate) fn verify_membership_raw(
+    root: &Digest32,
+    leaf_count: u64,
+    key: &[u8],
+    digest: &Digest32,
+    axioms_ok: bool,
+    index: u64,
+    siblings_count: usize,
+    siblings_bytes: &[u8],
+) -> bool {
+    debug_assert_eq!(siblings_bytes.len(), siblings_count * 32);
+    if leaf_count > MAX_LEAVES || index >= leaf_count || siblings_count != depth(leaf_count) {
+        return false;
+    }
+    let mut h = leaf_node(key, digest, axioms_ok);
+    let mut idx = index;
+    for chunk in siblings_bytes.chunks_exact(32) {
+        let s: &Digest32 = chunk.try_into().unwrap();
+        h = if idx & 1 == 0 {
+            inner(&h, s)
+        } else {
+            inner(s, &h)
+        };
+        idx >>= 1;
+    }
+    root_of(leaf_count, &h) == *root
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RawNeighbor<'a> {
+    pub key: &'a [u8],
+    pub digest: &'a Digest32,
+    pub axioms_ok: bool,
+    pub index: u64,
+    pub siblings_count: usize,
+    pub siblings_bytes: &'a [u8],
+}
+
+pub(crate) fn verify_non_membership_raw(
+    root: &Digest32,
+    leaf_count: u64,
+    key: &[u8],
+    left: Option<RawNeighbor<'_>>,
+    right: Option<RawNeighbor<'_>>,
+) -> bool {
+    let ok = |n: &RawNeighbor<'_>| {
+        verify_membership_raw(
+            root,
+            leaf_count,
+            n.key,
+            n.digest,
+            n.axioms_ok,
+            n.index,
+            n.siblings_count,
+            n.siblings_bytes,
+        )
+    };
+    match (&left, &right) {
+        (None, None) => leaf_count == 0 && root_of(0, &ZERO) == *root,
+        (Some(l), None) => ok(l) && l.index + 1 == leaf_count && l.key < key,
+        (None, Some(r)) => ok(r) && r.index == 0 && key < r.key,
+        (Some(l), Some(r)) => {
+            ok(l) && ok(r) && l.index + 1 == r.index && l.key < key && key < r.key
+        }
+    }
+}
+
 pub fn verify_non_membership(
     root: &Digest32,
     leaf_count: u64,

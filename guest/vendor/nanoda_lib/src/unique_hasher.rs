@@ -16,7 +16,9 @@ impl UniqueHasher {
     pub fn set_digest(&mut self, val: u64) {
         //One time only
         debug_assert_eq!(self.digest, 0);
-        self.digest = val;
+        // Spread low 32-bit Ptr indices into the top 7 bits (hashbrown's H2 SIMD tag).
+        // Multiplying by an odd constant is a bijection on u64.
+        self.digest = val.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 }
 

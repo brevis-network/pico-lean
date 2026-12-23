@@ -441,6 +441,8 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "nanoda_lib"
 version = "0.4.33"
 dependencies = [
+ "equivalent",
+ "hashbrown",
  "indexmap",
  "num-bigint 0.5.1",
  "num-integer",
@@ -701,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "pico-lean-guest"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "pico-lean-statement",
  "pico-sdk",
@@ -722,6 +724,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "nanoda_lib",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2",

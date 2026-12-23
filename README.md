@@ -132,7 +132,7 @@ The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest
 Its program id is:
 
 ```
-0x001bbc3c76a4bff77618c86101117158318226e0077838727679fb195a86abc1
+0x1181cc5c6703f06149fdce1536e912c80a87a47428e1fe666dc2b1c05a77206f
 ```
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
@@ -141,7 +141,7 @@ It also embeds the second guest, `guest/elf/pico-lean-guest-both.elf`, which `--
 selects (see [Two checkers](#two-checkers)). `pico-lean vkey --checker both` prints its program id:
 
 ```
-0x02e9962c266566ef4bbee9b377934fcb40bcc1ce138dff56644079163d523b4f
+0x132e03236d35aba0443545276cdf083c478faf727dc8fc9b6deb7d4753245b6a
 ```
 
 ### Do I need to install Pico?
@@ -201,8 +201,8 @@ VC=0x$(openssl rand -hex 32)
      --verifier-challenge $VC --out out --execute-only
    ```
 
-   Expect "executed: 1406425 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
-   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.5M cycles, 1 chunk(s)".
+   Expect "executed: 1000174 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 0.9M cycles, 1 chunk(s)".
 
 2. Full proof to COMPRESS (see Expected cost).
 
@@ -219,7 +219,10 @@ VC=0x$(openssl rand -hex 32)
    ```
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
-prints is what drives proving time and memory.
+prints is what drives proving time and memory. Proofs that exceed a single run's cross-chunk
+Global LogUp or guest heap budget automatically split into a chained sequence of COMPRESS
+segment proofs under `out/public/segments/` (controlled by `--segment-chunks`, default `450`;
+`pico-lean verify out/public ...` verifies the whole chain in one command).
 
 For the second guest, add `--checker both` to all three commands and give `verify` the second
 program id:
@@ -319,8 +322,8 @@ and `vkey`:
 
 | `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |
 |---|---|---|---|
-| `nanoda` (default) | nanoda | `0x001bbc3c76a4bff77618c86101117158318226e0077838727679fb195a86abc1` | `0x0ad3b1f3a05282b976e9fca02226135b18e34d5c22e096a167a9bb8e7146fa2d` |
-| `both` | con-ron and nanoda | `0x02e9962c266566ef4bbee9b377934fcb40bcc1ce138dff56644079163d523b4f` | `0xe2bb1aab753a92ade018d69529e8d96f1a182c26c45dd25c2e9250115a245e3d` |
+| `nanoda` (default) | nanoda | `0x1181cc5c6703f06149fdce1536e912c80a87a47428e1fe666dc2b1c05a77206f` | `0x52cadc7602b03c34ef083b97cf21683d15c1f52fd5ab8d03b505b52505ad5f18` |
+| `both` | con-ron and nanoda | `0x132e03236d35aba0443545276cdf083c478faf727dc8fc9b6deb7d4753245b6a` | `0x61b04ccb9324c84f84d1c59d1107255f7c346858eb27a21c8a8e85a87c4efd54` |
 
 The second guest first checks every private declaration, and every `Quot` record of the export,
 with [con-ron](https://github.com/leanprover/con-ron), a Lean kernel checker written independently

@@ -723,43 +723,116 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
     fn replace_all_nested(
         &mut self,
-        e: ExprPtr<'t>,
+        root: ExprPtr<'t>,
         st: &mut InductiveCheckState<'t>,
         outgoing_params: &Vec<ExprPtr<'t>>,
     ) -> ExprPtr<'t> {
-        // Try to replace locally before traversing into the lower parts.
-        if let Some(eprime) = self.replace_if_nested(e, st, outgoing_params) {
-            eprime
-        } else {
-            match self.ctx.read_expr(e) {
-                Var { .. } | Sort { .. } | Const { .. } | Local { .. } | NatLit { .. } | StringLit { .. } => e,
-                Pi { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.replace_all_nested(binder_type, st, outgoing_params);
-                    let body = self.replace_all_nested(body, st, outgoing_params);
-                    self.ctx.mk_pi(binder_name, binder_style, binder_type, body)
+        enum Task<'a> {
+            Visit(ExprPtr<'a>),
+            RebuildPi(ExprPtr<'a>, NamePtr<'a>, BinderStyle, ExprPtr<'a>, ExprPtr<'a>),
+            RebuildLambda(ExprPtr<'a>, NamePtr<'a>, BinderStyle, ExprPtr<'a>, ExprPtr<'a>),
+            RebuildLet(ExprPtr<'a>, NamePtr<'a>, ExprPtr<'a>, ExprPtr<'a>, ExprPtr<'a>, bool),
+            RebuildApp(ExprPtr<'a>, ExprPtr<'a>, ExprPtr<'a>),
+            RebuildProj(ExprPtr<'a>, NamePtr<'a>, u32, ExprPtr<'a>),
+        }
+        let mut work = vec![Task::Visit(root)];
+        let mut results = Vec::new();
+        while let Some(task) = work.pop() {
+            match task {
+                Task::Visit(e) => {
+                    // Try to replace locally before traversing into the lower parts.
+                    if let Some(eprime) = self.replace_if_nested(e, st, outgoing_params) {
+                        results.push(eprime);
+                    } else {
+                        match self.ctx.read_expr(e) {
+                            Var { .. }
+                            | Sort { .. }
+                            | Const { .. }
+                            | Local { .. }
+                            | NatLit { .. }
+                            | StringLit { .. } => results.push(e),
+                            Pi { binder_name, binder_style, binder_type, body, .. } => {
+                                work.push(Task::RebuildPi(e, binder_name, binder_style, binder_type, body));
+                                work.push(Task::Visit(body));
+                                work.push(Task::Visit(binder_type));
+                            }
+                            Lambda { binder_name, binder_style, binder_type, body, .. } => {
+                                work.push(Task::RebuildLambda(e, binder_name, binder_style, binder_type, body));
+                                work.push(Task::Visit(body));
+                                work.push(Task::Visit(binder_type));
+                            }
+                            Let { binder_name, binder_type, val, body, flags, .. } => {
+                                work.push(Task::RebuildLet(e, binder_name, binder_type, val, body, flags.nondep()));
+                                work.push(Task::Visit(body));
+                                work.push(Task::Visit(val));
+                                work.push(Task::Visit(binder_type));
+                            }
+                            App { fun, arg, .. } => {
+                                work.push(Task::RebuildApp(e, fun, arg));
+                                work.push(Task::Visit(arg));
+                                work.push(Task::Visit(fun));
+                            }
+                            Proj { ty_name, idx, structure, .. } => {
+                                work.push(Task::RebuildProj(e, ty_name, idx, structure));
+                                work.push(Task::Visit(structure));
+                            }
+                        }
+                    }
                 }
-                Lambda { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.replace_all_nested(binder_type, st, outgoing_params);
-                    let body = self.replace_all_nested(body, st, outgoing_params);
-                    self.ctx.mk_lambda(binder_name, binder_style, binder_type, body)
+                Task::RebuildPi(orig, binder_name, binder_style, old_bt, old_body) => {
+                    let body = results.pop().unwrap();
+                    let binder_type = results.pop().unwrap();
+                    let out = if binder_type == old_bt && body == old_body {
+                        orig
+                    } else {
+                        self.ctx.mk_pi(binder_name, binder_style, binder_type, body)
+                    };
+                    results.push(out);
                 }
-                Let { binder_name, binder_type, val, body, nondep, .. } => {
-                    let binder_type = self.replace_all_nested(binder_type, st, outgoing_params);
-                    let val = self.replace_all_nested(val, st, outgoing_params);
-                    let body = self.replace_all_nested(body, st, outgoing_params);
-                    self.ctx.mk_let(binder_name, binder_type, val, body, nondep)
+                Task::RebuildLambda(orig, binder_name, binder_style, old_bt, old_body) => {
+                    let body = results.pop().unwrap();
+                    let binder_type = results.pop().unwrap();
+                    let out = if binder_type == old_bt && body == old_body {
+                        orig
+                    } else {
+                        self.ctx.mk_lambda(binder_name, binder_style, binder_type, body)
+                    };
+                    results.push(out);
                 }
-                App { fun, arg, .. } => {
-                    let fun = self.replace_all_nested(fun, st, outgoing_params);
-                    let arg = self.replace_all_nested(arg, st, outgoing_params);
-                    self.ctx.mk_app(fun, arg)
+                Task::RebuildLet(orig, binder_name, old_bt, old_val, old_body, nondep) => {
+                    let body = results.pop().unwrap();
+                    let val = results.pop().unwrap();
+                    let binder_type = results.pop().unwrap();
+                    let out = if binder_type == old_bt && val == old_val && body == old_body {
+                        orig
+                    } else {
+                        self.ctx.mk_let(binder_name, binder_type, val, body, nondep)
+                    };
+                    results.push(out);
                 }
-                Proj { ty_name, idx, structure, .. } => {
-                    let structure = self.replace_all_nested(structure, st, outgoing_params);
-                    self.ctx.mk_proj(ty_name, idx, structure)
+                Task::RebuildApp(orig, old_fun, old_arg) => {
+                    let arg = results.pop().unwrap();
+                    let fun = results.pop().unwrap();
+                    let out = if fun == old_fun && arg == old_arg {
+                        orig
+                    } else {
+                        self.ctx.mk_app(fun, arg)
+                    };
+                    results.push(out);
+                }
+                Task::RebuildProj(orig, ty_name, idx, old_struct) => {
+                    let structure = results.pop().unwrap();
+                    let out = if structure == old_struct {
+                        orig
+                    } else {
+                        self.ctx.mk_proj(ty_name, idx as usize, structure)
+                    };
+                    results.push(out);
                 }
             }
         }
+        debug_assert_eq!(results.len(), 1);
+        results.pop().unwrap()
     }
 
     // This is only ONE of the binders from the constructor's telescope,
@@ -1103,13 +1176,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     }
 
     fn is_rec_argument(&mut self, st: &InductiveCheckState<'t>, mut ctor_btype_cursor: ExprPtr<'t>) -> Option<usize> {
-        ctor_btype_cursor = self.whnf(ctor_btype_cursor);
-        if let Pi { binder_name, binder_style, binder_type, body, .. } = self.ctx.read_expr(ctor_btype_cursor) {
-            let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
-            ctor_btype_cursor = self.ctx.inst(body, &[local]);
-            self.is_rec_argument(st, ctor_btype_cursor)
-        } else {
-            self.which_valid_ind_app(st, ctor_btype_cursor)
+        loop {
+            ctor_btype_cursor = self.whnf(ctor_btype_cursor);
+            if let Pi { binder_name, binder_style, binder_type, body, .. } = self.ctx.read_expr(ctor_btype_cursor) {
+                let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+                ctor_btype_cursor = self.ctx.inst(body, &[local]);
+            } else {
+                return self.which_valid_ind_app(st, ctor_btype_cursor);
+            }
         }
     }
 
@@ -1516,68 +1590,115 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
     fn restore_replace(
         &mut self,
-        e: ExprPtr<'t>,
+        root: ExprPtr<'t>,
         local_params: &[ExprPtr<'t>],
         st: &InductiveCheckState<'t>,
         specialized_rec_names_to_unspecialized_rec_names: &FxIndexMap<NamePtr<'t>, NamePtr<'t>>,
     ) -> ExprPtr<'t> {
-        match self.replace_f(e, local_params, st, specialized_rec_names_to_unspecialized_rec_names) {
-            Some(out) => out,
-            None => match self.ctx.read_expr(e) {
-                Var { .. } | Sort { .. } | Const { .. } | Local { .. } | StringLit { .. } | NatLit { .. } => e,
-                Lambda { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.restore_replace(
-                        binder_type,
-                        local_params,
-                        st,
-                        specialized_rec_names_to_unspecialized_rec_names,
-                    );
-                    let body =
-                        self.restore_replace(body, local_params, st, specialized_rec_names_to_unspecialized_rec_names);
-                    self.ctx.mk_lambda(binder_name, binder_style, binder_type, body)
-                }
-                Pi { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.restore_replace(
-                        binder_type,
-                        local_params,
-                        st,
-                        specialized_rec_names_to_unspecialized_rec_names,
-                    );
-                    let body =
-                        self.restore_replace(body, local_params, st, specialized_rec_names_to_unspecialized_rec_names);
-                    self.ctx.mk_pi(binder_name, binder_style, binder_type, body)
-                }
-                Let { binder_name, binder_type, val, body, nondep, .. } => {
-                    let binder_type = self.restore_replace(
-                        binder_type,
-                        local_params,
-                        st,
-                        specialized_rec_names_to_unspecialized_rec_names,
-                    );
-                    let val =
-                        self.restore_replace(val, local_params, st, specialized_rec_names_to_unspecialized_rec_names);
-                    let body =
-                        self.restore_replace(body, local_params, st, specialized_rec_names_to_unspecialized_rec_names);
-                    self.ctx.mk_let(binder_name, binder_type, val, body, nondep)
-                }
-                Proj { ty_name, idx, structure, .. } => {
-                    let structure = self.restore_replace(
-                        structure,
-                        local_params,
-                        st,
-                        specialized_rec_names_to_unspecialized_rec_names,
-                    );
-                    self.ctx.mk_proj(ty_name, idx, structure)
-                }
-                App { fun, arg, .. } => {
-                    let fun =
-                        self.restore_replace(fun, local_params, st, specialized_rec_names_to_unspecialized_rec_names);
-                    let arg =
-                        self.restore_replace(arg, local_params, st, specialized_rec_names_to_unspecialized_rec_names);
-                    self.ctx.mk_app(fun, arg)
-                }
-            },
+        enum Task<'a> {
+            Visit(ExprPtr<'a>),
+            RebuildLambda(ExprPtr<'a>, NamePtr<'a>, BinderStyle, ExprPtr<'a>, ExprPtr<'a>),
+            RebuildPi(ExprPtr<'a>, NamePtr<'a>, BinderStyle, ExprPtr<'a>, ExprPtr<'a>),
+            RebuildLet(ExprPtr<'a>, NamePtr<'a>, ExprPtr<'a>, ExprPtr<'a>, ExprPtr<'a>, bool),
+            RebuildProj(ExprPtr<'a>, NamePtr<'a>, u32, ExprPtr<'a>),
+            RebuildApp(ExprPtr<'a>, ExprPtr<'a>, ExprPtr<'a>),
         }
+        let mut work = vec![Task::Visit(root)];
+        let mut results = Vec::new();
+        while let Some(task) = work.pop() {
+            match task {
+                Task::Visit(e) => {
+                    match self.replace_f(e, local_params, st, specialized_rec_names_to_unspecialized_rec_names) {
+                        Some(out) => results.push(out),
+                        None => match self.ctx.read_expr(e) {
+                            Var { .. }
+                            | Sort { .. }
+                            | Const { .. }
+                            | Local { .. }
+                            | StringLit { .. }
+                            | NatLit { .. } => results.push(e),
+                            Lambda { binder_name, binder_style, binder_type, body, .. } => {
+                                work.push(Task::RebuildLambda(e, binder_name, binder_style, binder_type, body));
+                                work.push(Task::Visit(body));
+                                work.push(Task::Visit(binder_type));
+                            }
+                            Pi { binder_name, binder_style, binder_type, body, .. } => {
+                                work.push(Task::RebuildPi(e, binder_name, binder_style, binder_type, body));
+                                work.push(Task::Visit(body));
+                                work.push(Task::Visit(binder_type));
+                            }
+                            Let { binder_name, binder_type, val, body, flags, .. } => {
+                                work.push(Task::RebuildLet(e, binder_name, binder_type, val, body, flags.nondep()));
+                                work.push(Task::Visit(body));
+                                work.push(Task::Visit(val));
+                                work.push(Task::Visit(binder_type));
+                            }
+                            Proj { ty_name, idx, structure, .. } => {
+                                work.push(Task::RebuildProj(e, ty_name, idx, structure));
+                                work.push(Task::Visit(structure));
+                            }
+                            App { fun, arg, .. } => {
+                                work.push(Task::RebuildApp(e, fun, arg));
+                                work.push(Task::Visit(arg));
+                                work.push(Task::Visit(fun));
+                            }
+                        },
+                    }
+                }
+                Task::RebuildLambda(orig, binder_name, binder_style, old_bt, old_body) => {
+                    let body = results.pop().unwrap();
+                    let binder_type = results.pop().unwrap();
+                    let out = if binder_type == old_bt && body == old_body {
+                        orig
+                    } else {
+                        self.ctx.mk_lambda(binder_name, binder_style, binder_type, body)
+                    };
+                    results.push(out);
+                }
+                Task::RebuildPi(orig, binder_name, binder_style, old_bt, old_body) => {
+                    let body = results.pop().unwrap();
+                    let binder_type = results.pop().unwrap();
+                    let out = if binder_type == old_bt && body == old_body {
+                        orig
+                    } else {
+                        self.ctx.mk_pi(binder_name, binder_style, binder_type, body)
+                    };
+                    results.push(out);
+                }
+                Task::RebuildLet(orig, binder_name, old_bt, old_val, old_body, nondep) => {
+                    let body = results.pop().unwrap();
+                    let val = results.pop().unwrap();
+                    let binder_type = results.pop().unwrap();
+                    let out = if binder_type == old_bt && val == old_val && body == old_body {
+                        orig
+                    } else {
+                        self.ctx.mk_let(binder_name, binder_type, val, body, nondep)
+                    };
+                    results.push(out);
+                }
+                Task::RebuildProj(orig, ty_name, idx, old_struct) => {
+                    let structure = results.pop().unwrap();
+                    let out = if structure == old_struct {
+                        orig
+                    } else {
+                        self.ctx.mk_proj(ty_name, idx as usize, structure)
+                    };
+                    results.push(out);
+                }
+                Task::RebuildApp(orig, old_fun, old_arg) => {
+                    let arg = results.pop().unwrap();
+                    let fun = results.pop().unwrap();
+                    let out = if fun == old_fun && arg == old_arg {
+                        orig
+                    } else {
+                        self.ctx.mk_app(fun, arg)
+                    };
+                    results.push(out);
+                }
+            }
+        }
+        debug_assert_eq!(results.len(), 1);
+        results.pop().unwrap()
     }
 
     /// Traverse an expression replacing one of three appearances:\

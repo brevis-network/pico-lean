@@ -325,6 +325,33 @@ trailing bytes. Integers are little-endian, strings are a `u32` length followed 
 | `axiom_whitelist_digest` | 32 | digest of the admitted axioms, each by name and declaration digest |
 | `verifier_challenge` | 32 | the verifier's nonce, or zeros with `--no-verifier-challenge` |
 
+### Segmented private-environment chaining (`SegmentStatement`, `priv_env.rs`)
+
+When a private proof exceeds `--segment-chunks` (default `450`, safely below Pico's `2,076,672`
+Global LogUp real-row bound) or the single-guest `1.86 GiB` heap under `--checker nanoda`, `prove`
+slices the private units in topological order using per-unit allocation costs measured during the
+native precheck.
+
+Segments chain a **salted compacted 256-bit Sparse Merkle Tree** (`priv_env::PrivEnvTree`) under a
+fresh 32-byte OS-random `chain_salt` (kept in `private/`, committed publicly only via
+`chain_commitment = SHA256("pico-lean/chain-salt/v1\0" ‖ chain_salt)`):
+
+- Each private declaration's structured name key maps to
+  `pkey = SHA256("pico-lean/priv-key/v1\0" ‖ chain_salt ‖ key)`, hiding intermediate private names
+  and counts while enforcing global name uniqueness across the chain.
+- Segment `0` starts from `priv_root_in = [0; 32]`. Each segment verifies `Public` units against
+  `public_env_root`, loads `PriorPrivate` units by membership in `priv_root_in` (stripping prior
+  private theorems' proof bodies and pruning their proof-only helpers), verifies `NewPrivate`
+  declarations absent from both `public_env_root` and the running private SMT while advancing the
+  SMT root to `priv_root_out`, kernel-checks all `NewPrivate` declarations, and commits a
+  `SegmentStatement` (`format_version = 2`).
+- Only the final segment (`is_final = true`) commits the target theorem name and
+  `statement_digest`. `pico-lean verify` checks every segment's COMPRESS proof against `bundle.bin`
+  (`--vkey`), enforces uniform `(checker_id, public_env_root, axiom_whitelist_digest,
+  verifier_challenge, chain_commitment)`, verifies `priv_root_0 == [0; 32]` and
+  `seg[i].priv_root_out == seg[i+1].priv_root_in`, and matches the final segment against the
+  verifier's expected `PublicStatement`.
+
 ### Digests
 
 All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
@@ -349,8 +376,9 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 
 | File | Mode | Content |
 |---|---|---|
-| `public/committed.bin` | both | the committed `PublicStatement` bytes |
-| `public/proof.bin` | COMPRESS | the COMPRESS proof (`export_compress_v5`) |
+| `public/committed.bin` | single (both) | the committed `PublicStatement` bytes |
+| `public/proof.bin` | single COMPRESS | the COMPRESS proof (`export_compress_v5`) |
+| `public/segments/<NNNN>/{proof.bin,committed.bin}` | segmented COMPRESS | per-segment COMPRESS proof and committed `SegmentStatement` bytes |
 | `public/bundle.bin` | COMPRESS | the verifying-key bundle; its `vm_vk` is the program id |
 | `public/proof.data` | Groth16 | the gnark proof |
 | `public/statement.json` | both | informational JSON; never read by `verify` |

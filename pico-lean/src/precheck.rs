@@ -21,6 +21,22 @@ use crate::{
     stmt::{self, PublicStatement},
 };
 
+/// Precheck estimate together with per-private-unit allocation costs (in topological export order)
+/// when running a single-export `nanoda` precheck.
+#[derive(Clone, Debug)]
+pub struct ProfiledEstimate {
+    pub estimate: Estimate,
+    pub private_unit_bytes: Vec<u64>,
+}
+
+fn parse_unit_bytes(line: &str) -> Option<Vec<u64>> {
+    let rest = line.strip_prefix("unit_bytes=")?;
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    rest.split(',').map(|s| s.parse::<u64>().ok()).collect()
+}
+
 /// What the precheck child measured, from which the guest's cost is estimated.
 #[derive(Clone, Copy, Debug)]
 pub struct Estimate {
@@ -75,6 +91,20 @@ pub fn run(
     log: &Path,
     limit: Duration,
 ) -> Result<Estimate> {
+    Ok(run_bytes(input, &expected.encode(), heap_limit, checker, log, limit)?.estimate)
+}
+
+/// Run [`check_in_process`] in a child and require its committed bytes to equal
+/// `expected_committed`. Works for both single-proof [`PublicStatement`] and chained
+/// [`stmt::SegmentStatement`] runs, and returns per-private-unit allocation bytes when profiled.
+pub fn run_bytes(
+    input: Input<'_>,
+    expected_committed: &[u8],
+    heap_limit: u64,
+    checker: Checker,
+    log: &Path,
+    limit: Duration,
+) -> Result<ProfiledEstimate> {
     let exe = std::env::current_exe()?;
     let mut child = Command::new(exe);
     child
@@ -119,14 +149,18 @@ pub fn run(
         .next()
         .and_then(Estimate::parse)
         .context("precheck printed no estimate")?;
+    let private_unit_bytes = lines.next().and_then(parse_unit_bytes).unwrap_or_default();
     ensure!(
-        committed == expected.encode(),
+        committed == expected_committed,
         "native precheck accepted the proof, but for a different statement than the challenge's \
          (details in {}): the theorem's statement, the axiom whitelist or the public environment \
          does not match",
         log.display()
     );
-    Ok(estimate)
+    Ok(ProfiledEstimate {
+        estimate,
+        private_unit_bytes,
+    })
 }
 
 /// The command's exit status and stdout, or `None` if it was still running at `limit` and was
@@ -172,15 +206,47 @@ pub fn check_in_process(
         }
     }
     heapsim::start(heap_limit);
-    let export = std::fs::read(export)?;
-    let request = stmt::decode_request(&std::fs::read(request)?)?;
-    let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
-    let statement = checker.check(&request, &export, &witness)?;
+    let (committed, unit_costs) = match checker {
+        Checker::Nanoda => {
+            let (ef, format) = {
+                let export = std::fs::read(export)?;
+                stmt::parse_export_binary(&export)?
+            };
+            let request = {
+                let raw = std::fs::read(request)?;
+                stmt::decode_any_request(&raw)?
+            };
+            let witness_raw = std::fs::read(witness)?;
+            let (out, costs) = stmt::check_any_parsed_export_raw_witness_profiled(
+                &request,
+                ef,
+                &format,
+                witness_raw,
+                Some(&heapsim::current_bytes),
+            )?;
+            (out.encode(), costs)
+        }
+        Checker::Both => {
+            let export = std::fs::read(export)?;
+            let request = stmt::decode_request(&std::fs::read(request)?)?;
+            let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
+            let statement = checker.check(&request, &export, &witness)?;
+            (statement.encode(), Vec::new())
+        }
+    };
     eprintln!("precheck passed");
     // Stop the model before the output below allocates.
     let stats = heapsim::stop();
-    println!("{}", hex::encode(statement.encode()));
+    println!("{}", hex::encode(committed));
     println!("heap_peak={} bytes={}", stats.heap_peak, stats.bytes);
+    if !unit_costs.is_empty() {
+        let joined = unit_costs
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!("unit_bytes={joined}");
+    }
     Ok(())
 }
 

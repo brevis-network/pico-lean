@@ -1,13 +1,12 @@
 use crate::env::ReducibilityHint;
-use crate::env::{ConstructorData, Declar, DeclarInfo, Env, InductiveData, RecRule, RecursorData};
-use crate::expr::Expr;
+use crate::env::{ConstructorData, Declar, DeclarInfo, Env, InductiveData, RecRule};
+use crate::expr::{AppArgs, BinderStyle, Expr};
 use crate::util::{
-    nat_div, nat_mod, nat_sub, nat_gcd, nat_land, nat_lor, 
-    nat_xor, nat_shr, nat_shl, ExportFile, ExprPtr, LevelPtr, 
-    LevelsPtr, NamePtr, TcCache, TcCtx, StringPtr, SortedPair
+    nat_div, nat_gcd, nat_land, nat_lor, nat_mod, nat_shl, nat_shr, nat_sub, nat_xor, ExportFile,
+    ExprPtr, LevelPtr, LevelsPtr, NamePtr, SortedPair, TcCache, TcCtx,
 };
-use std::error::Error;
 use num_traits::pow::Pow;
+use std::error::Error;
 
 use DeltaResult::*;
 use Expr::*;
@@ -16,7 +15,7 @@ use InferFlag::*;
 /// Communicates the result of lazy delta reduction during definitional equality
 /// checking; if we can no longer unfold any definitions, and we weren't already
 /// able to show that the expressions were equal using a cheap method, then we return
-/// `Exhaused(x, y)`, and continue with more expensive checks. If we were able to cheaply
+/// `Exhausted(x, y)`, and continue with more expensive checks. If we were able to cheaply
 /// determine that two expressions are or are not equal, we return `FoundEqResult`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeltaResult<'a> {
@@ -45,7 +44,7 @@ pub(crate) enum NatBinOp {
 
 /// A flag that accompanies calls to type inference; if the flag is `Check`,
 /// we perform additional definitional equality checks (for example, the type of an
-/// argument to a lambda is the same type as the binder in the labmda). These checks
+/// argument to a lambda is the same type as the binder in the lambda). These checks
 /// are costly however, and in some cases we're using inference during reduction of
 /// expressions we know to be well-typed, so we can pass the flag `InferOnly` to omit
 /// these checks when they are not needed.
@@ -57,24 +56,308 @@ pub(crate) enum InferFlag {
 
 pub struct TypeChecker<'x, 't, 'p> {
     pub(crate) ctx: &'x mut TcCtx<'t, 'p>,
-    /// An immutable reference to an environment, which contains declarations and notation.
-    /// To accommodate the temporary declarations created while checking nested inductives,
-    /// the environment may have a temporary extension which also holds declarations, and
-    /// is searched before the persistent environment.
-    ///
-    /// This is stored as a field in `TypeChecker` rather than being placed in `TcCtx` so
-    /// that the borrow checker will allow us to mutably reference `TcCtx` while we have
-    /// outstanding references to environment declarations. Rust can tell that borrows
-    /// of different struct fields are exclusive, but it can't analyze what fields of a given
-    /// field's type are being exclusively borrowed.
     pub(crate) env: &'x Env<'x, 't>,
-    /// The caches for things like inference, reduction, and equality checking.
     pub(crate) tc_cache: TcCache<'t>,
-    /// If this type checker is being used to check a simple declaration, this field will
-    /// contain the universe parameters of that declaration. This is used in a couple of places
-    /// to make sure that all of the universe paramters actually used in a declaration `d` are
-    /// properly represented in the declaration's uparams info.
     pub(crate) declar_info: Option<DeclarInfo<'t>>,
+    eval_stack: Vec<TcFrame<'t>>,
+}
+
+enum TcRet<'t> {
+    Expr(ExprPtr<'t>),
+    OptExpr(Option<ExprPtr<'t>>),
+    Level(LevelPtr<'t>),
+    Bool(bool),
+    Delta(DeltaResult<'t>),
+}
+
+struct WhnfRecState<'t> {
+    orig_e: ExprPtr<'t>,
+    const_name: NamePtr<'t>,
+    const_levels: LevelsPtr<'t>,
+    cheap_proj: bool,
+    major: ExprPtr<'t>,
+    phase: WhnfRecPhase<'t>,
+}
+
+enum WhnfRecPhase<'t> {
+    KInferMajorTy,
+    KInferNewCtor { major_ty: ExprPtr<'t>, new_ctor_app: ExprPtr<'t> },
+    KDefEq { new_ctor_app: ExprPtr<'t> },
+    WhnfMajor,
+    StrLitWhnf,
+    EtaInferType { ind_name: NamePtr<'t> },
+    EtaMayBeProp { e_type: ExprPtr<'t> },
+}
+
+struct InferAppState<'t> {
+    fun: ExprPtr<'t>,
+    args: Vec<ExprPtr<'t>>,
+    ctx: Vec<ExprPtr<'t>>,
+    flag: InferFlag,
+    phase: InferAppPhase<'t>,
+}
+
+enum InferAppPhase<'t> {
+    InferFun,
+    InferArg { arg: ExprPtr<'t>, binder_type: ExprPtr<'t>, next_body: ExprPtr<'t> },
+    AssertDefEq { arg: ExprPtr<'t>, next_body: ExprPtr<'t>, saved_eager: bool },
+    EnsurePi,
+}
+
+struct InferLambdaState<'t> {
+    cursor: ExprPtr<'t>,
+    locals: Vec<ExprPtr<'t>>,
+    start_pos: u16,
+    flag: InferFlag,
+    pending_binder: Option<(NamePtr<'t>, BinderStyle, ExprPtr<'t>)>,
+}
+
+struct InferPiState<'t> {
+    cursor: ExprPtr<'t>,
+    universes: Vec<LevelPtr<'t>>,
+    locals: Vec<ExprPtr<'t>>,
+    c0: u16,
+    flag: InferFlag,
+    pending_binder: Option<(NamePtr<'t>, BinderStyle, ExprPtr<'t>)>,
+}
+
+struct InferProjState<'t> {
+    ty_name: NamePtr<'t>,
+    idx: usize,
+    structure: ExprPtr<'t>,
+    structure_ty: ExprPtr<'t>,
+    structure_ty_may_be_prop: bool,
+    inductive_name: NamePtr<'t>,
+    num_params: usize,
+    struct_ty_args: AppArgs<'t>,
+    ctor_ty: ExprPtr<'t>,
+    cursor_idx: usize,
+    phase: InferProjPhase<'t>,
+}
+
+enum InferProjPhase<'t> {
+    AfterStructTy,
+    AfterStructMayBeProp,
+    ParamWhnf,
+    FieldWhnf,
+    FieldPropCheck { body: ExprPtr<'t> },
+    TargetWhnf,
+    TargetPropCheck { binder_type: ExprPtr<'t> },
+}
+
+struct DefEqBinderState<'t> {
+    x: ExprPtr<'t>,
+    y: ExprPtr<'t>,
+    locals: Vec<ExprPtr<'t>>,
+    pending_local: Option<(NamePtr<'t>, BinderStyle, ExprPtr<'t>)>,
+}
+
+struct LazyDeltaState<'t> {
+    x: ExprPtr<'t>,
+    y: ExprPtr<'t>,
+    phase: LazyDeltaPhase<'t>,
+}
+
+enum LazyDeltaPhase<'t> {
+    TryNatX,
+    TryNatY,
+    UnfoldProjY,
+    UnfoldProjX,
+    DeltaXOnly,
+    DeltaYOnly,
+    CongrArgs {
+        l_levels: LevelsPtr<'t>,
+        r_levels: LevelsPtr<'t>,
+        l_args: AppArgs<'t>,
+        r_args: AppArgs<'t>,
+    },
+    DeltaBothWaitX,
+    DeltaBothWaitY,
+}
+
+struct DefEqBodyState<'t> {
+    x_n: ExprPtr<'t>,
+    y_n: ExprPtr<'t>,
+    phase: DefEqBodyPhase<'t>,
+}
+
+enum DefEqBodyPhase<'t> {
+    ProofIrrelInferX,
+    ProofIrrelSortX { l_type: ExprPtr<'t> },
+    ProofIrrelInferY { l_type: ExprPtr<'t> },
+    LazyDelta,
+    AfterLocalEq,
+    ProjLazyDelta { ty_name: NamePtr<'t>, idx: usize },
+    ProjCoreLhs { ty_name: NamePtr<'t>, idx: usize, sx: ExprPtr<'t>, sy: ExprPtr<'t> },
+    ProjCoreRhs { sx: ExprPtr<'t>, sy: ExprPtr<'t>, opt_xi: Option<ExprPtr<'t>> },
+    AfterProjEq,
+    FullWhnfX { xn0: ExprPtr<'t>, yn0: ExprPtr<'t> },
+    FullWhnfY { xn0: ExprPtr<'t>, yn0: ExprPtr<'t> },
+    AppArgs {
+        f1: ExprPtr<'t>,
+        f2: ExprPtr<'t>,
+        args1: AppArgs<'t>,
+        args2: AppArgs<'t>,
+        idx: usize,
+    },
+    AppFun,
+    Eta1InferYTy,
+    Eta1DefEq,
+    Eta2InferXTy,
+    Eta2DefEq,
+    EtaStruct1InferX {
+        ind_name: NamePtr<'t>,
+        num_params: usize,
+        args: AppArgs<'t>,
+    },
+    EtaStruct1InferY {
+        ind_name: NamePtr<'t>,
+        num_params: usize,
+        args: AppArgs<'t>,
+        x_type: ExprPtr<'t>,
+    },
+    EtaStruct1Fields {
+        lhs: ExprPtr<'t>,
+        ind_name: NamePtr<'t>,
+        num_params: usize,
+        args: AppArgs<'t>,
+        idx: usize,
+    },
+    EtaStruct2InferX {
+        ind_name: NamePtr<'t>,
+        num_params: usize,
+        args: AppArgs<'t>,
+    },
+    EtaStruct2InferY {
+        ind_name: NamePtr<'t>,
+        num_params: usize,
+        args: AppArgs<'t>,
+        x_type: ExprPtr<'t>,
+    },
+    EtaStruct2Fields {
+        lhs: ExprPtr<'t>,
+        ind_name: NamePtr<'t>,
+        num_params: usize,
+        args: AppArgs<'t>,
+        idx: usize,
+    },
+    StrLit1Whnf,
+    StrLit1DefEq,
+    StrLit2Whnf,
+    StrLit2DefEq,
+    UnitInferXTy,
+    UnitInferYTy { x_ty: ExprPtr<'t> },
+}
+
+enum TcFrame<'t> {
+    // Calls (processed when `ret.is_none()`)
+    CallInfer(ExprPtr<'t>, InferFlag),
+    CallWhnf(ExprPtr<'t>),
+    CallWhnfNoUnfold { e: ExprPtr<'t>, cheap_proj: bool },
+    CallTryReduceNat(ExprPtr<'t>),
+    CallReduceProjCore { ty_name: NamePtr<'t>, idx: usize, structure: ExprPtr<'t> },
+    CallInferThenWhnf(ExprPtr<'t>, InferFlag),
+    CallInferSortOf(ExprPtr<'t>, InferFlag, &'static str),
+    CallDefEq(ExprPtr<'t>, ExprPtr<'t>),
+    CallDefEqBinder(ExprPtr<'t>, ExprPtr<'t>),
+    CallLazyDeltaStep(ExprPtr<'t>, ExprPtr<'t>),
+
+    // Continuations (processed when `ret.is_some()`)
+    ContWhnfAfterInfer,
+    ContEnsureSort(&'static str),
+    ContBoolToDelta,
+
+    ContWhnfAfterNoUnfold { orig: ExprPtr<'t> },
+    ContWhnfAfterNat { orig: ExprPtr<'t>, whnfd: ExprPtr<'t> },
+
+    ContNatSuccAfterWhnf,
+    ContNatBinAfterLhs { y: ExprPtr<'t>, op: NatBinOp },
+    ContNatBinAfterRhs { x_whnf: ExprPtr<'t>, op: NatBinOp },
+    ContReduceProjCoreAfterStr { ty_name: NamePtr<'t>, idx: usize },
+
+    ContWhnfNoUnfoldTrail(Vec<ExprPtr<'t>>),
+    ContWhnfProjAfterStruct {
+        orig_e: ExprPtr<'t>,
+        e_fun: ExprPtr<'t>,
+        ty_name: NamePtr<'t>,
+        idx: usize,
+        cheap_proj: bool,
+    },
+    ContWhnfProjAfterCore {
+        orig_e: ExprPtr<'t>,
+        e_fun: ExprPtr<'t>,
+        cheap_proj: bool,
+    },
+    ContWhnfQuotAfterWhnf {
+        orig_e: ExprPtr<'t>,
+        rest_idx: usize,
+        cheap_proj: bool,
+    },
+    ContWhnfRec(Box<WhnfRecState<'t>>),
+
+    ContInferCache { e: ExprPtr<'t>, flag: InferFlag },
+    ContInferApp(Box<InferAppState<'t>>),
+    ContInferLambda(Box<InferLambdaState<'t>>),
+    ContInferLambdaFinish(Box<InferLambdaState<'t>>),
+    ContInferPi(Box<InferPiState<'t>>),
+    ContInferPiFinish(Box<InferPiState<'t>>),
+    ContInferLetAfterSort {
+        binder_type: ExprPtr<'t>,
+        val: ExprPtr<'t>,
+        body: ExprPtr<'t>,
+        flag: InferFlag,
+    },
+    ContInferLetAfterVal {
+        binder_type: ExprPtr<'t>,
+        val: ExprPtr<'t>,
+        body: ExprPtr<'t>,
+        flag: InferFlag,
+    },
+    ContInferLetAfterEq {
+        val: ExprPtr<'t>,
+        body: ExprPtr<'t>,
+        flag: InferFlag,
+    },
+    ContInferProj(Box<InferProjState<'t>>),
+
+    ContDefEqBinder(Box<DefEqBinderState<'t>>),
+    ContDefEqBinderCleanup { num_locals: u16 },
+    ContLazyDelta(Box<LazyDeltaState<'t>>),
+
+    ContDefEqCheapWhnfX {
+        orig_x: ExprPtr<'t>,
+        orig_y: ExprPtr<'t>,
+        eager: bool,
+    },
+    ContDefEqCheapWhnfY {
+        orig_x: ExprPtr<'t>,
+        orig_y: ExprPtr<'t>,
+        eager: bool,
+        x_n: ExprPtr<'t>,
+    },
+    ContDefEqBoolTrue {
+        orig_x: ExprPtr<'t>,
+        orig_y: ExprPtr<'t>,
+        eager: bool,
+        x_n: ExprPtr<'t>,
+        y_n: ExprPtr<'t>,
+    },
+    ContDefEqCacheFinish {
+        x: ExprPtr<'t>,
+        y: ExprPtr<'t>,
+        eager: bool,
+    },
+    ContDefEqBody(Box<DefEqBodyState<'t>>),
+}
+
+fn push_whnf_trail<'t>(stack: &mut Vec<TcFrame<'t>>, e: ExprPtr<'t>, cheap_proj: bool) {
+    if !cheap_proj {
+        if let Some(TcFrame::ContWhnfNoUnfoldTrail(trail)) = stack.last_mut() {
+            trail.push(e);
+        } else {
+            stack.push(TcFrame::ContWhnfNoUnfoldTrail(vec![e]));
+        }
+    }
 }
 
 impl<'p> ExportFile<'p> {
@@ -99,17 +382,26 @@ impl<'p> ExportFile<'p> {
                 self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d).unwrap());
                 match recursor_data.all_inductives.get(0) {
                     None => self.with_ctx(|ctx| {
-                        panic!("Recursors must be derived from an associated inductive type, but recursor {:?} had none", ctx.debug_print(recursor_data.info.name))
+                        panic!(
+                            "Recursors must be derived from an associated inductive type, but recursor {:?} had none",
+                            ctx.debug_print(recursor_data.info.name)
+                        )
                     }),
                     Some(ind_name) => match self.declars.get(ind_name) {
                         None => self.with_ctx(|ctx| {
-                            panic!("Recursors must be derived from an associated inductive declaration. Inductive declaration {:?} does not exist", ctx.debug_print(*ind_name))
+                            panic!(
+                                "Recursors must be derived from an associated inductive declaration. Inductive declaration {:?} does not exist",
+                                ctx.debug_print(*ind_name)
+                            )
                         }),
-                        Some(Inductive {..}) => (),
+                        Some(Inductive { .. }) => (),
                         Some(_) => self.with_ctx(|ctx| {
-                            panic!("Recursors must be derived from an associated inductive type. Declaration {:?} is not an inductive type", ctx.debug_print(*ind_name))
+                            panic!(
+                                "Recursors must be derived from an associated inductive type. Declaration {:?} is not an inductive type",
+                                ctx.debug_print(*ind_name)
+                            )
                         }),
-                    }
+                    },
                 }
                 let recursor_idx = self.declars.get_index_of(&recursor_data.info.name).unwrap();
                 for ind_name in recursor_data.all_inductives.iter() {
@@ -121,17 +413,18 @@ impl<'p> ExportFile<'p> {
                                 ctx.debug_print(*ind_name)
                             )
                         }),
-                        Some(ind_idx) => if recursor_idx <= ind_idx {
-                            self.with_ctx(|ctx| {
-                                panic!(
-                                    "Inductive declarations must be exported prior to any derived recursors. ({:?}, {}), ({:?}, {})",
-                                    ctx.debug_print(recursor_data.info.name),
-                                    recursor_idx,
-                                    ctx.debug_print(*ind_name),
-                                    ind_idx
-                                )
-                            })
-                        } 
+                        Some(ind_idx) =>
+                            if recursor_idx <= ind_idx {
+                                self.with_ctx(|ctx| {
+                                    panic!(
+                                        "Inductive declarations must be exported prior to any derived recursors. ({:?}, {}), ({:?}, {})",
+                                        ctx.debug_print(recursor_data.info.name),
+                                        recursor_idx,
+                                        ctx.debug_print(*ind_name),
+                                        ind_idx
+                                    )
+                                })
+                            },
                     }
                 }
             }
@@ -168,13 +461,16 @@ impl<'p> ExportFile<'p> {
                                     if let Some((_, declar)) = self.declars.get_index(idx) {
                                         self.check_declar(declar);
                                     } else {
-                                        break
+                                        break;
                                     }
                                 }
                             }
                         })
                         .unwrap_or_else(|e| {
-                            panic!("failed to spawn checking thread {} with stack_size_bytes={}: {}", i, self.config.stack_size_bytes, e)
+                            panic!(
+                                "failed to spawn checking thread {} with stack_size_bytes={}: {}",
+                                i, self.config.stack_size_bytes, e
+                            )
                         }),
                 )
             }
@@ -190,41 +486,40 @@ impl<'p> ExportFile<'p> {
 impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     pub fn new(dag: &'x mut TcCtx<'t, 'p>, env: &'x Env<'x, 't>, declar_info: Option<DeclarInfo<'t>>) -> Self {
         assert_eq!(dag.dbj_level_counter, 0);
-        Self { ctx: dag, env, tc_cache: TcCache::new(), declar_info } 
+        Self {
+            ctx: dag,
+            env,
+            tc_cache: TcCache::new(),
+            declar_info,
+            eval_stack: Vec::new(),
+        }
     }
 
-    /// Conduct the preliminary checks done on all declarations; a declaration
-    /// must not contain duplicate universe parameters, mut not have free variables,
-    /// and must have an ascribed type that is actually a type (`infer declaration.type` must
-    /// be a sort).
     pub(crate) fn check_declar_info(&mut self, d: &Declar<'t>) -> Result<(), Box<dyn Error>> {
         use crate::util::FxHashSet;
         let info = d.info();
         assert!(self.ctx.no_dupes_all_params(info.uparams));
         {
-          let used_levels = self.ctx.collect_uparams(info.ty);
-          let declar_uparams = self.ctx.read_levels(info.uparams).iter().copied().collect::<FxHashSet<_>>();
-          assert!(used_levels.is_subset(&declar_uparams));
+            let used_levels = self.ctx.collect_uparams(info.ty);
+            let declar_uparams = self.ctx.read_levels(info.uparams).iter().copied().collect::<FxHashSet<_>>();
+            assert!(used_levels.is_subset(&declar_uparams));
         }
         assert!(!self.ctx.has_fvars(info.ty));
         let inferred_type = self.infer(info.ty, Check);
         let sort = self.ensure_sort(inferred_type);
 
-        // This is sort of a "soft" check in terms of soundness, but for theorems, ensure 
-        // that they're propositions.
-        if let Declar::Theorem {..} = d {
+        if let Declar::Theorem { .. } = d {
             if !self.ctx.is_zero(sort) {
-                return Err(Box::<dyn Error>::from(format!("Theorem type for {:?} must be `Prop` (sort 0); found type {:?}",
+                return Err(Box::<dyn Error>::from(format!(
+                    "Theorem type for {:?} must be `Prop` (sort 0); found type {:?}",
                     self.ctx.debug_print(info.name),
                     self.ctx.debug_print(sort)
-                )))
+                )));
             }
-        } 
+        }
         Ok(())
     }
 
-    /// Infer a `Const` by retrieving its type from the environment, then substituting
-    /// the universe parameters for the ones in the declaration we're checking.
     fn infer_const(&mut self, c_name: NamePtr<'t>, c_uparams: LevelsPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
         if let Some(declar_info) = self.env.get_declar(&c_name).map(|x| x.info()).cloned() {
             if let (Check, Some(this_declar_info)) = (flag, self.declar_info) {
@@ -233,47 +528,56 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 }
             }
             self.ctx.subst_declar_info_levels(declar_info, c_uparams)
+        } else if let Some(parent_declar_info) = self.declar_info {
+            panic!(
+                "infer_const: declaration {:?} depends on {:?} which was not found in the environment",
+                self.ctx.debug_print(parent_declar_info.name),
+                self.ctx.debug_print(c_name)
+            )
         } else {
-            if let Some(parent_declar_info) = self.declar_info {
-                panic!("infer_const: declaration {:?} depends on {:?} which was not found in the environment", self.ctx.debug_print(parent_declar_info.name), self.ctx.debug_print(c_name))
-            } else {
-                panic!("infer_const: declaration {:?} was not found in the environment", self.ctx.debug_print(c_name))
+            panic!("infer_const: declaration {:?} was not found in the environment", self.ctx.debug_print(c_name))
+        }
+    }
+
+    fn infer_sort(&mut self, l: LevelPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
+        if let (Check, Some(declar_info)) = (flag, self.declar_info) {
+            assert!(self.ctx.all_uparams_defined(l, declar_info.uparams))
+        }
+        let out = self.ctx.succ(l);
+        self.ctx.mk_sort(out)
+    }
+
+    fn store_infer_cache(&mut self, e: ExprPtr<'t>, flag: InferFlag, r: ExprPtr<'t>) {
+        match flag {
+            InferFlag::InferOnly => {
+                self.tc_cache.infer_cache_no_check.insert(e, r);
+            }
+            InferFlag::Check => {
+                self.tc_cache.infer_cache_check.insert(e, r);
             }
         }
     }
 
-    /// Retrieve the recursor rule corresponding to the constructor used in the major premise.
     fn get_rec_rule(&self, rec_rules: &[RecRule<'t>], major_const: ExprPtr<'t>) -> Option<RecRule<'t>> {
         if let Const { name: major_ctor_name, .. } = self.ctx.read_expr(major_const) {
             for r @ RecRule { ctor_name, .. } in rec_rules.iter().copied() {
                 if ctor_name == major_ctor_name {
-                    return Some(r)
+                    return Some(r);
                 }
             }
         }
         None
     }
 
-    /// Expand `(x : Prod A B)` into `Prod.mk (Prod.fst x) (Prod.snd x)`
     fn expand_eta_struct_aux(&mut self, e_type: ExprPtr<'t>, e: ExprPtr<'t>) -> Option<ExprPtr<'t>> {
-        // `c_name = Point`
         let (_f, c_name, c_levels, args) = self.ctx.unfold_const_apps(e_type)?;
-        // `Point` declaration
         let InductiveData { all_ctor_names, .. } = self.env.get_structure(&c_name, false)?;
-        // Name = `Point.mk`
-        let ctor_name0 = all_ctor_names.get(0).copied()?;
-        // Ctor data for `Point.mk`
+        let ctor_name0 = all_ctor_names.first().copied()?;
         let ConstructorData { num_params, num_fields, .. } = self.env.get_constructor(&ctor_name0).unwrap();
-        // Const { name := Point.mk, levels := .. }
         let mut out = self.ctx.mk_const(ctor_name0, c_levels);
-        // apply the params taken from the inferred type
-        // `Point.mk (A : Type) (B : Type)`
         for i in 0..((*num_params) as usize) {
-            out = self.ctx.mk_app(out, args[i])
+            out = self.ctx.mk_app(out, args[i]);
         }
-        // for (a : A) and (b : B),
-        // `Proj {idx := 0, struct := e}`
-        // `Point.mk A B (Point.0 e) (Point.1 e)`
         for i in 0..((*num_fields) as usize) {
             let proj = self.ctx.mk_proj(c_name, i, e);
             out = self.ctx.mk_app(out, proj);
@@ -281,109 +585,38 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         Some(out)
     }
 
-    pub(crate) fn ensure_infers_as_sort(&mut self, e: ExprPtr<'t>) -> LevelPtr<'t> {
-        let infd = self.infer(e, Check);
-        self.ensure_sort(infd)
+    fn mk_nullary_ctor(&mut self, e: ExprPtr<'t>, num_params: usize) -> Option<ExprPtr<'t>> {
+        let (_fun, name, levels, args) = self.ctx.unfold_const_apps(e)?;
+        let InductiveData { all_ctor_names, .. } = self.env.get_inductive(&name)?;
+        let ctor_name = all_ctor_names[0];
+        let new_const = self.ctx.mk_const(ctor_name, levels);
+        let args = args.into_iter().take(num_params);
+        Some(self.ctx.foldl_apps(new_const, args))
     }
 
-    pub(crate) fn ensure_sort(&mut self, e: ExprPtr<'t>) -> LevelPtr<'t> {
-        if let Sort { level, .. } = self.ctx.read_expr(e) {
-            return level
-        }
-        let whnfd = self.whnf(e);
-        match self.ctx.read_expr(whnfd) {
-            Sort { level, .. } => level,
-            _ => panic!("ensur_sort could not produce a sort"),
-        }
-    }
-
-    fn ensure_pi(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> {
-        if let Pi { .. } = self.ctx.read_expr(e) {
-            return e
-        }
-        let whnfd = self.whnf(e);
-        match self.ctx.read_expr(whnfd) {
-            Pi { .. } => whnfd,
-            _ => panic!("ensure_pi could not produce a pi"),
-        }
-    }
-
-    pub(crate) fn infer_sort_of(&mut self, e: ExprPtr<'t>, flag: InferFlag) -> LevelPtr<'t> {
-        let whnfd = self.infer_then_whnf(e, flag);
-        match self.ctx.read_expr(whnfd) {
-            Sort { level, .. } => level,
-            _ => panic!("infer_sort_of could not infer a sort"),
-        }
-    }
-
-    fn try_eta_struct(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        matches!(self.try_eta_struct_aux(x, y), Some(true)) || matches!(self.try_eta_struct_aux(y, x), Some(true))
-    }
-
-    fn try_eta_struct_aux(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
-        let (_, name, _, args) = self.ctx.unfold_const_apps(y)?;
-        let ConstructorData { inductive_name, num_params, num_fields, .. } = self.env.get_constructor(&name)?;
-        if args.len() == (*num_params + *num_fields) as usize && self.env.can_be_struct(inductive_name) {
-            let (x_type, y_type) = (self.infer(x, InferOnly), self.infer(y, InferOnly));
-            if self.def_eq(x_type, y_type) {
-                for i in (*num_params as usize)..args.len() {
-                    let proj = self.ctx.mk_proj(*inductive_name, i - *num_params as usize, x);
-                    let rhs = args[i];
-                    if !self.def_eq(proj, rhs) {
-                        return None
-                    }
-                }
-                return Some(true)
+    fn is_ctor_app(&self, e: ExprPtr<'t>) -> Option<NamePtr<'t>> {
+        if let Const { name, .. } = self.ctx.read_expr(self.ctx.unfold_apps_fun(e)) {
+            if let Some(Declar::Constructor { .. }) = self.env.get_declar(&name) {
+                return Some(name);
             }
         }
         None
     }
 
-    fn str_lit_to_ctor_reducing(&mut self, x: StringPtr<'t>) -> Option<ExprPtr<'t>> {
-        self.ctx.str_lit_to_constructor(x).map(|x| self.whnf(x))
-    }
-
-    fn try_string_lit_expansion_aux(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
-        if let (StringLit { ptr, .. }, App { fun, .. }) = self.ctx.read_expr_pair(x, y) {
-            if let Some((name, _levels)) = self.ctx.try_const_info(fun) {
-                if name == self.ctx.export_file.name_cache.string_of_list? {
-                    // levels should be empty
-                    let lhs = self.str_lit_to_ctor_reducing(ptr)?;
-                    return Some(self.def_eq(lhs, y))
-                }
-            }
+    fn reduce_proj_core_sync(&self, ty_name: NamePtr<'t>, idx: usize, structure: ExprPtr<'t>) -> Option<ExprPtr<'t>> {
+        let (_, name, _, args) = self.ctx.unfold_const_apps(structure)?;
+        let ConstructorData { inductive_name, num_params, .. } = self.env.get_constructor(&name)?;
+        if *inductive_name != ty_name {
+            return None;
         }
-        None
+        let i = (*num_params as usize) + idx;
+        args.get(i).copied()
     }
 
-    fn try_string_lit_expansion(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        if !self.ctx.export_file.config.string_extension {
-            return false
-        }
-        matches!(self.try_string_lit_expansion_aux(x, y), Some(true))
-            || matches!(self.try_string_lit_expansion_aux(y, x), Some(true))
-    }
-
-    // For structures that carry no additional information, elements with the same type are def_eq.
-    fn def_eq_unit(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
-        let x_ty = self.infer_then_whnf(x, InferOnly);
-        let (_, name, _levels, _) = self.ctx.unfold_const_apps(x_ty)?;
-        let InductiveData { all_ctor_names, .. } = self.env.get_structure(&name, false)?;
-        let ctor_name = &all_ctor_names[0];
-        let ctor = self.env.get_constructor(ctor_name)?;
-        if ctor.num_fields != 0 {
-            return None
-        }
-        let y_type = self.infer(y, InferOnly);
-        Some(self.def_eq(x_ty, y_type))
-    }
-
-    fn do_nat_bin(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>, op: NatBinOp) -> Option<ExprPtr<'t>> {
+    fn finish_nat_bin(&mut self, x_whnf: ExprPtr<'t>, y_whnf: ExprPtr<'t>, op: NatBinOp) -> Option<ExprPtr<'t>> {
         use NatBinOp::*;
-        let x = self.whnf(x);
-        let arg1 = self.ctx.get_bignum_from_expr(x)?;
-        let y = self.whnf(y);
-        let arg2 = self.ctx.get_bignum_from_expr(y)?;
+        let arg1 = self.ctx.get_bignum_from_expr(x_whnf)?;
+        let arg2 = self.ctx.get_bignum_from_expr(y_whnf)?;
         match op {
             Add => self.ctx.mk_nat_lit_quick(arg1 + arg2),
             Sub => self.ctx.mk_nat_lit_quick(nat_sub(arg1, arg2)),
@@ -401,811 +634,71 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             Ble => self.ctx.bool_to_expr(arg1 <= arg2),
         }
     }
-    
-    /// Try to reduce an expression `e` which is an application of `Nat.succ`,
-    /// or an application of a supported binary operation. `e` must have no free
-    /// variables.
-    pub(crate) fn try_reduce_nat(&mut self, e: ExprPtr<'t>) -> Option<ExprPtr<'t>> {
+
+    fn nat_bin_op_of(&self, name: NamePtr<'t>) -> Option<NatBinOp> {
+        let nc = &self.ctx.export_file.name_cache;
+        let s = Some(name);
+        if s == nc.nat_add {
+            Some(NatBinOp::Add)
+        } else if s == nc.nat_sub {
+            Some(NatBinOp::Sub)
+        } else if s == nc.nat_mul {
+            Some(NatBinOp::Mul)
+        } else if s == nc.nat_pow {
+            Some(NatBinOp::Pow)
+        } else if s == nc.nat_mod {
+            Some(NatBinOp::Mod)
+        } else if s == nc.nat_div {
+            Some(NatBinOp::Div)
+        } else if s == nc.nat_beq {
+            Some(NatBinOp::Beq)
+        } else if s == nc.nat_ble {
+            Some(NatBinOp::Ble)
+        } else if s == nc.nat_land {
+            Some(NatBinOp::LAnd)
+        } else if s == nc.nat_lor {
+            Some(NatBinOp::LOr)
+        } else if s == nc.nat_xor {
+            Some(NatBinOp::XOr)
+        } else if s == nc.nat_gcd {
+            Some(NatBinOp::Gcd)
+        } else if s == nc.nat_shl {
+            Some(NatBinOp::Shl)
+        } else if s == nc.nat_shr {
+            Some(NatBinOp::Shr)
+        } else {
+            None
+        }
+    }
+
+    /// Fast allocation-free head check before unfolding apps in `try_reduce_nat`.
+    fn can_try_reduce_nat(&self, e: ExprPtr<'t>) -> bool {
         if !self.ctx.export_file.config.nat_extension {
-            return None
+            return false;
         }
-        let (f, args) = self.ctx.unfold_apps(e);
-        let out = match (self.ctx.read_expr(f), args.as_slice()) {
-            (Const { name, .. }, [arg]) if Some(name) == self.ctx.export_file.name_cache.nat_succ => {
-                let v_expr = self.whnf(*arg);
-                self.ctx.get_bignum_succ_from_expr(v_expr)
+        if !matches!(self.ctx.read_expr(e), App { .. }) {
+            return false;
+        }
+        let head = self.ctx.unfold_apps_fun(e);
+        match self.ctx.read_expr(head) {
+            Const { name, .. } => {
+                Some(name) == self.ctx.export_file.name_cache.nat_succ || self.nat_bin_op_of(name).is_some()
             }
-            (Const { name, .. }, [arg1, arg2]) => {
-                let op = if Some(name) == self.ctx.export_file.name_cache.nat_add {
-                    NatBinOp::Add
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_sub {
-                    NatBinOp::Sub
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_mul {
-                    NatBinOp::Mul
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_pow {
-                    NatBinOp::Pow
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_mod {
-                    NatBinOp::Mod
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_div {
-                    NatBinOp::Div
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_beq {
-                    NatBinOp::Beq
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_ble {
-                    NatBinOp::Ble
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_land {
-                    NatBinOp::LAnd
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_lor {
-                    NatBinOp::LOr
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_xor {
-                    NatBinOp::XOr
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_gcd {
-                    NatBinOp::Gcd
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_shl {
-                    NatBinOp::Shl
-                } else if Some(name) == self.ctx.export_file.name_cache.nat_shr {
-                    NatBinOp::Shr
-                } else {
-                    return None
-                };
-                self.do_nat_bin(*arg1, *arg2, op)
-            }
-            _ => None,
-        };
-        out
-    }
-
-    fn reduce_proj(
-        &mut self,
-        ty_name: NamePtr<'t>,
-        idx: usize,
-        structure: ExprPtr<'t>,
-        cheap: bool,
-    ) -> Option<ExprPtr<'t>> {
-        let structure = if cheap { self.whnf_no_unfolding_cheap_proj(structure) } else { self.whnf(structure) };
-        self.reduce_proj_core(ty_name, idx, structure)
-    }
-
-    fn reduce_proj_core(
-        &mut self,
-        ty_name: NamePtr<'t>,
-        idx: usize,
-        mut structure: ExprPtr<'t>,
-    ) -> Option<ExprPtr<'t>> {
-        if let StringLit { ptr, .. } = self.ctx.read_expr(structure) {
-            if let Some(s) = self.str_lit_to_ctor_reducing(ptr) {
-                structure = s;
-            }
-        }
-        let (_, name, _, args) = self.ctx.unfold_const_apps(structure)?;
-        let ConstructorData { inductive_name, num_params, .. } = self.env.get_constructor(&name)?;
-        if *inductive_name != ty_name {
-            return None
-        }
-        let i = (*num_params as usize) + idx;
-        args.get(i).copied()
-    }
-
-    pub(crate) fn infer_then_whnf(&mut self, e: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
-        let ty = self.infer(e, flag);
-        self.whnf(ty)
-    }
-
-    fn infer_proj(&mut self, ty_name: NamePtr<'t>, idx: usize, structure: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
-        let structure_ty = self.infer_then_whnf(structure, flag);
-        let structure_ty_may_be_prop = self.may_be_prop(structure_ty).0;
-        let (_, struct_ty_name, struct_ty_levels, struct_ty_args) = self.ctx.unfold_const_apps(structure_ty).unwrap();
-
-        let InductiveData { info: inductive_info, all_ctor_names, num_params, .. } =
-            self.env.get_structure(&struct_ty_name, true).unwrap();
-        if inductive_info.name != ty_name {
-            panic!("Invalid projection: {:?} != {:?}", self.ctx.debug_print(inductive_info.name), self.ctx.debug_print(ty_name));
-        }
-        let ConstructorData { info: ctor_info, .. } = self.env.get_constructor(&all_ctor_names[0]).unwrap();
-        let mut ctor_ty = self.ctx.subst_declar_info_levels(*ctor_info, struct_ty_levels);
-        for i in 0..(*num_params) {
-            ctor_ty = self.whnf(ctor_ty);
-            match self.ctx.read_expr(ctor_ty) {
-                Pi { body, .. } => {
-                    ctor_ty = self.ctx.inst(body, &[struct_ty_args[i as usize]]);
-                }
-                _ => panic!("Ran out of param telescope"),
-            }
-        }
-        for i in 0..idx {
-            ctor_ty = self.whnf(ctor_ty);
-            match self.ctx.read_expr(ctor_ty) {
-                Pi { binder_type, body, .. } => {
-                    if self.ctx.num_loose_bvars(body) != 0 {
-                      if structure_ty_may_be_prop && !self.is_prop(binder_type).0 {
-                          panic!("infer_proj prop")
-                      }
-                      let arg = self.ctx.mk_proj(inductive_info.name, i, structure);
-                      ctor_ty = self.ctx.inst(body, &[arg]);
-                    } else {
-                      ctor_ty = body;
-                    }
-                }
-                _ => panic!("Ran out of constructor telescope"),
-            }
-        }
-        let reduced = self.whnf(ctor_ty);
-        match self.ctx.read_expr(reduced) {
-            Pi { binder_type, .. } => {
-                if structure_ty_may_be_prop && !self.is_prop(binder_type).0 {
-                    panic!("infer_proj prop")
-                }
-                binder_type
-            }
-            _ => panic!("Ran out of constructor telescope getting field"),
-        }
-    }
-
-    pub(crate) fn infer(&mut self, e: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
-        if let Some(cached) = self.tc_cache.infer_cache_check.get(&e).copied() {
-            return cached
-        }
-        if flag == InferFlag::InferOnly {
-            if let Some(cached) = self.tc_cache.infer_cache_no_check.get(&e).copied() {
-                return cached
-            }
-        }
-        let r = match self.ctx.read_expr(e) {
-            Local { binder_type, .. } => binder_type,
-            Var { .. } => panic!("no loose bvars allowed in infer"),
-            Sort { level, .. } => self.infer_sort(level, flag),
-            App { .. } => self.infer_app(e, flag),
-            Pi { .. } => self.infer_pi(e, flag),
-            Lambda { .. } => self.infer_lambda(e, flag),
-            Let { binder_type, val, body, .. } => self.infer_let(binder_type, val, body, flag),
-            Const { name, levels, .. } => self.infer_const(name, levels, flag),
-            Proj { ty_name, idx, structure, .. } => self.infer_proj(ty_name, idx, structure, flag),
-            NatLit { .. } => {
-                assert!(self.ctx.export_file.config.nat_extension);
-                self.ctx.nat_type().unwrap()
-            }
-            StringLit { .. } => {
-                assert!(self.ctx.export_file.config.string_extension);
-                self.ctx.string_type().unwrap()
-            }
-        };
-        match flag {
-            InferFlag::InferOnly => {
-                self.tc_cache.infer_cache_no_check.insert(e, r);
-            }
-            InferFlag::Check => {
-                self.tc_cache.infer_cache_check.insert(e, r);
-            }
-        }
-        r
-    }
-
-    fn infer_sort(&mut self, l: LevelPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
-        if let (Check, Some(declar_info)) = (flag, self.declar_info) {
-            assert!(self.ctx.all_uparams_defined(l, declar_info.uparams))
-        }
-        let out = self.ctx.succ(l);
-        self.ctx.mk_sort(out)
-    }
-
-    fn infer_app(&mut self, e: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
-        let (mut fun, mut args) = self.ctx.unfold_apps_stack(e);
-        let mut ctx = Vec::new();
-        fun = self.infer(fun, flag);
-        while !args.is_empty() {
-            match self.ctx.read_expr(fun) {
-                Pi { binder_type, body, .. } => {
-                    let arg = args.pop().unwrap();
-                    if flag == Check {
-                        let arg_type = self.infer(arg, flag);
-                        let binder_type = self.ctx.inst(binder_type, ctx.as_slice());
-                        let outer_scope_eager_setting = self.ctx.eager_mode;
-                        if self.ctx.is_eager_reduce_app(arg) {
-                            self.ctx.eager_mode = true;
-                        }
-                        // `arg_type` and `binder_type` get swapped here to accommodate the 
-                        // eager reduction branch in `def_eq` being focused on reducing the lhs.
-                        self.assert_def_eq(binder_type, arg_type);
-                        // replace the outer scope's setting before next iteration
-                        self.ctx.eager_mode = outer_scope_eager_setting;
-                    }
-                    ctx.push(arg);
-                    fun = body;
-                }
-                _ => {
-                    let as_pi = self.ctx.inst(fun, ctx.as_slice());
-                    let as_pi = self.ensure_pi(as_pi);
-                    match self.ctx.read_expr(as_pi) {
-                        Pi { .. } => {
-                            // Only clear what we just instantiated.
-                            ctx.clear();
-                            fun = as_pi;
-                        }
-                        _ => panic!(),
-                    }
-                }
-            }
-        }
-        self.ctx.inst(fun, ctx.as_slice())
-    }
-
-    //fn infer_app(&mut self, e: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
-    //    match self.ctx.read_expr(e) {
-    //        App {fun, arg, ..} => {
-    //            let fun_ty = self.infer_then_whnf(fun, flag);
-    //            match self.ctx.read_expr(fun_ty) {
-    //                Pi {binder_type, body, ..} => {
-    //                    if flag == InferFlag::Check {
-    //                        let arg_ty = self.infer(arg, flag);
-    //                        let outer_scope_eager_setting = self.ctx.eager_mode;
-    //                        if self.ctx.is_eager_reduce_app(arg) {
-    //                            self.ctx.eager_mode = true;
-    //                        }
-    //                        self.assert_def_eq(binder_type, arg_ty);
-    //                        self.ctx.eager_mode = outer_scope_eager_setting;
-    //                    }
-    //                    self.ctx.inst(body, &[arg])
-    //                },
-    //                _ => panic!()
-    //            }
-    //        },
-    //        _ => panic!()
-    //    }
-    //}
-
-    fn infer_lambda(&mut self, mut e: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
-        let mut locals = Vec::new();
-        let start_pos = self.ctx.dbj_level_counter;
-        while let Lambda { binder_name, binder_style, binder_type, body, .. } = self.ctx.read_expr(e) {
-            let binder_type = self.ctx.inst(binder_type, locals.as_slice());
-            if let Check = flag {
-                self.infer_sort_of(binder_type, flag);
-            }
-
-            let local = self.ctx.mk_dbj_level(binder_name, binder_style, binder_type);
-            locals.push(local);
-            e = body;
-        }
-
-        let instd = self.ctx.inst(e, locals.as_slice());
-        let infd = self.infer(instd, flag);
-        let mut abstrd = self.ctx.abstr_levels(infd, start_pos);
-        while let Some(local) = locals.pop() {
-            match self.ctx.read_expr(local) {
-                Local { binder_name, binder_style, binder_type, .. } => {
-                    self.ctx.replace_dbj_level(local);
-                    let t = self.ctx.abstr_levels(binder_type, start_pos);
-                    abstrd = self.ctx.mk_pi(binder_name, binder_style, t, abstrd);
-                }
-                _ => panic!(),
-            }
-        }
-        abstrd
-    }
-
-    fn infer_pi(&mut self, mut e: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
-        let mut universes = Vec::new();
-        let mut locals = Vec::new();
-        let c0 = self.ctx.dbj_level_counter;
-        while let Pi { binder_name, binder_style, binder_type, body, .. } = self.ctx.read_expr(e) {
-            let binder_type = self.ctx.inst(binder_type, locals.as_slice());
-            let dom_univ = self.infer_sort_of(binder_type, flag);
-            universes.push(dom_univ);
-            locals.push(self.ctx.mk_dbj_level(binder_name, binder_style, binder_type));
-            e = body;
-        }
-        let instd = self.ctx.inst(e, locals.as_slice());
-        let mut infd = self.infer_sort_of(instd, flag);
-        while let (Some(universe), Some(local)) = (universes.pop(), locals.pop()) {
-            infd = self.ctx.imax(universe, infd);
-            self.ctx.replace_dbj_level(local);
-        }
-        assert_eq!(c0, self.ctx.dbj_level_counter);
-        self.ctx.mk_sort(infd)
-    }
-
-    fn infer_let(
-        &mut self,
-        binder_type: ExprPtr<'t>,
-        val: ExprPtr<'t>,
-        body: ExprPtr<'t>,
-        flag: InferFlag,
-    ) -> ExprPtr<'t> {
-        if flag == Check {
-            // The binder type has to be a type
-            self.infer_sort_of(binder_type, flag);
-            let val_ty = self.infer(val, flag);
-            // assert that the type annotation of the let value is appropriate.
-            self.assert_def_eq(val_ty, binder_type);
-        }
-        let body = self.ctx.inst(body, &[val]);
-        self.infer(body, flag)
-    }
-    
-    // Not well tested, used for introspection/debugging.
-    #[allow(dead_code)]
-    pub(crate) fn strong_reduce(&mut self, e: ExprPtr<'t>, reduce_types: bool, reduce_proofs: bool) -> ExprPtr<'t> {
-        if (!reduce_types) || (!reduce_proofs) {
-            let ty = self.infer(e, InferOnly);
-            if !reduce_types && matches!(self.ctx.read_expr(ty), Sort {..}) {
-                return e
-            }
-            if !reduce_proofs && self.is_prop(ty).0 {
-                return e
-            }
-        }
-        let e = self.whnf(e);
-        if let Some(cached) = self.tc_cache.strong_cache.get(&(e, reduce_types, reduce_proofs)).copied() {
-            return cached
-        }
-
-        let out = match self.ctx.read_expr(e) {
-            Expr::App {fun, arg, ..} => {
-                let f = self.strong_reduce(fun, reduce_types, reduce_proofs);
-                let arg = self.strong_reduce(arg, reduce_types, reduce_proofs);
-                self.ctx.mk_app(f, arg)
-            }
-            Expr::Lambda {binder_name, binder_style, binder_type, body, ..} => {
-                let start_pos = self.ctx.dbj_level_counter;
-                let local = self.ctx.mk_dbj_level(binder_name, binder_style, binder_type);
-                let instd = self.ctx.inst(body, &[local]);
-                let body = self.strong_reduce(instd, reduce_types, reduce_proofs);
-                let abstrd = self.ctx.abstr_levels(body, start_pos);
-                match self.ctx.read_expr(local) {
-                    Local {binder_name, binder_style, binder_type, ..} => {
-                        self.ctx.replace_dbj_level(local);
-                        let t = self.ctx.abstr_levels(binder_type, start_pos);
-                        self.ctx.mk_lambda(binder_name, binder_style, t, abstrd)
-                    },
-                    _ => panic!()
-                }
-            }
-            Expr::Pi {binder_name, binder_style, binder_type, body, ..} => {
-                let start_pos = self.ctx.dbj_level_counter;
-                let local = self.ctx.mk_dbj_level(binder_name, binder_style, binder_type);
-                let instd = self.ctx.inst(body, &[local]);
-                let body = self.strong_reduce(instd, reduce_types, reduce_proofs);
-                let abstrd = self.ctx.abstr_levels(body, start_pos);
-                match self.ctx.read_expr(local) {
-                    Local {binder_name, binder_style, binder_type, ..} => {
-                        self.ctx.replace_dbj_level(local);
-                        let t = self.ctx.abstr_levels(binder_type, start_pos);
-                        self.ctx.mk_pi(binder_name, binder_style, t, abstrd)
-                    },
-                    _ => panic!()
-                }
-            }
-            Expr::Proj {ty_name, idx, structure, ..} => {
-                let structure = self.strong_reduce(structure, reduce_types, reduce_proofs);
-                let x = self.ctx.mk_proj(ty_name, idx, structure);
-                let y = self.whnf(x);
-                if y != x {
-                    self.strong_reduce(y, reduce_types, reduce_proofs)
-                } else {
-                    x
-                }
-                
-            }
-            _ => e
-        };
-        self.tc_cache.strong_cache.insert((e, reduce_types, reduce_proofs), out);
-        out
-    }
-
-    pub fn whnf(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> {
-        if matches!(self.ctx.read_expr(e), NatLit { .. } | StringLit { .. }) {
-            return e
-        }
-        if let Some(cached) = self.tc_cache.whnf_cache.get(&e).copied() {
-            return cached
-        }
-        let mut cursor = e;
-        loop {
-            let whnfd = self.whnf_no_unfolding(cursor);
-            if let Some(reduce_nat_ok) = self.try_reduce_nat(whnfd) {
-                cursor = reduce_nat_ok;
-            } else if let Some(next_term) = self.unfold_def(whnfd) {
-                cursor = next_term;
-            } else {
-                self.tc_cache.whnf_cache.insert(e, whnfd);
-                return whnfd
-            }
-        }
-    }
-
-    fn whnf_no_unfolding_cheap_proj(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> { self.whnf_no_unfolding_aux(e, true) }
-
-    pub fn whnf_no_unfolding(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> { self.whnf_no_unfolding_aux(e, false) }
-
-    fn whnf_no_unfolding_aux(&mut self, e: ExprPtr<'t>, cheap_proj: bool) -> ExprPtr<'t> {
-        if let Some(cached) = self.tc_cache.whnf_no_unfolding_cache.get(&e).copied() {
-            return cached
-        }
-        let (e_fun, args) = self.ctx.unfold_apps(e);
-        let (should_cache, eprime) = match self.ctx.read_expr(e_fun) {
-            Proj { ty_name, idx, structure, .. } =>
-                if let Some(e) = self.reduce_proj(ty_name, idx, structure, cheap_proj) {
-                    let e = self.ctx.foldl_apps(e, args.into_iter());
-                    let e = self.whnf_no_unfolding_aux(e, cheap_proj);
-                    (true, e)
-                } else {
-                    (false, e)
-                },
-            Sort { level, .. } => {
-                debug_assert!(args.is_empty());
-                let level = self.ctx.simplify(level);
-                (false, self.ctx.mk_sort(level))
-            }
-            Lambda { .. } if !args.is_empty() => {
-                let (mut e, mut n_args) = (e_fun, 0usize);
-                while let (Lambda { body, .. }, [_arg, _rest @ ..]) = (self.ctx.read_expr(e), &args[n_args..]) {
-                    n_args += 1;
-                    e = body;
-                }
-                e = self.ctx.inst(e, &args[..n_args]);
-                e = self.ctx.foldl_apps(e, args.into_iter().skip(n_args));
-                (true, self.whnf_no_unfolding_aux(e, cheap_proj))
-            }
-            Lambda { .. } => {
-                debug_assert!(args.is_empty());
-                (false, e)
-            }
-            Let { val, body, .. } => {
-                let e = self.ctx.inst(body, &[val]);
-                let e = self.ctx.foldl_apps(e, args.into_iter());
-                (true, self.whnf_no_unfolding_aux(e, cheap_proj))
-            }
-            Const { name, levels, .. } =>
-                if let Some(reduced) = self.reduce_quot(name, &args) {
-                    (true, self.whnf_no_unfolding_aux(reduced, cheap_proj))
-                } else if let Some(reduced) = self.reduce_rec(name, levels, &args) {
-                    (true, self.whnf_no_unfolding_aux(reduced, cheap_proj))
-                } else {
-                    (false, e)
-                },
-            Var { .. } => panic!("Loose bvars are not allowed"),
-            Pi { .. } => {
-                debug_assert!(args.is_empty());
-                (false, e_fun)
-            }
-            App { .. } => panic!(),
-            Local { .. } | NatLit { .. } | StringLit { .. } => (false, e),
-        };
-        if should_cache && !cheap_proj {
-            self.tc_cache.whnf_no_unfolding_cache.insert(e, eprime);
-        }
-        eprime
-    }
-
-    fn def_eq_nat(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
-        if self.ctx.is_nat_zero(x) && self.ctx.is_nat_zero(y) {
-            return Some(true)
-        }
-        if let (NatLit { .. }, NatLit { .. }) = (self.ctx.read_expr(x), self.ctx.read_expr(y)) {
-            assert!(self.ctx.export_file.config.nat_extension);
-            return Some(x == y)
-        }
-        if let (Some(x_pred), Some(y_pred)) = (self.ctx.pred_of_nat_succ(x), self.ctx.pred_of_nat_succ(y)) {
-            Some(self.def_eq(x_pred, y_pred))
-        } else {
-            None
-        }
-    }
-
-    fn def_eq_binder_multi(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
-        if matches!(self.ctx.read_expr_pair(x, y), (Pi { .. }, Pi { .. }) | (Lambda { .. }, Lambda { .. })) {
-            self.def_eq_binder_aux(x, y)
-        } else {
-            None
-        }
-    }
-
-    #[allow(unused_parens)]
-    fn def_eq_binder_aux(&mut self, mut x: ExprPtr<'t>, mut y: ExprPtr<'t>) -> Option<bool> {
-        let mut locals = Vec::new();
-        while let (
-            Pi { binder_name, binder_style, binder_type: t1, body: body1, .. },
-            Pi { binder_type: t2, body: body2, .. },
-        )
-        | (
-            Lambda { binder_name, binder_style, binder_type: t1, body: body1, .. },
-            Lambda { binder_type: t2, body: body2, .. },
-        ) = self.ctx.read_expr_pair(x, y)
-        {
-            let t1 = self.ctx.inst(t1, locals.as_slice());
-            let t2 = self.ctx.inst(t2, locals.as_slice());
-            if self.def_eq(t1, t2) {
-                locals.push(self.ctx.mk_dbj_level(binder_name, binder_style, t1));
-                x = body1;
-                y = body2;
-            } else {
-                self.ctx.dbj_level_counter -= u16::try_from(locals.len()).unwrap();
-                return Some(false)
-            }
-        }
-
-        let x = self.ctx.inst(x, locals.as_slice());
-        let y = self.ctx.inst(y, locals.as_slice());
-        let r = self.def_eq(x, y);
-        self.ctx.dbj_level_counter -= u16::try_from(locals.len()).unwrap();
-        Some(r)
-    }
-
-    /// `x.i =?= y.i` by their structures, as the reference kernel's
-    /// `lazy_delta_proj_reduction` (src/kernel/type_checker.cpp): lazy-delta
-    /// steps on the two structures; once neither unfolds any further, project
-    /// both and compare just the projected fields, and only if a side is not a
-    /// constructor application compare the structures themselves.  Comparing the
-    /// whole structures first would also compare (and evaluate) the fields the
-    /// projection discards.
-    ///
-    /// The only caller for this is in a context where we know both ty_names and idxs are equal.
-    fn lazy_delta_proj_reduction(&mut self, ty_name: NamePtr<'t>, idx: usize, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        match self.lazy_delta_step(x, y) {
-            FoundEqResult(r) => r,
-            Exhausted(x, y) => match (self.reduce_proj_core(ty_name, idx, x), self.reduce_proj_core(ty_name, idx, y)) {
-                (Some(x_i), Some(y_i)) => self.def_eq(x_i, y_i),
-                _ => self.def_eq(x, y),
-            },
-        }
-    }
-
-    fn def_eq_proj(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        match self.ctx.read_expr_pair(x, y) {
-            (
-                Proj { ty_name: ty_name_l, idx: idx_l, structure: structure_l, .. },
-                Proj { ty_name: ty_name_r, idx: idx_r, structure: structure_r, .. }
-            ) => ty_name_l == ty_name_r
-                && idx_l == idx_r
-                && self.lazy_delta_proj_reduction(ty_name_l, idx_l, structure_l, structure_r),
             _ => false,
         }
     }
 
-    fn def_eq_local(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        match self.ctx.read_expr_pair(x, y) {
-            (Local { id: x_id, binder_type: tx, .. }, Local { id: y_id, binder_type: ty, .. }) =>
-                x_id == y_id && self.def_eq(tx, ty),
-            _ => false,
-        }
-    }
-    fn def_eq_const(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        match self.ctx.read_expr_pair(x, y) {
-            (Const { name: x_name, levels: x_levels, .. }, Const { name: y_name, levels: y_levels, .. }) =>
-                x_name == y_name && self.ctx.eq_antisymm_many(x_levels, y_levels),
-            _ => false,
-        }
-    }
-
-    fn def_eq_app(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        let (f1, args1) = self.ctx.unfold_apps(x);
-        if args1.is_empty() {
-            return false
-        }
-
-        let (f2, args2) = self.ctx.unfold_apps(y);
-        if args2.is_empty() {
-            return false
-        }
-
-        if args1.len() != args2.len() {
-            return false
-        }
-
-        let args_eq = args1.into_iter().zip(args2).all(|(xx, yy)| self.def_eq(xx, yy));
-
-        if !args_eq {
-            return false
-        }
-
-        if !self.def_eq(f1, f2) {
-            return false
-        }
-        true
-    }
-
-    pub fn assert_def_eq(&mut self, u: ExprPtr<'t>, v: ExprPtr<'t>) { assert!(self.def_eq(u, v)) }
-
-    pub fn def_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        if let Some(easy) = self.def_eq_quick_check(x, y) {
-            return easy
-        }
-        let defeq_fail_cache_key = (x, y, self.ctx.eager_mode);
-        if self.tc_cache.defeq_fail_cache.contains(&defeq_fail_cache_key) {
-            return false
-        }
-        let x_n = self.whnf_no_unfolding_cheap_proj(x);
-        let y_n = self.whnf_no_unfolding_cheap_proj(y);
-
-        if ((!self.ctx.has_fvars(x_n)) || self.ctx.eager_mode) && Some(y_n) == self.ctx.c_bool_true() {
-            let x_nn = self.whnf(x_n);
-            if Some(x_nn) == self.ctx.c_bool_true() {
-                return true
-            }
-        }
-
-        if let Some(easy) = self.def_eq_quick_check(x_n, y_n) {
-            return easy
-        }
-
-        let result = if let Some(short) = self.proof_irrel_eq(x_n, y_n) {
-            short
-        } else {
-            match self.lazy_delta_step(x_n, y_n) {
-                FoundEqResult(short) => short,
-                Exhausted(x_n, y_n) => {
-                    if self.def_eq_const(x_n, y_n) || self.def_eq_local(x_n, y_n) || self.def_eq_proj(x_n, y_n) {
-                        true
-                    } else {
-                        let (xn0, yn0) = (x_n, y_n);
-                        let (x_n, y_n) = (self.whnf_no_unfolding(xn0), self.whnf_no_unfolding(yn0));
-                        if x_n != xn0 || y_n != yn0 {
-                            self.def_eq(x_n, y_n)
-                        } else {
-                            self.def_eq_app(x_n, y_n)
-                                || self.try_eta_expansion(x_n, y_n)
-                                || self.try_eta_struct(x_n, y_n)
-                                || self.try_string_lit_expansion(x_n, y_n)
-                                || matches!(self.def_eq_unit(x_n, y_n), Some(true))
-                        }
-                    }
-                }
-            }
-        };
-        if result {
-            self.tc_cache.eq_cache.insert(SortedPair::new(x, y));
-        } else {
-            self.tc_cache.defeq_fail_cache.insert(defeq_fail_cache_key);        
-        }
-        result
-    }
-
-    fn mk_nullary_ctor(&mut self, e: ExprPtr<'t>, num_params: usize) -> Option<ExprPtr<'t>> {
-        let (_fun, name, levels, args) = self.ctx.unfold_const_apps(e)?;
-        let InductiveData { all_ctor_names, .. } = self.env.get_inductive(&name)?;
-        let ctor_name = all_ctor_names[0];
-        let new_const = self.ctx.mk_const(ctor_name, levels);
-        let args = args.into_iter().take(num_params);
-        Some(self.ctx.foldl_apps(new_const, args))
-    }
-
-    fn to_ctor_when_k(
-        &mut self,
-        major: ExprPtr<'t>,
-        rec: &RecursorData<'t>,
-    ) -> Option<ExprPtr<'t>> {
-        if !rec.is_k {
-            return None
-        }
-        let major_ty = self.infer_then_whnf(major, InferOnly);
-        let f = self.ctx.unfold_apps_fun(major_ty);
-        match (self.ctx.read_expr(f), self.ctx.get_major_induct(rec)) {
-            (Const { name, .. }, Some(n)) if name == n => {
-                let new_ctor_app = self.mk_nullary_ctor(major_ty, rec.num_params as usize)?;
-                // This sometimes has free variables.
-                let new_type = self.infer(new_ctor_app, InferOnly);
-                if self.def_eq(major_ty, new_type) {
-                    Some(new_ctor_app)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn is_ctor_app(&self, e: ExprPtr<'t>) -> Option<NamePtr<'t>> {
-        if let Const { name, .. } = self.ctx.read_expr(self.ctx.unfold_apps_fun(e)) {
-            if let Some(Declar::Constructor { .. }) = self.env.get_declar(&name) {
-                return Some(name)
-            }
-        }
-        None
-    }
-
-    fn iota_try_eta_struct(&mut self, ind_name: NamePtr<'t>, e: ExprPtr<'t>) -> ExprPtr<'t> {
-        if (!self.env.can_be_struct(&ind_name)) || self.is_ctor_app(e).is_some() {
-            e
-        } else {
-            let e_type = self.infer_then_whnf(e, InferOnly);
-            let e_type_f = self.ctx.unfold_apps_fun(e_type);
-            match self.ctx.read_expr(e_type_f) {
-                Const { name, .. } if name == ind_name => {
-                    // If it's a prop, return the original `e`
-                    if self.may_be_prop(e_type).0 {
-                        e
-                    } else {
-                        // if it's not a prop, try to eta expand
-                        self.expand_eta_struct_aux(e_type, e).unwrap_or(e)
-                    }
-                }
-                _ => e,
-            }
-        }
-    }
-    
-    fn reduce_rec(
-        &mut self,
-        const_name: NamePtr<'t>,
-        const_levels: LevelsPtr<'t>,
-        args: &[ExprPtr<'t>],
-    ) -> Option<ExprPtr<'t>> {
-        let rec @ RecursorData { info, rec_rules, num_params, num_motives, num_minors, .. } =
-            self.env.get_recursor(&const_name)?;
-        let major = args.get(rec.major_idx()).copied()?;
-        let major = self.to_ctor_when_k(major, rec).unwrap_or(major);
-        let major = self.whnf(major);
-        let major = match self.ctx.read_expr(major) {
-            NatLit { ptr, .. } => self.ctx.nat_lit_to_constructor(ptr).unwrap_or(major),
-            StringLit { ptr, .. } => self.str_lit_to_ctor_reducing(ptr).unwrap_or(major),
-            _ => {
-                let ind_rec_name_prefix = self.ctx.get_major_induct(rec).unwrap();
-                self.iota_try_eta_struct(ind_rec_name_prefix, major)
-            }
-        };
-        let (major_ctor, major_ctor_args) = self.ctx.unfold_apps(major);
-        let rec_rule = self.get_rec_rule(rec_rules, major_ctor)?;
-
-        // The number of parameters in the constructor is not necessarily
-        // equal to the number of parameters in the recursor when we have
-        // nested inductive types.
-        let num_extra_params_to_major =
-            major_ctor_args.len().checked_sub(rec_rule.ctor_telescope_size_wo_params as usize).unwrap();
-        let major_ctor_args_wo_params = major_ctor_args.into_iter().skip(num_extra_params_to_major).collect::<Vec<_>>();
-        let r = self.ctx.subst_expr_levels(rec_rule.val, info.uparams, const_levels);
-        let r = self.ctx.foldl_apps(r, args.iter().copied().take((num_params + num_motives + num_minors) as usize));
-        let r = self.ctx.foldl_apps(r, major_ctor_args_wo_params.into_iter());
-        Some(self.ctx.foldl_apps(r, args.iter().skip(rec.major_idx() + 1).copied()))
-    }
-
-    pub fn reduce_quot(&mut self, c_name: NamePtr<'t>, args: &[ExprPtr<'t>]) -> Option<ExprPtr<'t>> {
-        if !matches!(self.env.get_declar(&c_name), Some(Declar::Quot {..})) {
-            return None
-        }
-        let (qmk, rest_idx) = if Some(c_name) == self.ctx.export_file.name_cache.quot_lift {
-            let qmk = args.get(5).copied()?;
-            (self.whnf(qmk), 6)
-        } else if Some(c_name) == self.ctx.export_file.name_cache.quot_ind {
-            let qmk = args.get(4).copied()?;
-            (self.whnf(qmk), 5)
-        } else {
-            return None
-        };
-        {
-            let (qmk_const, qmk_args) = self.ctx.unfold_apps(qmk);
-            match self.ctx.read_expr(qmk_const) {
-                Const { name, .. } if name == self.ctx.export_file.name_cache.quot_mk? && qmk_args.len() == 3 => (),
-                _ => return None,
-            };
-        }
-        let f = args.get(3).copied()?;
-        let appd = match self.ctx.read_expr(qmk) {
-            App { arg, .. } => self.ctx.mk_app(f, arg),
-            _ => panic!("Quot iota"),
-        };
-        Some(self.ctx.foldl_apps(appd, args.iter().copied().skip(rest_idx)))
-    }
-
-    // We only need the name and reducibility from this.
-    fn get_applied_def(&mut self, e: ExprPtr<'t>) -> Option<(NamePtr<'t>, ReducibilityHint)> {
+    fn get_applied_def(&self, e: ExprPtr<'t>) -> Option<(NamePtr<'t>, ReducibilityHint)> {
         if let Const { name, .. } = self.ctx.read_expr(self.ctx.unfold_apps_fun(e)) {
             if let Some(Declar::Definition { info, hint, .. }) = self.env.get_declar(&name) {
-                return Some((info.name, *hint))
+                return Some((info.name, *hint));
             } else if let Some(Declar::Theorem { info, .. }) = self.env.get_declar(&name) {
-                return Some((info.name, ReducibilityHint::Opaque))
+                return Some((info.name, ReducibilityHint::Opaque));
             }
         }
         None
     }
 
-    /// For an expression already known to be an applied definition, unfold
-    /// the definition and perform cheap reduction on the unfolded result.
-    fn delta(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> {
-        let unfolded = self.unfold_def(e).unwrap();
-        self.whnf_no_unfolding_cheap_proj(unfolded)
-    }
-
-    /// Try to unfold the base `Const` and re-fold applications, but don't
-    /// do any further reduction.
     fn unfold_def(&mut self, e: ExprPtr<'t>) -> Option<ExprPtr<'t>> {
         let (fun, args) = self.ctx.unfold_apps(e);
         let (name, levels) = self.ctx.try_const_info(fun)?;
@@ -1218,6 +711,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
     }
 
+    fn def_eq_const(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
+        match self.ctx.read_expr_pair(x, y) {
+            (Const { name: x_name, levels: x_levels, .. }, Const { name: y_name, levels: y_levels, .. }) =>
+                x_name == y_name && self.ctx.eq_antisymm_many(x_levels, y_levels),
+            _ => false,
+        }
+    }
+
     fn def_eq_sort(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
         match self.ctx.read_expr_pair(x, y) {
             (Sort { level: l, .. }, Sort { level: r, .. }) => Some(self.ctx.eq_antisymm(l, r)),
@@ -1225,22 +726,24 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
     }
 
-    fn def_eq_quick_check(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
+    fn is_binder_pair(&self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
+        matches!(self.ctx.read_expr_pair(x, y), (Pi { .. }, Pi { .. }) | (Lambda { .. }, Lambda { .. }))
+    }
+
+    /// Non-recursive prefix of `def_eq_quick_check` (excludes `def_eq_binder_multi`).
+    fn def_eq_quick_check_sync(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
         if x == y {
-            return Some(true)
+            return Some(true);
         }
         if self.tc_cache.eq_cache.contains(&SortedPair::new(x, y)) {
-            return Some(true)
+            return Some(true);
         }
         if self.ctx.alpha_eq(x, y) {
             self.tc_cache.eq_cache.insert(SortedPair::new(x, y));
-            return Some(true)
+            return Some(true);
         }
         if let Some(r) = self.def_eq_sort(x, y) {
-            return Some(r)
-        }
-        if let Some(r) = self.def_eq_binder_multi(x, y) {
-            return Some(r)
+            return Some(r);
         }
         None
     }
@@ -1253,118 +756,102 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         self.tc_cache.congr_fail_cache.insert(SortedPair::new(x, y));
     }
 
-    fn try_eq_const_app(
-        &mut self,
-        x: ExprPtr<'t>,
-        x_defname: NamePtr<'t>,
-        x_hint: ReducibilityHint,
-        y: ExprPtr<'t>,
-        y_defname: NamePtr<'t>,
-        y_hint: ReducibilityHint,
-    ) -> Option<DeltaResult<'t>> {
-        if x_defname != y_defname {
-            return None
-        }
-        if !matches!((x_hint, y_hint), (ReducibilityHint::Regular(..), ReducibilityHint::Regular(..))) {
-            return None
-        }
-        if x_hint != y_hint {
-            return None
-        }
-        if self.failure_cache_contains(x, y) {
-            return None
-        }
-
-        match self.ctx.read_expr_pair(x, y) {
-            (App { .. }, App { .. }) if (x_defname == y_defname) => {
-                let (l_fun, l_args) = self.ctx.unfold_apps(x);
-                let (r_fun, r_args) = self.ctx.unfold_apps(y);
-                match self.ctx.read_expr_pair(l_fun, r_fun) {
-                    (Const { levels: l_levels, .. }, Const { levels: r_levels, .. })
-                        if l_args.len() == r_args.len()
-                            && !self.failure_cache_contains(x, y)
-                            && l_args.iter().copied().zip(r_args.iter().copied()).rev().all(|(x, y)| self.def_eq(x, y))
-                            && self.ctx.eq_antisymm_many(l_levels, r_levels) =>
-                        Some(FoundEqResult(true)),
-                    (Const { .. }, Const { .. }) => {
-                        self.failure_cache_insert(x, y);
-                        None
-                    }
-                    _ => panic!(),
-                }
-            }
-            _ => None,
+    fn eta_struct_candidate(&self, y: ExprPtr<'t>) -> Option<(NamePtr<'t>, usize, AppArgs<'t>)> {
+        let (_, name, _, args) = self.ctx.unfold_const_apps(y)?;
+        let ConstructorData { inductive_name, num_params, num_fields, .. } = self.env.get_constructor(&name)?;
+        if args.len() == (*num_params + *num_fields) as usize && self.env.can_be_struct(inductive_name) {
+            Some((*inductive_name, *num_params as usize, args))
+        } else {
+            None
         }
     }
 
-    fn try_unfold_proj_app(&mut self, e: ExprPtr<'t>) -> Option<ExprPtr<'t>> {
-        if let Proj { .. } = self.ctx.read_expr(self.ctx.unfold_apps_fun(e)) {
-            let eprime = self.whnf_no_unfolding(e);
-            if eprime != e {
-                return Some(eprime)
+    fn str_lit_expansion_candidate(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<ExprPtr<'t>> {
+        if !self.ctx.export_file.config.string_extension {
+            return None;
+        }
+        if let (StringLit { ptr, .. }, App { fun, .. }) = self.ctx.read_expr_pair(x, y) {
+            if let Some((name, _levels)) = self.ctx.try_const_info(fun) {
+                if Some(name) == self.ctx.export_file.name_cache.string_of_list {
+                    return self.ctx.str_lit_to_constructor(ptr);
+                }
             }
         }
         None
     }
 
-    fn delta_try_nat(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<DeltaResult<'t>> {
-        if let Some(short) = self.def_eq_nat(x, y) {
-            return Some(DeltaResult::FoundEqResult(short))
+    // -------------------------------------------------------------------------
+    // Public / crate entry points (all routed through unified heap-stack `eval`)
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn infer(&mut self, e: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
+        match self.eval(TcFrame::CallInfer(e, flag)) {
+            TcRet::Expr(r) => r,
+            _ => unreachable!(),
         }
-        if (!self.ctx.has_fvars(x) && !self.ctx.has_fvars(y)) || self.ctx.eager_mode {
-            if let Some(xprime) = self.try_reduce_nat(x) {
-                return Some(DeltaResult::FoundEqResult(self.def_eq(xprime, y)))
-            } else if let Some(yprime) = self.try_reduce_nat(y) {
-                return Some(DeltaResult::FoundEqResult(self.def_eq(x, yprime)))
-            }
-        }
-        None
     }
 
-    /// If `x` and/or `y` are definitions that need to be unfolded, try to lazily unfold
-    /// the "higher" definition to bring it closer to the lower one. Also try to efficiently
-    /// check for congruence if `x` and `y` apply the same definitions.
-    ///
-    /// After each reduction, check whether we can show definitional equality without having
-    /// to continue unfolding.
-    fn lazy_delta_step(&mut self, mut x: ExprPtr<'t>, mut y: ExprPtr<'t>) -> DeltaResult<'t> {
-        loop {
-            if let Some(r) = self.delta_try_nat(x, y) {
-                return r
-            }
-            let (r1, r2) = (self.get_applied_def(x), self.get_applied_def(y));
-            match (r1, r2) {
-                (None, None) => return Exhausted(x, y),
-                (Some(..), None) =>
-                    if let Some(yprime) = self.try_unfold_proj_app(y) {
-                        y = yprime;
-                    } else {
-                        x = self.delta(x);
-                    },
-                (None, Some(..)) =>
-                    if let Some(xprime) = self.try_unfold_proj_app(x) {
-                        x = xprime;
-                    } else {
-                        y = self.delta(y);
-                    },
-                (Some((_, l_hint)), Some((_, r_hint))) if l_hint.is_lt(&r_hint) => {
-                    y = self.delta(y);
-                }
-                (Some((_, l_hint)), Some((_, r_hint))) if r_hint.is_lt(&l_hint) => {
-                    x = self.delta(x);
-                }
-                (Some((x_name, l_hint)), Some((y_name, r_hint))) => {
-                    if let Some(r) = self.try_eq_const_app(x, x_name, l_hint, y, y_name, r_hint) {
-                        return r
-                    } else {
-                        x = self.delta(x);
-                        y = self.delta(y);
-                    }
-                }
-            }
-            if let Some(quick_result) = self.def_eq_quick_check(x, y) {
-                return FoundEqResult(quick_result)
-            }
+    pub fn whnf(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> {
+        match self.eval(TcFrame::CallWhnf(e)) {
+            TcRet::Expr(r) => r,
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn whnf_no_unfolding(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> {
+        match self.eval(TcFrame::CallWhnfNoUnfold { e, cheap_proj: false }) {
+            TcRet::Expr(r) => r,
+            _ => unreachable!(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_reduce_nat(&mut self, e: ExprPtr<'t>) -> Option<ExprPtr<'t>> {
+        match self.eval(TcFrame::CallTryReduceNat(e)) {
+            TcRet::OptExpr(r) => r,
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn def_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
+        match self.eval(TcFrame::CallDefEq(x, y)) {
+            TcRet::Bool(r) => r,
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn assert_def_eq(&mut self, u: ExprPtr<'t>, v: ExprPtr<'t>) {
+        assert!(self.def_eq(u, v))
+    }
+
+    pub(crate) fn infer_then_whnf(&mut self, e: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
+        match self.eval(TcFrame::CallInferThenWhnf(e, flag)) {
+            TcRet::Expr(r) => r,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn ensure_infers_as_sort(&mut self, e: ExprPtr<'t>) -> LevelPtr<'t> {
+        let infd = self.infer(e, Check);
+        self.ensure_sort(infd)
+    }
+
+    pub(crate) fn ensure_sort(&mut self, e: ExprPtr<'t>) -> LevelPtr<'t> {
+        if let Sort { level, .. } = self.ctx.read_expr(e) {
+            return level;
+        }
+        let whnfd = self.whnf(e);
+        match self.ctx.read_expr(whnfd) {
+            Sort { level, .. } => level,
+            _ => panic!("ensur_sort could not produce a sort"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn infer_sort_of(&mut self, e: ExprPtr<'t>, flag: InferFlag) -> LevelPtr<'t> {
+        match self.eval(TcFrame::CallInferSortOf(e, flag, "infer_sort_of could not infer a sort")) {
+            TcRet::Level(l) => l,
+            _ => unreachable!(),
         }
     }
 
@@ -1372,7 +859,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let ty = self.infer_then_whnf(e, InferOnly);
         match self.ctx.read_expr(ty) {
             Sort { level, .. } => (self.ctx.is_zero(level), ty),
-            _ => panic!("expected a sort")
+            _ => panic!("expected a sort"),
         }
     }
 
@@ -1380,7 +867,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let ty = self.infer_then_whnf(e, InferOnly);
         match self.ctx.read_expr(ty) {
             Sort { level, .. } => (self.ctx.may_be_prop(level), ty),
-            _ => panic!("expected a sort")
+            _ => panic!("expected a sort"),
         }
     }
 
@@ -1389,30 +876,1844 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         (self.is_prop(infd).0, infd)
     }
 
-    fn proof_irrel_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
-        match self.is_proof(x) {
-            (false, _) => None,
-            (true, l_type) => {
-                let r_type = self.infer(y, InferOnly);
-                Some(self.def_eq(l_type, r_type))
+    pub fn reduce_quot(&mut self, c_name: NamePtr<'t>, args: &[ExprPtr<'t>]) -> Option<ExprPtr<'t>> {
+        if !matches!(self.env.get_declar(&c_name), Some(Declar::Quot { .. })) {
+            return None;
+        }
+        let (qmk, rest_idx) = if Some(c_name) == self.ctx.export_file.name_cache.quot_lift {
+            let qmk = args.get(5).copied()?;
+            (self.whnf(qmk), 6)
+        } else if Some(c_name) == self.ctx.export_file.name_cache.quot_ind {
+            let qmk = args.get(4).copied()?;
+            (self.whnf(qmk), 5)
+        } else {
+            return None;
+        };
+        {
+            let (qmk_const, qmk_args) = self.ctx.unfold_apps(qmk);
+            match self.ctx.read_expr(qmk_const) {
+                Const { name, .. } if Some(name) == self.ctx.export_file.name_cache.quot_mk && qmk_args.len() == 3 => (),
+                _ => return None,
+            };
+        }
+        let f = args.get(3).copied()?;
+        let appd = match self.ctx.read_expr(qmk) {
+            App { arg, .. } => self.ctx.mk_app(f, arg),
+            _ => panic!("Quot iota"),
+        };
+        Some(self.ctx.foldl_apps(appd, args.iter().copied().skip(rest_idx)))
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified iterative trampoline (`O(1)` Rust call stack)
+    // -------------------------------------------------------------------------
+
+    fn eval(&mut self, root: TcFrame<'t>) -> TcRet<'t> {
+        let mut stack = std::mem::take(&mut self.eval_stack);
+        stack.clear();
+        stack.push(root);
+        let mut ret: Option<TcRet<'t>> = None;
+
+        while let Some(frame) = stack.pop() {
+            if let Some(val) = ret.take() {
+                match frame {
+                    TcFrame::ContWhnfAfterInfer => {
+                        let TcRet::Expr(ty) = val else { unreachable!() };
+                        stack.push(TcFrame::CallWhnf(ty));
+                    }
+                    TcFrame::ContEnsureSort(msg) => {
+                        let TcRet::Expr(whnfd) = val else { unreachable!() };
+                        match self.ctx.read_expr(whnfd) {
+                            Sort { level, .. } => ret = Some(TcRet::Level(level)),
+                            _ => panic!("{}", msg),
+                        }
+                    }
+                    TcFrame::ContBoolToDelta => {
+                        let TcRet::Bool(b) = val else { unreachable!() };
+                        ret = Some(TcRet::Delta(FoundEqResult(b)));
+                    }
+
+                    // ---- Whnf continuations ----
+                    TcFrame::ContWhnfAfterNoUnfold { orig } => {
+                        let TcRet::Expr(whnfd) = val else { unreachable!() };
+                        if self.can_try_reduce_nat(whnfd) {
+                            stack.push(TcFrame::ContWhnfAfterNat { orig, whnfd });
+                            stack.push(TcFrame::CallTryReduceNat(whnfd));
+                        } else if let Some(next_term) = self.unfold_def(whnfd) {
+                            stack.push(TcFrame::ContWhnfAfterNoUnfold { orig });
+                            stack.push(TcFrame::CallWhnfNoUnfold { e: next_term, cheap_proj: false });
+                        } else {
+                            self.tc_cache.whnf_cache.insert(orig, whnfd);
+                            ret = Some(TcRet::Expr(whnfd));
+                        }
+                    }
+                    TcFrame::ContWhnfAfterNat { orig, whnfd } => {
+                        let TcRet::OptExpr(opt_nat) = val else { unreachable!() };
+                        if let Some(reduce_nat_ok) = opt_nat {
+                            stack.push(TcFrame::ContWhnfAfterNoUnfold { orig });
+                            stack.push(TcFrame::CallWhnfNoUnfold { e: reduce_nat_ok, cheap_proj: false });
+                        } else if let Some(next_term) = self.unfold_def(whnfd) {
+                            stack.push(TcFrame::ContWhnfAfterNoUnfold { orig });
+                            stack.push(TcFrame::CallWhnfNoUnfold { e: next_term, cheap_proj: false });
+                        } else {
+                            self.tc_cache.whnf_cache.insert(orig, whnfd);
+                            ret = Some(TcRet::Expr(whnfd));
+                        }
+                    }
+
+                    // ---- Nat & ProjCore continuations ----
+                    TcFrame::ContNatSuccAfterWhnf => {
+                        let TcRet::Expr(v_expr) = val else { unreachable!() };
+                        ret = Some(TcRet::OptExpr(self.ctx.get_bignum_succ_from_expr(v_expr)));
+                    }
+                    TcFrame::ContNatBinAfterLhs { y, op } => {
+                        let TcRet::Expr(x_whnf) = val else { unreachable!() };
+                        if self.ctx.get_bignum_from_expr(x_whnf).is_none() {
+                            ret = Some(TcRet::OptExpr(None));
+                        } else {
+                            stack.push(TcFrame::ContNatBinAfterRhs { x_whnf, op });
+                            stack.push(TcFrame::CallWhnf(y));
+                        }
+                    }
+                    TcFrame::ContNatBinAfterRhs { x_whnf, op } => {
+                        let TcRet::Expr(y_whnf) = val else { unreachable!() };
+                        ret = Some(TcRet::OptExpr(self.finish_nat_bin(x_whnf, y_whnf, op)));
+                    }
+                    TcFrame::ContReduceProjCoreAfterStr { ty_name, idx } => {
+                        let TcRet::Expr(s_whnf) = val else { unreachable!() };
+                        ret = Some(TcRet::OptExpr(self.reduce_proj_core_sync(ty_name, idx, s_whnf)));
+                    }
+
+                    // ---- WhnfNoUnfold continuations ----
+                    TcFrame::ContWhnfNoUnfoldTrail(trail) => {
+                        let TcRet::Expr(eprime) = val else { unreachable!() };
+                        for prev in trail {
+                            self.tc_cache.whnf_no_unfolding_cache.insert(prev, eprime);
+                        }
+                        ret = Some(TcRet::Expr(eprime));
+                    }
+                    TcFrame::ContWhnfProjAfterStruct { orig_e, e_fun, ty_name, idx, cheap_proj } => {
+                        let TcRet::Expr(struct_whnf) = val else { unreachable!() };
+                        stack.push(TcFrame::ContWhnfProjAfterCore { orig_e, e_fun, cheap_proj });
+                        stack.push(TcFrame::CallReduceProjCore { ty_name, idx, structure: struct_whnf });
+                    }
+                    TcFrame::ContWhnfProjAfterCore { orig_e, e_fun, cheap_proj } => {
+                        let TcRet::OptExpr(opt_proj) = val else { unreachable!() };
+                        if let Some(proj_val) = opt_proj {
+                            let next = if orig_e == e_fun {
+                                proj_val
+                            } else {
+                                let (_, args) = self.ctx.unfold_apps(orig_e);
+                                self.ctx.foldl_apps(proj_val, args.into_iter())
+                            };
+                            push_whnf_trail(&mut stack, orig_e, cheap_proj);
+                            stack.push(TcFrame::CallWhnfNoUnfold { e: next, cheap_proj });
+                        } else {
+                            ret = Some(TcRet::Expr(orig_e));
+                        }
+                    }
+                    TcFrame::ContWhnfQuotAfterWhnf { orig_e, rest_idx, cheap_proj } => {
+                        let TcRet::Expr(qmk) = val else { unreachable!() };
+                        let (qmk_const, qmk_args) = self.ctx.unfold_apps(qmk);
+                        let is_qmk = matches!(
+                            self.ctx.read_expr(qmk_const),
+                            Const { name, .. }
+                                if Some(name) == self.ctx.export_file.name_cache.quot_mk && qmk_args.len() == 3
+                        );
+                        if !is_qmk {
+                            ret = Some(TcRet::Expr(orig_e));
+                        } else {
+                            let (_, args) = self.ctx.unfold_apps(orig_e);
+                            if let Some(&f) = args.get(3) {
+                                let appd = match self.ctx.read_expr(qmk) {
+                                    App { arg, .. } => self.ctx.mk_app(f, arg),
+                                    _ => panic!("Quot iota"),
+                                };
+                                let reduced = self.ctx.foldl_apps(appd, args.into_iter().skip(rest_idx));
+                                push_whnf_trail(&mut stack, orig_e, cheap_proj);
+                                stack.push(TcFrame::CallWhnfNoUnfold { e: reduced, cheap_proj });
+                            } else {
+                                ret = Some(TcRet::Expr(orig_e));
+                            }
+                        }
+                    }
+                    TcFrame::ContWhnfRec(state) => {
+                        self.step_whnf_rec(&mut stack, &mut ret, state, val);
+                    }
+
+                    // ---- Infer continuations ----
+                    TcFrame::ContInferCache { e, flag } => {
+                        let TcRet::Expr(r) = val else { unreachable!() };
+                        self.store_infer_cache(e, flag, r);
+                        ret = Some(TcRet::Expr(r));
+                    }
+                    TcFrame::ContInferApp(state) => {
+                        self.resume_infer_app(&mut stack, &mut ret, state, val);
+                    }
+                    TcFrame::ContInferLambda(mut state) => {
+                        let TcRet::Level(_) = val else { unreachable!() };
+                        let (bn, bs, bt) = state.pending_binder.take().unwrap();
+                        state.locals.push(self.ctx.mk_dbj_level(bn, bs, bt));
+                        self.drive_infer_lambda(&mut stack, state);
+                    }
+                    TcFrame::ContInferLambdaFinish(mut state) => {
+                        let TcRet::Expr(infd) = val else { unreachable!() };
+                        let mut abstrd = self.ctx.abstr_levels(infd, state.start_pos);
+                        while let Some(local) = state.locals.pop() {
+                            match self.ctx.read_expr(local) {
+                                Local { binder_name, binder_style, binder_type, .. } => {
+                                    self.ctx.replace_dbj_level(local);
+                                    let t = self.ctx.abstr_levels(binder_type, state.start_pos);
+                                    abstrd = self.ctx.mk_pi(binder_name, binder_style, t, abstrd);
+                                }
+                                _ => panic!(),
+                            }
+                        }
+                        ret = Some(TcRet::Expr(abstrd));
+                    }
+                    TcFrame::ContInferPi(mut state) => {
+                        let TcRet::Level(dom_univ) = val else { unreachable!() };
+                        let (bn, bs, bt) = state.pending_binder.take().unwrap();
+                        state.universes.push(dom_univ);
+                        state.locals.push(self.ctx.mk_dbj_level(bn, bs, bt));
+                        self.drive_infer_pi(&mut stack, state);
+                    }
+                    TcFrame::ContInferPiFinish(mut state) => {
+                        let TcRet::Level(mut infd) = val else { unreachable!() };
+                        while let (Some(universe), Some(local)) = (state.universes.pop(), state.locals.pop()) {
+                            infd = self.ctx.imax(universe, infd);
+                            self.ctx.replace_dbj_level(local);
+                        }
+                        assert_eq!(state.c0, self.ctx.dbj_level_counter);
+                        ret = Some(TcRet::Expr(self.ctx.mk_sort(infd)));
+                    }
+                    TcFrame::ContInferLetAfterSort { binder_type, val: let_val, body, flag } => {
+                        let TcRet::Level(_) = val else { unreachable!() };
+                        stack.push(TcFrame::ContInferLetAfterVal { binder_type, val: let_val, body, flag });
+                        stack.push(TcFrame::CallInfer(let_val, flag));
+                    }
+                    TcFrame::ContInferLetAfterVal { binder_type, val: let_val, body, flag } => {
+                        let TcRet::Expr(val_ty) = val else { unreachable!() };
+                        stack.push(TcFrame::ContInferLetAfterEq { val: let_val, body, flag });
+                        stack.push(TcFrame::CallDefEq(val_ty, binder_type));
+                    }
+                    TcFrame::ContInferLetAfterEq { val: let_val, body, flag } => {
+                        let TcRet::Bool(ok) = val else { unreachable!() };
+                        assert!(ok);
+                        let instd = self.ctx.inst(body, &[let_val]);
+                        stack.push(TcFrame::CallInfer(instd, flag));
+                    }
+                    TcFrame::ContInferProj(state) => {
+                        self.resume_infer_proj(&mut stack, &mut ret, state, val);
+                    }
+
+                    // ---- DefEq & LazyDelta continuations ----
+                    TcFrame::ContDefEqBinder(mut state) => {
+                        let TcRet::Bool(eq) = val else { unreachable!() };
+                        if eq {
+                            let (bn, bs, t1) = state.pending_local.take().unwrap();
+                            state.locals.push(self.ctx.mk_dbj_level(bn, bs, t1));
+                            self.drive_def_eq_binder(&mut stack, state);
+                        } else {
+                            self.ctx.dbj_level_counter -= u16::try_from(state.locals.len()).unwrap();
+                            ret = Some(TcRet::Bool(false));
+                        }
+                    }
+                    TcFrame::ContDefEqBinderCleanup { num_locals } => {
+                        let TcRet::Bool(r) = val else { unreachable!() };
+                        self.ctx.dbj_level_counter -= num_locals;
+                        ret = Some(TcRet::Bool(r));
+                    }
+                    TcFrame::ContLazyDelta(state) => {
+                        self.resume_lazy_delta(&mut stack, &mut ret, state, val);
+                    }
+                    TcFrame::ContDefEqCheapWhnfX { orig_x, orig_y, eager } => {
+                        let TcRet::Expr(x_n) = val else { unreachable!() };
+                        stack.push(TcFrame::ContDefEqCheapWhnfY { orig_x, orig_y, eager, x_n });
+                        stack.push(TcFrame::CallWhnfNoUnfold { e: orig_y, cheap_proj: true });
+                    }
+                    TcFrame::ContDefEqCheapWhnfY { orig_x, orig_y, eager, x_n } => {
+                        let TcRet::Expr(y_n) = val else { unreachable!() };
+                        if ((!self.ctx.has_fvars(x_n)) || self.ctx.eager_mode) && Some(y_n) == self.ctx.c_bool_true() {
+                            stack.push(TcFrame::ContDefEqBoolTrue { orig_x, orig_y, eager, x_n, y_n });
+                            stack.push(TcFrame::CallWhnf(x_n));
+                        } else {
+                            self.after_def_eq_bool_true(&mut stack, &mut ret, orig_x, orig_y, eager, x_n, y_n);
+                        }
+                    }
+                    TcFrame::ContDefEqBoolTrue { orig_x, orig_y, eager, x_n, y_n } => {
+                        let TcRet::Expr(x_nn) = val else { unreachable!() };
+                        if Some(x_nn) == self.ctx.c_bool_true() {
+                            ret = Some(TcRet::Bool(true));
+                        } else {
+                            self.after_def_eq_bool_true(&mut stack, &mut ret, orig_x, orig_y, eager, x_n, y_n);
+                        }
+                    }
+                    TcFrame::ContDefEqCacheFinish { x, y, eager } => {
+                        let TcRet::Bool(result) = val else { unreachable!() };
+                        if result {
+                            self.tc_cache.eq_cache.insert(SortedPair::new(x, y));
+                        } else {
+                            self.tc_cache.defeq_fail_cache.insert((x, y, eager));
+                        }
+                        ret = Some(TcRet::Bool(result));
+                    }
+                    TcFrame::ContDefEqBody(state) => {
+                        self.resume_def_eq_body(&mut stack, &mut ret, state, val);
+                    }
+
+                    // Call frames should never be popped while `ret` is `Some`
+                    TcFrame::CallInfer(..)
+                    | TcFrame::CallWhnf(..)
+                    | TcFrame::CallWhnfNoUnfold { .. }
+                    | TcFrame::CallTryReduceNat(..)
+                    | TcFrame::CallReduceProjCore { .. }
+                    | TcFrame::CallInferThenWhnf(..)
+                    | TcFrame::CallInferSortOf(..)
+                    | TcFrame::CallDefEq(..)
+                    | TcFrame::CallDefEqBinder(..)
+                    | TcFrame::CallLazyDeltaStep(..) => unreachable!(),
+                }
+            } else {
+                match frame {
+                    TcFrame::CallInferThenWhnf(e, flag) => {
+                        stack.push(TcFrame::ContWhnfAfterInfer);
+                        stack.push(TcFrame::CallInfer(e, flag));
+                    }
+                    TcFrame::CallInferSortOf(e, flag, msg) => {
+                        stack.push(TcFrame::ContEnsureSort(msg));
+                        stack.push(TcFrame::CallInferThenWhnf(e, flag));
+                    }
+
+                    TcFrame::CallWhnf(e) => {
+                        if matches!(self.ctx.read_expr(e), NatLit { .. } | StringLit { .. }) {
+                            ret = Some(TcRet::Expr(e));
+                        } else if let Some(&cached) = self.tc_cache.whnf_cache.get(&e) {
+                            ret = Some(TcRet::Expr(cached));
+                        } else {
+                            stack.push(TcFrame::ContWhnfAfterNoUnfold { orig: e });
+                            stack.push(TcFrame::CallWhnfNoUnfold { e, cheap_proj: false });
+                        }
+                    }
+
+                    TcFrame::CallTryReduceNat(e) => {
+                        if !self.ctx.export_file.config.nat_extension {
+                            ret = Some(TcRet::OptExpr(None));
+                        } else {
+                            let (f, args) = self.ctx.unfold_apps(e);
+                            match (self.ctx.read_expr(f), args.as_slice()) {
+                                (Const { name, .. }, &[arg])
+                                    if Some(name) == self.ctx.export_file.name_cache.nat_succ =>
+                                {
+                                    stack.push(TcFrame::ContNatSuccAfterWhnf);
+                                    stack.push(TcFrame::CallWhnf(arg));
+                                }
+                                (Const { name, .. }, &[arg1, arg2]) => {
+                                    if let Some(op) = self.nat_bin_op_of(name) {
+                                        stack.push(TcFrame::ContNatBinAfterLhs { y: arg2, op });
+                                        stack.push(TcFrame::CallWhnf(arg1));
+                                    } else {
+                                        ret = Some(TcRet::OptExpr(None));
+                                    }
+                                }
+                                _ => ret = Some(TcRet::OptExpr(None)),
+                            }
+                        }
+                    }
+
+                    TcFrame::CallReduceProjCore { ty_name, idx, structure } => {
+                        if let StringLit { ptr, .. } = self.ctx.read_expr(structure) {
+                            if let Some(s) = self.ctx.str_lit_to_constructor(ptr) {
+                                stack.push(TcFrame::ContReduceProjCoreAfterStr { ty_name, idx });
+                                stack.push(TcFrame::CallWhnf(s));
+                                continue;
+                            }
+                        }
+                        ret = Some(TcRet::OptExpr(self.reduce_proj_core_sync(ty_name, idx, structure)));
+                    }
+
+                    TcFrame::CallWhnfNoUnfold { e, cheap_proj } => {
+                        self.start_whnf_no_unfold(&mut stack, &mut ret, e, cheap_proj);
+                    }
+
+                    TcFrame::CallInfer(e, flag) => {
+                        self.start_infer(&mut stack, &mut ret, e, flag);
+                    }
+
+                    TcFrame::CallDefEqBinder(x, y) => {
+                        let state = Box::new(DefEqBinderState {
+                            x,
+                            y,
+                            locals: Vec::new(),
+                            pending_local: None,
+                        });
+                        self.drive_def_eq_binder(&mut stack, state);
+                    }
+
+                    TcFrame::CallLazyDeltaStep(x, y) => {
+                        self.enter_lazy_delta_iter(&mut stack, &mut ret, x, y);
+                    }
+
+                    TcFrame::CallDefEq(x, y) => {
+                        if let Some(easy) = self.def_eq_quick_check_sync(x, y) {
+                            ret = Some(TcRet::Bool(easy));
+                        } else if self.is_binder_pair(x, y) {
+                            stack.push(TcFrame::CallDefEqBinder(x, y));
+                        } else {
+                            let eager = self.ctx.eager_mode;
+                            if self.tc_cache.defeq_fail_cache.contains(&(x, y, eager)) {
+                                ret = Some(TcRet::Bool(false));
+                            } else {
+                                stack.push(TcFrame::ContDefEqCheapWhnfX { orig_x: x, orig_y: y, eager });
+                                stack.push(TcFrame::CallWhnfNoUnfold { e: x, cheap_proj: true });
+                            }
+                        }
+                    }
+
+                    // Continuation frames should never be popped while `ret` is `None`
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        stack.clear();
+        self.eval_stack = stack;
+        ret.expect("TypeChecker::eval finished without return value")
+    }
+
+    // -------------------------------------------------------------------------
+    // Sub-machine drivers for `WhnfNoUnfold` & `WhnfRec`
+    // -------------------------------------------------------------------------
+
+    fn start_whnf_no_unfold(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        mut e: ExprPtr<'t>,
+        cheap_proj: bool,
+    ) {
+        loop {
+            if let Some(&cached) = self.tc_cache.whnf_no_unfolding_cache.get(&e) {
+                *ret = Some(TcRet::Expr(cached));
+                return;
+            }
+            let (e_fun, args) = self.ctx.unfold_apps(e);
+            match self.ctx.read_expr(e_fun) {
+                Proj { ty_name, idx, structure, .. } => {
+                    let idx = idx as usize;
+                    stack.push(TcFrame::ContWhnfProjAfterStruct { orig_e: e, e_fun, ty_name, idx, cheap_proj });
+                    if cheap_proj {
+                        stack.push(TcFrame::CallWhnfNoUnfold { e: structure, cheap_proj: true });
+                    } else {
+                        stack.push(TcFrame::CallWhnf(structure));
+                    }
+                    return;
+                }
+                Sort { level, .. } => {
+                    debug_assert!(args.is_empty());
+                    let level = self.ctx.simplify(level);
+                    *ret = Some(TcRet::Expr(self.ctx.mk_sort(level)));
+                    return;
+                }
+                Lambda { .. } if !args.is_empty() => {
+                    let (mut cursor, mut n_args) = (e_fun, 0usize);
+                    while let (Lambda { body, .. }, [_arg, _rest @ ..]) =
+                        (self.ctx.read_expr(cursor), &args[n_args..])
+                    {
+                        n_args += 1;
+                        cursor = body;
+                    }
+                    cursor = self.ctx.inst(cursor, &args[..n_args]);
+                    let next = self.ctx.foldl_apps(cursor, args.into_iter().skip(n_args));
+                    push_whnf_trail(stack, e, cheap_proj);
+                    e = next;
+                }
+                Lambda { .. } => {
+                    debug_assert!(args.is_empty());
+                    *ret = Some(TcRet::Expr(e));
+                    return;
+                }
+                Let { val, body, .. } => {
+                    let instd = self.ctx.inst(body, &[val]);
+                    let next = self.ctx.foldl_apps(instd, args.into_iter());
+                    push_whnf_trail(stack, e, cheap_proj);
+                    e = next;
+                }
+                Const { name, levels, .. } => {
+                    if matches!(self.env.get_declar(&name), Some(Declar::Quot { .. })) {
+                        let q_target = if Some(name) == self.ctx.export_file.name_cache.quot_lift {
+                            args.get(5).copied().map(|qmk| (qmk, 6usize))
+                        } else if Some(name) == self.ctx.export_file.name_cache.quot_ind {
+                            args.get(4).copied().map(|qmk| (qmk, 5usize))
+                        } else {
+                            None
+                        };
+                        if let Some((qmk_raw, rest_idx)) = q_target {
+                            stack.push(TcFrame::ContWhnfQuotAfterWhnf { orig_e: e, rest_idx, cheap_proj });
+                            stack.push(TcFrame::CallWhnf(qmk_raw));
+                        } else {
+                            *ret = Some(TcRet::Expr(e));
+                        }
+                        return;
+                    }
+                    if let Some(rec) = self.env.get_recursor(&name) {
+                        if let Some(&major0) = args.get(rec.major_idx()) {
+                            let is_k = rec.is_k;
+                            if is_k {
+                                let state = Box::new(WhnfRecState {
+                                    orig_e: e,
+                                    const_name: name,
+                                    const_levels: levels,
+                                    cheap_proj,
+                                    major: major0,
+                                    phase: WhnfRecPhase::KInferMajorTy,
+                                });
+                                stack.push(TcFrame::ContWhnfRec(state));
+                                stack.push(TcFrame::CallInferThenWhnf(major0, InferOnly));
+                            } else {
+                                let state = Box::new(WhnfRecState {
+                                    orig_e: e,
+                                    const_name: name,
+                                    const_levels: levels,
+                                    cheap_proj,
+                                    major: major0,
+                                    phase: WhnfRecPhase::WhnfMajor,
+                                });
+                                stack.push(TcFrame::ContWhnfRec(state));
+                                stack.push(TcFrame::CallWhnf(major0));
+                            }
+                            return;
+                        }
+                    }
+                    *ret = Some(TcRet::Expr(e));
+                    return;
+                }
+                Var { .. } => panic!("Loose bvars are not allowed"),
+                Pi { .. } => {
+                    debug_assert!(args.is_empty());
+                    *ret = Some(TcRet::Expr(e_fun));
+                    return;
+                }
+                App { .. } => panic!(),
+                Local { .. } | NatLit { .. } | StringLit { .. } => {
+                    *ret = Some(TcRet::Expr(e));
+                    return;
+                }
             }
         }
     }
 
-    fn try_eta_expansion(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        self.try_eta_expansion_aux(x, y) || self.try_eta_expansion_aux(y, x)
+    fn finish_whnf_rec(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        state: WhnfRecState<'t>,
+    ) {
+        let (major_ctor, major_ctor_args) = self.ctx.unfold_apps(state.major);
+        let rec = self.env.get_recursor(&state.const_name).unwrap();
+        let Some(rec_rule) = self.get_rec_rule(&rec.rec_rules, major_ctor) else {
+            *ret = Some(TcRet::Expr(state.orig_e));
+            return;
+        };
+        let info_uparams = rec.info.uparams;
+        let prefix_take = (rec.num_params + rec.num_motives + rec.num_minors) as usize;
+        let major_idx = rec.major_idx();
+
+        let num_extra_params_to_major = major_ctor_args
+            .len()
+            .checked_sub(rec_rule.ctor_telescope_size_wo_params as usize)
+            .unwrap();
+        let (_, args) = self.ctx.unfold_apps(state.orig_e);
+        let r = self.ctx.subst_expr_levels(rec_rule.val, info_uparams, state.const_levels);
+        let r = self.ctx.foldl_apps(r, args.iter().copied().take(prefix_take));
+        let r = self.ctx.foldl_apps(r, major_ctor_args.into_iter().skip(num_extra_params_to_major));
+        let reduced = self.ctx.foldl_apps(r, args.into_iter().skip(major_idx + 1));
+
+        push_whnf_trail(stack, state.orig_e, state.cheap_proj);
+        stack.push(TcFrame::CallWhnfNoUnfold { e: reduced, cheap_proj: state.cheap_proj });
     }
 
-    fn try_eta_expansion_aux(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        if let Lambda { .. } = self.ctx.read_expr(x) {
-            let y_ty = self.infer_then_whnf(y, InferOnly);
-            if let Pi { binder_name, binder_type, binder_style, .. } = self.ctx.read_expr(y_ty) {
-                let v0 = self.ctx.mk_var(0);
-                let new_body = self.ctx.mk_app(y, v0);
-                let new_lambda = self.ctx.mk_lambda(binder_name, binder_style, binder_type, new_body);
-                return self.def_eq(x, new_lambda)
+    fn step_whnf_rec(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        mut state: Box<WhnfRecState<'t>>,
+        val: TcRet<'t>,
+    ) {
+        match state.phase {
+            WhnfRecPhase::KInferMajorTy => {
+                let TcRet::Expr(major_ty) = val else { unreachable!() };
+                let f = self.ctx.unfold_apps_fun(major_ty);
+                let rec = self.env.get_recursor(&state.const_name).unwrap();
+                let num_params = rec.num_params as usize;
+                let major_ind = self.ctx.get_major_induct(rec);
+                if let (Const { name, .. }, Some(n)) = (self.ctx.read_expr(f), major_ind) {
+                    if name == n {
+                        if let Some(new_ctor_app) = self.mk_nullary_ctor(major_ty, num_params) {
+                            state.phase = WhnfRecPhase::KInferNewCtor { major_ty, new_ctor_app };
+                            stack.push(TcFrame::ContWhnfRec(state));
+                            stack.push(TcFrame::CallInfer(new_ctor_app, InferOnly));
+                            return;
+                        }
+                    }
+                }
+                let m = state.major;
+                state.phase = WhnfRecPhase::WhnfMajor;
+                stack.push(TcFrame::ContWhnfRec(state));
+                stack.push(TcFrame::CallWhnf(m));
+            }
+            WhnfRecPhase::KInferNewCtor { major_ty, new_ctor_app } => {
+                let TcRet::Expr(new_type) = val else { unreachable!() };
+                state.phase = WhnfRecPhase::KDefEq { new_ctor_app };
+                stack.push(TcFrame::ContWhnfRec(state));
+                stack.push(TcFrame::CallDefEq(major_ty, new_type));
+            }
+            WhnfRecPhase::KDefEq { new_ctor_app } => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if eq {
+                    state.major = new_ctor_app;
+                }
+                let m = state.major;
+                state.phase = WhnfRecPhase::WhnfMajor;
+                stack.push(TcFrame::ContWhnfRec(state));
+                stack.push(TcFrame::CallWhnf(m));
+            }
+            WhnfRecPhase::WhnfMajor => {
+                let TcRet::Expr(major_whnf) = val else { unreachable!() };
+                state.major = major_whnf;
+                match self.ctx.read_expr(major_whnf) {
+                    NatLit { ptr, .. } => {
+                        state.major = self.ctx.nat_lit_to_constructor(ptr).unwrap_or(major_whnf);
+                        self.finish_whnf_rec(stack, ret, *state);
+                    }
+                    StringLit { ptr, .. } => {
+                        if let Some(s) = self.ctx.str_lit_to_constructor(ptr) {
+                            state.phase = WhnfRecPhase::StrLitWhnf;
+                            stack.push(TcFrame::ContWhnfRec(state));
+                            stack.push(TcFrame::CallWhnf(s));
+                        } else {
+                            self.finish_whnf_rec(stack, ret, *state);
+                        }
+                    }
+                    _ => {
+                        let rec = self.env.get_recursor(&state.const_name).unwrap();
+                        let ind_name = self.ctx.get_major_induct(rec).unwrap();
+                        if (!self.env.can_be_struct(&ind_name)) || self.is_ctor_app(major_whnf).is_some() {
+                            self.finish_whnf_rec(stack, ret, *state);
+                        } else {
+                            state.phase = WhnfRecPhase::EtaInferType { ind_name };
+                            stack.push(TcFrame::ContWhnfRec(state));
+                            stack.push(TcFrame::CallInferThenWhnf(major_whnf, InferOnly));
+                        }
+                    }
+                }
+            }
+            WhnfRecPhase::StrLitWhnf => {
+                let TcRet::Expr(s_whnf) = val else { unreachable!() };
+                state.major = s_whnf;
+                self.finish_whnf_rec(stack, ret, *state);
+            }
+            WhnfRecPhase::EtaInferType { ind_name } => {
+                let TcRet::Expr(e_type) = val else { unreachable!() };
+                let e_type_f = self.ctx.unfold_apps_fun(e_type);
+                match self.ctx.read_expr(e_type_f) {
+                    Const { name, .. } if name == ind_name => {
+                        state.phase = WhnfRecPhase::EtaMayBeProp { e_type };
+                        stack.push(TcFrame::ContWhnfRec(state));
+                        stack.push(TcFrame::CallInferSortOf(e_type, InferOnly, "expected a sort"));
+                    }
+                    _ => self.finish_whnf_rec(stack, ret, *state),
+                }
+            }
+            WhnfRecPhase::EtaMayBeProp { e_type } => {
+                let TcRet::Level(level) = val else { unreachable!() };
+                if !self.ctx.may_be_prop(level) {
+                    state.major = self.expand_eta_struct_aux(e_type, state.major).unwrap_or(state.major);
+                }
+                self.finish_whnf_rec(stack, ret, *state);
             }
         }
-        false
+    }
+
+    // -------------------------------------------------------------------------
+    // Sub-machine drivers for `Infer`
+    // -------------------------------------------------------------------------
+
+    fn start_infer(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        e: ExprPtr<'t>,
+        flag: InferFlag,
+    ) {
+        if let Some(&cached) = self.tc_cache.infer_cache_check.get(&e) {
+            *ret = Some(TcRet::Expr(cached));
+            return;
+        }
+        if flag == InferOnly {
+            if let Some(&cached) = self.tc_cache.infer_cache_no_check.get(&e) {
+                *ret = Some(TcRet::Expr(cached));
+                return;
+            }
+        }
+        match self.ctx.read_expr(e) {
+            Local { binder_type, .. } => {
+                self.store_infer_cache(e, flag, binder_type);
+                *ret = Some(TcRet::Expr(binder_type));
+            }
+            Var { .. } => panic!("no loose bvars allowed in infer"),
+            Sort { level, .. } => {
+                let r = self.infer_sort(level, flag);
+                self.store_infer_cache(e, flag, r);
+                *ret = Some(TcRet::Expr(r));
+            }
+            Const { name, levels, .. } => {
+                let r = self.infer_const(name, levels, flag);
+                self.store_infer_cache(e, flag, r);
+                *ret = Some(TcRet::Expr(r));
+            }
+            NatLit { .. } => {
+                assert!(self.ctx.export_file.config.nat_extension);
+                let r = self.ctx.nat_type().unwrap();
+                self.store_infer_cache(e, flag, r);
+                *ret = Some(TcRet::Expr(r));
+            }
+            StringLit { .. } => {
+                assert!(self.ctx.export_file.config.string_extension);
+                let r = self.ctx.string_type().unwrap();
+                self.store_infer_cache(e, flag, r);
+                *ret = Some(TcRet::Expr(r));
+            }
+            App { .. } => {
+                stack.push(TcFrame::ContInferCache { e, flag });
+                let (fun, args) = self.ctx.unfold_apps_stack(e);
+                let state = Box::new(InferAppState {
+                    fun,
+                    args,
+                    ctx: Vec::new(),
+                    flag,
+                    phase: InferAppPhase::InferFun,
+                });
+                stack.push(TcFrame::ContInferApp(state));
+                stack.push(TcFrame::CallInfer(fun, flag));
+            }
+            Lambda { .. } => {
+                stack.push(TcFrame::ContInferCache { e, flag });
+                let state = Box::new(InferLambdaState {
+                    cursor: e,
+                    locals: Vec::new(),
+                    start_pos: self.ctx.dbj_level_counter,
+                    flag,
+                    pending_binder: None,
+                });
+                self.drive_infer_lambda(stack, state);
+            }
+            Pi { .. } => {
+                stack.push(TcFrame::ContInferCache { e, flag });
+                let state = Box::new(InferPiState {
+                    cursor: e,
+                    universes: Vec::new(),
+                    locals: Vec::new(),
+                    c0: self.ctx.dbj_level_counter,
+                    flag,
+                    pending_binder: None,
+                });
+                self.drive_infer_pi(stack, state);
+            }
+            Let { binder_type, val, body, .. } => {
+                stack.push(TcFrame::ContInferCache { e, flag });
+                if flag == Check {
+                    stack.push(TcFrame::ContInferLetAfterSort { binder_type, val, body, flag });
+                    stack.push(TcFrame::CallInferSortOf(
+                        binder_type,
+                        flag,
+                        "infer_sort_of could not infer a sort",
+                    ));
+                } else {
+                    let instd = self.ctx.inst(body, &[val]);
+                    stack.push(TcFrame::CallInfer(instd, flag));
+                }
+            }
+            Proj { ty_name, idx, structure, .. } => {
+                let idx = idx as usize;
+                stack.push(TcFrame::ContInferCache { e, flag });
+                let dummy = structure;
+                let state = Box::new(InferProjState {
+                    ty_name,
+                    idx,
+                    structure,
+                    structure_ty: dummy,
+                    structure_ty_may_be_prop: false,
+                    inductive_name: ty_name,
+                    num_params: 0,
+                    struct_ty_args: AppArgs::new(),
+                    ctor_ty: dummy,
+                    cursor_idx: 0,
+                    phase: InferProjPhase::AfterStructTy,
+                });
+                stack.push(TcFrame::ContInferProj(state));
+                stack.push(TcFrame::CallInferThenWhnf(structure, flag));
+            }
+        }
+    }
+
+    fn step_infer_app(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        mut state: Box<InferAppState<'t>>,
+    ) {
+        while !state.args.is_empty() {
+            match self.ctx.read_expr(state.fun) {
+                Pi { binder_type, body, .. } => {
+                    let arg = state.args.pop().unwrap();
+                    if state.flag == Check {
+                        let flag = state.flag;
+                        state.phase = InferAppPhase::InferArg { arg, binder_type, next_body: body };
+                        stack.push(TcFrame::ContInferApp(state));
+                        stack.push(TcFrame::CallInfer(arg, flag));
+                        return;
+                    }
+                    state.ctx.push(arg);
+                    state.fun = body;
+                }
+                _ => {
+                    let as_pi = self.ctx.inst(state.fun, state.ctx.as_slice());
+                    if matches!(self.ctx.read_expr(as_pi), Pi { .. }) {
+                        state.ctx.clear();
+                        state.fun = as_pi;
+                    } else {
+                        state.phase = InferAppPhase::EnsurePi;
+                        stack.push(TcFrame::ContInferApp(state));
+                        stack.push(TcFrame::CallWhnf(as_pi));
+                        return;
+                    }
+                }
+            }
+        }
+        *ret = Some(TcRet::Expr(self.ctx.inst(state.fun, state.ctx.as_slice())));
+    }
+
+    fn resume_infer_app(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        mut state: Box<InferAppState<'t>>,
+        val: TcRet<'t>,
+    ) {
+        match state.phase {
+            InferAppPhase::InferFun => {
+                let TcRet::Expr(fun_ty) = val else { unreachable!() };
+                state.fun = fun_ty;
+                self.step_infer_app(stack, ret, state);
+            }
+            InferAppPhase::InferArg { arg, binder_type, next_body } => {
+                let TcRet::Expr(arg_type) = val else { unreachable!() };
+                let bt = self.ctx.inst(binder_type, state.ctx.as_slice());
+                let saved_eager = self.ctx.eager_mode;
+                if self.ctx.is_eager_reduce_app(arg) {
+                    self.ctx.eager_mode = true;
+                }
+                state.phase = InferAppPhase::AssertDefEq { arg, next_body, saved_eager };
+                stack.push(TcFrame::ContInferApp(state));
+                stack.push(TcFrame::CallDefEq(bt, arg_type));
+            }
+            InferAppPhase::AssertDefEq { arg, next_body, saved_eager } => {
+                let TcRet::Bool(ok) = val else { unreachable!() };
+                assert!(ok);
+                self.ctx.eager_mode = saved_eager;
+                state.ctx.push(arg);
+                state.fun = next_body;
+                self.step_infer_app(stack, ret, state);
+            }
+            InferAppPhase::EnsurePi => {
+                let TcRet::Expr(whnfd) = val else { unreachable!() };
+                match self.ctx.read_expr(whnfd) {
+                    Pi { .. } => {
+                        state.ctx.clear();
+                        state.fun = whnfd;
+                        self.step_infer_app(stack, ret, state);
+                    }
+                    _ => panic!("ensure_pi could not produce a pi"),
+                }
+            }
+        }
+    }
+
+    fn drive_infer_lambda(&mut self, stack: &mut Vec<TcFrame<'t>>, mut state: Box<InferLambdaState<'t>>) {
+        while let Lambda { binder_name, binder_style, binder_type, body, .. } = self.ctx.read_expr(state.cursor) {
+            let bt = self.ctx.inst(binder_type, state.locals.as_slice());
+            state.cursor = body;
+            if state.flag == Check {
+                let flag = state.flag;
+                state.pending_binder = Some((binder_name, binder_style, bt));
+                stack.push(TcFrame::ContInferLambda(state));
+                stack.push(TcFrame::CallInferSortOf(bt, flag, "infer_sort_of could not infer a sort"));
+                return;
+            }
+            let local = self.ctx.mk_dbj_level(binder_name, binder_style, bt);
+            state.locals.push(local);
+        }
+        let instd = self.ctx.inst(state.cursor, state.locals.as_slice());
+        let flag = state.flag;
+        stack.push(TcFrame::ContInferLambdaFinish(state));
+        stack.push(TcFrame::CallInfer(instd, flag));
+    }
+
+    fn drive_infer_pi(&mut self, stack: &mut Vec<TcFrame<'t>>, mut state: Box<InferPiState<'t>>) {
+        if let Pi { binder_name, binder_style, binder_type, body, .. } = self.ctx.read_expr(state.cursor) {
+            let bt = self.ctx.inst(binder_type, state.locals.as_slice());
+            let flag = state.flag;
+            state.cursor = body;
+            state.pending_binder = Some((binder_name, binder_style, bt));
+            stack.push(TcFrame::ContInferPi(state));
+            stack.push(TcFrame::CallInferSortOf(bt, flag, "infer_sort_of could not infer a sort"));
+        } else {
+            let instd = self.ctx.inst(state.cursor, state.locals.as_slice());
+            let flag = state.flag;
+            stack.push(TcFrame::ContInferPiFinish(state));
+            stack.push(TcFrame::CallInferSortOf(instd, flag, "infer_sort_of could not infer a sort"));
+        }
+    }
+
+    fn advance_infer_proj(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<InferProjState<'t>>,
+    ) {
+        if state.cursor_idx < state.num_params {
+            let ctor_ty = state.ctor_ty;
+            state.phase = InferProjPhase::ParamWhnf;
+            stack.push(TcFrame::ContInferProj(state));
+            stack.push(TcFrame::CallWhnf(ctor_ty));
+        } else if state.cursor_idx - state.num_params < state.idx {
+            let ctor_ty = state.ctor_ty;
+            state.phase = InferProjPhase::FieldWhnf;
+            stack.push(TcFrame::ContInferProj(state));
+            stack.push(TcFrame::CallWhnf(ctor_ty));
+        } else {
+            let ctor_ty = state.ctor_ty;
+            state.phase = InferProjPhase::TargetWhnf;
+            stack.push(TcFrame::ContInferProj(state));
+            stack.push(TcFrame::CallWhnf(ctor_ty));
+        }
+    }
+
+    fn resume_infer_proj(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        mut state: Box<InferProjState<'t>>,
+        val: TcRet<'t>,
+    ) {
+        match state.phase {
+            InferProjPhase::AfterStructTy => {
+                let TcRet::Expr(structure_ty) = val else { unreachable!() };
+                state.structure_ty = structure_ty;
+                state.phase = InferProjPhase::AfterStructMayBeProp;
+                stack.push(TcFrame::ContInferProj(state));
+                stack.push(TcFrame::CallInferSortOf(structure_ty, InferOnly, "expected a sort"));
+            }
+            InferProjPhase::AfterStructMayBeProp => {
+                let TcRet::Level(lvl) = val else { unreachable!() };
+                state.structure_ty_may_be_prop = self.ctx.may_be_prop(lvl);
+                let (_, struct_ty_name, struct_ty_levels, struct_ty_args) =
+                    self.ctx.unfold_const_apps(state.structure_ty).unwrap();
+                let InductiveData { info: inductive_info, all_ctor_names, num_params, .. } =
+                    self.env.get_structure(&struct_ty_name, true).unwrap();
+                if inductive_info.name != state.ty_name {
+                    panic!(
+                        "Invalid projection: {:?} != {:?}",
+                        self.ctx.debug_print(inductive_info.name),
+                        self.ctx.debug_print(state.ty_name)
+                    );
+                }
+                let ConstructorData { info: ctor_info, .. } = self.env.get_constructor(&all_ctor_names[0]).unwrap();
+                state.inductive_name = inductive_info.name;
+                state.num_params = *num_params as usize;
+                state.struct_ty_args = struct_ty_args;
+                state.ctor_ty = self.ctx.subst_declar_info_levels(*ctor_info, struct_ty_levels);
+                state.cursor_idx = 0;
+                self.advance_infer_proj(stack, state);
+            }
+            InferProjPhase::ParamWhnf => {
+                let TcRet::Expr(ctor_ty) = val else { unreachable!() };
+                match self.ctx.read_expr(ctor_ty) {
+                    Pi { body, .. } => {
+                        let i = state.cursor_idx;
+                        state.ctor_ty = self.ctx.inst(body, &[state.struct_ty_args[i]]);
+                        state.cursor_idx += 1;
+                        self.advance_infer_proj(stack, state);
+                    }
+                    _ => panic!("Ran out of param telescope"),
+                }
+            }
+            InferProjPhase::FieldWhnf => {
+                let TcRet::Expr(ctor_ty) = val else { unreachable!() };
+                match self.ctx.read_expr(ctor_ty) {
+                    Pi { binder_type, body, .. } => {
+                        if self.ctx.num_loose_bvars(body) != 0 {
+                            if state.structure_ty_may_be_prop {
+                                state.phase = InferProjPhase::FieldPropCheck { body };
+                                stack.push(TcFrame::ContInferProj(state));
+                                stack.push(TcFrame::CallInferSortOf(binder_type, InferOnly, "expected a sort"));
+                                return;
+                            }
+                            let field_i = state.cursor_idx - state.num_params;
+                            let arg = self.ctx.mk_proj(state.inductive_name, field_i, state.structure);
+                            state.ctor_ty = self.ctx.inst(body, &[arg]);
+                        } else {
+                            state.ctor_ty = body;
+                        }
+                        state.cursor_idx += 1;
+                        self.advance_infer_proj(stack, state);
+                    }
+                    _ => panic!("Ran out of constructor telescope"),
+                }
+            }
+            InferProjPhase::FieldPropCheck { body } => {
+                let TcRet::Level(lvl) = val else { unreachable!() };
+                if !self.ctx.is_zero(lvl) {
+                    panic!("infer_proj prop");
+                }
+                let field_i = state.cursor_idx - state.num_params;
+                let arg = self.ctx.mk_proj(state.inductive_name, field_i, state.structure);
+                state.ctor_ty = self.ctx.inst(body, &[arg]);
+                state.cursor_idx += 1;
+                self.advance_infer_proj(stack, state);
+            }
+            InferProjPhase::TargetWhnf => {
+                let TcRet::Expr(reduced) = val else { unreachable!() };
+                match self.ctx.read_expr(reduced) {
+                    Pi { binder_type, .. } => {
+                        if state.structure_ty_may_be_prop {
+                            state.phase = InferProjPhase::TargetPropCheck { binder_type };
+                            stack.push(TcFrame::ContInferProj(state));
+                            stack.push(TcFrame::CallInferSortOf(binder_type, InferOnly, "expected a sort"));
+                        } else {
+                            *ret = Some(TcRet::Expr(binder_type));
+                        }
+                    }
+                    _ => panic!("Ran out of constructor telescope getting field"),
+                }
+            }
+            InferProjPhase::TargetPropCheck { binder_type } => {
+                let TcRet::Level(lvl) = val else { unreachable!() };
+                if !self.ctx.is_zero(lvl) {
+                    panic!("infer_proj prop");
+                }
+                *ret = Some(TcRet::Expr(binder_type));
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Sub-machine drivers for `DefEqBinder`, `LazyDeltaStep`, and `DefEq`
+    // -------------------------------------------------------------------------
+
+    #[allow(unused_parens)]
+    fn drive_def_eq_binder(&mut self, stack: &mut Vec<TcFrame<'t>>, mut state: Box<DefEqBinderState<'t>>) {
+        if let (
+            Pi { binder_name, binder_style, binder_type: t1, body: body1, .. },
+            Pi { binder_type: t2, body: body2, .. },
+        )
+        | (
+            Lambda { binder_name, binder_style, binder_type: t1, body: body1, .. },
+            Lambda { binder_type: t2, body: body2, .. },
+        ) = self.ctx.read_expr_pair(state.x, state.y)
+        {
+            let t1 = self.ctx.inst(t1, state.locals.as_slice());
+            let t2 = self.ctx.inst(t2, state.locals.as_slice());
+            state.x = body1;
+            state.y = body2;
+            state.pending_local = Some((binder_name, binder_style, t1));
+            stack.push(TcFrame::ContDefEqBinder(state));
+            stack.push(TcFrame::CallDefEq(t1, t2));
+        } else {
+            let x = self.ctx.inst(state.x, state.locals.as_slice());
+            let y = self.ctx.inst(state.y, state.locals.as_slice());
+            let num_locals = u16::try_from(state.locals.len()).unwrap();
+            stack.push(TcFrame::ContDefEqBinderCleanup { num_locals });
+            stack.push(TcFrame::CallDefEq(x, y));
+        }
+    }
+
+    fn enter_lazy_delta_iter(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        x: ExprPtr<'t>,
+        y: ExprPtr<'t>,
+    ) {
+        // 1. `def_eq_nat(x, y)`
+        if self.ctx.is_nat_zero(x) && self.ctx.is_nat_zero(y) {
+            *ret = Some(TcRet::Delta(FoundEqResult(true)));
+            return;
+        }
+        if let (NatLit { .. }, NatLit { .. }) = (self.ctx.read_expr(x), self.ctx.read_expr(y)) {
+            assert!(self.ctx.export_file.config.nat_extension);
+            *ret = Some(TcRet::Delta(FoundEqResult(x == y)));
+            return;
+        }
+        if let (Some(x_pred), Some(y_pred)) = (self.ctx.pred_of_nat_succ(x), self.ctx.pred_of_nat_succ(y)) {
+            stack.push(TcFrame::ContBoolToDelta);
+            stack.push(TcFrame::CallDefEq(x_pred, y_pred));
+            return;
+        }
+
+        // 2. Remainder of `delta_try_nat(x, y)`
+        if (!self.ctx.has_fvars(x) && !self.ctx.has_fvars(y)) || self.ctx.eager_mode {
+            if self.can_try_reduce_nat(x) {
+                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                    x,
+                    y,
+                    phase: LazyDeltaPhase::TryNatX,
+                })));
+                stack.push(TcFrame::CallTryReduceNat(x));
+                return;
+            }
+            if self.can_try_reduce_nat(y) {
+                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                    x,
+                    y,
+                    phase: LazyDeltaPhase::TryNatY,
+                })));
+                stack.push(TcFrame::CallTryReduceNat(y));
+                return;
+            }
+        }
+
+        self.step_lazy_delta_defs(stack, ret, x, y);
+    }
+
+    fn step_lazy_delta_defs(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        x: ExprPtr<'t>,
+        y: ExprPtr<'t>,
+    ) {
+        let (r1, r2) = (self.get_applied_def(x), self.get_applied_def(y));
+        match (r1, r2) {
+            (None, None) => {
+                *ret = Some(TcRet::Delta(Exhausted(x, y)));
+            }
+            (Some(..), None) => {
+                if matches!(self.ctx.read_expr(self.ctx.unfold_apps_fun(y)), Proj { .. }) {
+                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                        x,
+                        y,
+                        phase: LazyDeltaPhase::UnfoldProjY,
+                    })));
+                    stack.push(TcFrame::CallWhnfNoUnfold { e: y, cheap_proj: false });
+                } else {
+                    let ux = self.unfold_def(x).unwrap();
+                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                        x,
+                        y,
+                        phase: LazyDeltaPhase::DeltaXOnly,
+                    })));
+                    stack.push(TcFrame::CallWhnfNoUnfold { e: ux, cheap_proj: true });
+                }
+            }
+            (None, Some(..)) => {
+                if matches!(self.ctx.read_expr(self.ctx.unfold_apps_fun(x)), Proj { .. }) {
+                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                        x,
+                        y,
+                        phase: LazyDeltaPhase::UnfoldProjX,
+                    })));
+                    stack.push(TcFrame::CallWhnfNoUnfold { e: x, cheap_proj: false });
+                } else {
+                    let uy = self.unfold_def(y).unwrap();
+                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                        x,
+                        y,
+                        phase: LazyDeltaPhase::DeltaYOnly,
+                    })));
+                    stack.push(TcFrame::CallWhnfNoUnfold { e: uy, cheap_proj: true });
+                }
+            }
+            (Some((_, l_hint)), Some((_, r_hint))) if l_hint.is_lt(&r_hint) => {
+                let uy = self.unfold_def(y).unwrap();
+                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                    x,
+                    y,
+                    phase: LazyDeltaPhase::DeltaYOnly,
+                })));
+                stack.push(TcFrame::CallWhnfNoUnfold { e: uy, cheap_proj: true });
+            }
+            (Some((_, l_hint)), Some((_, r_hint))) if r_hint.is_lt(&l_hint) => {
+                let ux = self.unfold_def(x).unwrap();
+                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                    x,
+                    y,
+                    phase: LazyDeltaPhase::DeltaXOnly,
+                })));
+                stack.push(TcFrame::CallWhnfNoUnfold { e: ux, cheap_proj: true });
+            }
+            (Some((x_name, l_hint)), Some((y_name, r_hint))) => {
+                if x_name == y_name
+                    && matches!((l_hint, r_hint), (ReducibilityHint::Regular(..), ReducibilityHint::Regular(..)))
+                    && l_hint == r_hint
+                    && !self.failure_cache_contains(x, y)
+                    && matches!(self.ctx.read_expr_pair(x, y), (App { .. }, App { .. }))
+                {
+                    let (l_fun, mut l_args) = self.ctx.unfold_apps(x);
+                    let (r_fun, mut r_args) = self.ctx.unfold_apps(y);
+                    match self.ctx.read_expr_pair(l_fun, r_fun) {
+                        (Const { levels: l_levels, .. }, Const { levels: r_levels, .. }) => {
+                            if l_args.len() == r_args.len() {
+                                if let (Some(ax), Some(ay)) = (l_args.pop(), r_args.pop()) {
+                                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                                        x,
+                                        y,
+                                        phase: LazyDeltaPhase::CongrArgs {
+                                            l_levels,
+                                            r_levels,
+                                            l_args,
+                                            r_args,
+                                        },
+                                    })));
+                                    stack.push(TcFrame::CallDefEq(ax, ay));
+                                    return;
+                                } else if self.ctx.eq_antisymm_many(l_levels, r_levels) {
+                                    *ret = Some(TcRet::Delta(FoundEqResult(true)));
+                                    return;
+                                } else {
+                                    self.failure_cache_insert(x, y);
+                                }
+                            } else {
+                                self.failure_cache_insert(x, y);
+                            }
+                        }
+                        _ => panic!(),
+                    }
+                }
+                let ux = self.unfold_def(x).unwrap();
+                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                    x,
+                    y,
+                    phase: LazyDeltaPhase::DeltaBothWaitX,
+                })));
+                stack.push(TcFrame::CallWhnfNoUnfold { e: ux, cheap_proj: true });
+            }
+        }
+    }
+
+    fn finish_lazy_delta_step(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        x: ExprPtr<'t>,
+        y: ExprPtr<'t>,
+    ) {
+        if let Some(quick_result) = self.def_eq_quick_check_sync(x, y) {
+            *ret = Some(TcRet::Delta(FoundEqResult(quick_result)));
+        } else if self.is_binder_pair(x, y) {
+            stack.push(TcFrame::ContBoolToDelta);
+            stack.push(TcFrame::CallDefEqBinder(x, y));
+        } else {
+            self.enter_lazy_delta_iter(stack, ret, x, y);
+        }
+    }
+
+    fn resume_lazy_delta(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        mut state: Box<LazyDeltaState<'t>>,
+        val: TcRet<'t>,
+    ) {
+        match &mut state.phase {
+            LazyDeltaPhase::TryNatX => {
+                let TcRet::OptExpr(opt_x) = val else { unreachable!() };
+                if let Some(xprime) = opt_x {
+                    stack.push(TcFrame::ContBoolToDelta);
+                    stack.push(TcFrame::CallDefEq(xprime, state.y));
+                } else if self.can_try_reduce_nat(state.y) {
+                    let y = state.y;
+                    state.phase = LazyDeltaPhase::TryNatY;
+                    stack.push(TcFrame::ContLazyDelta(state));
+                    stack.push(TcFrame::CallTryReduceNat(y));
+                } else {
+                    self.step_lazy_delta_defs(stack, ret, state.x, state.y);
+                }
+            }
+            LazyDeltaPhase::TryNatY => {
+                let TcRet::OptExpr(opt_y) = val else { unreachable!() };
+                if let Some(yprime) = opt_y {
+                    stack.push(TcFrame::ContBoolToDelta);
+                    stack.push(TcFrame::CallDefEq(state.x, yprime));
+                } else {
+                    self.step_lazy_delta_defs(stack, ret, state.x, state.y);
+                }
+            }
+            LazyDeltaPhase::UnfoldProjY => {
+                let TcRet::Expr(yprime) = val else { unreachable!() };
+                if yprime != state.y {
+                    self.finish_lazy_delta_step(stack, ret, state.x, yprime);
+                } else {
+                    let ux = self.unfold_def(state.x).unwrap();
+                    state.phase = LazyDeltaPhase::DeltaXOnly;
+                    stack.push(TcFrame::ContLazyDelta(state));
+                    stack.push(TcFrame::CallWhnfNoUnfold { e: ux, cheap_proj: true });
+                }
+            }
+            LazyDeltaPhase::UnfoldProjX => {
+                let TcRet::Expr(xprime) = val else { unreachable!() };
+                if xprime != state.x {
+                    self.finish_lazy_delta_step(stack, ret, xprime, state.y);
+                } else {
+                    let uy = self.unfold_def(state.y).unwrap();
+                    state.phase = LazyDeltaPhase::DeltaYOnly;
+                    stack.push(TcFrame::ContLazyDelta(state));
+                    stack.push(TcFrame::CallWhnfNoUnfold { e: uy, cheap_proj: true });
+                }
+            }
+            LazyDeltaPhase::DeltaXOnly => {
+                let TcRet::Expr(x_d) = val else { unreachable!() };
+                self.finish_lazy_delta_step(stack, ret, x_d, state.y);
+            }
+            LazyDeltaPhase::DeltaYOnly => {
+                let TcRet::Expr(y_d) = val else { unreachable!() };
+                self.finish_lazy_delta_step(stack, ret, state.x, y_d);
+            }
+            LazyDeltaPhase::CongrArgs { l_levels, r_levels, l_args, r_args } => {
+                let TcRet::Bool(arg_eq) = val else { unreachable!() };
+                if !arg_eq {
+                    self.failure_cache_insert(state.x, state.y);
+                    let ux = self.unfold_def(state.x).unwrap();
+                    state.phase = LazyDeltaPhase::DeltaBothWaitX;
+                    stack.push(TcFrame::ContLazyDelta(state));
+                    stack.push(TcFrame::CallWhnfNoUnfold { e: ux, cheap_proj: true });
+                } else if let (Some(ax), Some(ay)) = (l_args.pop(), r_args.pop()) {
+                    stack.push(TcFrame::ContLazyDelta(state));
+                    stack.push(TcFrame::CallDefEq(ax, ay));
+                } else if self.ctx.eq_antisymm_many(*l_levels, *r_levels) {
+                    *ret = Some(TcRet::Delta(FoundEqResult(true)));
+                } else {
+                    self.failure_cache_insert(state.x, state.y);
+                    let ux = self.unfold_def(state.x).unwrap();
+                    state.phase = LazyDeltaPhase::DeltaBothWaitX;
+                    stack.push(TcFrame::ContLazyDelta(state));
+                    stack.push(TcFrame::CallWhnfNoUnfold { e: ux, cheap_proj: true });
+                }
+            }
+            LazyDeltaPhase::DeltaBothWaitX => {
+                let TcRet::Expr(x_d) = val else { unreachable!() };
+                state.x = x_d;
+                let uy = self.unfold_def(state.y).unwrap();
+                state.phase = LazyDeltaPhase::DeltaBothWaitY;
+                stack.push(TcFrame::ContLazyDelta(state));
+                stack.push(TcFrame::CallWhnfNoUnfold { e: uy, cheap_proj: true });
+            }
+            LazyDeltaPhase::DeltaBothWaitY => {
+                let TcRet::Expr(y_d) = val else { unreachable!() };
+                self.finish_lazy_delta_step(stack, ret, state.x, y_d);
+            }
+        }
+    }
+
+    fn after_def_eq_bool_true(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        orig_x: ExprPtr<'t>,
+        orig_y: ExprPtr<'t>,
+        eager: bool,
+        x_n: ExprPtr<'t>,
+        y_n: ExprPtr<'t>,
+    ) {
+        if let Some(easy) = self.def_eq_quick_check_sync(x_n, y_n) {
+            *ret = Some(TcRet::Bool(easy));
+        } else if self.is_binder_pair(x_n, y_n) {
+            stack.push(TcFrame::CallDefEqBinder(x_n, y_n));
+        } else {
+            stack.push(TcFrame::ContDefEqCacheFinish { x: orig_x, y: orig_y, eager });
+            let body = Box::new(DefEqBodyState {
+                x_n,
+                y_n,
+                phase: DefEqBodyPhase::ProofIrrelInferX,
+            });
+            stack.push(TcFrame::ContDefEqBody(body));
+            stack.push(TcFrame::CallInfer(x_n, InferOnly));
+        }
+    }
+
+    fn try_def_eq_proj_or_whnf(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        if let (
+            Proj { ty_name: ty_name_l, idx: idx_l, structure: structure_l, .. },
+            Proj { ty_name: ty_name_r, idx: idx_r, structure: structure_r, .. },
+        ) = self.ctx.read_expr_pair(state.x_n, state.y_n)
+        {
+            if ty_name_l == ty_name_r && idx_l == idx_r {
+                state.phase = DefEqBodyPhase::ProjLazyDelta {
+                    ty_name: ty_name_l,
+                    idx: idx_l as usize,
+                };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallLazyDeltaStep(structure_l, structure_r));
+                return;
+            }
+        }
+        self.start_def_eq_full_whnf(stack, state);
+    }
+
+    fn start_def_eq_full_whnf(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        let xn0 = state.x_n;
+        let yn0 = state.y_n;
+        state.phase = DefEqBodyPhase::FullWhnfX { xn0, yn0 };
+        stack.push(TcFrame::ContDefEqBody(state));
+        stack.push(TcFrame::CallWhnfNoUnfold { e: xn0, cheap_proj: false });
+    }
+
+    fn start_def_eq_fallbacks(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        let (f1, args1) = self.ctx.unfold_apps(state.x_n);
+        if !args1.is_empty() {
+            let (f2, args2) = self.ctx.unfold_apps(state.y_n);
+            if !args2.is_empty() && args1.len() == args2.len() {
+                let a0 = args1[0];
+                let b0 = args2[0];
+                state.phase = DefEqBodyPhase::AppArgs { f1, f2, args1, args2, idx: 1 };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallDefEq(a0, b0));
+                return;
+            }
+        }
+        self.start_eta_expansion_1(stack, state);
+    }
+
+    fn start_eta_expansion_1(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        if matches!(self.ctx.read_expr(state.x_n), Lambda { .. }) {
+            let y_n = state.y_n;
+            state.phase = DefEqBodyPhase::Eta1InferYTy;
+            stack.push(TcFrame::ContDefEqBody(state));
+            stack.push(TcFrame::CallInferThenWhnf(y_n, InferOnly));
+        } else {
+            self.start_eta_expansion_2(stack, state);
+        }
+    }
+
+    fn start_eta_expansion_2(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        if matches!(self.ctx.read_expr(state.y_n), Lambda { .. }) {
+            let x_n = state.x_n;
+            state.phase = DefEqBodyPhase::Eta2InferXTy;
+            stack.push(TcFrame::ContDefEqBody(state));
+            stack.push(TcFrame::CallInferThenWhnf(x_n, InferOnly));
+        } else {
+            self.start_eta_struct_1(stack, state);
+        }
+    }
+
+    fn start_eta_struct_1(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        if let Some((ind_name, num_params, args)) = self.eta_struct_candidate(state.y_n) {
+            let x_n = state.x_n;
+            state.phase = DefEqBodyPhase::EtaStruct1InferX { ind_name, num_params, args };
+            stack.push(TcFrame::ContDefEqBody(state));
+            stack.push(TcFrame::CallInfer(x_n, InferOnly));
+        } else {
+            self.start_eta_struct_2(stack, state);
+        }
+    }
+
+    fn start_eta_struct_2(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        if let Some((ind_name, num_params, args)) = self.eta_struct_candidate(state.x_n) {
+            let y_n = state.y_n;
+            state.phase = DefEqBodyPhase::EtaStruct2InferX { ind_name, num_params, args };
+            stack.push(TcFrame::ContDefEqBody(state));
+            stack.push(TcFrame::CallInfer(y_n, InferOnly));
+        } else {
+            self.start_str_lit_1(stack, state);
+        }
+    }
+
+    fn start_str_lit_1(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        if let Some(ctor_e) = self.str_lit_expansion_candidate(state.x_n, state.y_n) {
+            state.phase = DefEqBodyPhase::StrLit1Whnf;
+            stack.push(TcFrame::ContDefEqBody(state));
+            stack.push(TcFrame::CallWhnf(ctor_e));
+        } else {
+            self.start_str_lit_2(stack, state);
+        }
+    }
+
+    fn start_str_lit_2(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        if let Some(ctor_e) = self.str_lit_expansion_candidate(state.y_n, state.x_n) {
+            state.phase = DefEqBodyPhase::StrLit2Whnf;
+            stack.push(TcFrame::ContDefEqBody(state));
+            stack.push(TcFrame::CallWhnf(ctor_e));
+        } else {
+            self.start_def_eq_unit(stack, state);
+        }
+    }
+
+    fn start_def_eq_unit(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+    ) {
+        let x_n = state.x_n;
+        state.phase = DefEqBodyPhase::UnitInferXTy;
+        stack.push(TcFrame::ContDefEqBody(state));
+        stack.push(TcFrame::CallInferThenWhnf(x_n, InferOnly));
+    }
+
+    fn resume_def_eq_body(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        ret: &mut Option<TcRet<'t>>,
+        mut state: Box<DefEqBodyState<'t>>,
+        val: TcRet<'t>,
+    ) {
+        let phase = std::mem::replace(&mut state.phase, DefEqBodyPhase::LazyDelta);
+        match phase {
+            DefEqBodyPhase::ProofIrrelInferX => {
+                let TcRet::Expr(l_type) = val else { unreachable!() };
+                state.phase = DefEqBodyPhase::ProofIrrelSortX { l_type };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallInferSortOf(l_type, InferOnly, "expected a sort"));
+            }
+            DefEqBodyPhase::ProofIrrelSortX { l_type } => {
+                let TcRet::Level(lvl) = val else { unreachable!() };
+                if self.ctx.is_zero(lvl) {
+                    let y_n = state.y_n;
+                    state.phase = DefEqBodyPhase::ProofIrrelInferY { l_type };
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallInfer(y_n, InferOnly));
+                } else {
+                    let (x_n, y_n) = (state.x_n, state.y_n);
+                    state.phase = DefEqBodyPhase::LazyDelta;
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallLazyDeltaStep(x_n, y_n));
+                }
+            }
+            DefEqBodyPhase::ProofIrrelInferY { l_type } => {
+                let TcRet::Expr(r_type) = val else { unreachable!() };
+                stack.push(TcFrame::CallDefEq(l_type, r_type));
+            }
+            DefEqBodyPhase::LazyDelta => {
+                let TcRet::Delta(dr) = val else { unreachable!() };
+                match dr {
+                    FoundEqResult(short) => *ret = Some(TcRet::Bool(short)),
+                    Exhausted(x_n, y_n) => {
+                        state.x_n = x_n;
+                        state.y_n = y_n;
+                        if self.def_eq_const(x_n, y_n) {
+                            *ret = Some(TcRet::Bool(true));
+                        } else if let (
+                            Local { id: x_id, binder_type: tx, .. },
+                            Local { id: y_id, binder_type: ty, .. },
+                        ) = self.ctx.read_expr_pair(x_n, y_n)
+                        {
+                            if x_id == y_id {
+                                state.phase = DefEqBodyPhase::AfterLocalEq;
+                                stack.push(TcFrame::ContDefEqBody(state));
+                                stack.push(TcFrame::CallDefEq(tx, ty));
+                            } else {
+                                self.try_def_eq_proj_or_whnf(stack, state);
+                            }
+                        } else {
+                            self.try_def_eq_proj_or_whnf(stack, state);
+                        }
+                    }
+                }
+            }
+            DefEqBodyPhase::AfterLocalEq => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if eq {
+                    *ret = Some(TcRet::Bool(true));
+                } else {
+                    self.try_def_eq_proj_or_whnf(stack, state);
+                }
+            }
+            DefEqBodyPhase::ProjLazyDelta { ty_name, idx } => {
+                let TcRet::Delta(dr) = val else { unreachable!() };
+                match dr {
+                    FoundEqResult(true) => *ret = Some(TcRet::Bool(true)),
+                    FoundEqResult(false) => self.start_def_eq_full_whnf(stack, state),
+                    Exhausted(sx, sy) => {
+                        state.phase = DefEqBodyPhase::ProjCoreLhs { ty_name, idx, sx, sy };
+                        stack.push(TcFrame::ContDefEqBody(state));
+                        stack.push(TcFrame::CallReduceProjCore { ty_name, idx, structure: sx });
+                    }
+                }
+            }
+            DefEqBodyPhase::ProjCoreLhs { ty_name, idx, sx, sy } => {
+                let TcRet::OptExpr(opt_xi) = val else { unreachable!() };
+                state.phase = DefEqBodyPhase::ProjCoreRhs { sx, sy, opt_xi };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallReduceProjCore { ty_name, idx, structure: sy });
+            }
+            DefEqBodyPhase::ProjCoreRhs { sx, sy, opt_xi } => {
+                let TcRet::OptExpr(opt_yi) = val else { unreachable!() };
+                let (tx, ty) = match (opt_xi, opt_yi) {
+                    (Some(x_i), Some(y_i)) => (x_i, y_i),
+                    _ => (sx, sy),
+                };
+                state.phase = DefEqBodyPhase::AfterProjEq;
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallDefEq(tx, ty));
+            }
+            DefEqBodyPhase::AfterProjEq => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if eq {
+                    *ret = Some(TcRet::Bool(true));
+                } else {
+                    self.start_def_eq_full_whnf(stack, state);
+                }
+            }
+            DefEqBodyPhase::FullWhnfX { xn0, yn0 } => {
+                let TcRet::Expr(x_n) = val else { unreachable!() };
+                state.x_n = x_n;
+                state.phase = DefEqBodyPhase::FullWhnfY { xn0, yn0 };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallWhnfNoUnfold { e: yn0, cheap_proj: false });
+            }
+            DefEqBodyPhase::FullWhnfY { xn0, yn0 } => {
+                let TcRet::Expr(y_n) = val else { unreachable!() };
+                state.y_n = y_n;
+                if state.x_n != xn0 || state.y_n != yn0 {
+                    stack.push(TcFrame::CallDefEq(state.x_n, state.y_n));
+                } else {
+                    self.start_def_eq_fallbacks(stack, state);
+                }
+            }
+            DefEqBodyPhase::AppArgs { f1, f2, args1, args2, idx } => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if !eq {
+                    self.start_eta_expansion_1(stack, state);
+                } else if idx < args1.len() {
+                    let ax = args1[idx];
+                    let ay = args2[idx];
+                    state.phase = DefEqBodyPhase::AppArgs { f1, f2, args1, args2, idx: idx + 1 };
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallDefEq(ax, ay));
+                } else {
+                    state.phase = DefEqBodyPhase::AppFun;
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallDefEq(f1, f2));
+                }
+            }
+            DefEqBodyPhase::AppFun => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if eq {
+                    *ret = Some(TcRet::Bool(true));
+                } else {
+                    self.start_eta_expansion_1(stack, state);
+                }
+            }
+            DefEqBodyPhase::Eta1InferYTy => {
+                let TcRet::Expr(y_ty) = val else { unreachable!() };
+                if let Pi { binder_name, binder_type, binder_style, .. } = self.ctx.read_expr(y_ty) {
+                    let v0 = self.ctx.mk_var(0);
+                    let new_body = self.ctx.mk_app(state.y_n, v0);
+                    let new_lambda = self.ctx.mk_lambda(binder_name, binder_style, binder_type, new_body);
+                    let x_n = state.x_n;
+                    state.phase = DefEqBodyPhase::Eta1DefEq;
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallDefEq(x_n, new_lambda));
+                } else {
+                    self.start_eta_expansion_2(stack, state);
+                }
+            }
+            DefEqBodyPhase::Eta1DefEq => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if eq {
+                    *ret = Some(TcRet::Bool(true));
+                } else {
+                    self.start_eta_expansion_2(stack, state);
+                }
+            }
+            DefEqBodyPhase::Eta2InferXTy => {
+                let TcRet::Expr(x_ty) = val else { unreachable!() };
+                if let Pi { binder_name, binder_type, binder_style, .. } = self.ctx.read_expr(x_ty) {
+                    let v0 = self.ctx.mk_var(0);
+                    let new_body = self.ctx.mk_app(state.x_n, v0);
+                    let new_lambda = self.ctx.mk_lambda(binder_name, binder_style, binder_type, new_body);
+                    let y_n = state.y_n;
+                    state.phase = DefEqBodyPhase::Eta2DefEq;
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallDefEq(y_n, new_lambda));
+                } else {
+                    self.start_eta_struct_1(stack, state);
+                }
+            }
+            DefEqBodyPhase::Eta2DefEq => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if eq {
+                    *ret = Some(TcRet::Bool(true));
+                } else {
+                    self.start_eta_struct_1(stack, state);
+                }
+            }
+            DefEqBodyPhase::EtaStruct1InferX { ind_name, num_params, args } => {
+                let TcRet::Expr(x_type) = val else { unreachable!() };
+                let y_n = state.y_n;
+                state.phase = DefEqBodyPhase::EtaStruct1InferY { ind_name, num_params, args, x_type };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallInfer(y_n, InferOnly));
+            }
+            DefEqBodyPhase::EtaStruct1InferY { ind_name, num_params, args, x_type } => {
+                let TcRet::Expr(y_type) = val else { unreachable!() };
+                let lhs = state.x_n;
+                state.phase = DefEqBodyPhase::EtaStruct1Fields {
+                    lhs,
+                    ind_name,
+                    num_params,
+                    args,
+                    idx: num_params,
+                };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallDefEq(x_type, y_type));
+            }
+            DefEqBodyPhase::EtaStruct1Fields { lhs, ind_name, num_params, args, idx } => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if !eq {
+                    self.start_eta_struct_2(stack, state);
+                } else if idx < args.len() {
+                    let proj = self.ctx.mk_proj(ind_name, idx - num_params, lhs);
+                    let rhs = args[idx];
+                    state.phase = DefEqBodyPhase::EtaStruct1Fields {
+                        lhs,
+                        ind_name,
+                        num_params,
+                        args,
+                        idx: idx + 1,
+                    };
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallDefEq(proj, rhs));
+                } else {
+                    *ret = Some(TcRet::Bool(true));
+                }
+            }
+            DefEqBodyPhase::EtaStruct2InferX { ind_name, num_params, args } => {
+                let TcRet::Expr(x_type) = val else { unreachable!() };
+                let x_n = state.x_n;
+                state.phase = DefEqBodyPhase::EtaStruct2InferY { ind_name, num_params, args, x_type };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallInfer(x_n, InferOnly));
+            }
+            DefEqBodyPhase::EtaStruct2InferY { ind_name, num_params, args, x_type } => {
+                let TcRet::Expr(y_type) = val else { unreachable!() };
+                let lhs = state.y_n;
+                state.phase = DefEqBodyPhase::EtaStruct2Fields {
+                    lhs,
+                    ind_name,
+                    num_params,
+                    args,
+                    idx: num_params,
+                };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallDefEq(x_type, y_type));
+            }
+            DefEqBodyPhase::EtaStruct2Fields { lhs, ind_name, num_params, args, idx } => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if !eq {
+                    self.start_str_lit_1(stack, state);
+                } else if idx < args.len() {
+                    let proj = self.ctx.mk_proj(ind_name, idx - num_params, lhs);
+                    let rhs = args[idx];
+                    state.phase = DefEqBodyPhase::EtaStruct2Fields {
+                        lhs,
+                        ind_name,
+                        num_params,
+                        args,
+                        idx: idx + 1,
+                    };
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallDefEq(proj, rhs));
+                } else {
+                    *ret = Some(TcRet::Bool(true));
+                }
+            }
+            DefEqBodyPhase::StrLit1Whnf => {
+                let TcRet::Expr(lhs) = val else { unreachable!() };
+                let y_n = state.y_n;
+                state.phase = DefEqBodyPhase::StrLit1DefEq;
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallDefEq(lhs, y_n));
+            }
+            DefEqBodyPhase::StrLit1DefEq => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if eq {
+                    *ret = Some(TcRet::Bool(true));
+                } else {
+                    self.start_str_lit_2(stack, state);
+                }
+            }
+            DefEqBodyPhase::StrLit2Whnf => {
+                let TcRet::Expr(lhs) = val else { unreachable!() };
+                let x_n = state.x_n;
+                state.phase = DefEqBodyPhase::StrLit2DefEq;
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallDefEq(lhs, x_n));
+            }
+            DefEqBodyPhase::StrLit2DefEq => {
+                let TcRet::Bool(eq) = val else { unreachable!() };
+                if eq {
+                    *ret = Some(TcRet::Bool(true));
+                } else {
+                    self.start_def_eq_unit(stack, state);
+                }
+            }
+            DefEqBodyPhase::UnitInferXTy => {
+                let TcRet::Expr(x_ty) = val else { unreachable!() };
+                let is_unit = (|| {
+                    let (_, name, _levels, _) = self.ctx.unfold_const_apps(x_ty)?;
+                    let InductiveData { all_ctor_names, .. } = self.env.get_structure(&name, false)?;
+                    let ctor = self.env.get_constructor(&all_ctor_names[0])?;
+                    Some(ctor.num_fields == 0)
+                })();
+                if is_unit == Some(true) {
+                    let y_n = state.y_n;
+                    state.phase = DefEqBodyPhase::UnitInferYTy { x_ty };
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallInfer(y_n, InferOnly));
+                } else {
+                    *ret = Some(TcRet::Bool(false));
+                }
+            }
+            DefEqBodyPhase::UnitInferYTy { x_ty } => {
+                let TcRet::Expr(y_type) = val else { unreachable!() };
+                stack.push(TcFrame::CallDefEq(x_ty, y_type));
+            }
+        }
     }
 }

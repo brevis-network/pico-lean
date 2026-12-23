@@ -802,3 +802,621 @@ fn expected_refuses_sorry_ax_by_key() {
         "{r:?}"
     );
 }
+
+/// Deep right-nested `App` chains, nested `Let` chains, and definitional equality unfolding
+/// over 12,000+ levels must verify inside a 1 MiB thread stack (8x smaller than Pico's 8 MiB
+/// guest stack) without stack overflow.
+#[test]
+fn deep_expressions_check_on_1mib_stack() {
+    use std::fmt::Write;
+    let depth: usize = 12_000;
+    let mut ndjson = String::with_capacity(depth * 180);
+    ndjson.push_str(
+        r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"L"}}
+{"in":2,"str":{"pre":0,"str":"nil"}}
+{"in":3,"str":{"pre":0,"str":"cons"}}
+{"in":4,"str":{"pre":0,"str":"idL"}}
+{"in":5,"str":{"pre":0,"str":"EqL"}}
+{"in":6,"str":{"pre":0,"str":"reflL"}}
+{"in":7,"str":{"pre":0,"str":"x"}}
+{"in":8,"str":{"pre":0,"str":"big1"}}
+{"in":9,"str":{"pre":0,"str":"big2"}}
+{"in":10,"str":{"pre":0,"str":"letChain"}}
+{"in":11,"str":{"pre":0,"str":"target"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"sort":1}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
+{"const":{"name":1,"us":[]},"ie":2}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":2}}
+{"const":{"name":2,"us":[]},"ie":3}
+{"forallE":{"binderInfo":"default","body":2,"name":7,"type":2},"ie":4}
+{"forallE":{"binderInfo":"default","body":4,"name":7,"type":2},"ie":5}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":5}}
+{"const":{"name":3,"us":[]},"ie":6}
+{"ie":7,"bvar":0}
+{"ie":8,"lam":{"binderInfo":"default","body":7,"name":7,"type":2}}
+{"def":{"all":[4],"hints":{"regular":1},"levelParams":[],"name":4,"safety":"safe","type":4,"value":8}}
+{"const":{"name":4,"us":[]},"ie":9}
+{"forallE":{"binderInfo":"default","body":0,"name":7,"type":2},"ie":10}
+{"forallE":{"binderInfo":"default","body":10,"name":7,"type":2},"ie":11}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":5,"type":11}}
+{"const":{"name":5,"us":[]},"ie":12}
+{"app":{"arg":7,"fn":12},"ie":13}
+{"app":{"arg":7,"fn":13},"ie":14}
+{"forallE":{"binderInfo":"default","body":14,"name":7,"type":2},"ie":15}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":6,"type":15}}
+{"const":{"name":6,"us":[]},"ie":16}
+{"app":{"arg":3,"fn":6},"ie":17}
+{"app":{"arg":3,"fn":9},"ie":18}
+{"app":{"arg":18,"fn":6},"ie":19}
+"#,
+    );
+    let mut next_ie: usize = 20;
+    // Build `big1`: right-nested `cons nil (cons nil (... nil))` of depth `depth`.
+    let mut cur1: usize = 3; // nil
+    for _ in 0..depth {
+        let e = next_ie;
+        next_ie += 1;
+        writeln!(ndjson, r#"{{"app":{{"arg":{cur1},"fn":17}},"ie":{e}}}"#).unwrap();
+        cur1 = e;
+    }
+    writeln!(
+        ndjson,
+        r#"{{"def":{{"all":[8],"hints":{{"regular":2}},"levelParams":[],"name":8,"safety":"safe","type":2,"value":{cur1}}}}}"#
+    )
+    .unwrap();
+
+    // Build `big2`: right-nested `cons (idL nil) (cons (idL nil) (... nil))` of depth `depth`,
+    // forcing `infer_app` + `def_eq` + delta/beta reduction across the entire 12,000-deep spine!
+    let mut cur2: usize = 3; // nil
+    for _ in 0..depth {
+        let e = next_ie;
+        next_ie += 1;
+        writeln!(ndjson, r#"{{"app":{{"arg":{cur2},"fn":19}},"ie":{e}}}"#).unwrap();
+        cur2 = e;
+    }
+    writeln!(
+        ndjson,
+        r#"{{"def":{{"all":[9],"hints":{{"regular":2}},"levelParams":[],"name":9,"safety":"safe","type":2,"value":{cur2}}}}}"#
+    )
+    .unwrap();
+
+    // Build a 4,000-deep `Let` chain returning `big2`.
+    let big2_const = next_ie;
+    next_ie += 1;
+    writeln!(ndjson, r#"{{"const":{{"name":9,"us":[]}},"ie":{big2_const}}}"#).unwrap();
+    let mut let_cur = 7usize; // bvar 0
+    for i in 0..4_000usize {
+        let val_ie = if i == 3_999 { big2_const } else { 7 };
+        let e = next_ie;
+        next_ie += 1;
+        writeln!(
+            ndjson,
+            r#"{{"ie":{e},"letE":{{"body":{let_cur},"name":7,"nondep":false,"type":2,"value":{val_ie}}}}}"#
+        )
+        .unwrap();
+        let_cur = e;
+    }
+    writeln!(
+        ndjson,
+        r#"{{"def":{{"all":[10],"hints":{{"regular":3}},"levelParams":[],"name":10,"safety":"safe","type":2,"value":{let_cur}}}}}"#
+    )
+    .unwrap();
+
+    // Target theorem: `EqL big1 letChain := reflL big2`
+    let big1_const = next_ie;
+    next_ie += 1;
+    let let_const = next_ie;
+    next_ie += 1;
+    let eq1 = next_ie;
+    next_ie += 1;
+    let thm_ty = next_ie;
+    next_ie += 1;
+    let thm_val = next_ie;
+    writeln!(ndjson, r#"{{"const":{{"name":8,"us":[]}},"ie":{big1_const}}}"#).unwrap();
+    writeln!(ndjson, r#"{{"const":{{"name":10,"us":[]}},"ie":{let_const}}}"#).unwrap();
+    writeln!(ndjson, r#"{{"app":{{"arg":{big1_const},"fn":12}},"ie":{eq1}}}"#).unwrap();
+    writeln!(ndjson, r#"{{"app":{{"arg":{let_const},"fn":{eq1}}},"ie":{thm_ty}}}"#).unwrap();
+    writeln!(ndjson, r#"{{"app":{{"arg":{big2_const},"fn":16}},"ie":{thm_val}}}"#).unwrap();
+    writeln!(
+        ndjson,
+        r#"{{"thm":{{"all":[11],"levelParams":[],"name":11,"type":{thm_ty},"value":{thm_val}}}}}"#
+    )
+    .unwrap();
+
+    let export_bytes = ndjson.into_bytes();
+    let export_bin = encode_export(&export_bytes).unwrap();
+    let ef = parse_export(&export_bytes).unwrap();
+    let analysis = Analysis::new(&ef).unwrap();
+    let axiom_names = ["L", "nil", "cons", "EqL", "reflL"];
+    let whitelist = crate::canon::whitelist_of(&analysis, &axiom_names).unwrap();
+    let leaves: Vec<EnvLeaf> = axiom_names
+        .iter()
+        .map(|&s| {
+            let k = name_key_of_str(s);
+            let idx = analysis.find_key(&k).unwrap();
+            EnvLeaf {
+                name: s.into(),
+                key: k,
+                digest: analysis.unit_digest(idx),
+                axioms_ok: true,
+            }
+        })
+        .collect();
+    let pub_tree = PublicEnvTree::new(leaves).unwrap();
+    let witness = build_witness(&pub_tree, &export_bytes).unwrap();
+    let witness_bin = crate::encode_witness(&witness);
+    let req = GuestRequest {
+        target: "target".into(),
+        axiom_whitelist: whitelist,
+        public_env_root: pub_tree.root(),
+        verifier_challenge: [0x42; 32],
+    };
+
+    // Execute full guest streaming check (`parse_export_binary` -> drop -> `check_parsed_export_raw_witness`)
+    // on a 1 MiB stack!
+    let stmt = std::thread::Builder::new()
+        .name("guest_1mib_stack".into())
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let (ef, fmt) = parse_export_binary(&export_bin).unwrap();
+            drop(export_bin);
+            crate::check_parsed_export_raw_witness(&req, ef, &fmt, witness_bin).unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(stmt.verifier_challenge, [0x42; 32]);
+}
+
+/// Zero-copy raw-witness verification must match `decode_witness` + `check_export_binary` on valid
+/// witnesses, malformed wire encodings, and every witness-tampering case.
+#[test]
+fn streaming_raw_witness_matches_decoded_witness_checks() {
+    let e = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"P"}}
+{"in":2,"str":{"pre":0,"str":"p"}}
+{"in":3,"str":{"pre":0,"str":"priv_helper"}}
+{"in":4,"str":{"pre":0,"str":"t"}}
+{"ie":0,"sort":0}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
+{"const":{"name":1,"us":[]},"ie":1}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":1}}
+{"const":{"name":2,"us":[]},"ie":2}
+{"def":{"all":[3],"hints":{"regular":1},"levelParams":[],"name":3,"safety":"safe","type":1,"value":2}}
+{"const":{"name":3,"us":[]},"ie":3}
+{"thm":{"all":[4],"levelParams":[],"name":4,"type":1,"value":3}}
+"#;
+    let export_bin = encode_export(e).unwrap();
+    let ef = parse_export(e).unwrap();
+    let a = Analysis::new(&ef).unwrap();
+    let whitelist = crate::canon::whitelist_of(&a, &["P", "p"]).unwrap();
+    let leaves: Vec<EnvLeaf> = ["P", "p"]
+        .iter()
+        .map(|&s| {
+            let k = name_key_of_str(s);
+            let idx = a.find_key(&k).unwrap();
+            EnvLeaf {
+                name: s.into(),
+                key: k,
+                digest: a.unit_digest(idx),
+                axioms_ok: true,
+            }
+        })
+        .collect();
+    let tree = PublicEnvTree::new(leaves).unwrap();
+    let valid_w = build_witness(&tree, e).unwrap();
+    let valid_raw = crate::encode_witness(&valid_w);
+    let req = GuestRequest {
+        target: "t".into(),
+        axiom_whitelist: whitelist,
+        public_env_root: tree.root(),
+        verifier_challenge: [0x99; 32],
+    };
+
+    // Valid run commits identical PublicStatement bytes.
+    let s1 = check_export_binary(&req, &export_bin, &valid_w).unwrap();
+    let s2 = crate::check_export_binary_raw_witness(&req, &export_bin, valid_raw.clone()).unwrap();
+    assert_eq!(s1.encode(), s2.encode());
+
+    // Wire-format decode rejections.
+    let mut bad_magic = valid_raw.clone();
+    bad_magic[0] = b'X';
+    assert!(matches!(
+        crate::check_export_binary_raw_witness(&req, &export_bin, bad_magic),
+        Err(Error::Decode(_))
+    ));
+    assert!(matches!(
+        crate::check_export_binary_raw_witness(
+            &req,
+            &export_bin,
+            valid_raw[..valid_raw.len() - 1].to_vec()
+        ),
+        Err(Error::Decode(_))
+    ));
+    let mut trailing = valid_raw.clone();
+    trailing.push(0);
+    assert!(matches!(
+        crate::check_export_binary_raw_witness(&req, &export_bin, trailing),
+        Err(Error::Decode(_))
+    ));
+
+    // Semantic witness tampering parity with `check_export_binary`.
+    let mut cases: Vec<PublicWitness> = Vec::new();
+    // 1. Duplicate public entry
+    let mut w = valid_w.clone();
+    w.public.push(w.public[0].clone());
+    cases.push(w);
+    // 2. Duplicate private entry
+    let mut w = valid_w.clone();
+    w.private.push(w.private[0].clone());
+    cases.push(w);
+    // 3. Missing private entry
+    let mut w = valid_w.clone();
+    w.private.pop();
+    cases.push(w);
+    // 4. Unused extra public entry
+    let mut w = valid_w.clone();
+    w.public
+        .push((name_key_of_str("nonexistent"), w.public[0].1.clone()));
+    cases.push(w);
+    // 5. Unused extra private entry (declaration present in both public and private)
+    let mut w = valid_w.clone();
+    w.private
+        .push((w.public[0].0.clone(), w.private[0].1.clone()));
+    cases.push(w);
+    // 6. Tampered membership sibling
+    let mut w = valid_w.clone();
+    w.public[0].1.siblings[0][0] ^= 1;
+    cases.push(w);
+
+    for bad_w in cases {
+        let expected_err = check_export_binary(&req, &export_bin, &bad_w).unwrap_err();
+        let got_err = crate::check_export_binary_raw_witness(
+            &req,
+            &export_bin,
+            crate::encode_witness(&bad_w),
+        )
+        .unwrap_err();
+        assert_eq!(got_err, expected_err);
+    }
+}
+
+#[test]
+fn segmented_private_env_chaining_end_to_end_and_security() {
+    // Public: P : Prop, Q : Prop, p : P, p_to_q : P -> Q
+    // Seg 0 private: helper0 : P := p; lem0 : P := helper0
+    // Seg 1 private: priv_id : Q -> Q := fun x => x; lem1 : Q := p_to_q lem0
+    // Seg 2 private (final): target : Q := priv_id lem1
+    let e = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"P"}}
+{"in":2,"str":{"pre":0,"str":"Q"}}
+{"in":3,"str":{"pre":0,"str":"p"}}
+{"in":4,"str":{"pre":0,"str":"p_to_q"}}
+{"in":5,"str":{"pre":0,"str":"x"}}
+{"in":6,"str":{"pre":0,"str":"helper0"}}
+{"in":7,"str":{"pre":0,"str":"lem0"}}
+{"in":8,"str":{"pre":0,"str":"priv_id"}}
+{"in":9,"str":{"pre":0,"str":"lem1"}}
+{"in":10,"str":{"pre":0,"str":"target"}}
+{"ie":0,"sort":0}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}
+{"const":{"name":1,"us":[]},"ie":1}
+{"const":{"name":2,"us":[]},"ie":2}
+{"forallE":{"binderInfo":"default","body":2,"name":5,"type":1},"ie":3}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":1}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":4,"type":3}}
+{"const":{"name":3,"us":[]},"ie":4}
+{"const":{"name":4,"us":[]},"ie":5}
+{"def":{"all":[6],"hints":{"regular":1},"levelParams":[],"name":6,"safety":"safe","type":1,"value":4}}
+{"const":{"name":6,"us":[]},"ie":6}
+{"thm":{"all":[7],"levelParams":[],"name":7,"type":1,"value":6}}
+{"const":{"name":7,"us":[]},"ie":7}
+{"forallE":{"binderInfo":"default","body":2,"name":5,"type":2},"ie":8}
+{"bvar":0,"ie":9}
+{"ie":10,"lam":{"binderInfo":"default","body":9,"name":5,"type":2}}
+{"def":{"all":[8],"hints":{"regular":1},"levelParams":[],"name":8,"safety":"safe","type":8,"value":10}}
+{"const":{"name":8,"us":[]},"ie":11}
+{"app":{"arg":7,"fn":5},"ie":12}
+{"thm":{"all":[9],"levelParams":[],"name":9,"type":2,"value":12}}
+{"const":{"name":9,"us":[]},"ie":13}
+{"app":{"arg":13,"fn":11},"ie":14}
+{"thm":{"all":[10],"levelParams":[],"name":10,"type":2,"value":14}}
+"#;
+
+    let ef = parse_export(e).unwrap();
+    let a = Analysis::new(&ef).unwrap();
+    let pub_names = ["P", "Q", "p", "p_to_q"];
+    let whitelist = crate::canon::whitelist_of(&a, &pub_names).unwrap();
+    let leaves: Vec<EnvLeaf> = pub_names
+        .iter()
+        .map(|&s| {
+            let k = name_key_of_str(s);
+            let idx = a.find_key(&k).unwrap();
+            EnvLeaf {
+                name: s.into(),
+                key: k,
+                digest: a.unit_digest(idx),
+                axioms_ok: true,
+            }
+        })
+        .collect();
+    let tree = PublicEnvTree::new(leaves).unwrap();
+    let pruned = crate::pubenv::prune_for_guest(e, &tree).unwrap();
+    let base_req = GuestRequest {
+        target: "target".into(),
+        axiom_whitelist: whitelist,
+        public_env_root: tree.root(),
+        verifier_challenge: [0xAB; 32],
+    };
+
+    // Baseline single-segment execution for exact statement comparison.
+    let single_stmt = check_export(&base_req, &pruned.export, &pruned.witness).unwrap();
+
+    // Slice the 5 private units (`helper0`, `lem0`, `priv_id`, `lem1`, `target`) into 3 segments:
+    // [0..2) -> [2..4) -> [4..5).
+    let salt = [0x77u8; 32];
+    let segs = crate::pubenv::slice_pruned_export_by_ranges(
+        &pruned.export,
+        &tree,
+        &[(0, 2), (2, 4), (4, 5)],
+        salt,
+        &base_req,
+    )
+    .unwrap();
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[0].request.priv_root_in, crate::EMPTY_PRIV_ROOT);
+    assert_eq!(segs[0].request.priv_root_out, segs[1].request.priv_root_in);
+    assert_eq!(segs[1].request.priv_root_out, segs[2].request.priv_root_in);
+
+    // Proof-only private `helper0` (used solely inside `lem0`'s proof) must be pruned away from
+    // segments 1 and 2, because `lem0` enters segments 1+ as a verified prior-private theorem!
+    let helper0_key = name_key_of_str("helper0");
+    for s in &segs[1..] {
+        assert!(!s.witness.prior_private.iter().any(|(k, _)| k == &helper0_key));
+        assert!(!s.witness.new_private.iter().any(|(k, _, _)| k == &helper0_key));
+    }
+
+    // Run every segment through the exact guest request/witness decode & check path.
+    let mut committed = Vec::new();
+    for (idx, seg) in segs.iter().enumerate() {
+        let decoded_req = crate::decode_any_request(&seg.request_bytes).unwrap();
+        assert_eq!(decoded_req, crate::AnyRequest::Segment(seg.request.clone()));
+
+        let mut trailing_req = seg.request_bytes.clone();
+        trailing_req.push(0);
+        assert!(crate::decode_any_request(&trailing_req).is_err());
+
+        let decoded_wit = crate::decode_segment_witness(&seg.witness_bytes).unwrap();
+        assert_eq!(decoded_wit, seg.witness);
+
+        let (seg_ef, fmt) = parse_export_binary(&seg.export_bin).unwrap();
+        let out = crate::check_any_parsed_export_raw_witness(
+            &decoded_req,
+            seg_ef,
+            &fmt,
+            seg.witness_bytes.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.encode(),
+            seg.expected_statement.encode(),
+            "segment {idx}"
+        );
+        let roundtrip = crate::SegmentStatement::decode(&out.encode()).unwrap();
+        assert_eq!(roundtrip, seg.expected_statement);
+        committed.push(roundtrip);
+    }
+
+    assert!(!committed[0].is_final && committed[0].target.is_empty());
+    assert!(!committed[1].is_final && committed[1].target.is_empty());
+    assert!(committed[2].is_final);
+    assert_eq!(committed[2].target, single_stmt.target);
+    assert_eq!(committed[2].statement_digest, single_stmt.statement_digest);
+    assert_eq!(committed[2].public_env_root, single_stmt.public_env_root);
+
+    // Negative cases:
+    // 1. Wrong chain_salt in segment 1 must fail witness verification against `priv_root_in`.
+    let mut bad_salt_req = segs[1].request.clone();
+    bad_salt_req.chain_salt[0] ^= 1;
+    assert!(matches!(
+        crate::check_segment_export_binary(
+            &bad_salt_req,
+            &segs[1].export_bin,
+            segs[1].witness_bytes.clone()
+        ),
+        Err(Error::Witness(_))
+    ));
+
+    // 2. Wrong priv_root_out must fail.
+    let mut bad_out_req = segs[0].request.clone();
+    bad_out_req.priv_root_out[0] ^= 1;
+    assert!(matches!(
+        crate::check_segment_export_binary(
+            &bad_out_req,
+            &segs[0].export_bin,
+            segs[0].witness_bytes.clone()
+        ),
+        Err(Error::Witness(_))
+    ));
+
+    // 3. Replaying segment 0's `NewPrivate` insertions on top of `priv_root_1` (duplicate private
+    //    declaration shadowing attack) must be rejected!
+    let mut replay_req = segs[0].request.clone();
+    replay_req.priv_root_in = segs[0].request.priv_root_out;
+    assert!(matches!(
+        crate::check_segment_export_binary(
+            &replay_req,
+            &segs[0].export_bin,
+            segs[0].witness_bytes.clone()
+        ),
+        Err(Error::Witness(_))
+    ));
+
+    // 4. Non-final segment carrying a non-empty target must be rejected.
+    let mut bad_target_req = segs[0].request.clone();
+    bad_target_req.target = "target".into();
+    assert!(matches!(
+        crate::check_segment_export_binary(
+            &bad_target_req,
+            &segs[0].export_bin,
+            segs[0].witness_bytes.clone()
+        ),
+        Err(Error::Policy(_))
+    ));
+}
+
+#[test]
+fn segmented_private_inductive_after_private_def() {
+    // Regression test for mixed singleton + multi-declaration inductive units across segments:
+    // - Public: `True` inductive block (`True`, `True.intro`, `True.rec`)
+    // - Segment 0 private: `def PrivProp : Prop := True`
+    // - Segment 1 private: `inductive Wrap : Type | mk : PrivProp -> Wrap` (declared AFTER
+    //   `PrivProp` and depending directly on `PrivProp`)
+    // - Segment 2 private (final): `theorem target : True := Wrap.rec (fun _ => True) id (Wrap.mk True.intro)`
+    let e = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"True"}}
+{"in":2,"str":{"pre":1,"str":"intro"}}
+{"in":3,"str":{"pre":1,"str":"rec"}}
+{"in":4,"str":{"pre":0,"str":"u"}}
+{"in":5,"str":{"pre":0,"str":"motive"}}
+{"in":6,"str":{"pre":0,"str":"t"}}
+{"in":7,"str":{"pre":0,"str":"intro"}}
+{"in":8,"str":{"pre":0,"str":"PrivProp"}}
+{"in":9,"str":{"pre":0,"str":"Wrap"}}
+{"in":10,"str":{"pre":9,"str":"mk"}}
+{"in":11,"str":{"pre":9,"str":"rec"}}
+{"in":12,"str":{"pre":0,"str":"mk"}}
+{"in":13,"str":{"pre":0,"str":"h"}}
+{"in":14,"str":{"pre":0,"str":"target"}}
+{"il":1,"param":4}
+{"il":2,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"sort":1}
+{"const":{"name":1,"us":[]},"ie":2}
+{"const":{"name":2,"us":[]},"ie":3}
+{"bvar":0,"ie":4}
+{"bvar":2,"ie":5}
+{"forallE":{"binderInfo":"default","body":1,"name":6,"type":2},"ie":6}
+{"app":{"arg":3,"fn":4},"ie":7}
+{"app":{"arg":4,"fn":5},"ie":8}
+{"forallE":{"binderInfo":"default","body":8,"name":6,"type":2},"ie":9}
+{"forallE":{"binderInfo":"default","body":9,"name":7,"type":7},"ie":10}
+{"forallE":{"binderInfo":"implicit","body":10,"name":5,"type":6},"ie":11}
+{"ie":12,"lam":{"binderInfo":"default","body":4,"name":7,"type":7}}
+{"ie":13,"lam":{"binderInfo":"default","body":12,"name":5,"type":6}}
+{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":2}],"recs":[{"all":[1],"isUnsafe":false,"k":true,"levelParams":[4],"name":3,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":0,"rules":[{"ctor":2,"nfields":0,"rhs":13}],"type":11}],"types":[{"all":[1],"ctors":[2],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+{"def":{"all":[8],"hints":{"regular":1},"levelParams":[],"name":8,"safety":"safe","type":0,"value":2}}
+{"ie":14,"sort":2}
+{"const":{"name":8,"us":[]},"ie":15}
+{"const":{"name":9,"us":[]},"ie":16}
+{"forallE":{"binderInfo":"default","body":16,"name":13,"type":15},"ie":17}
+{"forallE":{"binderInfo":"default","body":1,"name":6,"type":16},"ie":18}
+{"const":{"name":10,"us":[]},"ie":19}
+{"bvar":1,"ie":20}
+{"app":{"arg":4,"fn":19},"ie":21}
+{"app":{"arg":21,"fn":20},"ie":22}
+{"forallE":{"binderInfo":"default","body":22,"name":13,"type":15},"ie":23}
+{"forallE":{"binderInfo":"default","body":8,"name":6,"type":16},"ie":24}
+{"forallE":{"binderInfo":"default","body":24,"name":12,"type":23},"ie":25}
+{"forallE":{"binderInfo":"implicit","body":25,"name":5,"type":18},"ie":26}
+{"app":{"arg":4,"fn":20},"ie":27}
+{"ie":28,"lam":{"binderInfo":"default","body":27,"name":13,"type":15}}
+{"ie":29,"lam":{"binderInfo":"default","body":28,"name":12,"type":23}}
+{"ie":30,"lam":{"binderInfo":"default","body":29,"name":5,"type":18}}
+{"inductive":{"ctors":[{"cidx":0,"induct":9,"isUnsafe":false,"levelParams":[],"name":10,"numFields":1,"numParams":0,"type":17}],"recs":[{"all":[9],"isUnsafe":false,"k":false,"levelParams":[4],"name":11,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":0,"rules":[{"ctor":10,"nfields":1,"rhs":30}],"type":26}],"types":[{"all":[9],"ctors":[10],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":9,"numIndices":0,"numNested":0,"numParams":0,"type":14}]}}
+{"const":{"name":11,"us":[0]},"ie":31}
+{"ie":32,"lam":{"binderInfo":"default","body":2,"name":6,"type":16}}
+{"ie":33,"lam":{"binderInfo":"default","body":4,"name":13,"type":15}}
+{"app":{"arg":3,"fn":19},"ie":34}
+{"app":{"arg":32,"fn":31},"ie":35}
+{"app":{"arg":33,"fn":35},"ie":36}
+{"app":{"arg":34,"fn":36},"ie":37}
+{"thm":{"all":[14],"levelParams":[],"name":14,"type":2,"value":37}}
+"#;
+
+    let ef = parse_export(e).unwrap();
+    let a = Analysis::new(&ef).unwrap();
+    // Verify units follow strict export declaration order `0..n`:
+    // unit 0 = True [0..3), unit 1 = PrivProp [3..4), unit 2 = Wrap [4..7), unit 3 = target [7..8).
+    assert_eq!(a.units.len(), 4);
+    assert_eq!(
+        a.units
+            .iter()
+            .map(|&(s, e, _)| (s, e))
+            .collect::<Vec<_>>(),
+        vec![(0, 3), (3, 4), (4, 7), (7, 8)]
+    );
+
+    let true_digest = a.units[0].2;
+    let leaves: Vec<EnvLeaf> = ["True", "True.intro", "True.rec"]
+        .iter()
+        .map(|&s| EnvLeaf {
+            name: s.into(),
+            key: name_key_of_str(s),
+            digest: true_digest,
+            axioms_ok: true,
+        })
+        .collect();
+    let tree = PublicEnvTree::new(leaves).unwrap();
+    let pruned = crate::pubenv::prune_for_guest(e, &tree).unwrap();
+    let base_req = GuestRequest {
+        target: "target".into(),
+        axiom_whitelist: vec![],
+        public_env_root: tree.root(),
+        verifier_challenge: [0x5A; 32],
+    };
+
+    // Baseline single-segment execution + profiled per-unit costs.
+    let single_bin = encode_export(&pruned.export).unwrap();
+    let single_wit = crate::encode_witness(&pruned.witness);
+    let (single_ef, single_fmt) = parse_export_binary(&single_bin).unwrap();
+    let (single_out, unit_costs) = crate::check_any_parsed_export_raw_witness_profiled(
+        &crate::AnyRequest::Single(base_req.clone()),
+        single_ef,
+        &single_fmt,
+        single_wit,
+        Some(&|| 100),
+    )
+    .unwrap();
+    assert_eq!(unit_costs.len(), 3);
+
+    // Slice into 3 segments ([0..1) = PrivProp, [1..2) = Wrap block, [2..3) = target) via `plan_segments`.
+    let salt = [0x33u8; 32];
+    let segs = crate::pubenv::plan_segments(
+        &pruned.export,
+        &tree,
+        &[10, 10, 10],
+        10,
+        salt,
+        &base_req,
+    )
+    .unwrap();
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[1].witness.new_private.len(), 3); // Wrap, Wrap.mk, Wrap.rec
+    assert_eq!(segs[2].witness.prior_private.len(), 4); // PrivProp + Wrap, Wrap.mk, Wrap.rec
+
+    let mut committed = Vec::new();
+    for (idx, seg) in segs.iter().enumerate() {
+        let req = crate::decode_any_request(&seg.request_bytes).unwrap();
+        let (seg_ef, fmt) = parse_export_binary(&seg.export_bin).unwrap();
+        let out = crate::check_any_parsed_export_raw_witness(
+            &req,
+            seg_ef,
+            &fmt,
+            seg.witness_bytes.clone(),
+        )
+        .unwrap();
+        assert_eq!(out.encode(), seg.expected_statement.encode(), "seg {idx}");
+        committed.push(crate::SegmentStatement::decode(&out.encode()).unwrap());
+    }
+    let single_stmt = match single_out {
+        crate::CheckedOutput::Single(s) => s,
+        _ => panic!("expected single statement"),
+    };
+    assert!(committed[2].is_final);
+    assert_eq!(committed[2].statement_digest, single_stmt.statement_digest);
+}
