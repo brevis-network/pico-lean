@@ -113,20 +113,35 @@ fn a_leaf_input_the_native_check_refuses_is_refused_by_the_leaf_elf() {
     });
 }
 
-/// A proof that checks only if the proof of an earlier private theorem is unfolded, cut after
-/// that theorem: the leaf loads it as an axiom, and the checker refuses the proof (a panic
-/// natively, a failed run in the guest).
+/// A proof that checks only if the proof of an earlier private theorem is unfolded. The guests
+/// treat a checked theorem as an axiom of its type from then on, so the checker refuses this
+/// proof (a panic natively, a failed run in the guest) in one piece as well as cut after the
+/// theorem, in a leaf and in the single run. With the theorem stated as a definition the same
+/// proof is accepted.
 #[test]
-fn a_leaf_whose_check_fails_is_refused_by_the_leaf_elf() {
+fn a_proof_that_unfolds_a_private_theorem_is_refused_by_the_elfs() {
     let case = Case::fixture("Unfold", "Priv.target");
-    let units = case.unit_of("Priv.depth_zero")..case.units.len();
-    let inputs = case.leaf_input(&case.leaf(&units), &salt_of(&units));
-    leaf_refuses("a proof the checker refuses", &inputs);
+    for (what, units) in [
+        ("the whole proof in one leaf", 0..case.units.len()),
+        (
+            "the leaf after the theorem",
+            case.unit_of("Priv.depth_zero")..case.units.len(),
+        ),
+    ] {
+        let inputs = case.leaf_input(&case.leaf(&units), &salt_of(&units));
+        leaf_refuses(what, &inputs);
+    }
+    case.single_native().expect_err("the single run, natively");
+    refuses(
+        emulate(&elfs().single, &case.single_input()),
+        "the single-run ELF",
+    );
 
-    // The same declarations in one leaf with the theorem they unfold are accepted.
+    let case = Case::fixture("UnfoldDef", "Priv.target");
     let units = 0..case.units.len();
     let inputs = case.leaf_input(&case.leaf(&units), &salt_of(&units));
-    emulate(&elfs().leaf, &inputs).expect("the whole proof in one leaf is accepted");
+    emulate(&elfs().leaf, &inputs).expect("the leaf ELF accepts the proof with a definition");
+    emulate(&elfs().single, &case.single_input()).expect("and so does the single-run ELF");
 }
 
 /// A term nested deeper than the checker's 16-bit counters reach: with the overflow checks of

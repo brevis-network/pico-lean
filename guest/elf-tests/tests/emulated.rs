@@ -81,6 +81,24 @@ fn every_cut_of_the_chain_through_the_elfs() {
     assert_eq!(leaves.lines().count() - 2, units * (units + 1) / 2);
 }
 
+/// Two more fixtures, cut every way. `W` passes only while a private theorem is an axiom: the
+/// guests seal a checked theorem, so the single run and every cut accept it. `UnfoldDef` is the
+/// proof that unfolds a definition, which a later leaf holds with its value.
+#[test]
+fn every_cut_of_the_sealing_fixtures_through_the_elfs() {
+    for (fixture, target) in [("W", "Priv.w"), ("UnfoldDef", "Priv.target")] {
+        let case = Case::fixture(fixture, target);
+        let name = fixture.to_lowercase();
+        every_cut_through_the_elfs(&name, &case, 400);
+        let units = case.units.len();
+        let leaves = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-leaves.tsv")),
+        )
+        .unwrap();
+        assert_eq!(leaves.lines().count() - 2, units * (units + 1) / 2);
+    }
+}
+
 /// The same on real proofs, when their files are given: `PICO_LEAN_SPLIT_OUT` holds the `--out`
 /// directories of finished `pico-lean prove --execute-only` runs, separated by `:`, and
 /// `PICO_LEAN_CACHE` the cache directory those runs used. Each proof is cut every way here with
