@@ -498,13 +498,29 @@ pico-lean aggregate out      # the aggregator over the stored leaf proofs; write
 ```
 
 A leaf that already has its proof is skipped, so `prove-leaf` goes on where a run stopped, and
-leaves can be proved one at a time and in any order. A leaf is proved only with its count of
-global rows, taken at the chunk size it is proved with and within the limit of one proof
-(`prove-leaf --execute-only` counts again; `--uncounted` proves a leaf that has no count). Before the aggregator is proved, each
+leaves can be proved one at a time and in any order. Before the aggregator is proved, each
 stored leaf proof is held to what the aggregator will claim: a missing, stale or foreign file
-is refused in seconds, by leaf. Not in this version: `--groth16` or `--plonk` for a proof made in
-several parts. A build with `cuda` proves the leaves (`prove-leaf --gpu`) and not the aggregator, which
-a build without `cuda` proves from the same files.
+is refused in seconds, by leaf.
+
+A leaf is proved only with its count of global rows: taken on the input in its directory, by
+this leaf program, at the chunk size and for the GPU memory tier it is proved with, and
+within the limit of one proof. `prove-leaf --execute-only` counts again, for the machine it
+runs on. `--uncounted` proves a leaf that has no count at all; it does not admit a count of
+another input, program, chunk size or tier. `prove-leaf` and `aggregate` prove at the chunk
+size the split was planned at, unless `--chunk-size-log2` says another.
+
+Pico cuts the records of some precompiles by the memory of the cards, in two tiers: 30 GiB or
+more, and less. A count holds for one tier. A planning run counts for the 32 GB tier unless
+`PICO_GPU_MEM=24gb` is set, and says which before it starts. A leaf counted for another tier
+than the machine proves at is refused before it is proved, and
+`pico-lean prove-leaf out --leaf N --execute-only` on that machine counts it for its cards.
+For cards under 30 GiB, set `PICO_GPU_MEM=24gb` for the planning run as well, so that its
+counts are the ones those cards need.
+
+With `--groth16` or `--plonk`, `prove` wraps the aggregator's proof as it wraps one run's, under
+the same keys, and `aggregate` takes the same options (see the two wrap sections below). The
+leaves are proved as without a wrap. A build with `cuda` proves the leaves and the aggregator on
+the GPU (`--gpu` on each command); what one build stored, the other proves from the same files.
 
 - `--split auto`: one run when the precheck passes within the guest's heap and even the high
   end of its estimate of the global rows is within the limit of one proof; several parts
@@ -567,12 +583,13 @@ checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced
 of its chunks, and no figure the native check gives bounds them: per million cycles they have
 been measured from about 100 to over 300 units, and the cycle prediction has an error of its
 own. So the plan's figures are estimates, and nothing is refused on them: not on the rows, and
-not on the heap, which the leaf's own check under the heap model settles (step 4). The count of step 5
-is Pico's own, taken at the chunk size the proof will use (`--chunk-size-log2`; a run takes
-more rows at 2^22 than at 2^23), and it is kept in each leaf's directory with the input it
-was taken on. Emulating a leaf with the count is slower than emulating it alone; it needs no
-GPU, and a host emulates as many leaves at once as it has 16 GiB of memory for, eight at most
-(fewer with a smaller `--threads`). `prove-leaf --execute-only` emulates one leaf at a time.
+not on the heap, which the leaf's own check under the heap model settles (step 4). The count
+of step 5 is Pico's own. It is exact for the leaf program, the input, the chunk size
+(`--chunk-size-log2`; a run takes more rows at 2^22 than at 2^23) and the GPU memory tier it
+was taken for, and it is kept in each leaf's directory with all four. Emulating a leaf with
+the count is slower than emulating it alone; it needs no GPU, and a host emulates as many
+leaves at once as it has 16 GiB of memory for, eight at most (fewer with a smaller
+`--threads`). `prove-leaf --execute-only` emulates one leaf at a time.
 
 **What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
 what its checks look up, and the declarations of the names the checker treats specially. That
@@ -847,7 +864,9 @@ export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
-A 32 GB card fits every example above (29 GB used). Other cards are untested.
+A 32 GB card fits every example above (29 GB used). Other cards are untested. The leaves of a
+proof made in several parts are counted for the memory tier of the cards that prove them (see
+[Proofs too large for one run](#proofs-too-large-for-one-run)).
 
 With `--checker both` the card's use is the same, 29 GB, on `quick`, `sum-list-reverse` and
 `ethlib-nonce-reuse`.
@@ -873,7 +892,7 @@ peaks about 9 GB higher on the one-chunk `quick`. The knobs:
 - `--chunk-size-log2 22|23`: instructions per chunk. 2^22 peaks about 20 GiB lower but makes
   about 1.7x as many chunks. The program id is the same for both. The
   default is 2^23, or 2^22 on a CPU build when detected RAM is under 95 GiB (one 2^23 chunk plus
-  headroom).
+  headroom). For `prove-leaf` and `aggregate` the default is the size the split was planned at.
 - `--threads N` (or `RAYON_NUM_THREADS`): prover worker threads [default: all cores]. Little
   effect on peak memory.
 - `--emulation-workers N`: emulation replay workers [default: 2 below 32 GB RAM, else Pico's].

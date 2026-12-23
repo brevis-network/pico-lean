@@ -186,16 +186,19 @@ them is trusted. All are native, except that every leaf's guest is also run in P
   173-byte record and the two lists the record commits to. Then the leaf guest itself is run
   in Pico's emulator on the same four vectors, in a child (`leaf::Emulated`, `rows::execute`):
   it must commit that record, and the shapes of the run's chunks give the leaf's exact count
-  of global rows, kept in the leaf's directory (`emulated.txt`). The emulator hands its
-  records on one at a time, so a run holds a few of them whatever its length. A leaf that runs
-  out of heap in its check, or whose count is over the row limit, is cut in two, and the
-  halves are checked again; one declaration over either alone ends the run, with its name in
-  `private/split/failure.log`. In a build without the guest ELFs no leaf is emulated: a leaf
-  whose estimate is over the row limit is then cut while it can be, and none is refused. A
-  leaf whose check is refused ends the run (`split::check`): a checked theorem is an axiom
-  from then on in every leaf, so no other cut would pass. The single run does not seal, so a
-  proof refused only for this reason passes in one run, which the advice says. Once a leaf
-  has ended the run, no further leaf is started.
+  of global rows, kept in the leaf's directory (`emulated.txt`) with what it holds for: the
+  digest of the four vectors, that of the leaf ELF, the chunk size, and the GPU memory tier
+  (Pico cuts the records of some precompiles by the memory of the cards, so a count is of one
+  tier; the child is started with `PICO_GPU_MEM` set to the tier it is to count for). The
+  emulator hands its records on one at a time, so a run holds a few of them whatever its
+  length. A leaf that runs out of heap in its check, or whose count is over the row limit, is
+  cut in two, and the halves are checked again; one declaration over either alone ends the
+  run, with its name in `private/split/failure.log`. In a build without the guest ELFs no
+  leaf is emulated: a leaf whose estimate is over the row limit is then cut while it can be,
+  and none is refused. A leaf whose check is refused ends the run (`split::check`): a checked
+  theorem is an axiom from then on in every leaf, so no other cut would pass. The single run
+  does not seal, so a proof refused only for this reason passes in one run, which the advice
+  says. Once a leaf has ended the run, no further leaf is started.
 
   What a leaf is given is the prover's choice of input, as the whole export is. It cannot make
   a false statement accepted: the guest binds every declaration it is given, and one that is
@@ -237,7 +240,12 @@ steps also run as commands of their own (`prove-leaf`, `aggregate`).
 - *Leaves* (`prove_leaves`, `prove_leaf`). The leaf program, whitelist mode, on the four stored
   vectors, with Pico's SDK to its complete combine root; the committed bytes must be the record
   of the native check. The root is kept as `leaf-<first>-<end>/root.v3` (the SDK's v3 envelope).
-  A leaf whose directory holds a root that verifies with its record is not proved again.
+  A leaf whose directory holds a root that verifies with its record is not proved again, and
+  the last line of `prove-leaf` counts the leaves whose file verifies so, not the files. A
+  leaf is proved only with a count taken on its input, by this leaf program, at this chunk
+  size and for this prover's memory tier, and within the limit (`leaf::count_before_proving`).
+  A planning run takes the tier from `PICO_GPU_MEM`, else 32 GB; a `cuda` build that proves
+  takes it from its cards, and makes its prover first, because that is what reads them.
 - *Aggregator* (`aggregate`, `prove_aggregator`). The roots are read back from their files.
   Before anything is proved, the claims the aggregator's function returns natively are held
   against each root: the leaf program's id (from the embedded leaf ELF), the SHA-256 of the
