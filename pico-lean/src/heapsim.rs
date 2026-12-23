@@ -1,17 +1,21 @@
 //! The precheck child's estimate of the guest's heap use.
 //!
 //! The guest is RV64, so the checker makes the same allocation requests natively as in the guest.
-//! This global allocator serves them from the system allocator, and in the precheck child also
+//! This global allocator serves them from the selected host allocator, and in the precheck child
 //! replays each one through a model of the guest's allocator (pico-sdk's `SimpleAlloc`: size
 //! lists, a large list, a bump pointer that only moves up) to find how far the guest's bump
 //! pointer would move. Past the guest's heap the child stops at once, as the guest would.
 //! Everywhere else the model is off, and costs one relaxed load per request.
 
+#[cfg(not(feature = "jemalloc"))]
+use std::alloc::System as HostAllocator;
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
+    alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, Ordering},
 };
+#[cfg(feature = "jemalloc")]
+use tikv_jemallocator::Jemalloc as HostAllocator;
 
 /// The precheck child's exit code when the model runs out of guest heap.
 pub const EXIT_OUT_OF_HEAP: i32 = 75;
@@ -212,11 +216,18 @@ impl Model {
                 return true;
             }
         }
-        let ok = self.alloc(new, align, new_host);
-        if ok {
-            self.dealloc(old, old_host);
+        let bump = self.bump;
+        if !self.alloc(new, align, new_host) {
+            return false;
         }
-        ok
+        if self.bump == bump {
+            self.dealloc(old, old_host);
+        } else {
+            // A fresh guest block is now last. Freeing the old one must not clear
+            // that marker when the host grew in place (old_host == new_host).
+            self.recycle(old_len);
+        }
+        true
     }
 }
 
@@ -284,7 +295,7 @@ pub struct GuestHeapModel;
 unsafe impl GlobalAlloc for GuestHeapModel {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = System.alloc(layout);
+        let p = HostAllocator.alloc(layout);
         if ON.load(Ordering::Relaxed) && !p.is_null() {
             let (ok, limit) = with_model(|m| {
                 m.bytes += layout.size() as u64;
@@ -302,7 +313,7 @@ unsafe impl GlobalAlloc for GuestHeapModel {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = System.alloc_zeroed(layout);
+        let p = HostAllocator.alloc_zeroed(layout);
         if ON.load(Ordering::Relaxed) && !p.is_null() {
             let (ok, limit) = with_model(|m| {
                 m.bytes += layout.size() as u64;
@@ -327,12 +338,12 @@ unsafe impl GlobalAlloc for GuestHeapModel {
                 }
             });
         }
-        System.dealloc(p, layout)
+        HostAllocator.dealloc(p, layout)
     }
 
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let q = System.realloc(p, layout, new_size);
+        let q = HostAllocator.realloc(p, layout, new_size);
         if ON.load(Ordering::Relaxed) && !q.is_null() {
             let (ok, limit) = with_model(|m| {
                 m.bytes += new_size as u64;
@@ -447,6 +458,19 @@ mod tests {
         assert_eq!(m.bump, 208 + 4096);
         assert!(m.realloc(97, 3, 200, 8, 5));
         assert_eq!(m.bump, 208 + 4096 + 200);
+    }
+
+    #[test]
+    fn guest_growth_does_not_depend_on_whether_the_host_moves_the_block() {
+        for new_host in [1, 3] {
+            let mut m = Model::new();
+            assert!(m.alloc(8, 8, 1));
+            assert!(m.alloc(8, 8, 2));
+            // Only the host can grow block 1 in place. Its new guest block is now last.
+            assert!(m.realloc(8, 1, 16, 8, new_host));
+            assert!(m.realloc(16, new_host, 32, 8, new_host));
+            assert_eq!(m.bump, 8 + 8 + 32);
+        }
     }
 
     #[test]
