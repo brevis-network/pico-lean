@@ -268,6 +268,14 @@ the export: no plan is made over a leaf proof.
   the leaf program's identity. Then the aggregator guest is proved with one deferred node per
   leaf root at the head of its tree, combined and compressed (`aggtree.rs`, from `pico-vm`'s
   machines, because the pinned SDK has no entry point for a guest that claims other proofs).
+  `aggtree` is told the program id it is to prove under and stops when the keys are made if
+  they are another program's; it refuses `CHUNK_EVENT_LIMITS_OFF` and a
+  `CHUNK_EVENT_LIMIT_SCALE` above 1, which move chunk ends, as the SDK's builder does; and its
+  emulator options are the crate's one copy (`rows::emulator_opts`). A build with `cuda` does
+  not make this proof: there `aggregate` refuses, and `prove` ends with an error once the
+  leaves are proved, naming the command for a build without `cuda`. `--groth16` and `--elf`
+  are refused for a split before any work. `SDK-ENTRY-POINT:` marks, in the source, everything
+  that goes when the SDK has that entry point.
   The digest of the claims the guest commits must be the one the roots rebuild, before and
   after proving; the committed bytes must be the native statement; the bundle must name the
   embedded aggregator; and `pico_verifier::verify_compress` must accept the three files before

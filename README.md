@@ -534,6 +534,14 @@ the same keys, and `aggregate` takes the same options (see the two wrap sections
 leaves are proved as without a wrap. A build with `cuda` proves the leaves and the aggregator on
 the GPU (`--gpu` on each command); what one build stored, the other proves from the same files.
 
+- `--elf` names the single-run guest and is refused for a proof in several parts before any
+  work: with `--split always` from the flags, otherwise as soon as the tool decides for several
+  parts.
+- `aggregate` takes `--gpu`, `--concurrency`, `--threads` and `--chunk-size-log2`, and the wrap
+  options of `prove`. It has no `--emulation-workers`.
+
+The options of `prove` for a proof in several parts:
+
 - `--split auto`: one run when the precheck passes within the guest's heap and even the high
   end of its estimate of the global rows is within the limit of one proof; several parts
   otherwise. `--split never`: one run or none. `--split always`: several parts whatever the
