@@ -624,7 +624,8 @@ mod tests {
     #[test]
     fn estimate_matches_measured_guest_runs() {
         // (bytes the native check requested, binary export bytes, guest cycles): the T1 test
-        // fixture, ECDSA, the nonce-reuse cost example.
+        // fixture, a kernel-evaluated secp256k1 scalar multiplication (no longer an example), the
+        // nonce-reuse cost example.
         for (bytes, export, cycles) in [
             (7_242_067u64, 59_799u64, 92_580_391u64),
             (233_705_192, 162_692, 2_643_951_474),
