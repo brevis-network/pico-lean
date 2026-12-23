@@ -14,7 +14,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=${W:-$PWD/split-work}
 mkdir -p "$W"
 FAILS=0
-PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero'
+PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero|harmless'
 
 record() { # id ok note
   local verdict=PASS
@@ -40,7 +40,8 @@ same_statement() { # dir project theorem [split]
 }
 leaves_of() { grep -oE 'checked in [0-9]+ leaf' "$1/stdout" | grep -oE '[0-9]+'; }
 units_of() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["leaves"][-1]["units"][1])' "$1/out/private/split/plan.json"; }
-clean() { ! cat "$1/stdout" "$1/stderr" | grep -qE "$PRIVATE_RE"; }
+# No private name in what a case printed. A case that left no output is not clean: it did not run.
+clean() { [[ -f $1/stdout && -f $1/stderr ]] && ! grep -qE "$PRIVATE_RE" "$1"/std*; }
 
 for p in quick sum-list-reverse; do
   rm -rf "$W/$p"; cp -r "$HERE/../examples/$p" "$W/$p"
@@ -199,6 +200,57 @@ print(sum(l["public"] for l in a) > sum(l["public"] for l in b)
 grep -q "^$UNITS of $UNITS leaf input(s) reduced to what their checks look up; 0 refused when reduced" "$W/SP4-all/stderr" || ok=0
 grep -q "^0 of $UNITS leaf input(s) reduced" "$D/stderr" || ok=0
 record SP11 $ok "leaves given their whole reach load more than leaves given their lookups: $more"
+
+# SP17: a valid proof of another statement than the Challenge's is refused in several parts, by
+# the comparison of statements and not by the check.
+O=$W/other-statement; rm -rf "$O"; cp -r "$Q" "$O"; rm -rf "$O/out"
+python3 -I - "$O/MyProof.lean" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = "(h₂ : c = b) : a = c :=\n  h₁.trans (symm_aux h₂)"
+assert s.count(old) == 1
+open(p, "w").write(s.replace(old, "(h₂ : c = b) : c = a :=\n  h₂.trans (symm_aux h₁)"))
+PY
+split SP17 "$O" $QT --split always
+ok=0
+# Refused at the first of the two comparisons, the unsplit check's statement, before any leaf
+# is built. (The second, of what the aggregator commits, has its own unit test.)
+[[ $RC == 1 && ! -e $D/out/public/committed.bin ]] &&
+  grep -q "the native check accepted the proof, but for a different statement than the challenge's" "$D/stderr" &&
+  ! ls -d "$D"/out/private/split/leaf-* >/dev/null 2>&1 && ok=1
+record SP17 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+
+# SP18: the advice is given only where it applies. `Forged` is refused by the checker for another
+# reason (the body of `reach_zero` is no proof of it), with theorems sealed or not.
+F=$(unfold_project Forged)
+for mode in never always; do
+  split "SP18-$mode" "$F" Priv.target --split $mode
+  ok=0
+  [[ $RC == 1 && ! -e $D/out/public/committed.bin ]] &&
+    grep -q 'native precheck rejected the proof' "$D/stderr" && ! grep -q 'Why:' "$D/stderr" && ok=1
+  record "SP18:$mode" $ok "rc=$RC $(grep -c 'Why:' "$D/stderr") advice line(s): $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+done
+
+# SP19: --elf names the single-run guest, so a proof in several parts refuses it before proving.
+D=$W/SP19; rm -rf "$D"; mkdir -p "$D"
+(cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean --out "$D/out" \
+  --split always --elf "$HERE/../guest/elf/pico-lean-guest.elf") >"$D/stdout" 2>"$D/stderr"; RC=$?
+ok=0
+[[ $RC == 1 && ! -e $D/out/public/proof.bin ]] && grep -q -- '--elf names the single-run guest' "$D/stderr" && ok=1
+record SP19 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+
+# SP20: a leaf is counted at the chunk size the count is kept under: the same leaf takes more
+# chunks at 2^22 than at 2^23.
+split SP20 "$S" $ST --split always --split-cycles 20000000
+C=$(ls -d "$D"/out/private/split/leaf-*/ | sed -n 2p)emulated.txt
+at23=$(cat "$C" 2>/dev/null)
+"$PL" prove-leaf "$D/out" --leaf 2 --execute-only --chunk-size-log2 22 >>"$D/stdout" 2>>"$D/stderr"; r2=$?
+at22=$(cat "$C" 2>/dev/null)
+chunks() { sed -nE 's/.*chunks=([0-9]+) .*/\1/p' <<<"$1"; }
+ok=0
+[[ $RC == 0 && $r2 == 0 && $at23 == *" chunk_log2=23 "* && $at22 == *" chunk_log2=22 "* &&
+   $(chunks "$at22") -gt $(chunks "$at23") ]] && ok=1
+record SP20 $ok "leaf 2: $(chunks "$at23") chunk(s) at 2^23, $(chunks "$at22") at 2^22"
 
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""
