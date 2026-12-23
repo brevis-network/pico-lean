@@ -750,7 +750,7 @@ fn clear(dir: &Path) -> anyhow::Result<()> {
         }
         _ => {}
     }
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create `{}`", dir.display()))
+    crate::leaf::private_dir(dir).with_context(|| format!("cannot create `{}`", dir.display()))
 }
 
 /// The split precheck of `pico-lean prove`: profile the unsplit check, cut, check every leaf

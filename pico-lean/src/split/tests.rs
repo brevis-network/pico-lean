@@ -869,6 +869,13 @@ fn a_plan_is_not_made_over_leaf_proofs() {
     refuse_over_leaf_proofs(&dir).unwrap();
     clear(&dir).unwrap();
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // The new directory is its owner's alone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
     // One leaf with its proof: refused, with the two ways on, and nothing is removed.
     for name in ["leaf-000000-000002", "leaf-000002-000005"] {
         std::fs::create_dir_all(dir.join(name)).unwrap();

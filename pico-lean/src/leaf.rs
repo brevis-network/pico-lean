@@ -193,6 +193,19 @@ const LISTS: &str = "lists.bin";
 const PROGRESS: &str = "progress";
 const LOG: &str = "precheck.log";
 
+/// Create `dir` for private files, for its owner alone. `private/` above it is so already, but
+/// the directory of a split is also copied by itself, to the machine that proves its leaves:
+/// it holds the leaves' exports and their salts.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// The directory of the leaf that establishes `units`, under `root`. Named by the units, so
 /// that cutting elsewhere leaves the files of an unchanged leaf where they are.
 pub fn leaf_dir(root: &Path, units: &Range<usize>) -> PathBuf {
@@ -228,8 +241,7 @@ pub struct Children {
 impl Runner for Children {
     fn run(&self, units: &Range<usize>, input: &LeafInput) -> Result<Outcome> {
         let dir = leaf_dir(&self.root, units);
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("cannot create `{}`", dir.display()))?;
+        private_dir(&dir).with_context(|| format!("cannot create `{}`", dir.display()))?;
         for (name, bytes) in [SALT, REQUEST, EXPORT, WITNESS]
             .iter()
             .zip(input.elements())
@@ -606,6 +618,41 @@ mod tests {
     fn a_leaf_directory_is_named_by_its_units() {
         let d = leaf_dir(Path::new("split"), &(3..17));
         assert_eq!(d, Path::new("split/leaf-000003-000017"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_directories_of_a_split_are_their_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pico-lean-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        // A new directory, and one that was there with another mode.
+        let split = root.join("split");
+        private_dir(&split).unwrap();
+        assert_eq!(mode(&split), 0o700);
+        std::fs::set_permissions(&split, std::fs::Permissions::from_mode(0o775)).unwrap();
+        private_dir(&split).unwrap();
+        assert_eq!(mode(&split), 0o700);
+        // A leaf's directory, as the leaf's check makes it: the child that is to run does
+        // not exist, and the directory is there all the same.
+        let children = Children {
+            exe: root.join("no-such-program"),
+            root: split.clone(),
+            heap_limit: 0,
+            limit: Duration::from_secs(1),
+            corrupt: None,
+        };
+        let input = LeafInput {
+            salt: [0; 32],
+            request: vec![1],
+            export: vec![2],
+            witness: vec![3],
+            export_ndjson: Vec::new(),
+        };
+        assert!(children.run(&(0..2), &input).is_err());
+        assert_eq!(mode(&leaf_dir(&split, &(0..2))), 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
