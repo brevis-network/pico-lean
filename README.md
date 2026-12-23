@@ -393,7 +393,7 @@ Steps, in order:
    the examples, but large literals can be underestimated by up to about 30%. The estimate is
    fitted to the default guest. With `--checker both` it is within 12% from 35M cycles up and up
    to 65% too high below that, on `quick`, `sum-list-reverse` and the feature proofs, and a proof
-   of several billion cycles costs about 20% more than it shows. `--execute-only`
+   of several billion cycles costs about 25% more than it shows. `--execute-only`
    prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
    proved.
