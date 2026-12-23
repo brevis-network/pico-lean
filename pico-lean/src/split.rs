@@ -259,7 +259,13 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
     })
 }
 
-/// Run the leaves at `pending`, `job.jobs` at a time; results in the order of `pending`. Once
+/// The most leaves that are prepared and checked at once, whatever `Job::jobs` asks for.
+/// Preparing a leaf's input parses the unsplit export, and holds about six times its size:
+/// 2.3 GiB a leaf on a proof whose export is 384 MB.
+pub const MOST_LEAVES_AT_ONCE: usize = 8;
+
+/// Run the leaves at `pending`, `job.jobs` at a time and never more than
+/// [`MOST_LEAVES_AT_ONCE`]; results in the order of `pending`. Once
 /// a leaf has ended the run (an error, a refusal or a crash), no further leaf is started: a
 /// leaf's check and its emulation can take minutes each, and the run fails either way. A leaf
 /// that was not started has no result.
@@ -275,7 +281,8 @@ fn run_pending(
     let results: Vec<Mutex<Option<Result<Ran, Failure>>>> =
         pending.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
-        for _ in 0..job.jobs.clamp(1, pending.len().max(1)) {
+        let at_once = job.jobs.min(MOST_LEAVES_AT_ONCE);
+        for _ in 0..at_once.clamp(1, pending.len().max(1)) {
             scope.spawn(|| loop {
                 if over.load(Ordering::Relaxed) {
                     break;

@@ -901,6 +901,45 @@ fn a_plan_is_not_made_over_leaf_proofs() {
     std::fs::remove_dir_all(&out).unwrap();
 }
 
+/// Runs every leaf's check, and keeps the most leaves it was running at one time.
+#[derive(Default)]
+struct Watches {
+    running: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+impl Runner for Watches {
+    fn run(&self, units: &Range<usize>, input: &LeafInput) -> anyhow::Result<Outcome> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.running.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        // Long enough for every thread there is to have taken a leaf.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let outcome = InProcess.run(units, input);
+        self.running.fetch_sub(1, SeqCst);
+        outcome
+    }
+}
+
+#[test]
+fn leaves_are_prepared_a_bounded_number_at_a_time() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let want = case.split_statement().unwrap();
+    let all: Vec<usize> = (1..case.units()).collect();
+    assert!(case.units() > 2 * MOST_LEAVES_AT_ONCE);
+    let most = |jobs: usize| {
+        let leaves = cutter::leaves_at(&case.built.table, &case.built.model, &case.budgets, &all);
+        let (job, runner) = (Job { jobs, ..case.job() }, Watches::default());
+        let split = check(&job, leaves, &runner).unwrap();
+        assert_eq!(split.statement.encode(), want);
+        runner.most.into_inner()
+    };
+    // As many as asked for, up to the bound: 64 threads do not prepare 64 leaves at once.
+    assert_eq!(most(1), 1);
+    assert_eq!(most(3), 3);
+    assert_eq!(most(64), MOST_LEAVES_AT_ONCE);
+}
+
 /// Refuses every leaf, and counts the leaves it was given.
 struct RefusesAll(std::sync::atomic::AtomicUsize);
 
