@@ -1,10 +1,12 @@
 # Build output
 /target/
 /guest/target/
-# cargo pico build writes riscv64im-pico-zkvm-elf here; only the renamed, published ELFs are tracked
+# cargo pico build writes its output here; only the published ELFs are tracked
 /guest/elf/*
 !/guest/elf/pico-lean-guest.elf
 !/guest/elf/pico-lean-guest-both.elf
+!/guest/elf/pico-lean-leaf.elf
+!/guest/elf/pico-lean-agg.elf
 /guest/both/elf/
 
 # Lean / prover / benchmark output

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Build the three guest ELFs from source into guest/elf/, in the order the programs need: the
+# leaf first, then the aggregator, whose source holds the leaf's program id
+# (agg/src/leaf_id.rs), then the single-run guest.
+#
+#   guest/build-elfs.sh           build; agg/src/leaf_id.rs is written from the leaf ELF
+#   guest/build-elfs.sh --check   build, then fail if an ELF, the leaf id or the lock file
+#                                 differs from what is committed
+#
+# Needs the Pico CLI and the guest toolchain of the pinned revision (README, "Do I need to
+# install Pico?"), and a command that prints the program id of an ELF: `pico-lean vkey --elf`,
+# or the one named in PICO_LEAN_VKEY. The ELFs reproduce byte for byte on Linux x86_64.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+check=false
+case "${1:-}" in
+  "") ;;
+  --check) check=true ;;
+  *) echo "usage: $0 [--check]" >&2; exit 2 ;;
+esac
+read -r -a vkey <<<"${PICO_LEAN_VKEY:-pico-lean vkey --elf}"
+
+# The leaf.
+cargo pico build --path leaf --output-directory ../elf --elf-name pico-lean-leaf.elf
+
+# Its program id, into the aggregator's source: eight words, each eight hex digits of the id.
+id=$("${vkey[@]}" elf/pico-lean-leaf.elf)
+if [[ ! $id =~ ^0x[0-9a-f]{64}$ ]]; then
+  echo "unexpected program id for the leaf: '$id'" >&2
+  exit 1
+fi
+words=$(echo "${id#0x}" | fold -w 8 | sed 's/^/0x/' | paste -sd ' ' - | sed 's/ /, /g')
+cat >agg/src/leaf_id.rs <<EOF
+/// The program id of the leaf (\`guest/elf/pico-lean-leaf.elf\`): the eight words of the id
+/// \`pico-lean vkey\` prints for it, in order, each word eight hex digits. \`guest/build-elfs.sh\`
+/// writes this file from the leaf ELF before it builds the aggregator, and a test holds it to
+/// the committed leaf ELF.
+pub const LEAF_ID: [u32; 8] = [
+    $words,
+];
+EOF
+
+# The aggregator, then the single-run guest.
+cargo pico build --path agg --output-directory ../elf --elf-name pico-lean-agg.elf
+cargo pico build --path . --output-directory elf --elf-name pico-lean-guest.elf
+
+for elf in pico-lean-guest.elf pico-lean-leaf.elf pico-lean-agg.elf; do
+  echo "$("${vkey[@]}" "elf/$elf")  $elf  sha256 $(sha256sum "elf/$elf" | cut -d' ' -f1)"
+done
+
+if $check; then
+  if ! git diff --exit-code --stat -- elf agg/src/leaf_id.rs Cargo.lock; then
+    echo "the build differs from what is committed (see above)" >&2
+    exit 1
+  fi
+  if [[ -n $(git status --porcelain -- elf/pico-lean-guest.elf elf/pico-lean-leaf.elf elf/pico-lean-agg.elf) ]]; then
+    echo "an ELF is not committed" >&2
+    exit 1
+  fi
+  echo "the three ELFs, the leaf id and the lock file are the committed ones"
+fi
