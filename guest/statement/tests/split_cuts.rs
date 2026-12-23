@@ -78,7 +78,7 @@ fn verdicts(case: &Case, options: &LeafOptions, cuts: &[Vec<usize>]) -> Vec<Verd
 /// number of splits compared, or `None` if the unsplit check refuses the export.
 fn every_cut_agrees(name: &str, case: &Case) -> Option<usize> {
     let want = match case.unsplit() {
-        Ok(s) => s.encode(),
+        Ok(s) => s.with_split_checker().encode(),
         Err(e) => {
             eprintln!(
                 "{name}: the unsplit check refuses it ({}); not cut",
@@ -192,8 +192,9 @@ fn where_unfolding_a_private_theorem_changes_the_verdict() {
         unfold.tree.root(),
         &unfold.request.axiom_whitelist,
     );
-    let want = want.unwrap().encode();
-    assert_eq!(unfold.unsplit().unwrap().encode(), want);
+    let want = want.unwrap();
+    assert_eq!(unfold.unsplit().unwrap(), want);
+    let want = want.with_split_checker().encode();
     let plain = verdicts(&unfold, &unsealed(), &cuts);
     let accepted: Vec<bool> = plain
         .iter()
@@ -342,7 +343,10 @@ fn a_leaf_without_a_definition_its_assumptions_name_is_accepted() {
         case.tree.root(),
         &case.request.axiom_whitelist,
     );
-    assert_eq!(aggregated.statement.encode(), expected.unwrap().encode());
+    assert_eq!(
+        aggregated.statement.encode(),
+        expected.unwrap().with_split_checker().encode()
+    );
 }
 
 /// The exports of the test fixtures and of the shipped examples, with the sample's own
@@ -505,8 +509,11 @@ fn another_target_needs_only_its_own_leaf_again() {
     };
     // The split commits what a verifier computes from the export for the same target.
     let a = agg("Priv.target", &old).unwrap();
-    assert_eq!(a.statement, expected("Priv.target"));
-    assert_eq!(a.statement.encode(), case.unsplit().unwrap().encode());
+    assert_eq!(a.statement, expected("Priv.target").with_split_checker());
+    assert_eq!(
+        a.statement.encode(),
+        case.unsplit().unwrap().with_split_checker().encode()
+    );
 
     // The new target is established by the second leaf. With the stored leaves alone, the
     // aggregator has no report for it, and does not take the old one.
@@ -531,7 +538,7 @@ fn another_target_needs_only_its_own_leaf_again() {
     let again = run_leaf(&options, &request, &leaves[1].export, &leaves[1].witness, 8).unwrap();
     let mixed = [old[0].clone(), again, old[2].clone()];
     let a = agg(new, &mixed).unwrap();
-    assert_eq!(a.statement, expected(new));
+    assert_eq!(a.statement, expected(new).with_split_checker());
     assert!(oracle_accepts(&a.claims, &mixed));
     // The stored third leaf still reports the old target, and with these leaves the old
     // target can still be aggregated.
@@ -579,7 +586,7 @@ fn the_aggregators_work_per_cut() {
 #[test]
 fn a_changed_split_is_refused_unless_the_lists_are_unchanged() {
     let case = Case::new(&fixture("Chain"), &["Priv"], "Priv.target");
-    let want = case.unsplit().unwrap().encode();
+    let want = case.unsplit().unwrap().with_split_checker().encode();
     let inputs = case.leaves(&[5, 12]);
     let private: Vec<String> = case.units.iter().flatten().cloned().collect();
     let options = LeafOptions::default();

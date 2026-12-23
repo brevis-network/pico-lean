@@ -171,10 +171,9 @@ binary form, and the `PublicWitness`. `check_export_binary` then:
 5. requires the target to be a private theorem and computes its statement digest;
 6. turns public theorems into axioms of the same type (their proofs are never used), then
    type-checks every private declaration with nanoda, in export order. A checked private
-   theorem stays a theorem, so a later proof may unfold its proof
-   (`UNSPLIT_SEALS_CHECKED_THEOREMS` is off); a leaf of a proof made in several parts seals
-   it instead (`LEAF_SEALS_CHECKED_THEOREMS`; the README lists this among the limits of
-   `--split`).
+   theorem stays a theorem, so a later proof may unfold its proof; a leaf of a proof made in
+   several parts seals it instead (`LEAF_SEALS_CHECKED_THEOREMS`, part of the split checker's
+   identity `checker_id_split`; the README lists this among the limits of `--split`).
 
 Any failure panics, so the run exits non-zero and no proof exists. On success the guest commits
 `PublicStatement::encode()`. The salt is read and never committed: it only makes the execution
@@ -628,12 +627,12 @@ locations are compiled in), can give new program ids that every verifier must re
 rebuild and re-check the ids.
 
 A change to what a guest accepts should also change `checker_id`, and with it the committed
-statement. `checker_id` is the hash of the nanoda commit, `NANODA_PATCH`, `GUEST_VERSION` and
-the two settings that decide whether a checked theorem becomes an axiom
-(`UNSPLIT_SEALS_CHECKED_THEOREMS`, `LEAF_SEALS_CHECKED_THEOREMS`): bump `GUEST_VERSION`, or
-`NANODA_PATCH` for a nanoda change. The single-run guest, the leaf and the aggregator share one
-`checker_id`, because the aggregator commits the statement the single-run guest commits; the
-second guest has `checker_id_both`.
+statement. `checker_id` is the hash of the nanoda commit, `NANODA_PATCH` and `GUEST_VERSION`:
+bump `GUEST_VERSION`, or `NANODA_PATCH` for a nanoda change. The leaf and the aggregator commit
+`checker_id_split` instead: the hash of the same nanoda commit and patch, of `SPLIT_VERSION`
+and of the sealing setting (`LEAF_SEALS_CHECKED_THEOREMS`), so a change to the leaf's check
+bumps `SPLIT_VERSION`. The aggregator commits the statement the single-run guest commits for
+the same theorem, under that identity. The second guest has `checker_id_both`.
 
 Rebuild with `guest/build-elfs.sh` (see the README's "Do I need to install Pico?"). It keeps the
 order the programs need: the leaf; its program id, written into `guest/agg/src/leaf_id.rs`; the

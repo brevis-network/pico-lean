@@ -2,7 +2,7 @@
 //! its claims name exactly the records rebuilt from the lists it was given.
 
 use pico_lean_statement::{
-    aggregate, checker_id, decode_agg_request, decode_leaf_witness, encode_leaf_witness,
+    aggregate, checker_id_split, decode_agg_request, decode_leaf_witness, encode_leaf_witness,
     leaf_id_is_canonical, list_digest, name_key_of_str, split_context, AggLeaf, AggRequest,
     Aggregated, Error, LeafProgram, LeafRecord, LeafWitness, ListEntry, ListKind, MembershipProof,
     NeighborProof, NonMembershipProof, TargetReport,
@@ -15,7 +15,7 @@ const WHITELIST: [u8; 32] = [0xd4; 32];
 fn programs() -> [LeafProgram; 1] {
     [LeafProgram {
         leaf_id: LEAF_ID,
-        checker_id: checker_id(),
+        checker_id: checker_id_split(),
     }]
 }
 
@@ -73,7 +73,7 @@ fn refused(target: &str, leaves: Vec<AggLeaf>, why: &str) {
 /// The record a leaf run with these lists commits, under the context of the test request.
 fn record_of(l: &AggLeaf) -> LeafRecord {
     LeafRecord {
-        context: split_context(&checker_id(), &ROOT, &WHITELIST),
+        context: split_context(&checker_id_split(), &ROOT, &WHITELIST),
         assumed_commitment: list_digest(ListKind::Assumed, &l.assumed),
         established_commitment: list_digest(ListKind::Established, &l.established),
         target: l.target,
@@ -106,7 +106,7 @@ fn an_honest_walk_claims_every_record_and_commits_the_statement() {
     }
     assert_eq!(got.statement.target, "P.t");
     assert_eq!(got.statement.statement_digest, [9; 32]);
-    assert_eq!(got.statement.checker_id, checker_id());
+    assert_eq!(got.statement.checker_id, checker_id_split());
     assert_eq!(got.statement.public_env_root, ROOT);
     assert_eq!(got.statement.axiom_whitelist_digest, WHITELIST);
 }

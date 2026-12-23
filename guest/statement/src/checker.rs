@@ -1215,35 +1215,14 @@ fn theorem_to_axiom(ef: &mut ExportFile<'static>, i: usize) {
     }
 }
 
-/// Whether the single run turns a theorem into an axiom of its type as soon as it has checked
-/// it. Off, as the default guest's check ([`check_export_binary`]) has it: a later declaration
-/// may unfold the proof of an earlier private theorem, as Lean's kernel lets it. A leaf seals
-/// ([`LEAF_SEALS_CHECKED_THEOREMS`]), so a proof that needs a private theorem's proof unfolded
-/// passes the single run and is refused in every cut; [`passes_without_sealing`] tells the
-/// difference, and [`UNFOLDING_ADVICE`] says what to do about it. [`check_unsplit`] is the
-/// single run in steps and follows this setting.
-///
-/// What an accepted run shows does not depend on the setting, on where a proof is cut, or on
-/// what the prover leaves out of an export: every private declaration it accepted is well
-/// typed in Lean's type theory, given the public environment, the admitted axioms and the
-/// private declarations before it. Which proofs are accepted can depend on what the prover
-/// leaves out: a declaration that is loaded without being checked may name a definition the
-/// export does not hold, which the checker then takes for a constant of unknown value, as it
-/// takes a sealed theorem. What is derived with such a constant holds for any value of it, so
-/// nothing false is accepted, but a check that fails with the value in reach can pass without
-/// it.
-///
-/// The setting is part of the checker's identity ([`checker_id`](crate::checker_id)).
-pub const UNSPLIT_SEALS_CHECKED_THEOREMS: bool = false;
-
 /// What to tell the author of a proof that is refused only because of sealing
 /// ([`passes_without_sealing`]).
 #[cfg(feature = "host")]
 pub const UNFOLDING_ADVICE: &str =
-    "a private theorem counts as an axiom of its type once it is checked, so a later proof \
-     cannot use its proof term, which Lean's kernel would unfold. This proof passes when it \
-     may: state the theorem whose proof it unfolds as a definition (`def`) instead, whose \
-     value stays visible to the proofs after it";
+    "in a proof made in several parts a private theorem counts as an axiom of its type once it \
+     is checked, so a later proof cannot use its proof term, which Lean's kernel, and a proof \
+     in one run, would unfold. This proof passes when it may: state the theorem whose proof it \
+     unfolds as a definition (`def`) instead, whose value stays visible to the proofs after it";
 
 /// Host side, for a proof the check has refused by a type error: whether the same check
 /// accepts it when checked theorems stay theorems. If so, [`UNFOLDING_ADVICE`] says what its
@@ -1325,13 +1304,7 @@ pub fn check_export_binary_observed(
     witness: &PublicWitness,
     observe: &mut dyn FnMut(CheckEvent),
 ) -> Result<PublicStatement, Error> {
-    check_unsplit(
-        request,
-        export_bin,
-        witness,
-        UNSPLIT_SEALS_CHECKED_THEOREMS,
-        observe,
-    )
+    check_unsplit(request, export_bin, witness, false, observe)
 }
 
 /// The single run made of the shared steps. The default guest runs [`check_export_binary`]
@@ -1388,11 +1361,29 @@ pub(crate) fn check_unsplit(
 /// Whether a leaf turns a theorem into an axiom of its type as soon as it has checked it, so
 /// that the declarations after it in the same leaf see it as the later leaves do. On: for the
 /// exports the host writes, whether a private proof is accepted does not depend on where it
-/// was cut, and a proof that needs a private theorem's proof unfolded is refused in every cut,
-/// which the single run accepts ([`UNSPLIT_SEALS_CHECKED_THEOREMS`], which also says what can
-/// still depend on the export). Off: inside one leaf a later declaration may unfold the proof
-/// of an earlier theorem, and acceptance depends on the cut. The setting is part of the
-/// checker's identity ([`checker_id`](crate::checker_id)).
+/// was cut, and a proof that needs a private theorem's proof unfolded is refused in every cut.
+/// Off: inside one leaf a later declaration may unfold the proof of an earlier theorem, and
+/// acceptance depends on the cut.
+///
+/// The single run never seals: the default guest's check ([`check_export_binary`]) lets a
+/// later declaration unfold the proof of an earlier private theorem, as Lean's kernel does,
+/// and [`check_unsplit`] follows it. So a proof that unfolds such a proof passes the single
+/// run and is refused in every cut; [`passes_without_sealing`] tells the difference, and
+/// [`UNFOLDING_ADVICE`] says what to do about it.
+///
+/// What an accepted run shows does not depend on the setting, on where a proof is cut, or on
+/// what the prover leaves out of an export: every private declaration it accepted is well
+/// typed in Lean's type theory, given the public environment, the admitted axioms and the
+/// private declarations before it. Which proofs are accepted can depend on what the prover
+/// leaves out: a declaration that is loaded without being checked may name a definition the
+/// export does not hold, which the checker then takes for a constant of unknown value, as it
+/// takes a sealed theorem. What is derived with such a constant holds for any value of it, so
+/// nothing false is accepted, but a check that fails with the value in reach can pass without
+/// it.
+///
+/// The setting is part of the split checker's identity
+/// ([`checker_id_split`](crate::checker_id_split)), which is not the single run's
+/// ([`checker_id`](crate::checker_id)).
 pub const LEAF_SEALS_CHECKED_THEOREMS: bool = true;
 
 /// What a leaf program fixes about its check. The default is the leaf guest's: this build's
@@ -1401,7 +1392,7 @@ pub const LEAF_SEALS_CHECKED_THEOREMS: bool = true;
 pub struct LeafOptions {
     /// The identity of the checker the leaf program runs, which enters the leaf's context. It
     /// has to name a checker with the setting below, as
-    /// [`checker_id_with`](crate::checker_id_with) does.
+    /// [`checker_id_split_with`](crate::checker_id_split_with) does.
     pub checker_id: Digest32,
     /// See [`LEAF_SEALS_CHECKED_THEOREMS`].
     pub seal_checked_theorems: bool,
@@ -1410,7 +1401,7 @@ pub struct LeafOptions {
 impl Default for LeafOptions {
     fn default() -> Self {
         Self {
-            checker_id: checker_id(),
+            checker_id: crate::checker_id_split(),
             seal_checked_theorems: LEAF_SEALS_CHECKED_THEOREMS,
         }
     }

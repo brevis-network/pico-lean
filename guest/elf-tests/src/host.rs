@@ -4,7 +4,7 @@
 use std::{ops::Range, path::Path};
 
 use pico_lean_statement::{
-    aggregate, check_export, check_export_binary, check_leaf, check_leaf_ndjson, checker_id,
+    aggregate, check_export, check_export_binary, check_leaf, check_leaf_ndjson, checker_id_split,
     decode_agg_request, decode_leaf_witness, decode_request, decode_witness, guest_input_elements,
     leaf_input_elements,
     pubenv::{
@@ -229,11 +229,11 @@ impl Case {
 }
 
 /// The aggregator's table as the aggregator ELF holds it: one row, the leaf program `leaf_id`
-/// with this crate's checker.
+/// with this crate's split checker.
 pub fn programs(leaf_id: [u32; 8]) -> [LeafProgram; 1] {
     [LeafProgram {
         leaf_id,
-        checker_id: checker_id(),
+        checker_id: checker_id_split(),
     }]
 }
 

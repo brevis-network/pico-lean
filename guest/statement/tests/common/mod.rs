@@ -18,7 +18,7 @@ use pico_lean_statement::{
 pub fn programs() -> [LeafProgram; 1] {
     [LeafProgram {
         leaf_id: [1, 2, 3, 4, 5, 6, 7, 8],
-        checker_id: pico_lean_statement::checker_id(),
+        checker_id: pico_lean_statement::checker_id_split(),
     }]
 }
 

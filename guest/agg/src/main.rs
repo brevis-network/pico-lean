@@ -17,7 +17,7 @@ mod leaf_id;
 
 use leaf_id::LEAF_ID;
 use pico_lean_statement::{
-    aggregate, checker_id, decode_agg_request, leaf_id_is_canonical, LeafProgram,
+    aggregate, checker_id_split, decode_agg_request, leaf_id_is_canonical, LeafProgram,
 };
 use pico_sdk::{
     io::{commit_bytes, read_vec},
@@ -32,10 +32,10 @@ const _: () = assert!(leaf_id_is_canonical(&LEAF_ID));
 
 pub fn main() {
     // The leaf programs this aggregator may claim, one row per checker. The leaf is built from
-    // the statement crate this program is built from, so its checker is `checker_id()`.
+    // the statement crate this program is built from, so its checker is `checker_id_split()`.
     let programs = [LeafProgram {
         leaf_id: LEAF_ID,
-        checker_id: checker_id(),
+        checker_id: checker_id_split(),
     }];
 
     let request = decode_agg_request(&read_vec()).unwrap_or_else(|e| panic!("{e}"));

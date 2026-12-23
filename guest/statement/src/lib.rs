@@ -35,7 +35,7 @@ pub use checker::{
 };
 pub use checker::{
     check_leaf, check_leaf_with, CheckEvent, Class, LeafChecked, LeafOptions,
-    LEAF_SEALS_CHECKED_THEOREMS, UNSPLIT_SEALS_CHECKED_THEOREMS,
+    LEAF_SEALS_CHECKED_THEOREMS,
 };
 pub use merkle::{EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof, PublicEnvTree};
 pub use priv_env::{
@@ -64,12 +64,15 @@ pub const FORMAT_VERSION: u32 = 2;
 pub const SEGMENT_FORMAT_VERSION: u32 = 3;
 
 /// The checker the guest runs: nanoda_lib at this commit, with `vendor/PATCHES.md` applied, and
-/// this guest version, under the two settings of [`checker_id_with`]. Changing any of them
-/// changes `checker_id`.
+/// this guest version. Changing either changes `checker_id`, and [`checker_id_split`] with it.
 pub const NANODA_COMMIT: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
 pub const NANODA_PATCH: &str =
     "pub-inductive-fields-v1+binary-export-v2+block-types-are-not-containers-v1+iterative-compact-dag-v1";
 pub const GUEST_VERSION: &str = "pico-lean-guest 0.3.0";
+/// The version of the two programs of a proof made in several parts, the leaf and the
+/// aggregator. They share `guest/statement` with the single-run guest but not its identity:
+/// this enters [`checker_id_split`] where [`GUEST_VERSION`] enters [`checker_id`].
+pub const SPLIT_VERSION: &str = "pico-lean-split 0.1.0";
 
 /// The axioms admitted by default; `sorryAx` is never admitted, whatever the whitelist says.
 pub const DEFAULT_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -151,31 +154,42 @@ pub(crate) fn sha256(parts: &[&[u8]]) -> Digest32 {
     h.finalize().into()
 }
 
-/// The identity of the checker the guests of this build run: [`checker_id_with`] the two
-/// settings as this build has them. Every statement carries it, and every leaf's context is
-/// made from it.
+/// The identity of the checker the single-run guest runs: nanoda at [`NANODA_COMMIT`] with
+/// [`NANODA_PATCH`], and [`GUEST_VERSION`]. Its statement carries it.
 pub fn checker_id() -> Digest32 {
-    checker_id_with(UNSPLIT_SEALS_CHECKED_THEOREMS, LEAF_SEALS_CHECKED_THEOREMS)
-}
-
-/// The identity of a checker: nanoda at [`NANODA_COMMIT`] with [`NANODA_PATCH`], this guest
-/// version, and whether a theorem is treated as an axiom of its type from the moment it is
-/// checked, in the single run (`unsplit_seals`) and in a leaf (`leaf_seals`).
-///
-/// The two settings change which proofs are accepted, so they are part of the identity: what
-/// is committed under one setting is never the bytes of what is committed under another. One
-/// identity names both, because the aggregator of a proof made in several parts commits the
-/// statement of the single run, byte for byte.
-pub fn checker_id_with(unsplit_seals: bool, leaf_seals: bool) -> Digest32 {
     sha256(&[
-        b"pico-lean/checker/v2\0",
+        b"pico-lean/checker/v1\0",
         NANODA_COMMIT.as_bytes(),
         b"\0",
         NANODA_PATCH.as_bytes(),
         b"\0",
         GUEST_VERSION.as_bytes(),
+    ])
+}
+
+/// The identity of the checker of a proof made in several parts, which every leaf's context and
+/// the aggregator's statement carry: [`checker_id_split_with`] the setting as this build has
+/// it. It is not [`checker_id`]: a leaf seals the theorems it has checked and the single run
+/// does not, so the two accept different proofs ([`LEAF_SEALS_CHECKED_THEOREMS`]).
+pub fn checker_id_split() -> Digest32 {
+    checker_id_split_with(LEAF_SEALS_CHECKED_THEOREMS)
+}
+
+/// The identity of a split checker: nanoda at [`NANODA_COMMIT`] with [`NANODA_PATCH`],
+/// [`SPLIT_VERSION`], and whether a leaf treats a theorem as an axiom of its type from the
+/// moment it is checked. The setting changes which proofs are accepted, so it is part of the
+/// identity: what is committed under one setting is never the bytes of what is committed under
+/// the other.
+pub fn checker_id_split_with(leaf_seals: bool) -> Digest32 {
+    sha256(&[
+        b"pico-lean/checker/split/v1\0",
+        NANODA_COMMIT.as_bytes(),
         b"\0",
-        &[unsplit_seals as u8, leaf_seals as u8],
+        NANODA_PATCH.as_bytes(),
+        b"\0",
+        SPLIT_VERSION.as_bytes(),
+        b"\0",
+        &[leaf_seals as u8],
     ])
 }
 
@@ -341,6 +355,13 @@ pub struct PublicStatement {
 }
 
 impl PublicStatement {
+    /// This statement as a proof made in several parts commits it: the aggregator commits what
+    /// the single run commits for the same theorem, under the split checker's identity.
+    pub fn with_split_checker(mut self) -> Self {
+        self.checker_id = checker_id_split();
+        self
+    }
+
     /// The statement a verifier expects, from the Challenge export alone. The verifier compares
     /// `expected(..).encode()` with the committed bytes for equality. Refuses a Challenge whose
     /// statement closure uses an axiom outside the whitelist.

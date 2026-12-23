@@ -427,13 +427,19 @@ fn one_leaf(
     let leaf = crate::check_leaf(request, export_bin, &witness, &[9; 32])?;
     let programs = [crate::LeafProgram {
         leaf_id: [1; 8],
-        checker_id: checker_id(),
+        checker_id: crate::checker_id_split(),
     }];
     let request = crate::AggRequest::from_leaves(0, request, &[leaf]);
-    Ok(crate::aggregate(&programs, &request)?.statement)
+    let mut statement = crate::aggregate(&programs, &request)?.statement;
+    // The aggregator commits the split checker's identity; the single run's is put back so
+    // that the rest compares bytes.
+    assert_eq!(statement.checker_id, crate::checker_id_split());
+    statement.checker_id = checker_id();
+    Ok(statement)
 }
 
-/// Whether the one-leaf split did what the unsplit check did. Committed bytes must be equal. A
+/// Whether the one-leaf split did what the unsplit check did. Committed bytes must be equal
+/// (apart from the checker identity, which [`one_leaf`] puts back). A
 /// refusal must be a refusal, with the same error or panic, except where the two differ by
 /// design: the target is required by the unsplit check before it type-checks anything, and by
 /// the aggregator after the leaf has; and the private list is called the established list.
