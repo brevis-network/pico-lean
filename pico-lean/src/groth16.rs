@@ -338,9 +338,9 @@ fn verify_outcome(code: Option<i32>, stdout: &str, stderr: &str) -> Result<(), F
             .any(|p| e.starts_with(p))
                 && !e.contains("is not an inputs.json") =>
         {
-            Err(Failure::ProofRejected(format!("gnark verify: {e}")))
+            Err(Failure::ProofRejected(format!("gnark verify: {}", clip(e))))
         }
-        (_, Some(e)) => Err(anyhow::anyhow!("gnark verify could not run: {e}").into()),
+        (_, Some(e)) => Err(anyhow::anyhow!("gnark verify could not run: {}", clip(e)).into()),
         (Some(c), None) => Err(anyhow::anyhow!(
             "gnark verify could not run (exit code {c}){}",
             stderr_hint(stderr)
@@ -362,8 +362,16 @@ fn stderr_hint(stderr: &str) -> String {
         .clone()
         .find(|l| l.starts_with("docker: "))
         .or_else(|| lines.next_back());
-    line.map(|l| format!(": {}", l.chars().take(300).collect::<String>()))
-        .unwrap_or_default()
+    line.map(|l| format!(": {}", clip(l))).unwrap_or_default()
+}
+
+/// A gnark output line, cut short and without control characters: gnark quotes proof fields,
+/// which the prover chooses.
+fn clip(line: &str) -> String {
+    line.chars()
+        .take(300)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 fn volume(path: &Path, guest: &str, read_only: bool) -> Result<String> {
@@ -445,6 +453,16 @@ mod tests {
         // Real `pico-gnark -cmd verify` output (stdout, exit code).
         let ok = "\x1b[90m02:22:32\x1b[0m DBG verifier done backend=groth16 curve=bn254\nproof verified\n";
         assert_eq!(code(Some(0), ok), 0);
+        let long = format!(
+            "failed to koalabear: fail to verify: field 0: \"\x1b[2J{}\" is not hex\n",
+            "z".repeat(10_000)
+        );
+        match verify_outcome(Some(1), &long, "") {
+            Err(Failure::ProofRejected(e)) => {
+                assert!(e.len() < 400 && !e.contains('\x1b'), "{e:?}")
+            }
+            other => panic!("{other:?}"),
+        }
         for out in [
             // A verifying key of another circuit: the pairing check fails.
             "failed to koalabear: fail to verify: proof rejected\n",
