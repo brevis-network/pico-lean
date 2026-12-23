@@ -742,4 +742,6 @@ Third-party code keeps its own license:
 The second guest and `pico-lean` itself link the `con-ron-core` crate of
 [con-ron](https://github.com/leanprover/con-ron), Apache-2.0. Cargo fetches it from that
 repository at commit `204009c7a601a060ccbbfb5c823013f36bf48591` (`guest/conron/Cargo.toml`);
-none of its source is in this repository.
+none of its source is in this repository. The committed second ELF,
+`guest/elf/pico-lean-guest-both.elf`, contains it in compiled form; the license text is
+[LICENSE-APACHE](LICENSE-APACHE). con-ron has no `NOTICE` file at that commit.
