@@ -548,14 +548,13 @@ fn report_estimate(
 /// numbers, so the first tracks it, and decoding adds a cost per input byte (fitted on 16 guest
 /// runs, within 8%; large literals can be underestimated by more). A guide only: the heap limit
 /// is what gates proving.
-const CYCLES_PER_ALLOC_BYTE: f64 = 10.3;
+use crate::cutter::{CYCLES_PER_ALLOC_BYTE, CYCLES_PER_EXPORT_BYTE};
 /// Conservative cycles/alloc_byte ratio for the compact 20B-Expr guest when sizing proof segments
 /// (calibrated on 321-chunk secp256k1 runs at 17.8 and 14,998-chunk 880-module runs at 21.5).
 const SEGMENT_CYCLES_PER_ALLOC_BYTE: f64 = 21.5;
-const CYCLES_PER_EXPORT_BYTE: f64 = 310.0;
 /// A chunk, as `executed: ... chunk(s)` counts them, ends after about this many cycles: 8M at
 /// 2^23; 2^22 makes 1.7x as many chunks, not 2x (42 vs 25 on one 197M-cycle guest).
-fn cycles_per_chunk(chunk_log2: u8) -> u64 {
+pub(crate) fn cycles_per_chunk(chunk_log2: u8) -> u64 {
     if chunk_log2 <= 22 {
         4_700_000
     } else {
@@ -886,7 +885,7 @@ fn write_segmented_statement_json(
     Ok(())
 }
 
-fn millions(n: u64) -> String {
+pub(crate) fn millions(n: u64) -> String {
     if n >= 1_000_000_000 {
         format!("{:.1}G", n as f64 / 1e9)
     } else {

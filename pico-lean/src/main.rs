@@ -4,6 +4,7 @@
 //! zero-knowledge. See README.md.
 
 mod checker;
+mod cutter;
 mod gnark_build;
 mod groth16;
 mod heapsim;
@@ -13,6 +14,7 @@ mod precheck;
 mod pretty;
 mod prove;
 mod public;
+mod rows;
 mod safety;
 mod stmt;
 mod verify;
