@@ -134,11 +134,24 @@ binary form, and the `PublicWitness`. `check_export_binary` then:
 4. enforces the policy: no private axiom or `Quot`; every public axiom in the whitelist (by
    declaration digest, so a stronger axiom under the same name fails) and never `sorryAx`; the
    kernel's special names (`KERNEL_NAMES`) only from the public environment; private inductive
-   blocks in Lean's staged form (`check_block_staging`, which also rules out upstream nanoda
-   issues #95, #100 and #101). The rule reads types as written, and nanoda reduces a
-   constructor's type before checking it, so each private constructor's type must be a
-   written-out telescope of its parameters and fields that ends in its own inductive type:
-   nothing of it may sit behind a definition or a `let` in head position;
+   blocks in the form Lean's kernel requires of a block as written (`check_block_staging`).
+   This rule refuses the shapes of three open nanoda issues before nanoda sees them:
+   - #100: a type of the block may not refer to the block, and a constructor's type may refer
+     to the block's types only;
+   - #95: a block type is used only at the block's own universe parameters;
+   - #101: a block type with a parameter that mentions the block, which nanoda takes for a
+     type nested in itself. A constructor's type must be written out as the telescope of its
+     parameters and fields, ending in its own inductive type: no binder and not the result may
+     stand behind a definition or a `let` in head position, because nanoda reduces the type
+     before it reads it. And every occurrence of a block type in a constructor's type must be
+     applied to the block's parameters, so that neither reduction nor substitution into a
+     container type can build the nested shape.
+
+   For #101 the vendored nanoda is also changed at the cause: it does not take a type of the
+   block being declared for a container (`guest/vendor/PATCHES.md`). The rule asks of a
+   private block what Lean's kernel asks of it, and more in two places, which the README lists
+   as limits: no `let` value or β-redex argument in the block's types may mention the block,
+   and no type of the block may stand inside an index of a type of the block;
 5. requires the target to be a private theorem and computes its statement digest;
 6. turns public theorems into axioms of the same type (their proofs are never used), then
    type-checks every private declaration with nanoda, in export order.

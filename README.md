@@ -528,8 +528,9 @@ by **nanoda_lib at commit 7aa17cf** (plus the patch in `guest/vendor/PATCHES.md`
 whose statement equals your Challenge's, using only whitelisted axioms, over the public environment
 whose root you computed." It does **not** mean the official Lean kernel accepted it. nanoda is an
 independent implementation with open soundness issues upstream (e.g. [nanoda_lib#95](https://github.com/ammkrn/nanoda_lib/issues/95),
-[nanoda_lib#100](https://github.com/ammkrn/nanoda_lib/issues/100); the guest rejects
-the inductive shapes behind those two) and about eight accept-`False` bugs fixed in Oct–Nov 2026.
+[nanoda_lib#100](https://github.com/ammkrn/nanoda_lib/issues/100) and
+[nanoda_lib#101](https://github.com/ammkrn/nanoda_lib/issues/101); the guest rejects
+the inductive shapes behind these three) and about eight accept-`False` bugs fixed in Oct–Nov 2026.
 Any nanoda soundness bug is a bug of this tool, and its input is adversarial: a prover can
 hand-write an export.
 
@@ -572,11 +573,15 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   single-constructor inductive family with indices),
   [nanoda_lib#87](https://github.com/ammkrn/nanoda_lib/issues/87) and
   [nanoda_lib#88](https://github.com/ammkrn/nanoda_lib/issues/88). Such a proof gets no COMPRESS proof; it is never wrongly accepted.
-- A private inductive type is rejected if a constructor's type is not written out as its
-  parameters and fields followed by the type itself (a definition, or a `let` in head position,
-  standing for part of it), or if its type or constructor types contain a `let` value or a
-  β-redex argument that mentions the type's own block. Lean's own kernel refuses the first, and
-  Lean's libraries have none of the second.
+- A private inductive type is rejected if its type or constructor types contain a `let` value
+  or a β-redex argument that mentions the type's own block, or if a type of the block occurs
+  inside an index of a type of the block. Lean's kernel accepts some such types (in the index
+  case, when reduction removes the occurrence); we found none among 3,407 inductive types of
+  Lean's core, Mathlib and EthLib that the `ethlib-ecdsa` example imports. It is also rejected,
+  as Lean's own kernel rejects it, if a constructor's type is not written out as its parameters
+  and fields followed by the type itself (a definition, or a `let` in head position, standing
+  for part of it), or if a type of the block occurs in a constructor's type without the block's
+  parameters.
 - Prover and verifier must use the same toolchain, dependency revisions and `--public-module` list;
   otherwise the public-environment roots differ and verification fails with exit 5.
 - Both sides must spell `--theorem` the same way: `foo.bar` and `«foo».bar` name the same theorem,
