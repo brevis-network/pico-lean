@@ -17,6 +17,8 @@ path = "src/main.rs"
 pico-prover = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false, features = ["multi-field-transcript"] }
 pico-verifier = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590" }
 pico-lean-statement = { path = "../guest/statement" }
+# The second checker of `--checker both`, as its guest runs it.
+pico-lean-conron = { path = "../guest/conron" }
 # Same build as pico-prover's, for `riscv_vm_vk_for_elf` (the guest id without proving keygen).
 pico-vm = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false, features = ["rayon", "strict"] }
 

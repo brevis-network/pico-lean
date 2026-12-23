@@ -5,18 +5,33 @@ use std::{
 };
 
 fn main() {
-    // Embed the committed guest ELF when it exists, so an installed `pico-lean` carries the
-    // program whose vkey verifiers pin. Without it, `prove` and `vkey` need `--elf`.
-    let elf =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../guest/elf/pico-lean-guest.elf");
-    println!("cargo:rerun-if-changed={}", elf.display());
-    println!("cargo::rustc-check-cfg=cfg(pico_lean_embedded_elf)");
-    if elf.is_file() {
-        println!("cargo:rustc-cfg=pico_lean_embedded_elf");
-        println!(
-            "cargo:rustc-env=PICO_LEAN_GUEST_ELF={}",
-            elf.canonicalize().unwrap().display()
-        );
+    // Embed the committed guest ELFs when they exist, so an installed `pico-lean` carries the
+    // programs whose vkeys verifiers pin: the default guest, and the guest of `--checker both`.
+    // Without one, `prove` and `vkey` need `--elf` for that checker.
+    for (file, cfg, var) in [
+        (
+            "pico-lean-guest.elf",
+            "pico_lean_embedded_elf",
+            "PICO_LEAN_GUEST_ELF",
+        ),
+        (
+            "pico-lean-guest-both.elf",
+            "pico_lean_embedded_elf_both",
+            "PICO_LEAN_GUEST_BOTH_ELF",
+        ),
+    ] {
+        let elf = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../guest/elf")
+            .join(file);
+        println!("cargo:rerun-if-changed={}", elf.display());
+        println!("cargo::rustc-check-cfg=cfg({cfg})");
+        if elf.is_file() {
+            println!("cargo:rustc-cfg={cfg}");
+            println!(
+                "cargo:rustc-env={var}={}",
+                elf.canonicalize().unwrap().display()
+            );
+        }
     }
 
     // Record the Pico checkout `pico-prover` comes from, so `--groth16` can build `pico-gnark`

@@ -7,6 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use pico_prover::{Phase, Prover, Stdin};
 
 use crate::{
+    checker::Checker,
     groth16, heapsim,
     layout::{self, Layout},
     lean::{self, Toolchain},
@@ -23,6 +24,8 @@ pub struct ProveArgs {
     pub out: PathBuf,
     pub gpu: bool,
     pub elf: Option<PathBuf>,
+    /// The guest's checker; it selects the embedded ELF and the statement's `checker_id`.
+    pub checker: Checker,
     pub env_args: public::EnvArgs,
     pub execute_only: bool,
     pub groth16: Option<groth16::Options>,
@@ -185,7 +188,8 @@ pub fn run(a: ProveArgs) -> Result<()> {
     });
     let expected = challenge
         .map(|c| public::expected_statement(&c, &a.theorem, &env, verifier_challenge))
-        .transpose()?;
+        .transpose()?
+        .map(|s| a.checker.stamp(s));
 
     // The full closure is pruned to what the guest needs: public declarations become Merkle
     // members, private ones keep their records (host side, untrusted).
@@ -252,7 +256,10 @@ pub fn run(a: ProveArgs) -> Result<()> {
     std::fs::write(&guest_bin_path, &elements[2])?;
     std::fs::write(&witness_path, &elements[3])?;
 
-    let elf = load_elf(a.elf.as_deref())?;
+    let elf = a.checker.load_elf(a.elf.as_deref())?;
+    if a.elf.is_some() {
+        a.checker.refuse_the_other_guest(&elf)?;
+    }
     let mem_gib = host_mem_gib();
     let chunk_log2 = a
         .chunk_size_log2
@@ -260,15 +267,24 @@ pub fn run(a: ProveArgs) -> Result<()> {
     if a.skip_precheck {
         eprintln!("warning: --skip-precheck: going to the guest without the native check");
     } else {
-        eprintln!("native precheck (nanoda, same checker as the guest)");
+        eprintln!(
+            "native precheck ({})",
+            match a.checker {
+                Checker::Nanoda => "nanoda, same checker as the guest",
+                Checker::Both => "con-ron and nanoda, same checkers as the guest",
+            }
+        );
         let heap = heapsim::guest_heap_bytes(&elf)?;
         let expected = expected.as_ref().context("no expected statement")?;
         let estimate = precheck::run(
-            &guest_bin_path,
-            &request_path,
-            &witness_path,
+            precheck::Input {
+                export: &guest_bin_path,
+                request: &request_path,
+                witness: &witness_path,
+            },
             expected,
             if a.ignore_heap_estimate { 0 } else { heap },
+            a.checker,
             &out.private("precheck.log"),
             std::time::Duration::from_secs(a.precheck_timeout.get()),
         )?;
@@ -561,19 +577,6 @@ fn check_gpu(gpu: bool) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// The guest program: `--elf`, else the ELF embedded at build time.
-pub fn load_elf(elf: Option<&Path>) -> Result<Vec<u8>> {
-    if let Some(p) = elf {
-        return std::fs::read(p).with_context(|| format!("`{}`", p.display()));
-    }
-    #[cfg(pico_lean_embedded_elf)]
-    return Ok(include_bytes!(env!("PICO_LEAN_GUEST_ELF")).to_vec());
-    #[allow(unreachable_code)]
-    {
-        bail!("this pico-lean was built without the guest ELF (guest/elf/pico-lean-guest.elf); pass --elf")
-    }
 }
 
 fn write_statement_json(out: &Layout, s: &PublicStatement, vkey: Option<&str>) -> Result<()> {

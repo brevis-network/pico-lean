@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    checker::Checker,
     lean::{self, Toolchain},
     stmt::{self, AxiomSpec, EnvLeaf, PublicEnvTree, PublicStatement},
 };
@@ -431,6 +432,7 @@ pub fn expectation(
     target: &str,
     env_args: &EnvArgs,
     verifier_challenge: [u8; 32],
+    checker: Checker,
 ) -> Result<Expectation> {
     let project = lean::find_project(challenge, project)?;
     let tc = Toolchain::locate(&project)?;
@@ -447,7 +449,12 @@ pub fn expectation(
     // Kept only when the build failed, for the path the error names.
     std::fs::remove_file(&log).ok();
     let env = public_env(&project, &tc, challenge, env_args)?;
-    let statement = expected_statement(&challenge_export, target, &env, verifier_challenge)?;
+    let statement = checker.stamp(expected_statement(
+        &challenge_export,
+        target,
+        &env,
+        verifier_challenge,
+    )?);
     Ok(Expectation {
         challenge_export,
         statement,
