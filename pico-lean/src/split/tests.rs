@@ -5,7 +5,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use super::*;
@@ -118,20 +118,19 @@ impl Case {
         }
     }
 
-    /// The same case with its leaves given only what their checks look up: the unsplit check
-    /// is run once with the checker's recorder, as the profile run does, and the table built
-    /// from the lookups of every check. Nothing else of a profile is measured.
-    fn by_lookups(mut self) -> Self {
+    /// What the profile run gives of this case, made in this process: the statement, and per
+    /// checked declaration the declarations its check looked up. Nothing else is measured.
+    fn profile(&self) -> Profile {
         use crate::profile::Row;
         let binary = stmt::encode_export(&self.guest_export).unwrap();
         let declarations = self.witness.public.len() + self.witness.private.len();
-        let profile = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name(QUIET.into())
                 .stack_size(256 << 20)
                 .spawn_scoped(scope, || {
                     let mut profile = Profile::default();
-                    Lookups::new(declarations).record(|| {
+                    let statement = Lookups::new(declarations).record(|| {
                         stmt::check_export_binary_sealed_observed(
                             &self.request,
                             &binary,
@@ -150,17 +149,25 @@ impl Case {
                         )
                         .unwrap()
                     });
+                    profile.statement = statement.encode();
                     profile
                 })
                 .unwrap()
                 .join()
                 .unwrap()
-        });
+        })
+    }
+
+    /// The same case with its leaves given only what their checks look up: the unsplit check
+    /// is run once with the checker's recorder, as the profile run does, and the table built
+    /// from the lookups of every check.
+    fn by_lookups(mut self) -> Self {
+        let binary = stmt::encode_export(&self.guest_export).unwrap();
         self.built = table::build(
             &self.guest_export,
             binary.len() as u64,
             private_units(&self.guest_export, &self.tree).unwrap(),
-            &profile,
+            &self.profile(),
             &self.request.target,
             true,
         )
@@ -972,6 +979,83 @@ fn no_leaf_is_started_after_one_has_ended_the_run() {
         refused.public
     );
     assert_eq!(runner.0.into_inner(), 1);
+}
+
+#[test]
+fn a_split_run_holds_the_statement_to_the_challenges_twice() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let profile = case.profile();
+    let expected = stmt::PublicStatement::decode(&profile.statement).unwrap();
+    assert_eq!(profile.statement, case.unsplit().unwrap());
+    let binary_len = stmt::encode_export(&case.guest_export).unwrap().len() as u64;
+    let tmp = tempfile::tempdir().unwrap();
+    // A run from the profile on, cut in two, the leaves checked in this process.
+    let run = |name: &str, expected: &PublicStatement, profile: &Profile, runner: &dyn Runner| {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = RunArgs {
+            dir: &dir,
+            export_bin: Path::new("unused"),
+            request_bin: Path::new("unused"),
+            witness_bin: Path::new("unused"),
+            guest_export: &case.guest_export,
+            binary_len,
+            tree: &case.tree,
+            request: &case.request,
+            expected,
+            guest_heap: 1 << 31,
+            enforce_heap: false,
+            cycles: None,
+            heap_mib: None,
+            chunk_log2: 23,
+            limit: std::time::Duration::from_secs(60),
+            jobs: 2,
+            by_lookups: true,
+            counter: None,
+            cuts: Some(vec![case.units() / 2]),
+            corrupt_leaf: None,
+        };
+        let stored = |file: &str| dir.join(file).is_file();
+        let result = run_profiled(&args, profile, runner);
+        (
+            result,
+            stored(PLAN) || stored(STATEMENT) || stored(AGG_REQUEST),
+        )
+    };
+    // The honest run: accepted with the Challenge's statement, and stored.
+    let (accepted, stored) = run("honest", &expected, &profile, &InProcess);
+    assert_eq!(
+        accepted.unwrap().statement,
+        expected.clone().with_split_checker()
+    );
+    assert!(stored);
+    // The Challenge states something else than the proof proves. The unsplit check's
+    // statement is not the Challenge's: refused before any leaf is checked.
+    let mut other = expected.clone();
+    other.statement_digest[0] ^= 1;
+    let watched = Watches::default();
+    let (refused, stored) = run("other", &other, &profile, &watched);
+    let message = refused.unwrap_err().to_string();
+    assert!(
+        message.starts_with("the native check accepted the proof, but for a different statement"),
+        "{message}"
+    );
+    assert_eq!(watched.most.into_inner(), 0);
+    assert!(!stored);
+    // Had that first comparison been satisfied (here by a profile that claims the other
+    // statement), the leaves and the aggregator, which commit the proof's own statement, are
+    // held to the Challenge's as well, and nothing of the split is stored.
+    let claimed = Profile {
+        statement: other.encode(),
+        ..profile.clone()
+    };
+    let (refused, stored) = run("claimed", &other, &claimed, &InProcess);
+    let message = refused.unwrap_err().to_string();
+    assert!(
+        message.starts_with("the leaves and the aggregator accept the proof, but for a different"),
+        "{message}"
+    );
+    assert!(!stored);
 }
 
 /// Changes a leaf's input before its check runs: what a dishonest host would send.

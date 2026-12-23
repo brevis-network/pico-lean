@@ -764,17 +764,7 @@ fn clear(dir: &Path) -> anyhow::Result<()> {
 /// and the aggregator natively, and require the expected statement. The plan and the progress go
 /// to stderr without a private name; what names declarations goes to files under `a.dir`.
 pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
-    use anyhow::{bail, ensure};
-
-    use crate::prove::millions;
     clear(a.dir)?;
-    let private_log = |name: &str, text: &str| -> PathBuf {
-        let path = a.dir.join(name);
-        // Best effort: the error that follows names the path either way.
-        let _ = std::fs::write(&path, format!("{text}\n"));
-        path
-    };
-
     eprintln!("native check with a profile of every private declaration (nanoda, same checker as the guest)");
     let profile = crate::profile::run(
         a.export_bin,
@@ -784,6 +774,35 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         &a.dir.join("profile.log"),
         a.limit,
     )?;
+    let children = crate::leaf::Children {
+        exe: std::env::current_exe()?,
+        root: a.dir.to_path_buf(),
+        heap_limit: if a.enforce_heap { a.guest_heap } else { 0 },
+        limit: a.limit,
+        corrupt: a.corrupt_leaf,
+    };
+    run_profiled(a, &profile, &children)
+}
+
+/// [`run`] from the profile of the unsplit check on, with `runner` to check a leaf. The
+/// statement is held to the Challenge's twice: the one the unsplit check returned, before
+/// anything is cut, and the one the aggregator commits over the leaves, before anything of
+/// the split is stored. Neither stands for the other: the first is of one run of the checker,
+/// the second of the leaves that will be proved.
+fn run_profiled(
+    a: &RunArgs<'_>,
+    profile: &crate::profile::Profile,
+    runner: &dyn Runner,
+) -> anyhow::Result<Checked> {
+    use anyhow::{bail, ensure};
+
+    use crate::prove::millions;
+    let private_log = |name: &str, text: &str| -> PathBuf {
+        let path = a.dir.join(name);
+        // Best effort: the error that follows names the path either way.
+        let _ = std::fs::write(&path, format!("{text}\n"));
+        path
+    };
     ensure!(
         profile.statement == a.expected.encode(),
         "the native check accepted the proof, but for a different statement than the \
@@ -797,7 +816,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
                 a.guest_export,
                 a.binary_len,
                 private,
-                &profile,
+                profile,
                 &a.request.target,
                 a.by_lookups,
             )
@@ -882,13 +901,6 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         },
         a.dir.display()
     );
-    let children = crate::leaf::Children {
-        exe: std::env::current_exe()?,
-        root: a.dir.to_path_buf(),
-        heap_limit: if a.enforce_heap { a.guest_heap } else { 0 },
-        limit: a.limit,
-        corrupt: a.corrupt_leaf,
-    };
     let job = Job {
         guest_export: a.guest_export,
         tree: a.tree,
@@ -900,7 +912,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         jobs: a.jobs,
         counter: a.counter,
     };
-    let checked = check(&job, leaves, &children).map_err(|f| match f.private {
+    let checked = check(&job, leaves, runner).map_err(|f| match f.private {
         Some(private) => {
             let log = private_log("failure.log", &private);
             anyhow::anyhow!(
