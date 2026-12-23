@@ -842,9 +842,14 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
          challenge's. Nothing was proved"
     );
     std::fs::write(a.dir.join(AGG_REQUEST), checked.request.encode())?;
+    // The plan, with what a count of global rows was taken against: a count holds for a proof
+    // at the same chunk size.
+    let mut plan = checked.plan_json();
+    plan["chunk_log2"] = budgets.chunk_log2.into();
+    plan["row_limit"] = budgets.row_limit.into();
     std::fs::write(
         a.dir.join(PLAN),
-        serde_json::to_string_pretty(&checked.plan_json())? + "\n",
+        serde_json::to_string_pretty(&plan)? + "\n",
     )?;
     for note in &checked.notes {
         eprintln!("note: {note}");

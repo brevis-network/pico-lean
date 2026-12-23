@@ -1109,8 +1109,10 @@ fn a_leaf_whose_guest_disagrees_with_its_native_check_ends_the_run() {
 /// with `profile.txt.lookups`, which
 /// `pico-lean __profile guest-export.bin request.bin witness.bin profile.txt` writes.
 ///
-/// - `PICO_LEAN_PLAN_CYCLES`: a cycle budget for a leaf (default: none), and
-///   `PICO_LEAN_PLAN_MARGIN`: the margin under the row limit, in percent (default: the tool's).
+/// - `PICO_LEAN_PLAN_CYCLES`: a cycle budget for a leaf (default: none),
+///   `PICO_LEAN_PLAN_MARGIN`: the margin under the row limit, in percent (default: the tool's),
+///   and `PICO_LEAN_PLAN_ROWS_HIGH`: the high end of the row estimate, in units per million
+///   predicted cycles (default: the tool's).
 /// - `PICO_LEAN_PLAN_LOAD=reach`: give a leaf everything its units reach, not only what its
 ///   checks look up.
 /// - `PICO_LEAN_PLAN_CUTS`: a file of lines `<first> <end>` in declaration indices of the
@@ -1165,7 +1167,13 @@ fn plan_of_a_profiled_input() {
         by_lookups,
     )
     .unwrap();
-    let (t, m) = (&built.table, &built.model);
+    // The high end of the row estimate, in units per million predicted cycles, when the
+    // input's own density is known from a counted leaf.
+    let mut model = built.model;
+    if let Some(high) = var("PICO_LEAN_PLAN_ROWS_HIGH") {
+        model.rows.per_million_cycles.1 = high.parse().unwrap();
+    }
+    let (t, m) = (&built.table, &model);
 
     let elf = format!(
         "{}/../guest/elf/pico-lean-guest.elf",

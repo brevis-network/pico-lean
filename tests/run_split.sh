@@ -63,6 +63,21 @@ n=$(leaves_of "$D"); ok=0
 record SP3 $ok "sum-list-reverse, 20M cycles a leaf: rc=$RC leaves=$n"
 UNITS=$(units_of "$D")
 
+# SP12: in that dry run every leaf's guest ran in the emulator, committed the record of its
+# native check (or the run would have failed) and left its exact count of global rows.
+ok=$(python3 -I -c '
+import glob, json, sys
+d = sys.argv[1] + "/out/private/split"
+plan = json.load(open(d + "/plan.json"))
+counts = [open(c).read() for c in sorted(glob.glob(d + "/leaf-*/emulated.txt"))]
+good = (len(counts) == len(plan["leaves"])
+        and all(l["emulated"] and l["emulated"]["global_rows"] > 0 for l in plan["leaves"])
+        and all(" chunk_log2=%d " % plan["chunk_log2"] in c and " input=" in c for c in counts))
+print(1 if good else 0)' "$D")
+grep -q "; $n leaf guest(s) run in the emulator)" "$D/stdout" || ok=0
+grep -q "^leaf guests run in the emulator (no proof): $n of $n" "$D/stderr" || ok=0
+record SP12 $ok "every leaf's guest ran in the emulator and left its count"
+
 # SP4: every way of cutting it in two, and one unit a leaf.
 bad=""
 for ((c = 1; c < UNITS; c++)); do
