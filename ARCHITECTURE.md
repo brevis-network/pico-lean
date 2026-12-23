@@ -481,7 +481,7 @@ trailing bytes. Integers are little-endian, strings are a `u32` length followed 
 | Field | Bytes | Meaning |
 |---|---|---|
 | `format_version` | u32 | `FORMAT_VERSION`, currently 2 (version 1 ended in a 32-byte verifier challenge and is refused) |
-| `checker_id` | 32 | SHA-256 of `"pico-lean/checker/v1\0"`, the nanoda commit, the patch name and `GUEST_VERSION` (`checker_id()`); for the second guest, `checker_id_both()` |
+| `checker_id` | 32 | for a proof made in one run, SHA-256 of `"pico-lean/checker/v1\0"`, then the nanoda commit and the patch name, each followed by a zero byte, then `GUEST_VERSION` (`checker_id()`); for the second guest, `checker_id_both()`. For a proof made in several parts, SHA-256 of `"pico-lean/checker/split/v1\0"`, then the nanoda commit, the patch name and `SPLIT_VERSION`, each followed by a zero byte, then one byte that says whether a leaf seals the theorems it has checked (`checker_id_split()`; see [Changing the guest](#changing-the-guest)) |
 | `lean_export_format` | string | always `"3.1.0"`, a constant, not the prover's claim |
 | `target` | string | the theorem's full name |
 | `statement_digest` | 32 | digest of the theorem's type and of every unit that type reaches (`Analysis::statement`) |
