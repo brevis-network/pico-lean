@@ -334,6 +334,33 @@ fn a_request_with_trailing_bytes_is_refused() {
     assert!(decode_request(&b[..b.len() - 1]).is_err());
 }
 
+/// The format of an export is what its first record states. A later metadata record, which
+/// could state another format, is refused by both front ends.
+#[test]
+fn a_second_metadata_record_is_refused() {
+    let meta = String::from_utf8(META.to_vec()).unwrap();
+    let other = meta.replace(
+        r#""format":{"version":"3.1.0"}"#,
+        r#""format":{"version":"3.1.9"}"#,
+    );
+    assert_ne!(meta, other);
+    let name = "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n";
+    for second in [&meta, &other] {
+        for text in [
+            [META, second.as_bytes()].concat(),
+            [META, name.as_bytes(), second.as_bytes()].concat(),
+        ] {
+            assert!(parse_export(&text).is_err());
+            let bin = encode_export(&text).unwrap();
+            assert!(parse_export_binary(&bin).is_err());
+        }
+    }
+    // One metadata record, first: accepted.
+    let text = [META, name.as_bytes()].concat();
+    parse_export(&text).unwrap();
+    parse_export_binary(&encode_export(&text).unwrap()).unwrap();
+}
+
 #[test]
 fn witness_encoding_round_trips() {
     use crate::merkle::{MembershipProof, NeighborProof, NonMembershipProof};

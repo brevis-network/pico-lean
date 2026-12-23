@@ -633,6 +633,10 @@ impl<'a, R: BufRead> Parser<'a, R> {
         use ExportJsonVal::*;
         match val {
             Metadata(json_val) => {
+                // The format of an export is the one its first record states.
+                if self.line_num != 0 {
+                    return Err(format!("a second metadata record, at record {}", self.line_num + 1).into());
+                }
                 let _ = check_semver(&json_val)?;
             }
             NameStr {pre, str} => {

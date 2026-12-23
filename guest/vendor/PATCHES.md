@@ -24,5 +24,6 @@ A second change adds a binary front end to the parser, so the guest does not par
   `parse_export_binary`, which decodes each record into the same `ExportJsonVal` and hands it to
   the same `apply` and `finish`, so every check of the JSON path runs. It also refuses unsafe or
   partial records before `apply` (which would exit the process) and returns the format version
-  of the leading metadata record. `same_export` compares two parsed exports field by field for
+  of the leading metadata record. `apply` refuses a metadata record anywhere but first, for both
+  front ends. `same_export` compares two parsed exports field by field for
   tests.
