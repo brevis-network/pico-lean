@@ -8,12 +8,15 @@
 # Lean / prover / benchmark output
 .lake/
 out/
+out-both/
 out-test-keys/
 pico-lean-out*/
 bench-out/
 /tests/matrix-work/
 
-# Lean exports are generated (tests/scripts/gen_exports.sh); only the upstream regression inputs are tracked
+# Lean exports are generated (tests/scripts/gen_exports.sh); only the upstream regression inputs and
+# the second checker's fixtures are tracked
 *.ndjson
 !/guest/statement/tests/upstream/*.ndjson
+!/guest/conron/tests/fixtures/*.ndjson
 SHA256SUMS

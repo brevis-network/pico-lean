@@ -1,0 +1,20 @@
+[package]
+name = "pico-lean-conron"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "con-ron as a second Lean kernel checker for pico-lean: a proof must pass both it and nanoda"
+
+[dependencies]
+# A git revision, like `pico-sdk` in the guests: the crate is used as upstream has it, and the
+# second ELF does not depend on where Cargo keeps the checkout. `CONRON_COMMIT` in `src/lib.rs`
+# names the same revision; a test holds the two together.
+con-ron-core = { git = "https://github.com/leanprover/con-ron", rev = "204009c7a601a060ccbbfb5c823013f36bf48591" }
+pico-lean-statement = { path = "../statement", default-features = false }
+sha2 = "0.10.8"
+
+[features]
+default = ["host"]
+# Host-side code: NDJSON input and the record-by-record runs the tests compare. The guest builds
+# without it, so none of it is guest code.
+host = ["pico-lean-statement/host"]
