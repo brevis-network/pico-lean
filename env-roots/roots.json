@@ -1,0 +1,186 @@
+{
+  "format": 1,
+  "about": "Public-environment roots of the shipped examples, to compare with your own `pico-lean env-root --refresh-env`. They were computed under the digest tags in computed_by, and check.py verifies that the host code of this checkout still has them. check.py in this directory recomputes the roots; ../ARCHITECTURE.md, \"The public-environment root\", says what a root depends on. The roots do not depend on the guest program. Paths and commands are relative to the repository root. On Linux, run `ulimit -n 65536` before `lake exe cache get`. local_sources holds the sha256 of each project-local module the Challenge imports and of the lakefile that compiles it.",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+  "computed_by": {
+    "tool": "a pico-lean whose host code has these digest tags",
+    "digest_tags": [
+      "pico-lean/env-root/v1",
+      "pico-lean/decl/v1",
+      "pico-lean/expr/v1",
+      "pico-lean/block/v1"
+    ]
+  },
+  "recorded": {
+    "date": "2026-12-23",
+    "platform": "Linux x86_64 (Ubuntu 24.04)",
+    "libraries": "Mathlib and its dependencies from `lake exe cache get`, EthLib built from source. Building every library from source (check.py --libs source) gives the same roots."
+  },
+  "environments": [
+    {
+      "name": "quick",
+      "note": "Lean core's `Init` alone: the environment of every Challenge that imports nothing.",
+      "project": "examples/quick",
+      "challenge": "Challenge.lean",
+      "public_modules": [],
+      "modules": [
+        "Init"
+      ],
+      "packages": {},
+      "local_sources": {},
+      "leaves": 59979,
+      "root": "0x1723d68f751b2b8e0e91f0769e8f3dbd5a4b9578bc4284053fef9a750ed89097",
+      "command": "cd examples/quick && pico-lean env-root --refresh-env Challenge.lean"
+    },
+    {
+      "name": "lean-core-std",
+      "note": "`Init` and `Std`: also what a Challenge that says `import Std` gets.",
+      "project": "examples/quick",
+      "challenge": "Challenge.lean",
+      "public_modules": [
+        "Std"
+      ],
+      "modules": [
+        "Init",
+        "Std"
+      ],
+      "packages": {},
+      "local_sources": {},
+      "leaves": 103885,
+      "root": "0x87520b1e12443a4d9f7387e08b5d18f667ff9384abdbb9e54b41e9f652e82c75",
+      "command": "cd examples/quick && pico-lean env-root --refresh-env Challenge.lean --public-module Std"
+    },
+    {
+      "name": "lean-core-lean",
+      "note": "`Init` and `Lean`, which imports all of `Std`: the core library under Mathlib.",
+      "project": "examples/quick",
+      "challenge": "Challenge.lean",
+      "public_modules": [
+        "Lean"
+      ],
+      "modules": [
+        "Init",
+        "Lean"
+      ],
+      "packages": {},
+      "local_sources": {},
+      "leaves": 175539,
+      "root": "0x9095f5a342eac68a41cfcd08adfce3fa3ac71fabe1cfc26c59ebce64acadda83",
+      "command": "cd examples/quick && pico-lean env-root --refresh-env Challenge.lean --public-module Lean"
+    },
+    {
+      "name": "sum-list-reverse",
+      "project": "examples/sum-list-reverse",
+      "challenge": "Challenge.lean",
+      "public_modules": [],
+      "modules": [
+        "Defs",
+        "Init"
+      ],
+      "packages": {},
+      "local_sources": {
+        "Defs.lean": "99e0dacea9a159ccab91dc58f414ac9371b46e3357d6eba95d1612665ec84ff5",
+        "lakefile.toml": "faef14679f0832cd65d9b23f521a7689757b99b89a603a66f69f5909a228badc"
+      },
+      "leaves": 59982,
+      "root": "0x71ce827fb56ef86c394015cc02aff48011d584e25afd2872af7232b3f8432ed9",
+      "command": "cd examples/sum-list-reverse && pico-lean env-root --refresh-env Challenge.lean"
+    },
+    {
+      "name": "ethlib-ecdsa",
+      "project": "examples/ethlib-ecdsa",
+      "challenge": "Ecdsa/Challenge.lean",
+      "public_modules": [],
+      "modules": [
+        "EthLib.Cryptography.Proofs.Secp256k1.Curve",
+        "Init"
+      ],
+      "packages": {
+        "EthLib": "1f08cb217ad7ba56624baffa4f8f9ecbdf923825",
+        "VCVio": "de1c84d6a948a3f7f6b379d94dd4358904188b34",
+        "mathlib": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+        "QuantumFoundations": "5ecbeec205ce3e9e4a5b7cb900c181884856ba19",
+        "PolyFun": "7f64d8b21a0e52d5f84b1a9477e9e65e44edf429",
+        "plausible": "054b228ce0ac61d767c6e71ba73a24728f191b72",
+        "LeanSearchClient": "4fb58e749ef3fc0395fe274f6cab70c2ea85f1c9",
+        "importGraph": "8370c640afcd1cc3fb1cb9bf1560cc66eafee5e0",
+        "proofwidgets": "2f0f3520daeac2d9310ff25b7a877a0e5cdaa203",
+        "aesop": "66ff77cf0c4c898799e4b94d14db55f7a02d0c5a",
+        "Qq": "ff055a2fcc835935e0ae607339b455a5f5896b4b",
+        "batteries": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
+        "cslib": "22b39634cb3dc80d829683ad1f65c5680b722309",
+        "Cli": "50810f72af7618bee62fe9800dc26e806c188703"
+      },
+      "local_sources": {},
+      "leaves": 309366,
+      "root": "0x5c88a3b9ba5d03c7d201937420a03f5c74aa8e5c38c768cd0b3d80df858663e8",
+      "command": "cd examples/ethlib-ecdsa && lake exe cache get && pico-lean env-root --refresh-env Ecdsa/Challenge.lean"
+    },
+    {
+      "name": "ethlib-smart-mov",
+      "project": "examples/ethlib-smart-mov",
+      "challenge": "SmartMov/Challenge.lean",
+      "public_modules": [],
+      "modules": [
+        "EthLib.Cryptography.Proofs.Secp256k1.Order",
+        "Init"
+      ],
+      "packages": {
+        "EthLib": "1f08cb217ad7ba56624baffa4f8f9ecbdf923825",
+        "VCVio": "de1c84d6a948a3f7f6b379d94dd4358904188b34",
+        "mathlib": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+        "QuantumFoundations": "5ecbeec205ce3e9e4a5b7cb900c181884856ba19",
+        "PolyFun": "7f64d8b21a0e52d5f84b1a9477e9e65e44edf429",
+        "plausible": "054b228ce0ac61d767c6e71ba73a24728f191b72",
+        "LeanSearchClient": "4fb58e749ef3fc0395fe274f6cab70c2ea85f1c9",
+        "importGraph": "8370c640afcd1cc3fb1cb9bf1560cc66eafee5e0",
+        "proofwidgets": "2f0f3520daeac2d9310ff25b7a877a0e5cdaa203",
+        "aesop": "66ff77cf0c4c898799e4b94d14db55f7a02d0c5a",
+        "Qq": "ff055a2fcc835935e0ae607339b455a5f5896b4b",
+        "batteries": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
+        "cslib": "22b39634cb3dc80d829683ad1f65c5680b722309",
+        "Cli": "50810f72af7618bee62fe9800dc26e806c188703"
+      },
+      "local_sources": {},
+      "leaves": 310569,
+      "root": "0x698919095cf5fc723c6d50c5f2799daefb17704f7586edf9344e8674db2dbad7",
+      "command": "cd examples/ethlib-smart-mov && lake exe cache get && pico-lean env-root --refresh-env SmartMov/Challenge.lean"
+    },
+    {
+      "name": "ethlib-nonce-reuse",
+      "project": "examples/ethlib-nonce-reuse",
+      "challenge": "NonceReuseCost/Challenge.lean",
+      "public_modules": [],
+      "modules": [
+        "EthLib.Cryptography.Proofs.Secp256k1.Inverse",
+        "Init",
+        "Mathlib.Tactic.Ring",
+        "NonceReuseCost.Defs"
+      ],
+      "packages": {
+        "EthLib": "1f08cb217ad7ba56624baffa4f8f9ecbdf923825",
+        "VCVio": "de1c84d6a948a3f7f6b379d94dd4358904188b34",
+        "mathlib": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+        "QuantumFoundations": "5ecbeec205ce3e9e4a5b7cb900c181884856ba19",
+        "PolyFun": "7f64d8b21a0e52d5f84b1a9477e9e65e44edf429",
+        "plausible": "054b228ce0ac61d767c6e71ba73a24728f191b72",
+        "LeanSearchClient": "4fb58e749ef3fc0395fe274f6cab70c2ea85f1c9",
+        "importGraph": "8370c640afcd1cc3fb1cb9bf1560cc66eafee5e0",
+        "proofwidgets": "2f0f3520daeac2d9310ff25b7a877a0e5cdaa203",
+        "aesop": "66ff77cf0c4c898799e4b94d14db55f7a02d0c5a",
+        "Qq": "ff055a2fcc835935e0ae607339b455a5f5896b4b",
+        "batteries": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
+        "cslib": "22b39634cb3dc80d829683ad1f65c5680b722309",
+        "Cli": "50810f72af7618bee62fe9800dc26e806c188703"
+      },
+      "local_sources": {
+        "NonceReuseCost/Defs.lean": "c294373ce00743b10b3fa450792652eb0368ed7cbffe0aa48e603c6d12e41b26",
+        "lakefile.lean": "29f45a711bb34c60ecd1b2f423bdee8b20adec43dd6ee335e41b38a0f3e677ae"
+      },
+      "leaves": 305326,
+      "root": "0x0500bfcde198c14e0be717f63de982ffdb430c530b7522965354cbf3520c80d5",
+      "command": "cd examples/ethlib-nonce-reuse && lake exe cache get && pico-lean env-root --refresh-env NonceReuseCost/Challenge.lean"
+    }
+  ]
+}
