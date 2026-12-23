@@ -515,7 +515,8 @@ of the `pico-lean` binary if it is outside `PATH`.
 
 Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`; see
 Pico's [requirements](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
-GPU. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
+GPU. It takes `--gpu` on the dry run as well: `prove --execute-only` without it stops and asks for
+the flag. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
 Pico pins; Pico's `gpu-api` crate compiles them with `nvcc`.
 
 ```sh
