@@ -478,10 +478,12 @@ mod tests {
     /// several chunks: the same committed bytes, cycles and chunk ends, and a share for every
     /// record.
     #[test]
+    #[cfg_attr(
+        not(pico_lean_embedded_elf),
+        ignore = "needs the guest ELFs (guest/elf), which this build does not embed"
+    )]
     fn chunks_as_the_sdk_does() {
-        let Ok(elf) = crate::checker::Checker::Nanoda.load_elf(None) else {
-            return;
-        };
+        let elf = crate::checker::Checker::Nanoda.load_elf(None).unwrap();
         let input = small_guest_input();
         for chunk_size in [1 << 18, 1 << 23] {
             let mut stdin = pico_prover::Stdin::new();
