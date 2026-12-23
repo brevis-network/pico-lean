@@ -1,0 +1,299 @@
+# Verifying a pico-lean proof
+
+> Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
+
+For the verifier: you stated a theorem, and someone hands you a proof directory (`public/`) for it.
+This page covers the default proof, called COMPRESS (Pico's succinct proof, which is not
+zero-knowledge), from the command line. You need no prover, no GPU and no Pico install.
+[README.md](README.md) describes the tool and the prover's side.
+
+## What `VERIFIED` means
+
+`pico-lean verify` prints `VERIFIED` and exits 0 only when all of these hold:
+
+1. `bundle.bin` names the guest program id you passed as `--vkey`. The guest is the checker
+   program that runs inside Pico;
+2. `proof.bin` is a valid Pico proof that this program ran to completion and committed the bytes in
+   `committed.bin`;
+3. those bytes equal, byte for byte, the statement your own machine computes from your
+   `Challenge.lean`, your `--theorem`, your `--verifier-challenge` and the public environment your
+   own Lean exports. The public environment is made of the modules your Challenge imports and
+   any you add with `--public-module`; a proof uses them without proving them.
+
+Together: someone holds a Lean proof of the theorem as your Challenge states it. The checker
+inside the guest (nanoda_lib, not the official Lean kernel) accepted every private declaration of
+it. It uses no axiom besides `propext`, `Classical.choice` and `Quot.sound`. It builds on the
+public environment you computed, which is trusted and not re-checked. And it was made after you
+chose your challenge value.
+
+`VERIFIED` does not establish these:
+
+- **That the checker is right.** A soundness bug in nanoda_lib or in Pico makes `VERIFIED` wrong.
+- **Who holds the proof.** The person who sent it may have passed your challenge value to someone
+  else who proved it.
+- **Secrecy of the proof.** COMPRESS is not zero-knowledge.
+
+The limits of each part are in the README's
+[Security and limitations](README.md#security-and-limitations).
+
+## What you need
+
+| | |
+|---|---|
+| OS | Linux x86_64 or macOS on Apple silicon |
+| Tools | `git`, `curl`, a C compiler reachable as `cc`, and `openssl` to draw a challenge value |
+| Rust | [rustup](https://rustup.rs); it fetches the nightly that the repository's `rust-toolchain` file names |
+| Lean | [elan](https://github.com/leanprover/elan) with `leanprover/lean4:v4.36.0`, exactly: no other version is accepted |
+| Disk | About 6.7 GB to install. Once `pico-lean` is installed, only the Lean toolchain (3.3 GB) and the binary are still needed. The first verification of a project also writes its public environment to a cache: 14 MB for Lean core, after 350 MB of temporary files |
+| Memory | 1.1 GB at peak to verify a Challenge that imports only Lean core. The build needs more: its largest compiler process reaches 3.2 GB, and Cargo runs one per core |
+| Time | Install: about 2 minutes on 32 cores, most of it the build, which is about 11 CPU-minutes. First verification of a project that imports only Lean core: under a minute. Later ones: under 2 s |
+| Network | To install (about 1.3 GB) and to fetch a project's lake dependencies, if it has any. Verifying itself needs none |
+
+## Install
+
+Install Rust and Lean (skip an installer you already have), clone the repository and build:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+source "$HOME/.cargo/env"; source "$HOME/.elan/env"
+elan toolchain install leanprover/lean4:v4.36.0
+git clone https://github.com/brevis-network/pico-lean
+cd pico-lean
+cargo install --locked --path pico-lean
+```
+
+`cargo install` downloads the Rust toolchain on first use, builds `pico-lean` with the Pico
+verifier linked in, and puts it in `~/.cargo/bin`.
+
+Then fix the guest program id you will pin. The first command below takes it from the README's
+Install section. The last prints the id of the guest embedded in your build, which is the same
+value:
+
+```sh
+VKEY=$(grep -oE '^0x[0-9a-f]{64}$' README.md | head -1)
+echo "$VKEY"
+pico-lean vkey
+```
+
+## Verify a shipped example
+
+[`examples/proofs.tsv`](examples/proofs.tsv) lists the examples that ship a proof in
+`proof/public/`, about 260 KB each, with the theorem, the files and the challenge value of each.
+From the root of the checkout:
+
+```sh
+cd examples/quick
+pico-lean verify proof/public --challenge Challenge.lean --theorem Quick.eq_chain \
+  --verifier-challenge 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --vkey "$VKEY"
+```
+
+It prints the theorem's type as the checker sees it, pretty-printed from your own copy of
+`Challenge.lean`, then the committed statement as JSON, then the verdict:
+
+```
+theorem Quick.eq_chain : forall {α : Sort u} (a b c : α), Eq a b → Eq c b → Eq a c
+{
+  …
+  "target": "Quick.eq_chain",
+  "verifier_challenge": "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+VERIFIED: `Quick.eq_chain` has a proof accepted by the pinned checker
+```
+
+The first run also prints `exporting the public environment (1 module(s)); cached afterwards in …`.
+The second example:
+
+```sh
+cd ../sum-list-reverse
+pico-lean verify proof/public --challenge Challenge.lean --theorem Bar.sumList_reverse \
+  --verifier-challenge 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --vkey "$VKEY"
+```
+
+Its last line is ``VERIFIED: `Bar.sumList_reverse` has a proof accepted by the pinned checker``.
+Change what is proved or checked and it fails, for example: another `--vkey` (exit 3), a flipped
+byte in `proof.bin` (exit 4), an edited statement in `Challenge.lean` or another challenge value
+(exit 5); see [Failures](#failures).
+
+### What a shipped example cannot show
+
+- **Freshness.** Its challenge value is fixed and published, so anyone can present that directory to
+  anyone, at any time. Only a proof that commits a value you drew yourself was made after you asked.
+- **Privacy.** The proof file `MyProof.lean` sits next to it in the repository.
+- **Independent pins.** The Challenge, the program id and the proof all come from the same checkout.
+
+It shows that your install works and what the procedure and its output look like.
+
+### The EthLib examples
+
+Two more examples build on EthLib and Mathlib:
+
+| Example | What its theorem states |
+|---|---|
+| `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost`: one procedure of at most 7 scalar-field operations returns the private key from the values of any two ECDSA signatures on secp256k1, made as SEC 1 specifies, that share a nonce and sign different hashes. The procedure model and its cost are defined in `NonceReuseCost/Defs.lean` |
+| `ethlib-smart-mov` | `secp256k1_resists_smart_and_mov`: the number of points of secp256k1 differs from the modulus `p` of its field, and `p^(j+1)` modulo that number is not 1 for any `j < 100` |
+
+EthLib and Mathlib must be in the example's directory first. `lake exe cache get` clones them and
+downloads Mathlib's prebuilt files: about 9 GB of disk and a few minutes, over the network. Their
+public environment is larger, so the first verification takes a few minutes and about 5 GB of
+memory, later ones about 10 s. `cache get` opens thousands of files at once, hence the `ulimit`
+line:
+
+```sh
+cd ../ethlib-nonce-reuse
+ulimit -n 65536
+lake exe cache get
+pico-lean verify proof/public --challenge NonceReuseCost/Challenge.lean \
+  --theorem nonceReuse_gives_key_cost \
+  --verifier-challenge 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --vkey "$VKEY"
+```
+
+The type it prints fills a dozen lines, from `theorem nonceReuse_gives_key_cost : Exists` down to
+the JSON. `ethlib-smart-mov` pins the same dependencies. Link the first example's packages into
+it instead of fetching them again:
+
+```sh
+cd ../ethlib-smart-mov
+mkdir -p .lake && ln -s ../../ethlib-nonce-reuse/.lake/packages .lake/packages
+pico-lean verify proof/public --challenge SmartMov/Challenge.lean \
+  --theorem secp256k1_resists_smart_and_mov \
+  --verifier-challenge 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --vkey "$VKEY"
+```
+
+## Verify a proof someone sends you
+
+Agree on these with the prover before any proving. Each is something the result depends on: a
+difference can make verification fail.
+
+| Agree on | Why it matters |
+|---|---|
+| `Challenge.lean` and every project-local module it imports (such as `Defs.lean` in `sum-list-reverse`) | They are the statement, and every theorem in the local modules is taken as true without checking |
+| The theorem's full name (`--theorem`) | You name the theorem, never the prover. Both sides must spell it the same way |
+| The dependency revisions: `lean-toolchain`, the lakefile and `lake-manifest.json` | With the Challenge's imports they define the public environment, and everything in it is taken as true. Choose them yourself, or check every URL and revision in them: a manifest can point a library at a fork that holds a false theorem |
+| The `--public-module` list (usually empty) | Each module on it joins the public environment wholesale. You decide the list; add only modules you have locally and trust |
+| The guest program id (`--vkey`) | It names the program that checked the proof. Take it from a source you trust, never from the prover or from an ELF the prover sent |
+| The `pico-lean` commit | Both sides build from the same commit. A prover on another one may run another guest or another Pico revision; the proof is then rejected (exit 3 or 4) after all the proving is done |
+| A challenge value of your choosing (`--verifier-challenge`) | Draw 32 fresh random bytes for each request. The proof commits them, so it was made after you chose them and is not an old proof replayed. A proof made with `--no-verifier-challenge` can be shown to anyone |
+
+Write the Challenge and its local modules yourself, or read them as you would a contract: a
+definition the statement uses can change what it says, and a theorem in a local module is accepted
+as it stands, so allow only definitions there or check each theorem. Building these files runs
+their code on your machine (`#eval`, `initialize`, macros, the lakefile), so read a Challenge you
+did not write before building it.
+
+Your project is a lake project of your own. The prover's proof file is never in it:
+
+```
+YourProject/
+  lean-toolchain    # leanprover/lean4:v4.36.0
+  lakefile.toml     # below; with dependencies, also their lake-manifest.json
+  Challenge.lean    # the statement, its proof `sorry`
+```
+
+```toml
+name = "challenge"
+
+[[lean_lib]]
+name = "Challenge"
+roots = ["Challenge"]    # add each local module the Challenge imports
+```
+
+In your project's directory, draw the challenge value into a file and send its content to the
+prover:
+
+```sh
+openssl rand -hex 32 > challenge-value
+cat challenge-value
+```
+
+Keep that file and verify against it. Never take the value from the received directory: its
+`statement.json` repeats whatever the proof commits. When the proof comes back, set `VKEY` again
+as in [Install](#install) if this is a new shell, and verify, with the path of the directory you
+received and the full name of your theorem in place of the two below:
+
+```sh
+cd YourProject
+pico-lean verify path/to/received/public --challenge Challenge.lean \
+  --theorem Foo.my_add_comm \
+  --verifier-challenge "$(cat challenge-value)" --vkey "$VKEY"
+```
+
+Everything it prints before the JSON is the theorem's type, from your own files. That print leaves
+out implicit arguments and does not expand definitions: what was proved is what your
+`Challenge.lean` and its local modules say. `verify` reads `proof.bin`, `bundle.bin` and
+`committed.bin` from the directory; `statement.json` is informational and never read. For a
+Groth16 proof see the README's [Optional Groth16 wrap](README.md#optional-groth16-wrap).
+
+## Where each trusted value comes from
+
+| Value | Where it comes from |
+|---|---|
+| Guest program id | The README's Install section, at a commit of this repository you trust. `pico-lean vkey` prints the id of the guest embedded in your build, the committed `guest/elf/pico-lean-guest.elf`. To check that this ELF is what the source compiles to, rebuild it on Linux x86_64 (README, [Do I need to install Pico?](README.md#do-i-need-to-install-pico)); a build on macOS gives another id |
+| Lean toolchain | `leanprover/lean4:v4.36.0` as elan downloads it from Lean's release server. `verify` requires the project's `lean-toolchain` to pin exactly this |
+| Library revisions | Your project's `lake-manifest.json`, and the compiled files Lake builds or downloads for those revisions (`lake exe cache get` for Mathlib). A downloaded cache is trusted as is. For the strictest check, build the dependencies from source and then pass `--refresh-env` (next section) |
+| `pico-lean` | Your own build of a commit you trust. `--locked` holds every crate to `Cargo.lock`; Pico is pinned by git revision in `pico-lean/Cargo.toml`. A proof from a build of another commit fails (exit 3 or 4) when the guest or the Pico revision differs |
+| Public-environment cache | Written by your own first run, under `$PICO_LEAN_CACHE`, else `$XDG_CACHE_HOME/pico-lean`, else `~/.cache/pico-lean`; later runs read the environment from it. Never copy it from anyone. `pico-lean` refuses a cache directory that another user owns or that everyone can write |
+
+What rests on each of them is in ARCHITECTURE.md's
+[Trust assumptions](ARCHITECTURE.md#trust-assumptions).
+
+### The public-environment root
+
+`verify` takes the root from your own project: your Challenge's imports, your `--public-module`
+list, your toolchain and the dependency revisions in your `lake-manifest.json`. No option accepts
+a root from the prover or from anywhere else. `pico-lean env-root` prints the same value (add
+`--public-module M` for each module on the agreed list):
+
+```sh
+cd YourProject
+pico-lean env-root --refresh-env Challenge.lean
+```
+
+The root is computed once and then read from the cache (step 3 of the README's
+[Prover](README.md#prover)), whose key does not cover `.lake/packages`. Pass `--refresh-env`, to
+`env-root` and to `verify` alike, whenever the files there may have changed since the root was
+stored, for example after `lake exe cache get` or after rebuilding the dependencies from source,
+and whenever you compare roots. Without the flag, the environment exported from the earlier files
+is used again.
+
+[`env-roots/roots.json`](env-roots/roots.json) records the roots of the shipped examples and of
+Lean core alone, and `python3 env-roots/check.py` recomputes them. A recorded root is something
+to compare your own result with, never a substitute for computing it from your own Challenge.
+With one `pico-lean` build, the same compiled files always give the same root; libraries built
+from source on another platform can give another one. When you set a challenge, publish your
+`env-root` and `statement` output next to it, so that both sides see they agree before anyone
+proves.
+[ARCHITECTURE.md](ARCHITECTURE.md#the-public-environment-root) says what a root depends on and
+what recomputing it establishes.
+
+## Failures
+
+`verify` checks the proof first (exits 3 and 4), then builds your Challenge (exit 1), then compares
+statements (exit 5). Only exit 0 is an acceptance.
+
+| Exit | Output starts with | Meaning | What to do |
+|---|---|---|---|
+| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` or the challenge value is not 32 bytes of hex; your Lean project did not build or export; `--theorem` is not in your Challenge (`declaration … not found`); or, for Groth16, the backend could not run or read its key | Fix what the message names and run again |
+| 2 | `error:` and a usage line | A required argument is missing or unknown | Fix the command line |
+| 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than your `--vkey` | Check the id you pinned. If it is right, the proof was made by another program: reject it |
+| 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16, also a proof for another program id | Have the directory sent again; check that both sides built the same commit |
+| 5 | `REJECTED: the proof is valid but proves a different statement:` | A real proof of something else. The lines that follow name each field that differs | See below |
+
+Fields named at exit 5:
+
+- `target`: the proof is for another theorem name.
+- `statement_digest`: your Challenge states something else than the prover's did. This covers the
+  theorem's type and every definition it uses, including those in local modules. Binder names do
+  not count.
+- `public_env_root`: the public environments differ. Compare with the prover: toolchain,
+  `lake-manifest.json`, the Challenge's imports and the local modules among them, the
+  `--public-module` list, the `pico-lean` commit, and the platform the libraries were built on.
+- `verifier_challenge`: the proof was not made for the value you passed: a wrong value, or a replay.
+- `axiom_whitelist_digest`: the prover gave the guest another list of admitted axioms than the
+  three above. Reject it.
+- `checker_id`, `lean_export_format`, or `committed bytes` with `undecodable`: the guest behind
+  your `--vkey` and your `pico-lean` build are not of the same version.

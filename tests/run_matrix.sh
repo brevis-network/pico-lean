@@ -329,6 +329,19 @@ bundle_edit() { # in out offset-in-decompressed-body  (flip one byte of the binc
   cat "$t/hdr" "$t/body2.zst" >"$2"; rm -rf "$t"; }
 copy_pub() { rm -rf "$2"; cp -r "$1" "$2"; }
 
+# ---- shipped example proofs (EP, fast: verify only): every proof in examples/proofs.tsv verifies, against the
+# example's own Challenge, under the program id the README states.
+EXAMPLES=$HERE/../examples
+README_VK=$(grep -oE '^0x[0-9a-f]{64}$' "$HERE/../README.md" | head -1)
+has_packages() { [[ -f $1 ]] && python3 -I -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1])).get("packages"))' "$1"; }
+while IFS=$'\t' read -r -u 3 ex thm chal _ vc _; do
+  [[ -z $ex || $ex == \#* ]] && continue
+  want "EP:$ex" fast || continue
+  if has_packages "$EXAMPLES/$ex/lake-manifest.json" && [[ ! -d $EXAMPLES/$ex/.lake/packages ]]; then
+    record "EP:$ex" ACCEPT SKIP "lake dependencies not fetched (run \`lake exe cache get\` in examples/$ex)"; continue; fi
+  verify_case "EP:$ex" ACCEPT "$EXAMPLES/$ex/proof/public" "$EXAMPLES/$ex" "$chal" "$thm" "$README_VK" "$NONCE_FLAG" "$vc"
+done 3<"$EXAMPLES/proofs.tsv"
+
 if [[ $TIER == slow || $TIER == all ]] && [[ P1 =~ $ONLY || N1 =~ $ONLY || . == "$ONLY" ]]; then
   VK=$("$PL" vkey | grep -oE '0x[0-9a-f]{64}' | head -1)
   echo "vkey: $VK" | tee -a "$RESULTS"

@@ -2,7 +2,8 @@
 
 How `pico-lean` is put together: who runs what, what crosses from the prover to the verifier, what
 each side has to trust, and where each piece lives in the code. [README.md](README.md) covers
-installation and usage; this file assumes you have read its "How it works" section.
+installation and usage, [VERIFYING.md](VERIFYING.md) the verifier's steps; this file assumes you
+have read the README's "How it works" section.
 
 ## The idea in one paragraph
 
@@ -52,7 +53,7 @@ prover.
 | `guest/src/main.rs` | The guest program: about 20 lines that read the input, call `check_export`, and commit or panic. |
 | `guest/vendor/nanoda_lib/` | Vendored nanoda_lib at `7aa17cf`, with the one patch in [`guest/vendor/PATCHES.md`](guest/vendor/PATCHES.md). |
 | `guest/elf/pico-lean-guest.elf` | The prebuilt guest; `pico-lean/build.rs` embeds it into the CLI. |
-| `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. |
+| `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. Those listed in `proofs.tsv` also ship a proof in `proof/public/`, made by `regen-proofs.sh`. |
 | `env-roots/` | The recorded public-environment roots of the examples (`roots.json`) and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
 | `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 test, Lean fixtures and export generators. |
 | `bench/` | Phase-by-phase measurement of one sample ([`bench/README.md`](bench/README.md)). |
@@ -178,8 +179,8 @@ trace, and so its public commitments, different for every proof.
 4. Print the theorem's type, pretty-printed from the verifier's own export (`pretty::target_type`),
    and `VERIFIED`.
 
-`statement.json` is never read. The exit codes (`verify::Failure::exit_code`) are listed in the
-README.
+`statement.json` is never read. The exit codes (`verify::Failure::exit_code`) are listed in
+[VERIFYING.md](VERIFYING.md#failures).
 
 ## Data formats
 
@@ -370,10 +371,11 @@ own project from source, start without `.lake`, do not run `lake exe cache get`,
 `pico-lean` never runs `leanchecker`. To run it yourself, in the Challenge's project:
 
 ```sh
-lake env leanchecker --fresh NonceReuseCost.Challenge   # the Challenge's module name
+lake env leanchecker --fresh NonceReuseCost.Challenge
 ```
 
-This replays every constant the Challenge's module imports or declares, Lean core included, into
+`NonceReuseCost.Challenge` is the Challenge's module name. This replays every constant the Challenge's
+module imports or declares, Lean core included, into
 an empty kernel environment; unsafe and partial constants are skipped. Run it again for each
 `--public-module`. For an environment of about 309,000 leaves (Lean core, Mathlib and EthLib) it
 takes about 5 minutes on one core and 3 GB of memory.
@@ -470,11 +472,23 @@ change), which changes `checker_id` and so the committed statement. After rebuil
 over `guest/elf/pico-lean-guest.elf` and update the id in the README; see the README's "Do I need to
 install Pico?" for the build and reproducibility notes.
 
+A new program id also invalidates the example proofs shipped in `examples/*/proof/public`, each of
+which is bound to the id it was made under. Regenerate them in the same change, with a `pico-lean`
+that embeds the new guest: `examples/regen-proofs.sh` proves every example listed in
+`examples/proofs.tsv` and replaces its proof. With a CUDA build, `PL_PROVE_ARGS=--gpu` makes the
+four proofs in about 10 minutes on one card. A shipped proof also goes stale when its example's
+Challenge, another `.lean` file beside it except the proof file, its lakefile, `lean-toolchain` or
+`lake-manifest.json` changes: `proofs.tsv` records a digest of those files for each proof, and the
+script writes it. `cargo test` fails when the id or any of those files changed. The matrix cases
+EP fail when a proof no longer verifies: another id, another statement or another public
+environment.
+
 ## Tests
 
 - **Unit tests:** `cargo test` at the repository root runs the CLI's tests and the statement crate's
   tests (`guest/statement/src/tests.rs` and `guest/statement/tests/`, whose `upstream/` directory holds
-  reproducers of nanoda upstream issues).
+  reproducers of nanoda upstream issues). One CLI test checks every shipped example proof against
+  the program id the README states and against the recorded digest of its example's inputs.
 - **Test matrix:** [`tests/MATRIX.md`](tests/MATRIX.md) lists every positive and negative case and
   the layer that must reject it; `tests/run_matrix.sh` drives them through the CLI and needs a
   `pico-lean` built with `--features test-faults` (below).
@@ -522,3 +536,5 @@ of the matrix.
    Challenge imports and of their lakefile. `python3 env-roots/check.py --entry <name>` prints
    the entry completed (root modules, package revisions, hashes, leaf count, root, command).
    Paste it, then run `python3 env-roots/check.py <name>`.
+5. To ship a proof of it, add a line to `examples/proofs.tsv` and run
+   `examples/regen-proofs.sh <example>`.
