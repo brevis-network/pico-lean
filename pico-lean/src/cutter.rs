@@ -721,7 +721,8 @@ pub fn describe(
             e.heap.div_ceil(1 << 20),
         ));
     }
-    // No count of entries: it is the number of private declarations, established plus assumed.
+    // The number of list entries is not printed: with one leaf it is the number of private
+    // declarations. It is in the plan's file.
     out.push(format!(
         "  aggregator: about {} cycles; its proof takes about {} more per leaf on a CPU host",
         millions(agg.cycles),
@@ -1403,8 +1404,16 @@ pub(crate) mod tests {
         let lines = describe("split plan", &estimates, planned(&estimates), &agg, &b);
         assert!(!lines[2].contains("over the budget"), "{}", lines[2]);
         assert!(lines[1].contains("0.0M of it loading"), "{}", lines[1]);
+        // The aggregator's line gives no count of list entries: with one leaf that is the
+        // number of private declarations.
         assert!(
-            lines[3].contains("aggregator: about") && !lines[3].contains("entries"),
+            lines[3].starts_with("  aggregator: about ") && !lines[3].contains("entries"),
+            "{}",
+            lines[3]
+        );
+        let cycles = crate::prove::millions(agg.cycles);
+        assert!(
+            lines[3].contains(&format!("about {cycles} cycles;")),
             "{}",
             lines[3]
         );
