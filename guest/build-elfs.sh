@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build the three guest ELFs from source into guest/elf/, in the order the programs need: the
+# Build the four guest ELFs from source into guest/elf/, in the order the programs need: the
 # leaf first, then the aggregator, whose source holds the leaf's program id
-# (agg/src/leaf_id.rs), then the single-run guest. Then run the tests of the ELFs just built
-# (guest/elf-tests): a rebuild is not done until they pass.
+# (agg/src/leaf_id.rs), then the single-run guest and the second guest (`--checker both`). Then
+# run the tests of the ELFs just built (guest/elf-tests): a rebuild is not done until they pass.
 #
 #   guest/build-elfs.sh           build; agg/src/leaf_id.rs is written from the leaf ELF
 #   guest/build-elfs.sh --check   build, and fail if an ELF, the leaf id or the lock file
@@ -42,11 +42,12 @@ pub const LEAF_ID: [u32; 8] = [
 ];
 EOF
 
-# The aggregator, then the single-run guest.
+# The aggregator, then the single-run guest and the second guest.
 cargo pico build --path agg --output-directory ../elf --elf-name pico-lean-agg.elf
 cargo pico build --path . --output-directory elf --elf-name pico-lean-guest.elf
+cargo pico build --path both --output-directory ../elf --elf-name pico-lean-guest-both.elf
 
-for elf in pico-lean-guest.elf pico-lean-leaf.elf pico-lean-agg.elf; do
+for elf in pico-lean-guest.elf pico-lean-guest-both.elf pico-lean-leaf.elf pico-lean-agg.elf; do
   echo "$("${vkey[@]}" "elf/$elf")  $elf  sha256 $(sha256sum "elf/$elf" | cut -d' ' -f1)"
 done
 
@@ -56,14 +57,15 @@ if $check; then
     echo "the build differs from what is committed (see above)" >&2
     exit 1
   fi
-  if [[ -n $(git status --porcelain -- elf/pico-lean-guest.elf elf/pico-lean-leaf.elf elf/pico-lean-agg.elf agg/src/leaf_id.rs Cargo.lock) ]]; then
+  if [[ -n $(git status --porcelain -- elf/pico-lean-guest.elf elf/pico-lean-guest-both.elf elf/pico-lean-leaf.elf elf/pico-lean-agg.elf agg/src/leaf_id.rs Cargo.lock) ]]; then
     echo "an ELF, the leaf id or the lock file is not committed" >&2
     exit 1
   fi
-  echo "the three ELFs, the leaf id and the lock file are the committed ones"
+  echo "the four ELFs, the leaf id and the lock file are the committed ones"
 fi
 
-# The tests of these ELFs. Two of them are the condition for an aggregator id to be used: each
+# The tests of the single-run, leaf and aggregator ELFs (the second guest has its own, in
+# guest/conron). Two of them are the condition for an aggregator id to be used: each
 # ELF commits and halts only through the SDK's halt (so a run that commits its output has also
 # committed a digest of its claims), and the digest the aggregator ELF commits in the emulator
 # is the fold of the leaf ELF's own runs (so that digest holds the claims).
