@@ -412,7 +412,7 @@ The build writes `libgpu_api.so` to the root of Cargo's checkout of Pico
 CUDA libraries are. Point the loader at both before proving:
 
 ```sh
-export LD_LIBRARY_PATH=$(dirname $(ls $CARGO_HOME/git/checkouts/pico-*/88ae199/libgpu_api.so)):$C/lib64:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/88ae199/libgpu_api.so)):$C/lib64:$LD_LIBRARY_PATH
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
