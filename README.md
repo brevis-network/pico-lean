@@ -276,8 +276,8 @@ before nanoda does:
 |---|---|---|
 | `quick` | 1.41M (1) | 3.56M (1) |
 | `sum-list-reverse` | 133M (16) | 198M (24) |
-| `ethlib-smart-mov` | 580M (71) | - |
-| `ethlib-nonce-reuse` | 510M (62) | - |
+| `ethlib-smart-mov` | 580M (71) | 847M (102) |
+| `ethlib-nonce-reuse` | 510M (62) | 668M (81) |
 
 Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` peaks at 42 GB,
 against 33 GB with the default guest.
@@ -550,7 +550,8 @@ CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 
 A 32 GB card fits every example above (29 GB used). Other cards are untested.
 
-That figure is for the default guest; `--checker both` on a GPU is untested.
+With `--checker both` the card's use is the same, 29 GB, on `quick`, `sum-list-reverse` and
+`ethlib-nonce-reuse`; `ethlib-smart-mov` with it was not proved on a GPU.
 
 ### Memory
 
