@@ -75,6 +75,8 @@ pub struct Stats {
     pub heap_peak: u64,
     /// Bytes requested by alloc and realloc: a measure of the checker's work.
     pub bytes: u64,
+    /// How many requests those were.
+    pub requests: u64,
 }
 
 struct Model {
@@ -90,6 +92,7 @@ struct Model {
     last: usize,
     last_end: u64,
     bytes: u64,
+    requests: u64,
     /// Bytes requested and not freed yet, and their highest value since the last [`mark`].
     live: u64,
     live_peak: u64,
@@ -111,6 +114,7 @@ impl Model {
             last: 0,
             last_end: 0,
             bytes: 0,
+            requests: 0,
             live: 0,
             live_peak: 0,
             stack: (0, 0),
@@ -122,6 +126,7 @@ impl Model {
     /// whose stack pointer is about `sp`.
     fn requested(&mut self, size: usize, freed: usize, sp: usize) {
         self.bytes += size as u64;
+        self.requests += 1;
         self.live = (self.live + size as u64).saturating_sub(freed as u64);
         self.live_peak = self.live_peak.max(self.live);
         if sp >= self.stack.0 && sp < self.stack.1 && sp < self.stack_low {
@@ -403,8 +408,9 @@ fn stack_pointer() -> usize {
 /// The model's counters at one moment of a profile run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mark {
-    /// Bytes requested so far.
+    /// Bytes requested so far, and in how many requests.
     pub bytes: u64,
+    pub requests: u64,
     /// The model's bump pointer: the guest heap taken so far.
     pub bump: u64,
     /// Bytes requested and not freed.
@@ -421,6 +427,7 @@ pub fn mark() -> Mark {
     with_model(|m| {
         let mark = Mark {
             bytes: m.bytes,
+            requests: m.requests,
             bump: m.bump,
             live: m.live,
             live_peak: m.live_peak,
@@ -463,6 +470,7 @@ pub fn stop() -> Stats {
         Stats {
             heap_peak: m.bump,
             bytes: m.bytes,
+            requests: m.requests,
         }
     })
 }
@@ -592,6 +600,7 @@ mod tests {
         m.requested(100, 0, 0);
         m.requested(50, 0, 0);
         assert_eq!((m.bytes, m.live, m.live_peak), (150, 150, 150));
+        assert_eq!(m.requests, 2);
         // A realloc from 50 to 80 bytes requests 80 and gives 50 back.
         m.requested(80, 50, 0);
         assert_eq!((m.bytes, m.live, m.live_peak), (230, 180, 180));

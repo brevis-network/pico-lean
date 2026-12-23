@@ -6,17 +6,26 @@
 //! statement crate offers to host builds it reads the allocator model's counters before and
 //! after each private declaration. From these rows `table.rs` makes the cutter's table.
 //!
-//! The observer is told an index and nothing else, and the rows are kept in memory reserved
-//! before the model starts, so the run requests what the guest requests.
+//! It also records which declarations each check looks up in the environment, through the
+//! recorder the vendored checker has in host builds: a leaf has to be given those and no others.
+//!
+//! The observer is told an index and nothing else, the rows and the recorder's memory are
+//! reserved before the model starts, and the lookups go straight to a file, so the run requests
+//! what the guest requests.
 
-use std::{path::Path, process::Command, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::{
     heapsim::{self, Mark},
     precheck,
-    stmt::{self, CheckEvent},
+    stmt::{self, pubenv::lookup::Lookups, CheckEvent},
 };
 
 /// The stack of the thread the profiled check runs on. The guest has 8 MiB; a check that is
@@ -28,8 +37,9 @@ const STACK: usize = 1 << 30;
 pub struct Row {
     /// The declaration's index in the export.
     pub index: u64,
-    /// Bytes requested while it was checked.
+    /// Bytes requested while it was checked, and in how many requests.
     pub bytes: u64,
+    pub requests: u64,
     /// Bytes live before its check, and the most live during it.
     pub live_before: u64,
     pub live_peak: u64,
@@ -49,38 +59,59 @@ pub struct Profile {
     /// rules were checked, just before type checking.
     pub loaded: Mark,
     pub ready: Mark,
-    /// The whole run: the guest heap it would take, and the bytes it requested.
+    /// The whole run: the guest heap it would take, the bytes it requested, in how many requests.
     pub heap_peak: u64,
     pub bytes: u64,
+    pub requests: u64,
     /// One row per private declaration, in checked order.
     pub rows: Vec<Row>,
+    /// Per row: the declarations its check looked up, by their index in the export.
+    pub lookups: Vec<Vec<u32>>,
 }
 
 impl Profile {
     fn encode(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
-        let phase = |m: &Mark| format!("{} {} {}", m.bytes, m.bump, m.live);
+        let phase = |m: &Mark| format!("{} {} {} {}", m.bytes, m.requests, m.bump, m.live);
         writeln!(out, "statement {}", hex::encode(&self.statement)).unwrap();
-        writeln!(out, "total {} {}", self.heap_peak, self.bytes).unwrap();
+        writeln!(
+            out,
+            "total {} {} {}",
+            self.heap_peak, self.bytes, self.requests
+        )
+        .unwrap();
         writeln!(out, "loaded {}", phase(&self.loaded)).unwrap();
         writeln!(out, "ready {}", phase(&self.ready)).unwrap();
         for r in &self.rows {
             writeln!(
                 out,
-                "row {} {} {} {} {} {} {}",
-                r.index, r.bytes, r.live_before, r.live_peak, r.bump_before, r.bump_after, r.stack
+                "row {} {} {} {} {} {} {} {}",
+                r.index,
+                r.bytes,
+                r.requests,
+                r.live_before,
+                r.live_peak,
+                r.bump_before,
+                r.bump_after,
+                r.stack
             )
             .unwrap();
         }
         out
     }
 
-    /// The profile a child wrote to `path`.
+    /// The profile a child wrote to `path`, with the lookups it wrote beside it.
     pub fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("the profile wrote no `{}`", path.display()))?;
-        Self::decode(&text).with_context(|| format!("`{}`", path.display()))
+        let mut profile = Self::decode(&text).with_context(|| format!("`{}`", path.display()))?;
+        let lookups = lookups_path(path);
+        let bytes = std::fs::read(&lookups)
+            .with_context(|| format!("the profile wrote no `{}`", lookups.display()))?;
+        profile.lookups = decode_lookups(&bytes, &profile.rows)
+            .with_context(|| format!("`{}`", lookups.display()))?;
+        Ok(profile)
     }
 
     fn decode(text: &str) -> Result<Self> {
@@ -94,11 +125,12 @@ impl Profile {
                     .collect()
             };
             let phase = |n: Vec<u64>| -> Result<Mark> {
-                ensure!(n.len() == 3, "a phase line has three numbers");
+                ensure!(n.len() == 4, "a phase line has four numbers");
                 Ok(Mark {
                     bytes: n[0],
-                    bump: n[1],
-                    live: n[2],
+                    requests: n[1],
+                    bump: n[2],
+                    live: n[3],
                     ..Mark::default()
                 })
             };
@@ -109,8 +141,8 @@ impl Profile {
                 }
                 "total" => {
                     let n = numbers()?;
-                    ensure!(n.len() == 2, "the total line has two numbers");
-                    (p.heap_peak, p.bytes) = (n[0], n[1]);
+                    ensure!(n.len() == 3, "the total line has three numbers");
+                    (p.heap_peak, p.bytes, p.requests) = (n[0], n[1], n[2]);
                     seen[1] = true;
                 }
                 "loaded" => {
@@ -123,15 +155,16 @@ impl Profile {
                 }
                 "row" => {
                     let n = numbers()?;
-                    ensure!(n.len() == 7, "a row has seven numbers");
+                    ensure!(n.len() == 8, "a row has eight numbers");
                     p.rows.push(Row {
                         index: n[0],
                         bytes: n[1],
-                        live_before: n[2],
-                        live_peak: n[3],
-                        bump_before: n[4],
-                        bump_after: n[5],
-                        stack: n[6],
+                        requests: n[2],
+                        live_before: n[3],
+                        live_peak: n[4],
+                        bump_before: n[5],
+                        bump_after: n[6],
+                        stack: n[7],
                     });
                 }
                 other => bail!("unknown line `{other}`"),
@@ -140,6 +173,53 @@ impl Profile {
         ensure!(seen == [true; 4], "the profile is incomplete");
         Ok(p)
     }
+}
+
+/// Where the lookups of the profile at `profile` are: one record per checked declaration.
+fn lookups_path(profile: &Path) -> PathBuf {
+    let mut name = profile.as_os_str().to_owned();
+    name.push(".lookups");
+    PathBuf::from(name)
+}
+
+/// One record of the lookups file: the index of the declaration that was checked, how many
+/// declarations its check looked up, and their indices, all `u32` little-endian. Written in
+/// pieces from a buffer on the stack: nothing here reaches the allocator.
+fn write_lookups(mut file: &std::fs::File, checked: u32, found: &[u32]) -> std::io::Result<()> {
+    let mut buffer = [0u8; 4096];
+    let mut used = 0;
+    let header = [checked, found.len() as u32];
+    for word in header.iter().chain(found) {
+        if used == buffer.len() {
+            file.write_all(&buffer)?;
+            used = 0;
+        }
+        buffer[used..used + 4].copy_from_slice(&word.to_le_bytes());
+        used += 4;
+    }
+    file.write_all(&buffer[..used])
+}
+
+/// The lookups of every row, from the file [`write_lookups`] wrote: its records must be those of
+/// `rows`, in order.
+fn decode_lookups(bytes: &[u8], rows: &[Row]) -> Result<Vec<Vec<u32>>> {
+    ensure!(bytes.len() % 4 == 0, "a cut-off word");
+    let mut words = bytes
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (checked, count) = (words.next(), words.next());
+        ensure!(
+            checked.map(u64::from) == Some(row.index),
+            "a record for another declaration than the profile's row"
+        );
+        let found: Vec<u32> = words.by_ref().take(count.unwrap_or(0) as usize).collect();
+        ensure!(Some(found.len() as u32) == count, "a cut-off record");
+        out.push(found);
+    }
+    ensure!(words.next().is_none(), "records past the profile's rows");
+    Ok(out)
 }
 
 /// Run [`profile_in_process`] in a child on the unsplit guest input and read its rows from
@@ -179,49 +259,71 @@ pub fn run(
 }
 
 /// The child: the unsplit check under the allocator model without a limit, measured around each
-/// private declaration; the profile goes to `out`.
+/// private declaration; the profile goes to `out`, the lookups of every check beside it.
 pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &Path) -> Result<()> {
-    // One row per private name at most. Counted, and the rows reserved, before the model starts.
-    let private = stmt::decode_witness(&std::fs::read(witness)?)?
-        .private
-        .len();
+    // One witness entry per declaration name, and at most one row per private name. Counted, and
+    // the rows and the recorder reserved, before the model starts.
+    let (public, private) = {
+        let w = stmt::decode_witness(&std::fs::read(witness)?)?;
+        (w.public.len(), w.private.len())
+    };
     let mut rows: Vec<Row> = Vec::with_capacity(private);
+    let mut lookups = Lookups::new(public + private);
+    let lookups_file = std::fs::File::create(lookups_path(out))?;
     let (export, request, witness) = (export.to_owned(), request.to_owned(), witness.to_owned());
     let check = move || -> Result<Profile> {
         let (mut loaded, mut ready, mut before) =
             (Mark::default(), Mark::default(), Mark::default());
+        let mut written = Ok(());
         heapsim::start(0);
         heapsim::track_stack(STACK);
         let export = std::fs::read(export)?;
         let request = stmt::decode_request(&std::fs::read(request)?)?;
         let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
-        let statement =
+        let statement = lookups.record(|| {
             stmt::check_export_binary_observed(&request, &export, &witness, &mut |event| {
                 let now = heapsim::mark();
                 match event {
                     CheckEvent::Loaded => loaded = now,
                     CheckEvent::Ready => ready = now,
-                    CheckEvent::Before(_) => before = now,
-                    // Within the reserved capacity, so this does not reach the allocator.
-                    CheckEvent::After(index) => rows.push(Row {
-                        index: index as u64,
-                        bytes: now.bytes - before.bytes,
-                        live_before: before.live,
-                        live_peak: now.live_peak,
-                        bump_before: before.bump,
-                        bump_after: now.bump,
-                        stack: now.stack,
-                    }),
+                    CheckEvent::Before(_) => {
+                        // What was looked up before this check is not this check's.
+                        Lookups::take(|_| {});
+                        before = now;
+                    }
+                    CheckEvent::After(index) => {
+                        Lookups::take(|found| {
+                            let record = write_lookups(&lookups_file, index as u32, found);
+                            if written.is_ok() {
+                                written = record;
+                            }
+                        });
+                        // Within the reserved capacity, so this does not reach the allocator.
+                        rows.push(Row {
+                            index: index as u64,
+                            bytes: now.bytes - before.bytes,
+                            requests: now.requests - before.requests,
+                            live_before: before.live,
+                            live_peak: now.live_peak,
+                            bump_before: before.bump,
+                            bump_after: now.bump,
+                            stack: now.stack,
+                        })
+                    }
                 }
-            })?;
+            })
+        })?;
         let stats = heapsim::stop();
+        written.context("cannot write the lookups")?;
         Ok(Profile {
             statement: statement.encode(),
             loaded,
             ready,
             heap_peak: stats.heap_peak,
             bytes: stats.bytes,
+            requests: stats.requests,
             rows,
+            lookups: Vec::new(),
         })
     };
     let thread = std::thread::Builder::new()
@@ -242,28 +344,31 @@ pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &P
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_profile_reads_back_as_written_and_a_cut_off_one_is_refused() {
-        let p = Profile {
+    fn profile() -> Profile {
+        Profile {
             statement: vec![2, 0, 0, 0, 9],
             loaded: Mark {
                 bytes: 10,
+                requests: 3,
                 bump: 20,
                 live: 5,
                 ..Mark::default()
             },
             ready: Mark {
                 bytes: 30,
+                requests: 4,
                 bump: 40,
                 live: 6,
                 ..Mark::default()
             },
             heap_peak: 99,
             bytes: 1234,
+            requests: 56,
             rows: vec![
                 Row {
                     index: 3,
                     bytes: 100,
+                    requests: 7,
                     live_before: 6,
                     live_peak: 60,
                     bump_before: 40,
@@ -275,7 +380,13 @@ mod tests {
                     ..Row::default()
                 },
             ],
-        };
+            lookups: vec![],
+        }
+    }
+
+    #[test]
+    fn a_profile_reads_back_as_written_and_a_cut_off_one_is_refused() {
+        let p = profile();
         let text = p.encode();
         assert_eq!(Profile::decode(&text).unwrap(), p);
         // Without its `ready` line the file is not a profile.
@@ -287,5 +398,41 @@ mod tests {
         assert!(Profile::decode(&cut).is_err());
         assert!(Profile::decode(&text.replace("row 3 100", "row 3 x")).is_err());
         assert!(Profile::decode(&text.replace("row 7 0", "row 7")).is_err());
+    }
+
+    #[test]
+    fn the_lookups_of_every_check_read_back_beside_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.txt");
+        let mut p = profile();
+        std::fs::write(&path, p.encode()).unwrap();
+        // More lookups than one buffer holds, to cross its edge.
+        let many: Vec<u32> = (0..3000).collect();
+        let file = std::fs::File::create(lookups_path(&path)).unwrap();
+        write_lookups(&file, 3, &many).unwrap();
+        write_lookups(&file, 7, &[5, 1]).unwrap();
+        drop(file);
+        p.lookups = vec![many, vec![5, 1]];
+        assert_eq!(Profile::read(&path).unwrap(), p);
+        // A record for a declaration the profile has no row for, in order, is refused.
+        let file = std::fs::File::create(lookups_path(&path)).unwrap();
+        write_lookups(&file, 7, &[5]).unwrap();
+        write_lookups(&file, 3, &[]).unwrap();
+        drop(file);
+        assert!(Profile::read(&path).is_err());
+        // So is a file that stops inside a record, and one with a record too many.
+        let whole = {
+            let file = std::fs::File::create(lookups_path(&path)).unwrap();
+            write_lookups(&file, 3, &[9, 8]).unwrap();
+            write_lookups(&file, 7, &[]).unwrap();
+            std::fs::read(lookups_path(&path)).unwrap()
+        };
+        assert_eq!(Profile::read(&path).unwrap().lookups, [vec![9, 8], vec![]]);
+        std::fs::write(lookups_path(&path), &whole[..12]).unwrap();
+        assert!(Profile::read(&path).is_err());
+        let mut longer = whole.clone();
+        longer.extend_from_slice(&[0; 8]);
+        std::fs::write(lookups_path(&path), longer).unwrap();
+        assert!(Profile::read(&path).is_err());
     }
 }
