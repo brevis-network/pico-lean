@@ -441,6 +441,11 @@ When RAM is below the peak for the chosen settings, `prove` warns that the run w
 `prove` prints the settings it chose before proving. `MEMORY_POOL_SIZE` and the GPU event pool
 affect CUDA builds only.
 
+For CPU proving on Linux, `cargo install --locked --path pico-lean --features jemalloc`
+builds the CLI with jemalloc in place of the default system allocator. It can reduce peak
+resident memory across chunks at the cost of longer proving times. The precheck still models
+the guest heap. The guest ELF, program id and automatic memory estimates stay the same.
+
 Linux: very large dependencies like Mathlib may need a higher `vm.max_map_count` than the default
 65530 (importing Mathlib alone takes about 58k memory maps), e.g.
 `sudo sysctl -w vm.max_map_count=1048576`. Otherwise `leanexport` fails with "failed to read file";
