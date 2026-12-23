@@ -1,23 +1,51 @@
 //! Where the proofs of a split are made: one proof per leaf, then the aggregator's over them.
 //!
-//! NOT IN THIS BUILD. The leaf and aggregator guest programs do not exist yet, so the two
-//! functions that prove, [`prove_leaf`] and [`prove_aggregator`], only say so. Everything
-//! around them is in place: [`prove`] walks a checked split, hands each leaf's input and then
-//! the aggregator's to them, and returns what `prove.rs` writes to `public/`. Each of the two
-//! takes bytes and returns bytes, so that either Pico's SDK or a tree built from `pico-vm` can
-//! sit behind it.
+//! [`prove_leaf`] takes a leaf's input to its complete combine root with Pico's SDK and returns
+//! the root as the SDK exports it. [`prove_aggregator`] takes the aggregator's input and the
+//! leaves' roots and returns the COMPRESS proof of the aggregator, whose tree holds one deferred
+//! node per leaf root.
+//!
+//! Around them, [`prove_leaves`] proves the leaves of a checked split from the inputs stored
+//! under `private/split/` and keeps each leaf's root in the leaf's directory, and [`aggregate`]
+//! reads those files back, holds what the aggregator will claim against them, and proves the
+//! aggregator. The two are separate steps on purpose: leaves can be proved one at a time, in any
+//! order and in several invocations, and the aggregator later from the files.
+//!
+//! The leaf and the aggregator are the programs embedded in this binary. No program id is
+//! written here: each is computed from its ELF.
 
-use std::path::Path;
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Instant,
+};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
+use pico_mle_core::p3_field::PrimeField32;
+use pico_prover::{Prover, Stdin};
+use pico_verifier::envelope::decode_root_proof_v3;
+use pico_vm::mle::machine::{
+    convert::ProofWithVk,
+    exe::RiscvVmVk,
+    vk_bundle::{encode_vk_bundle_v3, riscv_vm_vk_for_elf},
+};
 
-use crate::{leaf, split::Checked};
+use crate::{
+    aggtree::{self, RootFacts, Unchecked},
+    leaf,
+    safety::{self, Terminal},
+    split::Checked,
+    stmt::{self, Claim, LeafProgram},
+    vkey::Program,
+};
 
 /// One leaf's proof: its complete combine root with the key it verifies under, as the
 /// envelope Pico's SDK exports for a root (`Proof::export_v3`), and the bytes the run committed.
 pub struct LeafProof {
     pub root_envelope: Vec<u8>,
     pub committed: Vec<u8>,
+    pub chunk_proofs: Option<usize>,
 }
 
 /// The proof of a split: the aggregator's COMPRESS proof, the bundle that names the
@@ -29,46 +57,588 @@ pub struct AggregatorProof {
     pub committed: Vec<u8>,
 }
 
-const NO_GUESTS: &str = "this build has no leaf or aggregator guest program";
+/// How the proofs of a split are made: the settings of an unsplit proof.
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    /// log2 of the instructions per chunk.
+    pub chunk_log2: u8,
+    /// Chunk and recursion proofs in flight at once.
+    pub concurrency: NonZeroUsize,
+    pub emulation_workers: Option<NonZeroUsize>,
+    /// Testing: host-side checks left out. All off in a release build.
+    pub unchecked: Unchecked,
+}
+
+/// The file of a leaf's directory that holds its proof: the root envelope. Private, as the
+/// leaf's input is: it is a proof about a part of the private Lean proof, and with the leaf's
+/// record it confirms a guess of that part.
+pub const ROOT: &str = "root.v3";
+/// Time and peak memory of every stage, under `private/split/`: one block per invocation.
+pub const STAGES: &str = "stages.tsv";
+const AGG_LOG: &str = "agg-prove.log";
+const LEAF_LOG: &str = "prove.log";
+
+/// The identity of an embedded guest program, computed from its ELF, once per process: it
+/// commits the program's tables, which takes seconds.
+fn vm_vk(program: Program) -> Result<RiscvVmVk> {
+    static LEAF: OnceLock<RiscvVmVk> = OnceLock::new();
+    static AGG: OnceLock<RiscvVmVk> = OnceLock::new();
+    let cell = match program {
+        Program::Leaf => &LEAF,
+        Program::Agg => &AGG,
+        Program::Single => {
+            return riscv_vm_vk_for_elf(program.embedded_elf()?).map_err(anyhow::Error::msg)
+        }
+    };
+    if let Some(vk) = cell.get() {
+        return Ok(vk.clone());
+    }
+    let vk = riscv_vm_vk_for_elf(program.embedded_elf()?).map_err(anyhow::Error::msg)?;
+    Ok(cell.get_or_init(|| vk).clone())
+}
+
+fn id_words(vk: &RiscvVmVk) -> [u32; 8] {
+    vk.digest().map(|word| word.as_canonical_u32())
+}
+
+fn id_hex(id: &[u32; 8]) -> String {
+    let words: String = id.iter().map(|word| format!("{word:08x}")).collect();
+    format!("0x{words}")
+}
+
+/// The bundle a leaf root verifies under: the leaf program's identity and the shipped
+/// whitelist. Made from the embedded leaf ELF, never read from a file beside a proof.
+fn leaf_bundle() -> Result<Vec<u8>> {
+    encode_vk_bundle_v3(&vm_vk(Program::Leaf)?, &*aggtree::shipped_map()?)
+        .map_err(anyhow::Error::msg)
+}
+
+/// The leaf program ready to prove: its keys are made once for all leaves of an invocation.
+pub struct LeafProver {
+    prover: Prover,
+    bundle: Vec<u8>,
+}
+
+impl LeafProver {
+    pub fn new(settings: &Settings) -> Result<Self> {
+        let elf = Program::Leaf.embedded_elf()?;
+        // Whitelist mode, as for an unsplit proof: only its roots can sit under a deferred node
+        // of a whitelist-mode tree.
+        let mut builder = Prover::builder(elf)
+            .shipped_whitelist()
+            .chunk_size(1 << settings.chunk_log2)
+            .concurrency(settings.concurrency);
+        if let Some(n) = settings.emulation_workers {
+            builder = builder.emulation_workers(n);
+        }
+        let prover = builder
+            .build()
+            .map_err(|e| anyhow!("the leaf program could not be set up: {e}"))?;
+        ensure!(
+            prover.program_id().as_words() == id_words(&vm_vk(Program::Leaf)?),
+            "the prover and `pico-lean vkey --program leaf` disagree on the leaf's program id"
+        );
+        let bundle = leaf_bundle()?;
+        ensure!(
+            bundle == prover.vk_bundle()?,
+            "the prover's bundle for the leaf program is not the one made from its ELF"
+        );
+        Ok(Self { prover, bundle })
+    }
+}
 
 /// Prove one leaf: the leaf guest on the four vectors of `input` (salt, request, export,
 /// witness, in that order on its stdin), in whitelist mode, to its complete combine root.
+pub fn prove_leaf(prover: &mut LeafProver, input: [&[u8]; 4]) -> Result<LeafProof> {
+    let mut stdin = Stdin::new();
+    for element in input {
+        stdin.write_bytes(element);
+    }
+    // `Prover::prove` ends at the complete combine root, verified, with the committed bytes
+    // bound to it. On a `cuda` build it runs on the GPU pipeline.
+    let proof = prover
+        .prover
+        .prove(stdin)
+        .map_err(|e| anyhow!("the leaf guest rejected its input or proving failed: {e}"))?;
+    ensure!(
+        proof.binds_complete_execution(),
+        "the leaf's proof does not bind a complete execution"
+    );
+    let (root_envelope, committed) = proof.export_v3()?;
+    // What another process will be given: the envelope's bytes, through the standalone verifier.
+    pico_verifier::verify(&prover.bundle, &root_envelope, &committed)
+        .map_err(|e| anyhow!("the leaf's fresh proof does not verify: {e}"))?;
+    Ok(LeafProof {
+        root_envelope,
+        committed,
+        chunk_proofs: proof.chunk_count(),
+    })
+}
+
+/// Why the leaf proofs given are not the ones the aggregator will claim. `leaf` counts from 0.
+#[derive(Debug)]
+pub struct LeafMismatch {
+    pub leaf: Option<usize>,
+    pub why: String,
+}
+
+/// The claims the aggregator guest will make on `request`, from its own function run natively
+/// with the embedded leaf program's id: `(leaf program id, SHA-256 of the leaf's record)` per
+/// leaf, and the statement it will commit.
+fn native_claims(request: &[u8]) -> Result<stmt::Aggregated> {
+    let request = stmt::decode_agg_request(request)?;
+    let programs = [LeafProgram {
+        leaf_id: id_words(&vm_vk(Program::Leaf)?),
+        checker_id: stmt::checker_id(),
+    }];
+    stmt::aggregate(&programs, &request)
+        .map_err(|e| anyhow!("the aggregator refuses its input: {e}"))
+}
+
+/// Hold the leaf proofs to what the aggregator will claim, before anything is proved: per leaf,
+/// in order, the proof is a complete run of the leaf program that claimed nothing itself, it
+/// committed the record whose SHA-256 the aggregator claims, and it verifies under the leaf
+/// program's identity and the shipped whitelist. Milliseconds per leaf.
 ///
-/// To come: the SDK's `Prover::prove` on the leaf ELF, then `Proof::export_v3`.
-pub fn prove_leaf(input: [&[u8]; 4]) -> Result<LeafProof> {
-    let _ = input;
-    bail!("{NO_GUESTS}")
+/// Pico would refuse each of these too, but late and without naming anything: a claim that no
+/// node backs shows as a root that fails to verify, after the whole tree is proved.
+pub fn check_leaf_roots(claims: &[Claim], roots: &[ProofWithVk]) -> Result<(), LeafMismatch> {
+    let general = |why: String| LeafMismatch { leaf: None, why };
+    if claims.len() != roots.len() {
+        return Err(general(format!(
+            "the aggregator claims {} leaf proof(s) and {} are given",
+            claims.len(),
+            roots.len()
+        )));
+    }
+    let apex = leaf_bundle()
+        .and_then(|bundle| {
+            let bundle = pico_verifier::bundle::decode_vk_bundle_v3(&bundle)?;
+            Ok(pico_verifier::bundle::apex_from_bundle(
+                &bundle,
+                pico_verifier::shipped_vk_root(),
+            )?)
+        })
+        .map_err(|e| general(format!("the leaf program's verifier: {e:#}")))?;
+    let shipped_root = pico_verifier::shipped_vk_root().map(|word| word.as_canonical_u32());
+    for (i, (claim, root)) in claims.iter().zip(roots).enumerate() {
+        let refuse = |why: String| LeafMismatch { leaf: Some(i), why };
+        let facts: RootFacts =
+            aggtree::root_facts(root).map_err(|e| refuse(format!("not a root proof: {e:#}")))?;
+        if facts.program != claim.leaf_id {
+            return Err(refuse(format!(
+                "it is a proof of another program ({}), not of the leaf program ({})",
+                id_hex(&facts.program),
+                id_hex(&claim.leaf_id)
+            )));
+        }
+        if facts.committed_digest != claim.record_digest {
+            let why = match claims
+                .iter()
+                .position(|other| other.record_digest == facts.committed_digest)
+            {
+                Some(j) => format!(
+                    "it is the proof of leaf {}: the leaf proofs are in another order than the \
+                     aggregator claims them",
+                    j + 1
+                ),
+                None => format!(
+                    "it committed another record (SHA-256 {}) than the aggregator claims for \
+                     this leaf ({}): it is from another run, of another proof or under another \
+                     public environment",
+                    hex::encode(facts.committed_digest),
+                    hex::encode(claim.record_digest)
+                ),
+            };
+            return Err(refuse(why));
+        }
+        if !facts.complete {
+            return Err(refuse("it is not the proof of a complete run".into()));
+        }
+        if facts.deferred_digest != [0; 8] {
+            return Err(refuse(
+                "its run claimed other proofs itself, which a leaf never does".into(),
+            ));
+        }
+        if facts.vk_root != shipped_root {
+            return Err(refuse(
+                "it was proved under another whitelist than this build's".into(),
+            ));
+        }
+        apex.verify(root)
+            .map_err(|e| refuse(format!("it does not verify: {e}")))?;
+    }
+    Ok(())
+}
+
+fn decode_roots(leaf_roots: &[Vec<u8>]) -> Result<Vec<ProofWithVk>, LeafMismatch> {
+    leaf_roots
+        .iter()
+        .enumerate()
+        .map(|(i, envelope)| {
+            decode_root_proof_v3(envelope).map_err(|e| LeafMismatch {
+                leaf: Some(i),
+                why: format!("it does not decode as a root proof: {e}"),
+            })
+        })
+        .collect()
 }
 
 /// Prove the aggregator: the aggregator guest on `request` (its one input vector), with one
 /// deferred node per claim over `leaf_roots`, the leaves' root envelopes in the order of the
 /// request's leaves, to COMPRESS.
 ///
-/// To come: the SDK's entry point for a run with sub-proofs; until the pinned Pico has one, the
-/// tree built from `pico-vm` (emulate, prove the chunks, one deferred node per root, the
-/// combine tree with the chain's end in every convert leaf, compress).
-pub fn prove_aggregator(request: &[u8], leaf_roots: &[Vec<u8>]) -> Result<AggregatorProof> {
-    let _ = (request, leaf_roots);
-    bail!("{NO_GUESTS}")
+/// The pinned Pico SDK has no entry point for a run with sub-proofs, so the tree is built in
+/// `aggtree` from `pico-vm`'s machines. When the SDK has one, the call of `aggtree::prove`
+/// below becomes that call (`request` as the guest's stdin, `leaf_roots` as they are, the
+/// COMPRESS phase), `aggtree.rs` goes, and the checks before and after it stay.
+///
+/// `stage` is told each stage of the proof as it starts.
+pub fn prove_aggregator(
+    settings: &Settings,
+    request: &[u8],
+    leaf_roots: &[Vec<u8>],
+    stage: &mut dyn FnMut(&'static str, String),
+) -> Result<AggregatorProof> {
+    refuse_gpu_build()?;
+    let aggregated = native_claims(request)?;
+    let named = |m: LeafMismatch| match m.leaf {
+        Some(i) => anyhow!("the proof given for leaf {}: {}", i + 1, m.why),
+        None => anyhow!("{}", m.why),
+    };
+    let roots = decode_roots(leaf_roots).map_err(named)?;
+    if !settings.unchecked.own {
+        check_leaf_roots(&aggregated.claims, &roots).map_err(named)?;
+    }
+
+    let output = aggtree::prove(
+        &aggtree::Input {
+            elf: Program::Agg.embedded_elf()?,
+            stdin: &[request],
+            sub_proofs: &roots,
+            chunk_size: 1 << settings.chunk_log2,
+            concurrency: settings.concurrency,
+            unchecked: settings.unchecked,
+        },
+        stage,
+    )?;
+
+    ensure!(
+        output.program == id_words(&vm_vk(Program::Agg)?),
+        "the proof is not of the embedded aggregator program"
+    );
+    ensure!(
+        output.committed == aggregated.statement.encode(),
+        "the aggregator guest committed another statement than its function returns natively"
+    );
+    Ok(AggregatorProof {
+        envelope: output.envelope,
+        vk_bundle: output.vk_bundle,
+        committed: output.committed,
+    })
 }
 
-/// Prove a split whose native check passed: every leaf, each held to the record its native run
-/// returned, then the aggregator over the leaves' roots. `dir` is `private/split/`, where the
-/// leaf prechecks left each leaf's input; the salts in those files are the ones in the records.
-pub fn prove(checked: &Checked, dir: &Path) -> Result<AggregatorProof> {
-    let mut roots = Vec::with_capacity(checked.leaves.len());
-    for (i, done) in checked.leaves.iter().enumerate() {
-        let input = leaf::read_input(&leaf::leaf_dir(dir, &done.units))
-            .with_context(|| format!("the input of leaf {}", i + 1))?;
-        let proof = prove_leaf([&input[0], &input[1], &input[2], &input[3]])?;
-        ensure!(
-            proof.committed == done.checked.record.encode(),
-            "leaf {} committed another record than its native check returned",
-            i + 1
-        );
-        roots.push(proof.root_envelope);
+/// The aggregator's tree is built for a CPU build. A `cuda` build of Pico proves the RISC-V
+/// chunks and compress on a card, which needs device set-up the SDK does inside its own
+/// `Prover` and this path does not have; nothing of it is tried here.
+pub fn refuse_gpu_build() -> Result<()> {
+    ensure!(
+        !cfg!(feature = "cuda"),
+        "the aggregator's proof is made by a pico-lean built without `cuda`: run `pico-lean \
+         aggregate <OUT>` with a CPU build. The leaf proofs are files under <OUT>/private/split \
+         and are the same for both builds"
+    );
+    Ok(())
+}
+
+/// Testing: what is done to the leaf proofs between the leaves and the aggregator, so that the
+/// aggregator is given proofs it does not claim. Empty outside the negative tests.
+#[derive(Clone, Debug, Default)]
+pub struct RootFaults {
+    /// Give this file as the proof of leaf `n` (from 1).
+    pub replace: Vec<(usize, PathBuf)>,
+    /// Exchange the proofs of two leaves.
+    pub swap: Option<(usize, usize)>,
+    /// Leave out the proof of a leaf.
+    pub drop: Option<usize>,
+}
+
+impl RootFaults {
+    fn apply(&self, roots: &mut Vec<Vec<u8>>) -> Result<()> {
+        let index = |n: usize, len: usize| -> Result<usize> {
+            ensure!((1..=len).contains(&n), "test fault: there is no leaf {n}");
+            Ok(n - 1)
+        };
+        for (n, path) in &self.replace {
+            let i = index(*n, roots.len())?;
+            roots[i] = std::fs::read(path).with_context(|| format!("`{}`", path.display()))?;
+        }
+        if let Some((a, b)) = self.swap {
+            let (a, b) = (index(a, roots.len())?, index(b, roots.len())?);
+            roots.swap(a, b);
+        }
+        if let Some(n) = self.drop {
+            let i = index(n, roots.len())?;
+            roots.remove(i);
+        }
+        Ok(())
     }
-    let proof = prove_aggregator(&checked.request.encode(), &roots)?;
+}
+
+/// Time and peak resident memory of each stage, appended to a private file as the run goes.
+pub struct Stages {
+    path: PathBuf,
+    open: Option<(String, Instant)>,
+}
+
+impl Stages {
+    /// A new block in the stages file of `dir`, headed by `what`.
+    pub fn new(dir: &Path, what: &str) -> Self {
+        let stages = Self {
+            path: dir.join(STAGES),
+            open: None,
+        };
+        stages.append(&format!("# {what}\nstage\tseconds\tpeak_rss_mib"));
+        stages
+    }
+
+    fn append(&self, line: &str) {
+        use std::io::Write;
+        // Best effort: the figures are a record, not a result.
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    /// Close the stage that is open, if any, and open `name`.
+    pub fn begin(&mut self, name: impl Into<String>) {
+        self.end();
+        // The peak restarts with the stage, where the kernel lets a process reset its own.
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+        self.open = Some((name.into(), Instant::now()));
+    }
+
+    /// Close the open stage; returns its seconds.
+    pub fn end(&mut self) -> f64 {
+        let Some((name, started)) = self.open.take() else {
+            return 0.0;
+        };
+        let seconds = started.elapsed().as_secs_f64();
+        let peak = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+                line.split_whitespace().next()?.parse::<u64>().ok()
+            })
+            .map_or("-".to_string(), |kib| (kib / 1024).to_string());
+        self.append(&format!("{name}\t{seconds:.1}\t{peak}"));
+        seconds
+    }
+}
+
+/// Write a private file whole or not at all: an interrupted run leaves no cut-off proof behind.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).with_context(|| format!("cannot write `{}`", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("cannot write `{}`", path.display()))
+}
+
+/// The proof kept in a leaf's directory, if it is this leaf's: a root of the leaf program that
+/// verifies with exactly this leaf's record. `Ok(None)`: no file. `Err`: a file that is not.
+fn stored_root(path: &Path, bundle: &[u8], record: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let envelope = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    pico_verifier::verify(bundle, &envelope, record).map_err(|e| e.to_string())?;
+    Ok(Some(envelope))
+}
+
+/// Prove leaves of a checked split, each from the input its native check was given, held to
+/// the record that check returned, and keep each root in the leaf's directory. `dir` is
+/// `private/split/`.
+///
+/// `only` names the leaves to prove, from 1; `None` is all of them. A leaf whose directory
+/// already holds its proof is not proved again.
+pub fn prove_leaves(
+    checked: &Checked,
+    dir: &Path,
+    settings: &Settings,
+    only: Option<&[usize]>,
+    term: &Terminal,
+) -> Result<()> {
+    let parts = checked.leaves.len();
+    if let Some(only) = only {
+        for &n in only {
+            ensure!(
+                (1..=parts).contains(&n),
+                "there is no leaf {n}: this proof has {parts}"
+            );
+        }
+    }
+    let mut stages = Stages::new(dir, "leaves");
+    // The leaf program's keys are made once, and only if a leaf has to be proved.
+    let mut prover: Option<LeafProver> = None;
+    let bundle = leaf_bundle()?;
+    let costs = checked.costs();
+    for (i, done) in checked.leaves.iter().enumerate() {
+        let n = i + 1;
+        if only.is_some_and(|only| !only.contains(&n)) {
+            continue;
+        }
+        let leaf_dir = leaf::leaf_dir(dir, &done.units);
+        let path = leaf_dir.join(ROOT);
+        let record = done.checked.record.encode();
+        match stored_root(&path, &bundle, &record) {
+            Ok(Some(_)) => {
+                term.line(&format!(
+                    "leaf {n} of {parts}: its proof is in {} and verifies; not proved again",
+                    path.display()
+                ));
+                continue;
+            }
+            Ok(None) => {}
+            Err(why) => term.line(&format!(
+                "leaf {n} of {parts}: the file {} is not this leaf's proof ({why}); proving it \
+                 again",
+                path.display()
+            )),
+        }
+        if prover.is_none() {
+            term.line("keygen for the leaf program (whitelist mode)");
+            stages.begin("leaf keygen");
+            prover = Some(LeafProver::new(settings)?);
+            stages.end();
+        }
+        let input =
+            leaf::read_input(&leaf_dir).with_context(|| format!("the input of leaf {n}"))?;
+        term.line(&format!(
+            "leaf {n} of {parts}: proving, about {} cycles",
+            crate::prove::millions(costs[i].cycles)
+        ));
+        let log = leaf_dir.join(LEAF_LOG);
+        stages.begin(format!("leaf {n}"));
+        let proof = {
+            let _quiet = safety::Redirect::to_file(&log)?;
+            prove_leaf(
+                prover.as_mut().expect("set above"),
+                [&input[0], &input[1], &input[2], &input[3]],
+            )
+        }
+        .with_context(|| {
+            format!(
+                "leaf {n} of {parts} (guest output in {}, private). The leaves proved so far \
+                 are kept",
+                log.display()
+            )
+        })?;
+        let seconds = stages.end();
+        ensure!(
+            proof.committed == record,
+            "leaf {n} committed another record than its native check returned"
+        );
+        write_private(&path, &proof.root_envelope)?;
+        term.line(&format!(
+            "leaf {n} of {parts}: proved in {seconds:.0} s{}; kept in {}",
+            proof
+                .chunk_proofs
+                .map_or(String::new(), |c| format!(", {c} chunk proof(s)")),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Prove the aggregator of a checked split over the leaf proofs kept under `dir`
+/// (`private/split/`), read back from their files.
+///
+/// Before anything is proved, what the aggregator will claim is held against those files: a
+/// missing, stale or foreign leaf proof is refused in seconds, by leaf and by file.
+pub fn aggregate(
+    checked: &Checked,
+    dir: &Path,
+    settings: &Settings,
+    faults: &RootFaults,
+    term: &Terminal,
+) -> Result<AggregatorProof> {
+    refuse_gpu_build()?;
+    let parts = checked.leaves.len();
+    let mut stages = Stages::new(dir, "aggregator");
+    let root_path = |i: usize| leaf::leaf_dir(dir, &checked.leaves[i].units).join(ROOT);
+    let mut roots = Vec::with_capacity(parts);
+    for i in 0..parts {
+        let path = root_path(i);
+        match std::fs::read(&path) {
+            Ok(bytes) => roots.push(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+                "leaf {} of {parts} has no proof yet ({} is missing): prove it first, with \
+                 `pico-lean prove-leaf <OUT> --leaf {}`",
+                i + 1,
+                path.display(),
+                i + 1
+            ),
+            Err(e) => return Err(e).with_context(|| format!("`{}`", path.display())),
+        }
+    }
+    faults.apply(&mut roots)?;
+
+    // What the aggregator will claim against the leaf proofs it is about to be given.
+    let request = checked.request.encode();
+    if !settings.unchecked.own {
+        stages.begin("claims against leaf proofs");
+        let aggregated = native_claims(&request)?;
+        ensure!(
+            aggregated.statement == checked.statement,
+            "the aggregator's function returns another statement than the split check did"
+        );
+        decode_roots(&roots)
+            .and_then(|decoded| check_leaf_roots(&aggregated.claims, &decoded))
+            .map_err(|m| match m.leaf {
+                Some(i) => {
+                    let file = if i < parts {
+                        format!(" ({})", root_path(i).display())
+                    } else {
+                        String::new()
+                    };
+                    anyhow!(
+                        "the proof given for leaf {} of {parts}{file} is not the one the \
+                         aggregator will claim: {}. Nothing was proved",
+                        i + 1,
+                        m.why
+                    )
+                }
+                None => anyhow!("{}. Nothing was proved", m.why),
+            })?;
+        stages.end();
+        term.line(&format!(
+            "aggregator: the {parts} leaf proof(s) are the ones it will claim"
+        ));
+    }
+
+    let log = dir.join(AGG_LOG);
+    let proof = {
+        let _quiet = safety::Redirect::to_file(&log)?;
+        prove_aggregator(settings, &request, &roots, &mut |name, detail| {
+            stages.begin(format!("aggregator: {name}"));
+            term.line(&match detail.is_empty() {
+                true => format!("aggregator: {name}"),
+                false => format!("aggregator: {name}, {detail}"),
+            });
+        })
+    }
+    .with_context(|| {
+        format!(
+            "the aggregator's proof was not made (Pico's output in {}, private). The leaf \
+             proofs are kept",
+            log.display()
+        )
+    })?;
+    stages.end();
     ensure!(
         proof.committed == checked.statement.encode(),
         "the aggregator committed another statement than its native check returned"
@@ -78,11 +648,73 @@ pub fn prove(checked: &Checked, dir: &Path) -> Result<AggregatorProof> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn nothing_is_proved_without_the_guests() {
-        let e = super::prove_leaf([&[], &[], &[], &[]]).err().unwrap();
-        assert!(e.to_string().contains("no leaf or aggregator guest"));
-        let e = super::prove_aggregator(&[], &[]).err().unwrap();
-        assert!(e.to_string().contains("no leaf or aggregator guest"));
+    fn test_faults_move_the_leaf_proofs() {
+        let roots = || vec![vec![1u8], vec![2], vec![3]];
+        let mut r = roots();
+        RootFaults::default().apply(&mut r).unwrap();
+        assert_eq!(r, roots());
+        let swap = RootFaults {
+            swap: Some((1, 3)),
+            ..Default::default()
+        };
+        swap.apply(&mut r).unwrap();
+        assert_eq!(r, [vec![3u8], vec![2], vec![1]]);
+        let drop = RootFaults {
+            drop: Some(2),
+            ..Default::default()
+        };
+        drop.apply(&mut r).unwrap();
+        assert_eq!(r, [vec![3u8], vec![1]]);
+        let none = RootFaults {
+            drop: Some(4),
+            ..Default::default()
+        };
+        assert!(none.apply(&mut roots()).is_err());
+    }
+
+    #[test]
+    fn a_stored_leaf_proof_must_verify_as_this_leafs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ROOT);
+        // No file: nothing to use again. A file that is no proof: refused, with a reason.
+        assert_eq!(stored_root(&path, &[], &[]).unwrap(), None);
+        std::fs::write(&path, b"not a proof").unwrap();
+        assert!(stored_root(&path, &[], &[]).is_err());
+    }
+
+    #[test]
+    fn the_leaf_proofs_are_counted_against_the_claims() {
+        let claim = Claim {
+            leaf_id: [0; 8],
+            record_digest: [0; 32],
+        };
+        let e = check_leaf_roots(&[claim], &[]).unwrap_err();
+        assert_eq!(e.leaf, None);
+        assert!(
+            e.why.contains("claims 1 leaf proof(s) and 0 are given"),
+            "{}",
+            e.why
+        );
+        let e = decode_roots(&[vec![0u8; 8]]).unwrap_err();
+        assert_eq!(e.leaf, Some(0));
+    }
+
+    #[test]
+    fn stage_times_go_to_a_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stages = Stages::new(dir.path(), "test");
+        stages.begin("one");
+        stages.begin("two");
+        stages.end();
+        assert_eq!(stages.end(), 0.0);
+        let text = std::fs::read_to_string(dir.path().join(STAGES)).unwrap();
+        let names: Vec<&str> = text
+            .lines()
+            .map(|l| l.split('\t').next().unwrap())
+            .collect();
+        assert_eq!(names, ["# test", "stage", "one", "two"]);
     }
 }

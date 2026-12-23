@@ -7,13 +7,15 @@ use anyhow::{bail, ensure, Context, Result};
 use pico_prover::{Phase, Prover, Stdin};
 
 use crate::{
+    aggtree::Unchecked,
     checker::Checker,
     groth16, heapsim,
     layout::{self, Layout},
     lean::{self, Toolchain},
     precheck, public, rows, safety, split,
+    splitprove::{self, AggregatorProof, RootFaults},
     stmt::{self, GuestRequest, PublicStatement},
-    vkey::{statement_json, vkey_of_bundle},
+    vkey::{statement_json, vkey_of_bundle, vkey_of_elf, Program},
 };
 
 /// Whether a proof is made in one run of the guest, or in several parts: leaves that each check
@@ -120,16 +122,124 @@ fn default_concurrency(mem_gib: u64, chunk_log2: u8) -> usize {
         .unwrap_or(1)
 }
 
-pub fn run(mut a: ProveArgs) -> Result<()> {
+/// What every proving command does first: refuse the debug switches that dump witness data,
+/// fix the thread pool, and hold `--gpu` to the build.
+fn setup(threads: Option<std::num::NonZeroUsize>, gpu: bool) -> Result<()> {
     safety::refuse_debug_env(std::env::vars_os())?;
     // Before anything touches rayon, or the global pool is already fixed.
-    if let Some(n) = a.threads {
+    if let Some(n) = threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n.get())
             .build_global()
             .context("--threads: setting up the thread pool")?;
     }
-    check_gpu(a.gpu)?;
+    check_gpu(gpu)
+}
+
+/// The memory knobs of a proof, from the flags, `PROVE_CONCURRENCY` and the host's RAM.
+struct How {
+    mem_gib: u64,
+    chunk_log2: u8,
+    concurrency: std::num::NonZeroUsize,
+    workers: Option<std::num::NonZeroUsize>,
+    /// The `settings:` line.
+    line: String,
+}
+
+impl How {
+    fn resolve(
+        concurrency: Option<std::num::NonZeroUsize>,
+        emulation_workers: Option<std::num::NonZeroUsize>,
+        chunk_size_log2: Option<u8>,
+    ) -> Result<Self> {
+        let mem_gib = host_mem_gib();
+        let chunk_log2 = chunk_size_log2.unwrap_or_else(|| default_chunk_log2(mem_gib));
+        let (concurrency, origin) = match (concurrency, std::env::var("PROVE_CONCURRENCY")) {
+            (Some(n), _) => (n, String::new()),
+            // The SDK always passes its own concurrency down, so the variable is applied here.
+            (None, Ok(v)) => {
+                let n: std::num::NonZeroUsize = v.trim().parse().with_context(|| {
+                    format!("PROVE_CONCURRENCY=`{v}` is not a positive integer")
+                })?;
+                (n, " (PROVE_CONCURRENCY)".to_string())
+            }
+            (None, Err(_)) => {
+                let n = default_concurrency(mem_gib, chunk_log2);
+                (
+                    std::num::NonZeroUsize::new(n).unwrap(),
+                    format!(" (for {mem_gib} GiB RAM)"),
+                )
+            }
+        };
+        let workers = match emulation_workers {
+            Some(n) => Some(n),
+            None if mem_gib < 32 => std::num::NonZeroUsize::new(2),
+            None => None,
+        };
+        let line = format!(
+            "settings: concurrency {concurrency}{origin}, chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
+            match chunk_size_log2 {
+                Some(_) => String::new(),
+                None if chunk_log2 < 23 => format!(" (for {mem_gib} GiB RAM)"),
+                None => " (default)".to_string(),
+            },
+            rayon::current_num_threads(),
+            workers.map_or("Pico default".to_string(), |n| n.to_string())
+        );
+        Ok(Self {
+            mem_gib,
+            chunk_log2,
+            concurrency,
+            workers,
+            line,
+        })
+    }
+
+    /// Print the settings, and a warning when a CPU proof's peak is over the host's RAM.
+    fn announce(&self, proving: bool) {
+        eprintln!("{}", self.line);
+        if proving && !cfg!(feature = "cuda") {
+            let peak = cpu_peak_gib(self.chunk_log2, self.concurrency.get());
+            if self.mem_gib > 0 && self.mem_gib < peak {
+                eprintln!(
+                    "WARNING: a proof with this many chunks can peak at about {peak} GiB, more than the \
+                     {} GiB of RAM here: expect heavy swapping. Lower --concurrency, use \
+                     --chunk-size-log2 22, or prove on a larger host or a GPU",
+                    self.mem_gib
+                );
+            }
+        }
+    }
+
+    fn split(&self, unchecked: Unchecked) -> splitprove::Settings {
+        splitprove::Settings {
+            chunk_log2: self.chunk_log2,
+            concurrency: self.concurrency,
+            emulation_workers: self.workers,
+            unchecked,
+        }
+    }
+}
+
+/// The test-only changes to a split's proving that `--fault` asks for: none in a release build.
+fn split_faults(faults: &[String]) -> Result<(RootFaults, Unchecked)> {
+    #[cfg(feature = "test-faults")]
+    return Ok((
+        crate::witness::faults::leaf_roots(faults)?,
+        crate::witness::faults::unchecked(faults)?,
+    ));
+    #[cfg(not(feature = "test-faults"))]
+    {
+        ensure!(
+            faults.is_empty(),
+            "--fault needs a build with the `test-faults` feature"
+        );
+        Ok((RootFaults::default(), Unchecked::default()))
+    }
+}
+
+pub fn run(mut a: ProveArgs) -> Result<()> {
+    setup(a.threads, a.gpu)?;
     #[cfg(not(feature = "test-faults"))]
     ensure!(
         a.faults.is_empty(),
@@ -274,10 +384,9 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     if a.elf.is_some() {
         a.checker.refuse_the_other_guest(&elf)?;
     }
-    let mem_gib = host_mem_gib();
-    let chunk_log2 = a
-        .chunk_size_log2
-        .unwrap_or_else(|| default_chunk_log2(mem_gib));
+    let how = How::resolve(a.concurrency, a.emulation_workers, a.chunk_size_log2)?;
+    let mem_gib = how.mem_gib;
+    let chunk_log2 = how.chunk_log2;
     if a.split.is_some() {
         ensure!(
             a.checker == Checker::Nanoda,
@@ -462,7 +571,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         let emulated = match (a.execute_only, leaf_elf) {
             (true, Some(_)) => {
                 let counters = EMULATION_ROW_COUNTERS.min(jobs).max(1);
-                let at_once = emulations_at_once(mem_gib, jobs);
+                let at_once = emulations_at_once(how.mem_gib, jobs);
                 eprintln!(
                     "the dry run runs each leaf's guest in the emulator: {at_once} at a time, \
                      {counters} row counter(s) each"
@@ -511,44 +620,43 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         .map_err(|e| explain_refusal(e, &refused, true))?;
         let parts = checked.leaves.len();
         if !a.execute_only {
-            // The proofs of a split: every leaf, then the aggregator over the leaves' roots.
-            // Both are made behind `splitprove::prove_leaf` and `splitprove::prove_aggregator`,
-            // which this build does not have yet.
-            let proof =
-                crate::splitprove::prove(&checked, &out.private("split")).with_context(|| {
-                    format!(
-                        "this proof needs {parts} leaf proof(s) and an aggregator proof, and \
-                         this build cannot make them yet: it checks a split natively only. \
-                         Every leaf and the aggregator accept the proof natively (plan in {}, \
-                         private). Nothing was proved. --split never proves in one run where \
-                         one run fits",
-                        out.private("split").join(split::PLAN).display()
-                    )
-                })?;
+            // The proofs of a split: every leaf from the input its native check was given,
+            // then the aggregator over the leaves' roots, read back from their files.
             ensure!(
-                proof.committed == expected.encode(),
-                "the aggregator committed a statement other than the challenge's; no public \
-                 files written"
+                a.elf.is_none(),
+                "--elf names the single-run guest; a proof made in several parts uses the leaf \
+                 and aggregator programs embedded in this pico-lean"
             );
-            pico_verifier::verify_compress(&proof.vk_bundle, &proof.envelope, &proof.committed)
-                .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
-            let vkey = vkey_of_bundle(&proof.vk_bundle)?;
-            std::fs::write(out.public(layout::PROOF), &proof.envelope)?;
-            std::fs::write(out.public(layout::BUNDLE), &proof.vk_bundle)?;
-            std::fs::write(out.public(layout::COMMITTED), &proof.committed)?;
-            write_statement_json(&out, expected, Some(&vkey))?;
-            println!(
-                "proved `{}` in {parts} leaf proof(s) and an aggregator proof",
-                a.theorem
+            ensure!(
+                wrap.is_none(),
+                "--groth16 cannot wrap a proof made in several parts in this version. Nothing \
+                 was proved"
             );
-            println!("vkey: {vkey}");
-            println!("public env root: {}", stmt::hex32(&env.root));
-            println!(
-                "hand to the verifier: {} (never {})",
-                out.public.display(),
-                out.private.display()
+            let (root_faults, unchecked) = split_faults(&a.faults)?;
+            let dir = out.private("split");
+            how.announce(true);
+            eprintln!(
+                "proving {parts} leaf proof(s), then the aggregator's over them. Each leaf's \
+                 proof is kept under {} (private, like the Lean proof: never share it). If \
+                 this run stops, `pico-lean prove-leaf {out_dir}` goes on with the leaves not \
+                 yet proved, and `pico-lean aggregate {out_dir}` makes the proof from them",
+                dir.display(),
+                out_dir = a.out.display()
             );
-            return Ok(());
+            let term = safety::Terminal::stderr()?;
+            let settings = how.split(unchecked);
+            splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
+            if cfg!(feature = "cuda") {
+                println!(
+                    "the {parts} leaf proof(s) are made. This GPU build does not make the \
+                     aggregator's proof: finish with `pico-lean aggregate {}` from a pico-lean \
+                     built without `cuda`",
+                    a.out.display()
+                );
+                return Ok(());
+            }
+            let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term)?;
+            return finish_split(&out, &proof, expected, parts);
         }
         // `--execute-only`: every leaf's guest has run in the emulator where the leaf guest is
         // built in. The aggregator's guest is run where the proofs are made.
@@ -561,8 +669,10 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             .filter(|l| l.counted.is_some())
             .count();
         eprintln!(
-            "the aggregator guest was not executed: this build checks the aggregator natively \
-             only"
+            "the aggregator guest was not executed. To prove this split as it is stored: \
+             `pico-lean prove-leaf {out_dir}` (all leaves, or --leaf N for one), then \
+             `pico-lean aggregate {out_dir}`",
+            out_dir = a.out.display()
         );
         println!(
             "checked in {parts} leaf run(s) and an aggregator run, natively ({} refused when \
@@ -582,54 +692,12 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     // stacked height, so concurrency and the chunk size are the memory knobs.
     let mut builder = Prover::builder(&elf)
         .shipped_whitelist()
-        .chunk_size(1 << chunk_log2);
-    let (concurrency, origin) = match (a.concurrency, std::env::var("PROVE_CONCURRENCY")) {
-        (Some(n), _) => (n, String::new()),
-        // The SDK always passes its own concurrency down, so the variable is applied here.
-        (None, Ok(v)) => {
-            let n: std::num::NonZeroUsize = v
-                .trim()
-                .parse()
-                .with_context(|| format!("PROVE_CONCURRENCY=`{v}` is not a positive integer"))?;
-            (n, " (PROVE_CONCURRENCY)".to_string())
-        }
-        (None, Err(_)) => {
-            let n = default_concurrency(mem_gib, chunk_log2);
-            (
-                std::num::NonZeroUsize::new(n).unwrap(),
-                format!(" (for {mem_gib} GiB RAM)"),
-            )
-        }
-    };
-    builder = builder.concurrency(concurrency);
-    let workers = match a.emulation_workers {
-        Some(n) => Some(n),
-        None if mem_gib < 32 => std::num::NonZeroUsize::new(2),
-        None => None,
-    };
-    if let Some(n) = workers {
+        .chunk_size(1 << chunk_log2)
+        .concurrency(how.concurrency);
+    if let Some(n) = how.workers {
         builder = builder.emulation_workers(n);
     }
-    eprintln!(
-        "settings: concurrency {concurrency}{origin}, chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
-        match a.chunk_size_log2 {
-            Some(_) => String::new(),
-            None if chunk_log2 < 23 => format!(" (for {mem_gib} GiB RAM)"),
-            None => " (default)".to_string(),
-        },
-        rayon::current_num_threads(),
-        workers.map_or("Pico default".to_string(), |n| n.to_string())
-    );
-    if !a.execute_only && !cfg!(feature = "cuda") {
-        let peak = cpu_peak_gib(chunk_log2, concurrency.get());
-        if mem_gib > 0 && mem_gib < peak {
-            eprintln!(
-                "WARNING: a proof with this many chunks can peak at about {peak} GiB, more than the \
-                 {mem_gib} GiB of RAM here: expect heavy swapping. Lower --concurrency, use \
-                 --chunk-size-log2 22, or prove on a larger host or a GPU"
-            );
-        }
-    }
+    how.announce(!a.execute_only);
     let log = out.private("prove.log");
 
     if a.execute_only {
@@ -721,6 +789,143 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         out.private.display()
     );
     Ok(())
+}
+
+/// A fresh proof made in several parts: checked as a verifier will check it, then written to
+/// `public/` with the last lines of `prove`.
+fn finish_split(
+    out: &Layout,
+    proof: &AggregatorProof,
+    expected: &PublicStatement,
+    parts: usize,
+) -> Result<()> {
+    ensure!(
+        proof.committed == expected.encode(),
+        "the aggregator committed a statement other than the challenge's; no public files \
+         written"
+    );
+    pico_verifier::verify_compress(&proof.vk_bundle, &proof.envelope, &proof.committed)
+        .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
+    // The id a verifier is told to pin is the embedded aggregator's.
+    let vkey = vkey_of_bundle(&proof.vk_bundle)?;
+    ensure!(
+        vkey == vkey_of_elf(Program::Agg.embedded_elf()?)?,
+        "the fresh proof names another program than the embedded aggregator; no public files \
+         written"
+    );
+    std::fs::write(out.public(layout::PROOF), &proof.envelope)?;
+    std::fs::write(out.public(layout::BUNDLE), &proof.vk_bundle)?;
+    std::fs::write(out.public(layout::COMMITTED), &proof.committed)?;
+    write_statement_json(out, expected, Some(&vkey))?;
+    println!(
+        "proved `{}` in {parts} leaf proof(s) and an aggregator proof",
+        expected.target
+    );
+    println!("vkey: {vkey}");
+    println!(
+        "this proof is made in several parts: its vkey is the aggregator program's (`pico-lean \
+         vkey --program agg`), not the single-run guest's"
+    );
+    println!(
+        "public env root: {}",
+        stmt::hex32(&expected.public_env_root)
+    );
+    println!(
+        "hand to the verifier: {} (never {})",
+        out.public.display(),
+        out.private.display()
+    );
+    Ok(())
+}
+
+/// What `prove-leaf` and `aggregate` are given: the `--out` directory of a `prove --split` run
+/// and how to prove.
+pub struct StoredArgs {
+    pub out: PathBuf,
+    pub gpu: bool,
+    pub concurrency: Option<std::num::NonZeroUsize>,
+    pub threads: Option<std::num::NonZeroUsize>,
+    pub emulation_workers: Option<std::num::NonZeroUsize>,
+    pub chunk_size_log2: Option<u8>,
+    pub faults: Vec<String>,
+}
+
+impl StoredArgs {
+    /// The checked split stored under `<out>/private/split`, and how to prove.
+    fn open(&self) -> Result<(Layout, PathBuf, split::Checked, How)> {
+        setup(self.threads, self.gpu)?;
+        let how = How::resolve(
+            self.concurrency,
+            self.emulation_workers,
+            self.chunk_size_log2,
+        )?;
+        let out = Layout::new(&self.out);
+        let dir = out.private("split");
+        let checked = split::load(&dir, how.chunk_log2)?;
+        Ok((out, dir, checked, how))
+    }
+}
+
+/// `pico-lean prove-leaf`: prove leaves of a checked split from their stored inputs, each to
+/// its root, kept in the leaf's directory. `leaves` counts from 1; empty is every leaf. A leaf
+/// that already has its proof is skipped, so the command can be run again after it was stopped.
+pub fn prove_leaves_cmd(a: StoredArgs, leaves: &[std::num::NonZeroUsize]) -> Result<()> {
+    let (_, dir, checked, how) = a.open()?;
+    let (_, unchecked) = split_faults(&a.faults)?;
+    how.announce(true);
+    let only: Vec<usize> = leaves.iter().map(|n| n.get()).collect();
+    let term = safety::Terminal::stderr()?;
+    splitprove::prove_leaves(
+        &checked,
+        &dir,
+        &how.split(unchecked),
+        (!only.is_empty()).then_some(&only[..]),
+        &term,
+    )?;
+    let parts = checked.leaves.len();
+    let proved = checked
+        .leaves
+        .iter()
+        .filter(|l| {
+            crate::leaf::leaf_dir(&dir, &l.units)
+                .join(splitprove::ROOT)
+                .is_file()
+        })
+        .count();
+    println!(
+        "{proved} of {parts} leaf proof(s) are in {} (private){}",
+        dir.display(),
+        if proved == parts {
+            format!(
+                ": `pico-lean aggregate {}` makes the proof",
+                a.out.display()
+            )
+        } else {
+            String::new()
+        }
+    );
+    Ok(())
+}
+
+/// `pico-lean aggregate`: prove the aggregator of a checked split over the stored leaf proofs,
+/// and write `public/`.
+pub fn aggregate_cmd(a: StoredArgs) -> Result<()> {
+    splitprove::refuse_gpu_build()?;
+    let (out, dir, checked, how) = a.open()?;
+    let (root_faults, unchecked) = split_faults(&a.faults)?;
+    // A proof of an earlier run must not look like this run's if this one is refused.
+    for name in [layout::PROOF, layout::BUNDLE, layout::GROTH16_PROOF] {
+        match std::fs::remove_file(out.public(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    std::fs::create_dir_all(&out.public)
+        .with_context(|| format!("cannot create `{}`", out.public.display()))?;
+    how.announce(true);
+    let term = safety::Terminal::stderr()?;
+    let proof = splitprove::aggregate(&checked, &dir, &how.split(unchecked), &root_faults, &term)?;
+    finish_split(&out, &proof, &checked.statement, checked.leaves.len())
 }
 
 /// Print what the precheck predicts the guest will cost, before the long run.

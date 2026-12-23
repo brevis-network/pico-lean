@@ -93,6 +93,28 @@ impl Drop for Redirect {
     }
 }
 
+/// The terminal's stderr, kept across a [`Redirect`]: progress lines of a long run go here
+/// while the guest's and Pico's own output go to a private log. Take it before redirecting.
+pub struct Terminal(File);
+
+impl Terminal {
+    pub fn stderr() -> Result<Self> {
+        use std::os::fd::FromRawFd;
+        std::io::stderr().flush().ok();
+        // SAFETY: plain fd duplication; the copy is owned by the returned file.
+        let dup = unsafe { libc::dup(2) };
+        if dup < 0 {
+            bail!("cannot keep stderr: {}", std::io::Error::last_os_error());
+        }
+        Ok(Self(unsafe { File::from_raw_fd(dup) }))
+    }
+
+    /// One line. Callers pass nothing private: no declaration name, no source text.
+    pub fn line(&self, text: &str) {
+        let _ = writeln!(&self.0, "{text}");
+    }
+}
+
 /// Raise the soft open-file limit toward the hard one. `leanexport` keeps every imported
 /// `.olean` open, and a Mathlib-sized environment is >10k modules: the usual soft limits
 /// (1024 on Linux, 256 on macOS) make it fail with "failed to read file".

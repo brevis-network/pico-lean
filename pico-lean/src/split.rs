@@ -842,6 +842,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
          challenge's. Nothing was proved"
     );
     std::fs::write(a.dir.join(AGG_REQUEST), checked.request.encode())?;
+    std::fs::write(a.dir.join(STATEMENT), checked.statement.encode())?;
     // The plan, with what a count of global rows was taken against: a count holds for a proof
     // at the same chunk size.
     let mut plan = checked.plan_json();
@@ -869,9 +870,111 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
     Ok(checked)
 }
 
-/// The aggregator's input, and the plan as it ended, under `private/split/`.
+/// The aggregator's input, the statement it must commit (the one the Challenge implies, held
+/// to it when the split was checked), and the plan as it ended, under `private/split/`.
 pub const AGG_REQUEST: &str = "agg-request.bin";
+pub const STATEMENT: &str = "statement.bin";
 pub const PLAN: &str = "plan.json";
+
+/// A checked split read back from `dir` (`private/split/`), as [`run`] left it: for proving a
+/// leaf, or the aggregator, in an invocation of its own.
+///
+/// The files are not trusted to be the ones that were written. The lists are held to the
+/// records, the aggregator's function is run on them again, and its statement must be the stored
+/// one; a leaf whose files were changed gets another record, which no stored proof matches.
+pub fn load(dir: &Path, chunk_log2: u8) -> anyhow::Result<Checked> {
+    use anyhow::{ensure, Context};
+    let read = |name: &str| {
+        let path = dir.join(name);
+        std::fs::read(&path).with_context(|| {
+            format!(
+                "`{}`: no checked split here. Make one with `pico-lean prove ... --split always \
+                 --execute-only`",
+                path.display()
+            )
+        })
+    };
+    let plan: serde_json::Value =
+        serde_json::from_slice(&read(PLAN)?).with_context(|| format!("`{PLAN}`"))?;
+    let stored = stmt::decode_agg_request(&read(AGG_REQUEST)?)?;
+    let statement = PublicStatement::decode(&read(STATEMENT)?)?;
+    let field = |v: &serde_json::Value, name: &str| v[name].as_u64().unwrap_or(0);
+    let mut leaves = Vec::new();
+    for entry in plan["leaves"]
+        .as_array()
+        .context("the plan lists no leaves")?
+    {
+        let units = match entry["units"].as_array().map(Vec::as_slice) {
+            Some([start, end]) => {
+                let bound = |v: &serde_json::Value| v.as_u64().context("a leaf's units");
+                bound(start)? as usize..bound(end)? as usize
+            }
+            _ => anyhow::bail!("the plan gives a leaf no units"),
+        };
+        let checked = crate::leaf::read_result(&crate::leaf::leaf_dir(dir, &units))?;
+        // What the leaf's native check measured, where it did.
+        let costs = match &entry["measured"] {
+            serde_json::Value::Null => &entry["estimated"],
+            measured => measured,
+        };
+        let (cycles, heap) = (field(costs, "cycles"), field(costs, "heap"));
+        leaves.push(LeafDone {
+            units,
+            estimate: LeafEstimate {
+                export_bytes: field(costs, "export_bytes"),
+                established: checked.established.len() as u64,
+                assumed: checked.assumed.len() as u64,
+                public: field(entry, "public"),
+                cycles,
+                loading: field(costs, "loading_cycles"),
+                heap,
+                rows: rows::NANODA_GUEST.estimate(cycles, heap, chunk_log2),
+                stack: field(&entry["estimated"], "stack"),
+            },
+            measured: None,
+            // What the leaf's run in the emulator counted, as the plan recorded it. The step
+            // that proves a leaf reads the count kept in the leaf's directory, not this.
+            counted: entry["emulated"].as_object().map(|e| Counted {
+                cycles: e["cycles"].as_u64().unwrap_or(0),
+                chunks: e["chunks"].as_u64().unwrap_or(0) as u32,
+                rows: e["global_rows"].as_u64().unwrap_or(0),
+            }),
+            checked,
+            whole_reach: entry["refused_when_reduced"].as_bool().unwrap_or(false),
+        });
+    }
+    let checked: Vec<LeafChecked> = leaves.iter().map(|l| l.checked.clone()).collect();
+    ensure!(
+        stored.leaves.len() == checked.len(),
+        "the plan and the aggregator's input in `{}` disagree on the number of leaves",
+        dir.display()
+    );
+    let aggregated = aggregate(&stored, &checked).map_err(|f| {
+        anyhow::anyhow!(
+            "the split stored in `{}` does not hold together: {}",
+            dir.display(),
+            f.public
+        )
+    })?;
+    ensure!(
+        aggregated == statement,
+        "the split stored in `{}` is for another statement than the one stored with it",
+        dir.display()
+    );
+    Ok(Checked {
+        leaves,
+        request: stored,
+        statement,
+        notes: Vec::new(),
+        // Stored per leaf as "given_its_whole_reach": true for every leaf when the reduction
+        // was off, and otherwise only for a leaf refused when reduced.
+        by_lookups: plan["leaves"].as_array().is_none_or(|leaves| {
+            leaves.iter().all(|l| {
+                l["given_its_whole_reach"].as_bool() == l["refused_when_reduced"].as_bool()
+            })
+        }),
+    })
+}
 
 #[cfg(test)]
 mod tests;

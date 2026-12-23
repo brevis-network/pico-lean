@@ -493,6 +493,16 @@ pub fn emulate_in_process(dir: &Path, chunk_log2: u8, counters: NonZeroUsize) ->
     Ok(())
 }
 
+/// The result of the native check of the leaf whose directory is `dir`, as its child left it:
+/// the record the leaf guest must commit, and the two lists the aggregator is given.
+pub fn read_result(dir: &Path) -> Result<LeafChecked> {
+    let read = |name: &str| {
+        let path = dir.join(name);
+        std::fs::read(&path).with_context(|| format!("`{}`", path.display()))
+    };
+    read_checked(&read(RECORD)?, &read(LISTS)?)
+}
+
 /// A leaf's result as its child wrote it: the record, and the lists as a one-leaf request.
 fn write_checked(request: &GuestRequest, checked: &LeafChecked) -> (Vec<u8>, Vec<u8>) {
     let lists = stmt::AggRequest::from_leaves(0, request, std::slice::from_ref(checked));

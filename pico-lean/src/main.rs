@@ -114,10 +114,10 @@ enum Cmd {
         /// Run the guest even when the precheck estimates it would run out of heap.
         #[arg(long)]
         ignore_heap_estimate: bool,
-        /// Check, and later prove, in several parts: `auto` when one run would not fit, `never`
-        /// (one run or nothing), or `always` (testing). Without it a proof that does not fit one
-        /// run is chained in segments (`--segment-chunks`). This build checks a split natively
-        /// and cannot prove it yet.
+        /// Check, and prove, in several parts: `auto` when one run would not fit, `never` (one
+        /// run or nothing), or `always` (testing). Without it a proof that does not fit one run
+        /// is chained in segments (`--segment-chunks`). With --execute-only the parts are
+        /// checked natively and stored, for `prove-leaf` and `aggregate`.
         #[arg(long, value_enum, value_name = "WHEN", conflicts_with = "checker")]
         split: Option<prove::SplitMode>,
         /// A cap on the predicted guest cycles of one part [default: none: a part is filled
@@ -148,6 +148,26 @@ enum Cmd {
         /// [default: 450, safely below Pico's single-proof Global LogUp limit].
         #[arg(long, value_name = "CHUNKS", default_value_t = prove::DEFAULT_SEGMENT_CHUNKS)]
         segment_chunks: u64,
+    },
+    /// Prove leaves of a proof made in several parts, from the inputs a `prove --split` run
+    /// stored in <OUT>. A leaf that already has its proof is skipped: run it again after a stop.
+    ProveLeaf {
+        /// The --out directory of the `prove --split` run.
+        out: PathBuf,
+        /// The leaf to prove, counted from 1 as the plan prints them (repeatable)
+        /// [default: every leaf].
+        #[arg(long = "leaf", value_name = "N")]
+        leaves: Vec<std::num::NonZeroUsize>,
+        #[command(flatten)]
+        how: HowToProve,
+    },
+    /// Make the proof of a proof made in several parts from the leaf proofs stored in <OUT>:
+    /// proves the aggregator over them and writes <OUT>/public.
+    Aggregate {
+        /// The --out directory of the `prove --split` run.
+        out: PathBuf,
+        #[command(flatten)]
+        how: HowToProve,
     },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
     Verify {
@@ -248,6 +268,45 @@ enum Cmd {
     },
 }
 
+/// How `prove-leaf` and `aggregate` prove: the settings of `prove`.
+#[derive(clap::Args, Debug)]
+struct HowToProve {
+    /// Prove on the GPU (needs a build with `--features cuda`).
+    #[arg(long)]
+    gpu: bool,
+    /// Chunk proofs in flight at once; lower means less peak memory
+    /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM].
+    #[arg(long, value_name = "N")]
+    concurrency: Option<std::num::NonZeroUsize>,
+    /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
+    #[arg(long, value_name = "N")]
+    threads: Option<std::num::NonZeroUsize>,
+    /// Emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
+    #[arg(long, value_name = "N")]
+    emulation_workers: Option<std::num::NonZeroUsize>,
+    /// Instructions per chunk, as a power of two: 23 or 22 [default: from RAM].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
+    chunk_size_log2: Option<u8>,
+    /// Testing (`test-faults` builds only): give the aggregator other leaf proofs than it
+    /// claims, or leave out host-side checks, `<kind>:<arg>`.
+    #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
+    faults: Vec<String>,
+}
+
+impl HowToProve {
+    fn stored(self, out: PathBuf) -> prove::StoredArgs {
+        prove::StoredArgs {
+            out,
+            gpu: self.gpu,
+            concurrency: self.concurrency,
+            threads: self.threads,
+            emulation_workers: self.emulation_workers,
+            chunk_size_log2: self.chunk_size_log2,
+            faults: self.faults,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     safety::raise_open_file_limit();
@@ -333,6 +392,8 @@ fn run(cmd: Cmd) -> ExitCode {
             split_heap_mib,
             faults,
         }),
+        Cmd::ProveLeaf { out, leaves, how } => prove::prove_leaves_cmd(how.stored(out), &leaves),
+        Cmd::Aggregate { out, how } => prove::aggregate_cmd(how.stored(out)),
         Cmd::Statement {
             challenge,
             theorem,

@@ -82,6 +82,54 @@ pub mod faults {
             .transpose()
     }
 
+    /// What is done to the leaf proofs of a split before the aggregator is given them:
+    /// `leaf-root:<n>=<file>` gives the file as the proof of leaf `n` (from 1),
+    /// `leaf-roots-swap:<n>,<m>` exchanges two, `leaf-root-drop:<n>` leaves one out.
+    pub fn leaf_roots(faults: &[String]) -> Result<crate::splitprove::RootFaults> {
+        let leaf =
+            |n: &str| -> Result<usize> { n.parse().with_context(|| format!("leaf number `{n}`")) };
+        let mut out = crate::splitprove::RootFaults::default();
+        for fault in faults {
+            if let Some(arg) = fault.strip_prefix("leaf-root:") {
+                let (n, path) = arg.split_once('=').context("leaf-root:<n>=<file>")?;
+                out.replace.push((leaf(n)?, path.into()));
+            } else if let Some(arg) = fault.strip_prefix("leaf-roots-swap:") {
+                let (n, m) = arg.split_once(',').context("leaf-roots-swap:<n>,<m>")?;
+                out.swap = Some((leaf(n)?, leaf(m)?));
+            } else if let Some(arg) = fault.strip_prefix("leaf-root-drop:") {
+                out.drop = Some(leaf(arg)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `split-unchecked:own` leaves out pico-lean's own comparison of the aggregator's claims
+    /// with the leaf proofs, so that a wrong leaf proof reaches Pico; `split-unchecked:pico`
+    /// also leaves out the host-side checks of Pico's machines, so that it reaches the circuits;
+    /// `split-chain:guest` gives the aggregator's leaves the digest the guest committed, not the
+    /// one the deferred nodes end on.
+    pub fn unchecked(faults: &[String]) -> Result<crate::aggtree::Unchecked> {
+        let mut out = crate::aggtree::Unchecked::default();
+        for fault in faults {
+            match fault.as_str() {
+                "split-unchecked:own" => out.own = true,
+                "split-unchecked:pico" => {
+                    out.own = true;
+                    out.pico_host = true;
+                }
+                "split-chain:guest" => out.leaves_carry_guest_digest = true,
+                other
+                    if other.starts_with("split-unchecked:")
+                        || other.starts_with("split-chain:") =>
+                {
+                    bail!("unknown fault `{other}`")
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
     /// A declaration's structured key, looked up by its display name in `export` (so numeric
     /// components such as `_private.M.0.f` resolve); falls back to the all-string spelling.
     fn key_of(export: &[u8], name: &str) -> Vec<u8> {
@@ -192,6 +240,9 @@ pub mod faults {
             "forge-env" | "force-private" | "force-public" | "raw-export" | "no-expect" => {}
             // applied to the split of the proof into leaves
             "split-at" | "leaf-witness-flip" | "split-whole-reach" => {}
+            // applied to the proofs of a split
+            "leaf-root" | "leaf-roots-swap" | "leaf-root-drop" | "split-unchecked"
+            | "split-chain" => {}
             "env-root" => req.public_env_root = crate::public::decode32(arg)?,
             "whitelist-add" => {
                 let mut extra = stmt::axiom_whitelist_from(export, &[arg])?;
