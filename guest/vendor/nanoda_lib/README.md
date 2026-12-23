@@ -1,3 +1,7 @@
+> Vendored copy of [nanoda_lib](https://github.com/ammkrn/nanoda_lib) at `7aa17cf`, modified for
+> pico-lean: `src/env.rs` and `src/parser.rs` are changed and `src/parser/binary.rs` is new. See
+> `../PATCHES.md` for the changes. Licensed under Apache-2.0 (`LICENSE`), as upstream.
+
 # About
 
 This is an external type checker for the [Lean 4](https://lean-lang.org/) programming language and theorem prover. You can read more about what an external type checker is and why you might want to use one in [this book](https://ammkrn.github.io/type_checking_in_lean4/).
