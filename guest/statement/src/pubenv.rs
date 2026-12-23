@@ -349,8 +349,9 @@ pub fn prune_for_leaf(
 }
 
 /// [`prune_for_leaf`], keeping of what the range's units reach only the units that have a name
-/// key in `wanted`. A dropped private unit is not assumed by the leaf: it is in neither its
-/// export nor its witness, so not in its assumed list.
+/// key in `wanted`, and the units that hold a kernel-special name ([`KERNEL_NAMES`]), which stay
+/// whatever `wanted` says. A dropped private unit is not assumed by the leaf: it is in neither
+/// its export nor its witness, so not in its assumed list.
 ///
 /// Which declarations a leaf is given is the prover's choice of input, as the whole export is.
 /// The choice cannot make a false statement accepted: the guest binds every declaration it is
@@ -360,11 +361,23 @@ pub fn prune_for_leaf(
 /// only for inputs this tool does not write: a leaf that lacks a definition some check would
 /// unfold can pass where the whole environment makes the checker refuse.
 ///
-/// What makes the tool's own leaves agree with the single run is the `wanted` it passes: every
-/// declaration that each check of the leaf looked up in the unsplit run ([`lookup`]). A check
-/// that finds in the leaf every declaration it found there, and none it did not, performs the
-/// same computation and ends the same way. Nothing the guest accepts depends on how the host
-/// arrived at `wanted`.
+/// What makes the tool's own leaves agree with the single run are two things a check depends
+/// on, both the same in the leaf as in the unsplit run:
+///
+/// - *The declarations it looks up.* The tool passes as `wanted` every declaration that each
+///   check of the leaf looked up in the unsplit run ([`lookup`]). A check finds in the leaf
+///   every declaration it found there, and none it did not.
+/// - *The special names the export holds.* The checker reads literals and reduces arithmetic
+///   through a fixed set of names (`KERNEL_NAMES`), which it takes from the export's table of
+///   names without looking anything up: `""` is `String.ofList []` only while `Char.ofNat` and
+///   `List.cons` are names of the export, used or not. The unsplit export holds every such
+///   declaration the proof's export has ([`prune_for_guest`]), and so does every leaf, by the
+///   rule above. Not covered: a special name that the unsplit export holds only inside other
+///   names or terms, with no declaration. A public environment that passes `pico-lean env`
+///   declares them all.
+///
+/// A check that starts from the same two performs the same computation and ends the same way.
+/// Nothing the guest accepts depends on how the host arrived at `wanted`.
 pub fn prune_for_leaf_keeping(
     export: &[u8],
     tree: &PublicEnvTree,
@@ -427,8 +440,15 @@ fn prune_leaf(
     }
 
     if let Some(wanted) = wanted {
+        // The kernel-special units stay, by their interface like any unit the leaf does not
+        // establish; what only they reach goes unless it is wanted.
+        let special: HashSet<usize> = KERNEL_NAMES
+            .iter()
+            .filter_map(|k| a.find_key(&name_key_of_str(k)))
+            .map(|i| a.unit_of[i])
+            .collect();
         for u in 0..n {
-            if keep[u] && !established(u) {
+            if keep[u] && !established(u) && !special.contains(&u) {
                 let (s, e, _) = a.units[u];
                 keep[u] = a.keys[s..e].iter().any(|k| wanted.contains(k));
             }

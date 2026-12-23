@@ -189,8 +189,9 @@ pub struct Table {
     pub units: Vec<Unit>,
     /// The private units in checked order, as indices into `units`.
     pub private: Vec<u32>,
-    /// Units every leaf loads whatever it checks (the kernel's special names), when leaves
-    /// load everything their units reach.
+    /// Units every leaf loads whatever it checks: those that hold one of the kernel's special
+    /// names. The checker takes these names from the export's table of names, without a
+    /// lookup, so a leaf has to hold what the unsplit export holds of them.
     pub always: Vec<u32>,
     pub terms: Terms,
     /// Estimated bytes every export begins with, whatever it holds.
@@ -200,8 +201,8 @@ pub struct Table {
     pub byte_scale: f64,
     /// How a leaf is filled. Off: with the interface of every unit its own units reach,
     /// transitively. On: with the interface of the units its checks look up
-    /// ([`Unit::lookups`]) and no others; a declaration nothing looks up costs its leaf loading,
-    /// hashing and a Merkle proof for nothing.
+    /// ([`Unit::lookups`]) and of the units of `always`, and no others; a declaration nothing
+    /// looks up costs its leaf loading, hashing and a Merkle proof for nothing.
     pub by_lookups: bool,
     /// The unit that holds the target, and the units the target's statement reaches. The leaf
     /// that establishes the target is given them whatever its checks look up: the statement
@@ -469,10 +470,9 @@ impl<'t> Walk<'t> {
             fixed: u64::from(self.t.header_bytes),
             ..Load::default()
         };
-        if !by_lookups {
-            for &u in &self.t.always {
-                self.load(&mut load, u, true);
-            }
+        // By lookups a special unit comes alone, by its interface; else with all it reaches.
+        for &u in &self.t.always {
+            self.load(&mut load, u, !by_lookups);
         }
         load
     }
@@ -1143,8 +1143,9 @@ pub(crate) mod tests {
             (3, 1)
         );
         assert_eq!(by_reach[1].estimate.export_bytes, 200 + 4 * 110);
-        // The check of unit 4 looked up unit 2 only: its leaf is given neither 0 nor 1, which
-        // unit 2 reaches, nor unit 3, which unit 4 names and never looks up.
+        // The check of unit 4 looked up unit 2 only: its leaf is given unit 2, and unit 0, the
+        // special unit every leaf is given. It is given neither unit 1, which unit 2 reaches,
+        // nor unit 3, which unit 4 names and never looks up.
         t.by_lookups = true;
         t.units[4].lookups = vec![2];
         let by_lookups = leaves_at(&t, &m, &b, &[1]);
@@ -1153,12 +1154,19 @@ pub(crate) mod tests {
                 by_lookups[1].estimate.public,
                 by_lookups[1].estimate.assumed
             ),
-            (1, 0)
+            (2, 0)
         );
-        assert_eq!(by_lookups[1].estimate.export_bytes, 200 + 110);
-        // The first leaf looked nothing up, and is not given the unit every leaf was given.
-        assert_eq!(by_lookups[0].estimate.export_bytes, 200);
-        assert_eq!(by_lookups[0].estimate.public, 0);
+        assert_eq!(by_lookups[1].estimate.export_bytes, 200 + 2 * 110);
+        // The first leaf looked nothing up, and is given the special unit all the same. A
+        // special unit comes alone: nothing of what it reaches comes with it.
+        assert_eq!(by_lookups[0].estimate.export_bytes, 200 + 110);
+        assert_eq!(by_lookups[0].estimate.public, 1);
+        t.always = vec![1];
+        let reaching = leaves_at(&t, &m, &b, &[1]);
+        assert_eq!(reaching[0].estimate.public, 1);
+        assert_eq!(reaching[0].estimate.export_bytes, 200 + 110);
+        // Without a special unit, for what follows.
+        t.always.clear();
         // A unit of the same leaf that is looked up is there already, whole.
         t.units[4].lookups = vec![2, 3];
         assert_eq!(leaves_at(&t, &m, &b, &[])[0].estimate.assumed, 0);

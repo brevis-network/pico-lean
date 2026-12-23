@@ -656,6 +656,45 @@ fn leaves_given_only_what_their_checks_look_up_give_the_split_statement() {
 }
 
 #[test]
+fn a_reduced_leaf_holds_the_special_names_the_checker_reads_without_a_lookup() {
+    // To the checker `""` is `String.ofList []` only while `Char.ofNat` and `List.cons` are
+    // names of the export, and it looks neither up for the empty string. A leaf reduced to
+    // its checks' lookups alone would lack them and refuse these proofs.
+    let case = Case::new(&tracked("split", "Str"), &["Priv"], "Priv.target").by_lookups();
+    assert_eq!(case.units(), 3);
+    let (whole, accepted) = case.trace();
+    assert!(accepted);
+    let looked_up = |name: &str| whole.passed.iter().any(|(_, found)| found.contains(name));
+    assert!(looked_up("String.ofList"));
+    assert!(!looked_up("Char.ofNat") && !looked_up("List.cons"));
+    // Every leaf of every cut holds both declarations all the same, and of what they reach
+    // nothing it was not asked for: `Char.ofNat` is defined through `Char.ofNatAux`.
+    for cuts in cuts_of(case.units()) {
+        let mut bounds = vec![0];
+        bounds.extend(&cuts);
+        bounds.push(case.units());
+        for w in bounds.windows(2) {
+            let wanted = wanted(&case.job(), &(w[0]..w[1])).unwrap();
+            let input = LeafInput::build(
+                &case.guest_export,
+                &case.tree,
+                &case.request,
+                w[0]..w[1],
+                Some(&wanted),
+            )
+            .unwrap();
+            let names = names_of(&input.export_ndjson);
+            let holds = |name: &str| names.iter().any(|n| n == name);
+            assert!(holds("Char.ofNat") && holds("List.cons"), "leaf {w:?}");
+            assert!(!holds("Char.ofNatAux"), "leaf {w:?}");
+        }
+    }
+    // So every reduced leaf passes, and checks each declaration as the unsplit run does.
+    assert_eq!(every_cut_agrees("Str", &case), 4);
+    assert!(reduced_leaves_check_as_the_unsplit_run("Str", &case) > 4);
+}
+
+#[test]
 fn a_reduced_leaf_refuses_the_declaration_a_sealed_run_refuses() {
     // The same argument on a refusal. A run that seals refuses `depth_zero` (it needs the proof
     // of a checked theorem; the single run does not seal, and accepts it). A leaf that ends
@@ -731,16 +770,16 @@ fn a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_
         "the reduced leaf was not refused"
     );
     // The split notices and gives that leaf its whole reach; the other leaf stays reduced. The
-    // run counts the leaf and says so loudly: with the tool's own table this does not happen.
+    // run counts the leaf and names it: with the tool's own table this does not happen.
     let split = case.split(&[cut], &InProcess).unwrap();
     assert_eq!(split.statement.encode(), want);
     assert!(!split.leaves[0].whole_reach && split.leaves[1].whole_reach);
     assert_eq!(split.refused_when_reduced(), [2]);
-    let summary = split.reduction_summary();
-    assert!(
-        summary.starts_with("WARNING: 1 of 2 leaf(s) REFUSED WHEN REDUCED")
-            && summary.contains("(leaf 2)"),
-        "{summary}"
+    assert_eq!(
+        split.reduction_summary(),
+        "1 of 2 leaf input(s) reduced to what their checks look up; 1 refused when reduced \
+         (leaf 2) and checked with everything their declarations reach instead. The proof is \
+         checked all the same: such a leaf only loads more than it needs"
     );
     let plan = split.plan_json();
     assert_eq!(plan["leaves_refused_when_reduced"], 1);

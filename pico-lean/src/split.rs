@@ -173,15 +173,19 @@ struct Ran {
 }
 
 /// The name keys of the declarations the leaf of `units` is given beside its own: those of the
-/// units its checks looked up in the profile run and, in the leaf that establishes the target,
-/// of the units the target's statement reaches. `None` when leaves are given everything their
-/// units reach.
+/// units its checks looked up in the profile run, of the units that hold a kernel-special name
+/// (the checker reads those names from the export without a lookup) and, in the leaf that
+/// establishes the target, of the units the target's statement reaches. `None` when leaves are
+/// given everything their units reach.
 pub fn wanted(job: &Job<'_>, units: &Range<usize>) -> Option<HashSet<Vec<u8>>> {
     let t = job.table;
     if !t.by_lookups {
         return None;
     }
     let mut wanted = HashSet::new();
+    for &special in &t.always {
+        wanted.extend(job.keys[special as usize].iter().cloned());
+    }
     for &unit in &t.private[units.clone()] {
         let statement = t.target.as_ref().filter(|(target, _)| *target == unit);
         let statement = statement.map_or(&[][..], |(_, reached)| reached);
@@ -207,9 +211,10 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
     let mut outcome = runner.run(units, &input)?;
     // The leaf's check on its reduced input is the gate: the guest will run the same check on
     // the same bytes. The reduced input holds every declaration each of the leaf's checks
-    // looked up in the profile run, so each check performs the computation it performed there
-    // and passes. Should one be refused all the same, the leaf is tried with everything its
-    // units reach, and the run says so.
+    // looked up in the profile run, and every kernel-special declaration the unsplit export
+    // holds, so each check starts from what it started from there, performs the same
+    // computation and passes. Should one be refused all the same, the leaf is tried with
+    // everything its units reach, and the run says so.
     let mut whole_reach = false;
     if wanted.is_some() && matches!(outcome, Outcome::Refused { .. }) {
         let whole = build(None)?;
@@ -471,11 +476,11 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
 }
 
 impl Checked {
-    /// The leaves, counted from 1, whose check did not pass on the input reduced to what their
-    /// checks looked up in the profile run, and passed with everything their units reach. None
-    /// is expected: a check that finds every declaration it found in the profile run performs
-    /// the same computation. One that turns up is a difference between the profile run and the
-    /// leaf check that the argument does not know of.
+    /// The leaves, counted from 1, whose check did not pass on the reduced input and passed
+    /// with everything their units reach. None is expected: a check that finds every
+    /// declaration it found in the profile run, in an export with the same special names,
+    /// performs the same computation. One that turns up costs its leaf the reduction and
+    /// nothing else: the proof is checked on the larger input.
     pub fn refused_when_reduced(&self) -> Vec<usize> {
         let fell_back = |(i, l): (usize, &LeafDone)| l.whole_reach.then_some(i + 1);
         self.leaves
@@ -485,8 +490,7 @@ impl Checked {
             .collect()
     }
 
-    /// For the terminal: how the leaves' inputs were reduced, and loudly if a reduced leaf was
-    /// refused.
+    /// For the terminal: how many of the leaves' inputs were reduced, and which were not.
     pub fn reduction_summary(&self) -> String {
         let n = self.leaves.len();
         let refused = self.refused_when_reduced();
@@ -500,10 +504,11 @@ impl Checked {
         } else {
             let which: Vec<String> = refused.iter().map(|i| i.to_string()).collect();
             format!(
-                "WARNING: {} of {n} leaf(s) REFUSED WHEN REDUCED to what their checks looked up \
-                 in the profile run (leaf {}), and accepted with everything their declarations \
-                 reach. The proof is checked, but this is not expected: a check that finds the \
-                 declarations it found in the single run does what it did there. Please report it",
+                "{} of {n} leaf input(s) reduced to what their checks look up; {} refused when \
+                 reduced (leaf {}) and checked with everything their declarations reach \
+                 instead. The proof is checked all the same: such a leaf only loads more than \
+                 it needs",
+                n - refused.len(),
                 refused.len(),
                 which.join(", ")
             )
