@@ -169,7 +169,7 @@ impl Case {
         self.built.table.private.len()
     }
 
-    fn job(&self, move_cuts: bool) -> Job<'_> {
+    fn job(&self) -> Job<'_> {
         Job {
             guest_export: &self.guest_export,
             tree: &self.tree,
@@ -177,10 +177,8 @@ impl Case {
             table: &self.built.table,
             model: &self.built.model,
             budgets: &self.budgets,
-            position_of: &self.built.position_of,
             keys: &self.built.keys,
             jobs: 4,
-            move_cuts,
         }
     }
 
@@ -202,14 +200,9 @@ impl Case {
     }
 
     /// The split with a new leaf at each of `cuts`, through `runner`.
-    fn split(
-        &self,
-        cuts: &[usize],
-        runner: &dyn Runner,
-        move_cuts: bool,
-    ) -> Result<Checked, Failure> {
+    fn split(&self, cuts: &[usize], runner: &dyn Runner) -> Result<Checked, Failure> {
         let leaves = cutter::leaves_at(&self.built.table, &self.built.model, &self.budgets, cuts);
-        check(&self.job(move_cuts), leaves, runner)
+        check(&self.job(), leaves, runner)
     }
 }
 
@@ -244,7 +237,7 @@ fn every_cut_agrees(name: &str, case: &Case) -> usize {
     cuts.dedup();
     for c in &cuts {
         let split = case
-            .split(c, &InProcess, false)
+            .split(c, &InProcess)
             .unwrap_or_else(|f| panic!("{name}, cuts {c:?}: {f:?}"));
         assert_eq!(split.statement.encode(), want, "{name}, cuts {c:?}");
         assert_eq!(split.leaves.len(), c.len() + 1, "{name}, cuts {c:?}");
@@ -276,6 +269,10 @@ fn every_cut_of_the_tracked_fixtures_gives_the_unsplit_statement() {
         let case = Case::all_private(&tracked("upstream", file), target);
         tried += every_cut_agrees(file, &case);
     }
+    // A true statement whose proof is accepted while the private theorem it uses is an axiom:
+    // with checked theorems sealed, that is in the single run and in every cut.
+    let w = Case::new(&tracked("split", "W"), &["Priv"], "Priv.w");
+    tried += every_cut_agrees("W", &w);
     eprintln!("{tried} splits of the tracked fixtures agree with the unsplit check");
 }
 
@@ -379,7 +376,7 @@ fn a_cut_from_budgets_is_checked_like_any_other() {
         "{}",
         leaves.len()
     );
-    let split = check(&case.job(false), leaves, &InProcess).unwrap();
+    let split = check(&case.job(), leaves, &InProcess).unwrap();
     assert_eq!(split.statement.encode(), want);
     // The aggregator's estimate counts every entry of every list.
     let entries: usize = split
@@ -396,53 +393,35 @@ fn a_cut_from_budgets_is_checked_like_any_other() {
 }
 
 #[test]
-fn a_check_that_needs_an_earlier_proof_moves_the_cut() {
-    // `depth_zero` checks only while the proof of `reach_zero` can be unfolded.
+fn a_proof_that_unfolds_an_earlier_private_theorem_is_refused_whole_and_in_every_cut() {
+    // `depth_zero` checks only while the proof of the private theorem `reach_zero` can be
+    // unfolded. A checked theorem counts as an axiom from then on, in the single run and in
+    // every leaf, so the proof is refused however it is cut.
     let case = Case::new(&tracked("split", "Unfold"), &["Priv"], "Priv.target");
-    let want = case.unsplit().unwrap();
-    let position = |name: &str| case.built.position_of[name];
-    let (theorem, user) = (position("Priv.reach_zero"), position("Priv.depth_zero"));
-    assert!(theorem < user);
-    // A cut between the two: the leaf with `depth_zero` has `reach_zero` as an axiom.
-    let cut = [user];
-    let refused = case.split(&cut, &InProcess, false).unwrap_err();
-    assert!(
-        refused.public.contains("leaf 2 of 2 did not pass"),
-        "{}",
-        refused.public
-    );
-    // The name is in the private part only.
-    assert!(!refused.public.contains("depth_zero"));
-    assert!(refused.private.unwrap().contains("Priv.depth_zero"));
-    // With the unsplit check passed, the cut moves to after `depth_zero`.
-    let moved = case.split(&cut, &InProcess, true).unwrap();
-    assert_eq!(moved.statement.encode(), want);
-    assert_eq!(moved.notes.len(), 1, "{:?}", moved.notes);
-    assert!(moved.notes[0].starts_with("a cut was moved"));
-    let ranges: Vec<Range<usize>> = moved.leaves.iter().map(|l| l.units.clone()).collect();
-    if user + 1 < case.units() {
-        assert_eq!(ranges, [0..user + 1, user + 1..case.units()]);
-    } else {
-        let whole = 0..case.units();
-        assert_eq!(ranges, [whole]);
+    assert!(case.unsplit().is_err());
+    for cut in 1..case.units() {
+        let refused = case.split(&[cut], &InProcess).unwrap_err();
+        assert!(
+            refused.public.contains("did not pass"),
+            "{}",
+            refused.public
+        );
+        // The name is in the private part only.
+        assert!(!refused.public.contains("depth_zero"));
+        assert!(
+            refused.private.unwrap().contains("Priv.depth_zero"),
+            "cut {cut}"
+        );
     }
-    // One unit a leaf: the cut moves back until `reach_zero` and `depth_zero` share a leaf.
-    let all: Vec<usize> = (1..case.units()).collect();
-    let moved = case.split(&all, &InProcess, true).unwrap();
-    assert_eq!(moved.statement.encode(), want);
-    let holds = |p: usize| {
-        moved
-            .leaves
-            .iter()
-            .position(|l| l.units.contains(&p))
-            .unwrap()
-    };
-    assert_eq!(holds(theorem), holds(user));
-    assert_eq!(moved.notes.len(), user - theorem);
-    // Where the two are in one leaf from the start, nothing moves.
-    let kept = case.split(&[theorem], &InProcess, true).unwrap();
-    assert!(kept.notes.is_empty());
-    assert_eq!(kept.leaves.len(), 2);
+    assert!(case.split(&[], &InProcess).is_err());
+    // It is the proof the advice is for: the same check accepts it with theorems left as
+    // theorems. A proof that is accepted needs no advice, and the question is not asked of it.
+    let binary = stmt::encode_export(&case.guest_export).unwrap();
+    assert!(stmt::passes_without_sealing(
+        &case.request,
+        &binary,
+        &case.witness
+    ));
 }
 
 /// What the leaves of a split load in all: their exports' declarations beside their own, and
@@ -495,8 +474,8 @@ fn leaves_given_only_what_their_checks_look_up_give_the_unsplit_statement() {
     // hold only what is used. The lists a leaf commits to are those of its reduced export.
     let whole = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
     let all: Vec<usize> = (1..whole.units()).collect();
-    let by_reach = whole.split(&all, &InProcess, false).unwrap();
-    let by_lookups = chain.split(&all, &InProcess, false).unwrap();
+    let by_reach = whole.split(&all, &InProcess).unwrap();
+    let by_lookups = chain.split(&all, &InProcess).unwrap();
     let (reach, lookups) = (loaded(&whole, &by_reach), loaded(&chain, &by_lookups));
     eprintln!("Chain, one unit a leaf: {reach:?} by reach, {lookups:?} by lookups");
     assert!(
@@ -526,7 +505,7 @@ fn a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_
         &case.tree,
         &case.request,
         cut..case.units(),
-        wanted(&case.job(false), &(cut..case.units())).as_ref(),
+        wanted(&case.job(), &(cut..case.units())).as_ref(),
     )
     .unwrap();
     let run = InProcess.run(&(cut..case.units()), &alone).unwrap();
@@ -535,7 +514,7 @@ fn a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_
         "the reduced leaf was not refused"
     );
     // The split notices and gives that leaf its whole reach; the other leaf stays reduced.
-    let split = case.split(&[cut], &InProcess, false).unwrap();
+    let split = case.split(&[cut], &InProcess).unwrap();
     assert_eq!(split.statement.encode(), want);
     assert_eq!(split.notes.len(), 1, "{:?}", split.notes);
     assert!(split.notes[0].contains("leaf 2 was given every declaration"));
@@ -577,7 +556,7 @@ fn a_tampered_leaf_input_is_refused_by_the_leaf_check() {
             rewrite_witness(input, |w| w.public[0].1.siblings[0][0] ^= 1);
         }
     });
-    let refused = case.split(&[cut], &bad_path, false).unwrap_err();
+    let refused = case.split(&[cut], &bad_path).unwrap_err();
     assert!(
         refused.public.contains("leaf 2 of 2 did not pass"),
         "{}",
@@ -592,7 +571,7 @@ fn a_tampered_leaf_input_is_refused_by_the_leaf_check() {
             input.witness.push(0);
         }
     });
-    let refused = case.split(&[cut], &trailing, false).unwrap_err();
+    let refused = case.split(&[cut], &trailing).unwrap_err();
     assert!(
         refused.public.contains("leaf 1 of 2 did not pass"),
         "{}",
@@ -608,7 +587,7 @@ fn a_tampered_leaf_input_is_refused_by_the_leaf_check() {
             });
         }
     });
-    let refused = case.split(&[cut], &dropped, false).unwrap_err();
+    let refused = case.split(&[cut], &dropped).unwrap_err();
     assert!(refused.private.unwrap().contains("missing witness entry"));
 }
 
@@ -633,7 +612,7 @@ fn a_declaration_passed_off_as_assumed_is_refused_by_the_aggregator() {
             });
         }
     });
-    let refused = case.split(&[cut], &passed_off, false).unwrap_err();
+    let refused = case.split(&[cut], &passed_off).unwrap_err();
     assert_eq!(refused.public, "the aggregator refuses the leaves");
     // No leaf established it, so the aggregator's map does not hold it.
     let why = refused.private.unwrap();
@@ -644,7 +623,7 @@ fn a_declaration_passed_off_as_assumed_is_refused_by_the_aggregator() {
 fn the_aggregator_and_the_claims_refuse_lists_and_orders_no_leaf_run_gave() {
     let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
     let cut = case.units() / 2;
-    let split = case.split(&[cut], &InProcess, false).unwrap();
+    let split = case.split(&[cut], &InProcess).unwrap();
     let checked: Vec<LeafChecked> = split.leaves.iter().map(|l| l.checked.clone()).collect();
     assert_eq!(
         aggregate(&split.request, &checked).unwrap(),
@@ -705,7 +684,7 @@ impl Runner for HeapFor {
 fn a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused() {
     let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
     let want = case.unsplit().unwrap();
-    let split = case.split(&[], &HeapFor(3), false).unwrap();
+    let split = case.split(&[], &HeapFor(3)).unwrap();
     assert_eq!(split.statement.encode(), want);
     assert!(split.leaves.iter().all(|l| l.units.len() <= 3));
     assert!(split.leaves.len() >= case.units().div_ceil(3));
@@ -722,7 +701,7 @@ fn a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused(
     }
     assert_eq!(at, case.units());
 
-    let refused = case.split(&[], &HeapFor(0), false).unwrap_err();
+    let refused = case.split(&[], &HeapFor(0)).unwrap_err();
     assert!(refused
         .public
         .contains("one private declaration alone needs more"));
@@ -743,6 +722,7 @@ impl Runner for Measures {
                     heap_peak: 0,
                     bytes: units.len() as u64 * 1_000_000,
                     load_bytes: 250_000,
+                    ..precheck::Estimate::default()
                 }),
             },
             other => other,
@@ -758,7 +738,7 @@ fn a_leaf_measured_over_the_row_limit_is_cut_again() {
     // export of a few kilobytes) and a leaf of two (two million) does not.
     let model = case.built.model;
     case.budgets.row_limit = model.rows.estimate(model.cycles(1_500_000, 0), 0, 23).high;
-    let split = case.split(&[], &Measures, false).unwrap();
+    let split = case.split(&[], &Measures).unwrap();
     assert_eq!(split.statement.encode(), want);
     assert_eq!(split.leaves.len(), case.units());
     assert!(split
@@ -775,7 +755,7 @@ fn a_leaf_measured_over_the_row_limit_is_cut_again() {
         .all(|c| c.loading == model.cycles(250_000, c.export_bytes)));
     // Below what one unit takes, no cut helps.
     case.budgets.row_limit = 1;
-    let refused = case.split(&[], &Measures, false).unwrap_err();
+    let refused = case.split(&[], &Measures).unwrap_err();
     assert!(
         refused.public.contains("no cut helps"),
         "{}",
@@ -952,10 +932,8 @@ fn plan_of_a_profiled_input() {
         table: t,
         model: m,
         budgets: &b,
-        position_of: &built.position_of,
         keys: &built.keys,
         jobs: 1,
-        move_cuts: false,
     };
     let children = |name: &str| crate::leaf::Children {
         exe: PathBuf::from(var("PICO_LEAN_BIN").expect("PICO_LEAN_BIN")),

@@ -21,6 +21,8 @@ pub struct Built {
     pub table: Table,
     pub model: CostModel,
     /// Position in [`Table::private`] of the unit that holds each private declaration name.
+    /// For tests, which name the declarations they cut at.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub position_of: HashMap<String, usize>,
     /// The name keys of every unit's declarations, by the unit's index in [`Table::units`].
     pub keys: Vec<Vec<Vec<u8>>>,

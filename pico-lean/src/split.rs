@@ -3,15 +3,15 @@
 //!
 //! This is the precheck of a split proof. The leaves are the cutter's; each is built from the
 //! unsplit guest export and run through the leaf check, the code the leaf guest runs. A leaf
-//! that does not fit, or that fails only because of where the cut is, is cut again. Then the
-//! aggregator's function, the code the aggregator guest runs, walks the leaves' lists.
+//! that does not fit is cut again. Then the aggregator's function, the code the aggregator guest
+//! runs, walks the leaves' lists.
 //!
 //! Where the proofs are made later: each leaf's input goes to the leaf guest (`LeafInput::
 //! elements`), its committed bytes must be the record its native run returned, and the
 //! aggregator guest is given `Checked::request`.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::HashSet,
     ops::Range,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -38,16 +38,10 @@ pub struct Job<'a> {
     pub table: &'a Table,
     pub model: &'a CostModel,
     pub budgets: &'a Budgets,
-    /// The position, in checked order, of the private unit that holds each private name.
-    pub position_of: &'a HashMap<String, usize>,
     /// The name keys of every unit's declarations, by the unit's index in the table.
     pub keys: &'a [Vec<Vec<u8>>],
     /// Leaf checks to run at once.
     pub jobs: usize,
-    /// Whether a leaf whose check is refused is joined to the leaf before it and tried again.
-    /// Right when the unsplit check has accepted the same proof: the refusal then comes from
-    /// where the cut is. Off, a refusal ends the run.
-    pub move_cuts: bool,
 }
 
 /// What the leaf precheck measured of one leaf, with the cycles and rows that follow from it.
@@ -163,8 +157,8 @@ struct Slot {
 struct Ran {
     outcome: Outcome,
     export_bytes: u64,
-    /// The declaration whose check did not return: its name, and its unit's position.
-    at: Option<(String, Option<usize>)>,
+    /// The name of the declaration whose check did not return.
+    at: Option<String>,
     /// The leaf was run a second time, with everything its units reach.
     whole_reach: bool,
 }
@@ -218,10 +212,7 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
         Outcome::OutOfHeap { at } | Outcome::Refused { at, .. } => *at,
         _ => None,
     };
-    let at = at.and_then(|index| input.name_at(index)).map(|name| {
-        let position = job.position_of.get(&name).copied();
-        (name, position)
-    });
+    let at = at.and_then(|index| input.name_at(index));
     Ok(Ran {
         outcome,
         export_bytes: input.export.len() as u64,
@@ -265,21 +256,19 @@ fn unit_name<'a>(job: &Job<'a>, position: usize) -> &'a str {
     &job.table.units[job.table.private[position] as usize].name
 }
 
-/// Rounds of leaf checks before the run gives up: every round either finishes or changes the
-/// cut, and a cut can be moved at most once per position, so this is never reached by an honest
-/// run.
+/// Rounds of leaf checks before the run gives up: a round either finishes or cuts a leaf in
+/// two, so there are never more rounds than units.
 fn max_rounds(units: usize) -> usize {
-    2 * units + 4
+    units + 2
 }
 
 /// Check the split `cut` of the job's proof: every leaf through `runner`, then the aggregator.
 ///
-/// - A leaf over the leaf guest's heap, or measured over the row limit, is cut in two near the
-///   middle of its check work and both halves are run.
-/// - With `job.move_cuts`, a leaf whose check is refused is joined to the leaf before it: a
-///   check can need the proof of an earlier private theorem, which only the leaf that
-///   establishes the theorem has. The cut is moved to just after the declaration that failed,
-///   and positions between the old cut and that declaration are not cut again.
+/// A leaf over the leaf guest's heap, or measured over the row limit, is cut in two near the
+/// middle of its check work and both halves are run. A leaf whose check is refused ends the
+/// run: a checked theorem counts as an axiom from then on in the single run and in every leaf
+/// alike, so whether a proof is accepted does not depend on where it is cut, and no other cut
+/// would pass.
 pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Checked, Failure> {
     let mut slots: Vec<Slot> = cut
         .into_iter()
@@ -290,8 +279,6 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
             whole_reach: false,
         })
         .collect();
-    // Positions where no new leaf may start.
-    let mut glued: BTreeSet<usize> = BTreeSet::new();
     let mut notes = Vec::new();
     let slot = |units: Range<usize>| Slot {
         estimate: cutter::estimate(job.table, job.model, job.budgets, units.clone()),
@@ -306,18 +293,10 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
         if pending.is_empty() {
             break;
         }
-        let mut ran: Vec<Option<Result<Ran, Failure>>> = run_pending(job, runner, &slots, &pending)
-            .into_iter()
-            .map(Some)
-            .collect();
-        // From the last leaf to the first, so that a change to the cut moves no leaf that is
+        let ran = run_pending(job, runner, &slots, &pending);
+        // From the last leaf to the first, so that cutting one in two moves no leaf that is
         // still to be looked at.
-        for k in (0..pending.len()).rev() {
-            let i = pending[k];
-            // `None`: the leaf before a refused one, which was joined to it.
-            let Some(result) = ran[k].take() else {
-                continue;
-            };
+        for (&i, result) in pending.iter().zip(ran).rev() {
             let Ran {
                 outcome,
                 export_bytes,
@@ -333,13 +312,19 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                 slots[i].whole_reach = true;
             }
             let units = slots[i].units.clone();
-            let halves = |glued: &BTreeSet<usize>| {
-                cutter::halve(job.table, &units, |p| !glued.contains(&p))
+            let halves = || {
+                cutter::halve(job.table, &units, |_| true)
                     .map(|p| [slot(units.start..p), slot(p..units.end)])
             };
             let failed_at = || match &at {
-                Some((name, _)) => format!("the declaration being checked: {name}"),
+                Some(name) => format!("the declaration being checked: {name}"),
                 None => "no declaration was being checked".to_string(),
+            };
+            let alone = |public: String| {
+                Failure::with(
+                    public,
+                    format!("the declaration: {}", unit_name(job, units.start)),
+                )
             };
             match outcome {
                 Outcome::Accepted { checked, measured } => {
@@ -358,39 +343,27 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                         }
                     });
                     let limit = job.budgets.row_limit;
-                    match measured {
-                        Some(m) if units.len() == 1 && m.rows.low > limit => {
-                            return Err(Failure::with(
-                                format!(
-                                    "one private declaration alone takes about {} cycles to \
-                                     check, and at least {} units of global rows where one \
-                                     proof has {limit}: no cut helps",
-                                    crate::prove::millions(m.cycles),
-                                    m.rows.low
-                                ),
-                                format!("the declaration: {}", unit_name(job, units.start)),
-                            ));
+                    match (measured, halves()) {
+                        (Some(m), None) if m.rows.low > limit => {
+                            return Err(alone(format!(
+                                "one private declaration alone takes about {} cycles to check, \
+                                 and at least {} units of global rows where one proof has \
+                                 {limit}: no cut helps",
+                                crate::prove::millions(m.cycles),
+                                m.rows.low
+                            )));
                         }
-                        Some(m) if units.len() > 1 && m.rows.high > limit => {
-                            match halves(&glued) {
-                                Some(two) => {
-                                    notes.push(
-                                    "a leaf measured over the limit of global rows was cut in two"
-                                        .to_string(),
-                                );
-                                    slots.splice(i..=i, two);
-                                }
-                                None => return Err(Failure::new(
-                                    "a leaf is measured over the limit of global rows, and its \
-                                     declarations have to stay in one leaf: each check needs \
-                                     the proof of an earlier private theorem of the same leaf",
-                                )),
-                            }
+                        (Some(m), Some(two)) if m.rows.high > limit => {
+                            notes.push(
+                                "a leaf measured over the limit of global rows was cut in two"
+                                    .to_string(),
+                            );
+                            slots.splice(i..=i, two);
                         }
                         _ => slots[i].done = Some((*checked, measured)),
                     }
                 }
-                Outcome::OutOfHeap { .. } => match halves(&glued) {
+                Outcome::OutOfHeap { .. } => match halves() {
                     Some(two) => {
                         notes.push(
                             "a leaf ran out of guest heap in its native check and was cut in two"
@@ -398,26 +371,15 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                         );
                         slots.splice(i..=i, two);
                     }
-                    None if units.len() == 1 => {
-                        return Err(Failure::with(
-                            format!(
-                                "one private declaration alone needs more than the {} MiB of \
-                                 guest heap a leaf has: no cut helps",
-                                job.budgets.heap_alone >> 20
-                            ),
-                            format!("the declaration: {}", unit_name(job, units.start)),
-                        ));
-                    }
                     None => {
-                        return Err(Failure::with(
-                            "a leaf runs out of guest heap, and its declarations have to stay \
-                             in one leaf: each check needs the proof of an earlier private \
-                             theorem of the same leaf",
-                            failed_at(),
-                        ))
+                        return Err(alone(format!(
+                            "one private declaration alone needs more than the {} MiB of guest \
+                             heap a leaf has: no cut helps",
+                            job.budgets.heap_alone >> 20
+                        )));
                     }
                 },
-                Outcome::Refused { why, .. } if !job.move_cuts || i == 0 => {
+                Outcome::Refused { why, .. } => {
                     return Err(Failure::with(
                         format!(
                             "the check of leaf {} of {} did not pass",
@@ -426,41 +388,6 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                         ),
                         format!("{why}; {}", failed_at()),
                     ));
-                }
-                Outcome::Refused { why, .. } => {
-                    // The unsplit check accepts this proof, so the leaf fails because of the
-                    // cut before it. Join it to the leaf before, up to the declaration that
-                    // failed when that is known.
-                    let before = slots[i - 1].units.clone();
-                    let failed = at
-                        .as_ref()
-                        .and_then(|(_, position)| *position)
-                        .filter(|p| units.contains(p));
-                    let end = failed.map_or(units.end, |p| p + 1);
-                    glued.extend(units.start..end);
-                    let mut joined = vec![slot(before.start..end)];
-                    if end < units.end {
-                        joined.push(slot(end..units.end));
-                    }
-                    if !cutter::within(&joined[0].estimate, job.budgets) {
-                        return Err(Failure::with(
-                            "the check of a declaration needs the proof of an earlier private \
-                             theorem in its own leaf, and one leaf that holds both is over the \
-                             budgets. Raise --split-cycles or --split-heap-mib",
-                            format!("{why}; {}", failed_at()),
-                        ));
-                    }
-                    notes.push(format!(
-                        "a cut was moved: the check of a declaration of leaf {} passes only in \
-                         the leaf that establishes an earlier private theorem it uses, whose \
-                         proof the checker unfolds",
-                        i + 1
-                    ));
-                    slots.splice(i - 1..=i, joined);
-                    // The leaf before is run again as part of the joined one.
-                    if k > 0 && pending[k - 1] == i - 1 {
-                        ran[k - 1] = None;
-                    }
                 }
                 Outcome::Crashed { why } => {
                     return Err(Failure::with(
@@ -752,11 +679,8 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         table: &built.table,
         model: &built.model,
         budgets: &budgets,
-        position_of: &built.position_of,
         keys: &built.keys,
         jobs: a.jobs,
-        // The profile run above is the unsplit check, and it accepted this proof.
-        move_cuts: true,
     };
     let checked = check(&job, leaves, &children).map_err(|f| match f.private {
         Some(private) => {
