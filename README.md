@@ -419,11 +419,15 @@ Steps, in order:
    stops before the guest runs, and the proof is checked in several parts instead (see
    [Proofs too large for one run](#proofs-too-large-for-one-run); with `--split never` nothing is
    proved, and `--ignore-heap-estimate` runs the guest anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
-   time. Only the heap limit gates proving; the cycle estimate is a guide, within about 10% on
-   the examples, but large literals can be underestimated by up to about 30%. The estimate is
-   fitted to the default guest. With `--checker both` it is within 12% from 35M cycles up and up
-   to 65% too high below that, on `quick`, `sum-list-reverse` and the feature proofs, and a proof
-   of several billion cycles costs about 25% more than it shows. `--execute-only`
+   time. The heap limit gates one run, and so do the run's global rows: where the estimate of
+   them does not say that one run holds the proof, the run is counted or the proof is checked
+   in several parts (see [Proofs too large for one run](#proofs-too-large-for-one-run)). The
+   cycle estimate is a guide, fitted to the default guest: guest runs above five million
+   cycles have taken from 10% fewer to 13% more than predicted, smaller ones up to 19% more,
+   and where the kernel computes with large numerals from less than half to a third more. With
+   `--checker both` it is within 12% from 35M cycles up and up to 65% too high below that, on
+   `quick`, `sum-list-reverse` and the feature proofs, and a proof of several billion cycles
+   costs about 25% more than it shows. `--execute-only`
    prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
    proved.
@@ -485,7 +489,8 @@ guest's: `prove` prints it, and the verifier passes that id to `verify --vkey`. 
 is private, like its input: it is a proof about a part of your Lean proof.
 
 The two steps can also be run on their own, from what `prove --split ... --execute-only` (which
-stops after the native checks) or an interrupted `prove` stored in `out/`:
+checks the parts, counts every leaf's global rows and proves nothing) or an interrupted `prove`
+stored in `out/`:
 
 ```sh
 pico-lean prove-leaf out     # every leaf that has no proof yet; --leaf N for one leaf
@@ -518,19 +523,22 @@ A split run:
    here, with the advice;
 2. cuts the private declarations, in the order they are checked, into consecutive leaves. A
    leaf is filled until the high end of its estimated global rows reaches 95% of the limit, or
-   its heap budget. A leaf's cost includes loading the public and assumed declarations it is
-   given, so cutting finer than the limits need costs cycles;
+   its heap budget. A declaration that is over a budget alone gets a leaf of its own. A leaf's
+   cost includes loading the public and assumed declarations it is given, so cutting finer
+   than the limits need costs cycles;
 3. prints the plan: per leaf its estimated cycles, chunks, guest heap and global rows. No name
    and no count of declarations is printed; the cut is in `out/private/split/plan.json`;
 4. builds every leaf's input: its own declarations, and of all the others only those its
    checks looked up in step 1 (and, for the leaf that proves the theorem, those its statement
-   needs). It runs the leaf's check natively on that input under the guest's heap, several
-   leaves at a time;
-5. with `--execute-only`, runs every leaf's guest in the emulator on the same input. The guest
-   must commit what the native check returned, and the run gives the leaf's **exact** global
-   row count. A leaf over the limit is cut in two and both halves go through steps 4 and 5
-   again. One declaration that is over the limit alone cannot be proved in any cut: `prove`
-   stops, and its name is in `out/private/split/failure.log`;
+   needs). It runs the leaf's check natively on that input under a model of the guest's heap,
+   up to eight leaves at a time. A leaf that runs out of heap there is cut in two, and both
+   halves go through this step again. One declaration that is over the heap alone cannot be
+   proved in any cut: `prove` stops, and its name is in `out/private/split/failure.log`;
+5. runs every leaf's guest in the emulator on the same input, with `--execute-only` and
+   without. The guest must commit what the native check returned, and the run gives the leaf's
+   **exact** global row count. A leaf over the limit is cut in two and both halves go through
+   steps 4 and 5 again. One declaration that is over the limit alone cannot be proved in any
+   cut: `prove` stops, and its name is in `out/private/split/failure.log`;
 6. runs the aggregator's check over the leaves and requires the Challenge's statement.
 
 ```
@@ -557,11 +565,13 @@ checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced
 **The estimate plans, the emulator decides.** The global rows of a run follow from the shapes
 of its chunks, and no figure the native check gives bounds them: per million cycles they have
 been measured from about 100 to over 300 units, and the cycle prediction has an error of its
-own. So the plan's figures are estimates, and nothing is refused on them. The count of step 5
+own. So the plan's figures are estimates, and nothing is refused on them: not on the rows, and
+not on the heap, which the leaf's own check under the heap model settles (step 4). The count of step 5
 is Pico's own, taken at the chunk size the proof will use (`--chunk-size-log2`; a run takes
 more rows at 2^22 than at 2^23), and it is kept in each leaf's directory with the input it
 was taken on. Emulating a leaf with the count is slower than emulating it alone; it needs no
-GPU, and a host emulates as many leaves at once as it has 16 GiB of memory for.
+GPU, and a host emulates as many leaves at once as it has 16 GiB of memory for, eight at most
+(fewer with a smaller `--threads`). `prove-leaf --execute-only` emulates one leaf at a time.
 
 **What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
 what its checks look up. That is the prover's choice of input, as the whole export is. It
@@ -588,9 +598,9 @@ or fewer, as that earlier run's were. Recalibrating the estimate for this checke
 What the cut cannot do:
 
 - A declaration that alone needs more than the guest's heap, or more global rows than one
-  proof has, cannot be proved in any cut. `prove` stops with its name in a private log
-  (`out/private/split/refusal.log` for the heap, which is estimated before the leaves are
-  built; `failure.log` for the rows, which the emulator counts).
+  proof has, cannot be proved in any cut. `prove` stops with its name in
+  `out/private/split/failure.log`. Neither is decided on an estimate: the heap by the
+  declaration's own check under the heap model, the rows by the emulator's count.
 - A cut refuses more than one run does, in one case. In a leaf a private theorem counts as an
   axiom of its type as soon as it is checked, where the single run, like Lean's kernel, can
   still unfold its proof. A proof that needs that unfolding passes in one run and is refused in
@@ -1031,14 +1041,15 @@ COMPRESS, Groth16 or PLONK proof. Pico's raw RISC-V proofs do not check the exit
 - A proof is not bound to a verifier, a prover or a time: whoever holds `public/` can show it to
   anyone.
 - The guest has about 1.9 GiB of memory, and one proof has a bound on its global rows: a
-  proof over either is proved in several parts with `--split`, or without it chained in
-  segments (see "Proofs too large for one run"). A single declaration over either cannot be
-  checked at all.
+  proof over either is proved in several parts (see "Proofs too large for one run"). A single
+  declaration over either cannot be proved at all.
 - The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
   with either checker.
 - Heavy computation must go through public lemmas. A direct kernel evaluation of a curve
-  multiplication needs over 5 GiB under the guest's allocator; the precheck now rejects it in
-  seconds (in the guest it ran out of heap after about 30 minutes).
+  multiplication needs over 5 GiB under the guest's allocator, and a leaf has the same
+  1.9 GiB as a single run. The precheck finds that one run does not fit; the proof is then
+  checked in several parts, where the declaration runs out of heap in a leaf of its own, and
+  nothing is proved. With `--split never` the precheck ends the run.
 - Pin the exact Pico revision. COMPRESS verification checks the whitelist shipped with the
   verifier. Groth16 and PLONK verification use the whitelist bound into the circuit behind the
   trusted `--groth16-vk` or `--plonk-vk`. The verifier must independently select the key for the

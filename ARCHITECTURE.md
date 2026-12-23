@@ -147,7 +147,8 @@ expected statement.
 
 **In several parts** (`--split`, `split::run`). When one run of the guest does not fit (the
 precheck ends over the guest's heap, or the estimate of the run's global rows reaches past the
-limit of one proof), step 6's precheck is replaced by these, all native and all untrusted:
+limit of one proof), the proof goes through these steps before anything is proved. None of
+them is trusted. All are native, except that every leaf's guest is also run in Pico's emulator:
 
 - *Profile* (`profile.rs`). The unsplit check once more in a child, without a heap limit and on
   a deep stack. Through the observer the statement crate gives host builds
@@ -173,18 +174,27 @@ limit of one proof), step 6's precheck is replaced by these, all native and all 
   own units whole and the interface of every public and assumed unit it is given. Cycles are
   predicted from the bytes of the leaf's export and from the bytes and requests its checks
   made of the allocator in the profile run (`CostModel`), and the rows from the cycles
-  (`rows.rs`). A unit over a budget alone gets a leaf of its own; one over the whole heap, or
-  whose rows are over the limit even at the low end of the estimate, is refused.
+  (`rows.rs`). A unit over a budget alone gets a leaf of its own, and so does one estimated
+  over the guest's whole heap or over the row limit: no estimate refuses anything, and the
+  cutter refuses only an export without a private declaration.
 - *Leaves* (`leaf.rs`). For each leaf, `pubenv::prune_for_leaf_keeping` writes its export and
   `LeafWitness`: the leaf's own units whole, and of the other units only those its checks
   looked up in the profile run, plus, in the leaf that establishes the target, those the
   target's statement reaches. `check_leaf`, the code the leaf guest runs, is run on exactly
   the leaf's four input vectors in a child under the heap model. It returns the leaf's
-  173-byte record and the two lists the record commits to. A leaf over the heap or measured
-  over the row limit is cut in two. A leaf whose check is refused ends the run
-  (`split::check`): a checked theorem is an axiom from then on in every leaf, so no other cut
-  would pass. The single run does not seal, so a proof refused only for this reason passes in
-  one run, which the advice says.
+  173-byte record and the two lists the record commits to. Then the leaf guest itself is run
+  in Pico's emulator on the same four vectors, in a child (`leaf::Emulated`, `rows::execute`):
+  it must commit that record, and the shapes of the run's chunks give the leaf's exact count
+  of global rows, kept in the leaf's directory (`emulated.txt`). The emulator hands its
+  records on one at a time, so a run holds a few of them whatever its length. A leaf that runs
+  out of heap in its check, or whose count is over the row limit, is cut in two, and the
+  halves are checked again; one declaration over either alone ends the run, with its name in
+  `private/split/failure.log`. In a build without the guest ELFs no leaf is emulated: a leaf
+  whose estimate is over the row limit is then cut while it can be, and none is refused. A
+  leaf whose check is refused ends the run (`split::check`): a checked theorem is an axiom
+  from then on in every leaf, so no other cut would pass. The single run does not seal, so a
+  proof refused only for this reason passes in one run, which the advice says. Once a leaf
+  has ended the run, no further leaf is started.
 
   What a leaf is given is the prover's choice of input, as the whole export is. It cannot make
   a false statement accepted: the guest binds every declaration it is given, and one that is
