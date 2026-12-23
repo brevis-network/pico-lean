@@ -1,5 +1,5 @@
 //! Implementation of Lean expressions
-use crate::util::{BigUintPtr, ExprPtr, FxHashMap, LevelPtr, LevelsPtr, NamePtr, StringPtr, TcCtx, SortedPair, FxHashSet, new_fx_hash_set};
+use crate::util::{BigUintPtr, ExprPtr, LevelPtr, LevelsPtr, NamePtr, StringPtr, TcCtx, SortedPair, FxHashSet, new_fx_hash_set};
 use num_bigint::BigUint;
 use num_traits::identities::Zero;
 use Expr::*;
@@ -17,90 +17,114 @@ pub(crate) const LOCAL_HASH: u64 = 211;
 pub(crate) const STRING_LIT_HASH: u64 = 1493;
 pub(crate) const NAT_LIT_HASH: u64 = 1583;
 
+/// Packed `(has_fvars, has_univ_params, nondep)` flags on `Expr::Let` (`1 byte`), keeping every
+/// `Expr` variant `<= 19 bytes` so `std::mem::size_of::<Expr>() == 20` (`align = 4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SubExprFlags(u8);
+
+impl SubExprFlags {
+    const HAS_FVARS: u8 = 1 << 0;
+    const HAS_UNIV_PARAMS: u8 = 1 << 1;
+    const NONDEP: u8 = 1 << 2;
+
+    #[inline]
+    pub const fn new(has_fvars: bool, has_univ_params: bool, nondep: bool) -> Self {
+        Self((has_fvars as u8) | ((has_univ_params as u8) << 1) | ((nondep as u8) << 2))
+    }
+    #[inline]
+    pub const fn has_fvars(self) -> bool {
+        (self.0 & Self::HAS_FVARS) != 0
+    }
+    #[inline]
+    pub const fn has_univ_params(self) -> bool {
+        (self.0 & Self::HAS_UNIV_PARAMS) != 0
+    }
+    #[inline]
+    pub const fn nondep(self) -> bool {
+        (self.0 & Self::NONDEP) != 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expr<'a> {
     /// A string literal with a pointer to a utf-8 string.
     StringLit {
-        hash: u64,
         ptr: StringPtr<'a>,
     },
     /// A nat literal, holds a pointer to an arbitrary precision bignum.
     NatLit {
-        hash: u64,
         ptr: BigUintPtr<'a>,
     },
     Proj {
-        hash: u64,
         /// The name of the structure being projected. E.g. `Prod` if this is
         /// projection 0 of `Prod.mk ..`
         ty_name: NamePtr<'a>,
         /// The 0-based position of the constructor argument, not considering the
-        /// parameters. For some struct Foo A B, and a constructor Foo.mk A B p q r s,
-        /// `q` will have idx 1.
-        idx: usize,
+        /// parameters.
+        idx: u32,
         structure: ExprPtr<'a>,
         num_loose_bvars: u16,
         has_fvars: bool,
+        has_univ_params: bool,
     },
     /// A bound variable represented by a deBruijn index.
     Var {
-        hash: u64,
         dbj_idx: u16,
     },
     Sort {
-        hash: u64,
         level: LevelPtr<'a>,
+        has_univ_params: bool,
     },
     Const {
-        hash: u64,
         name: NamePtr<'a>,
         levels: LevelsPtr<'a>,
+        has_univ_params: bool,
     },
     App {
-        hash: u64,
         fun: ExprPtr<'a>,
         arg: ExprPtr<'a>,
         num_loose_bvars: u16,
         has_fvars: bool,
+        has_univ_params: bool,
     },
     Pi {
-        hash: u64,
         binder_name: NamePtr<'a>,
-        binder_style: BinderStyle,
         binder_type: ExprPtr<'a>,
         body: ExprPtr<'a>,
         num_loose_bvars: u16,
+        binder_style: BinderStyle,
         has_fvars: bool,
+        has_univ_params: bool,
     },
     Lambda {
-        hash: u64,
         binder_name: NamePtr<'a>,
-        binder_style: BinderStyle,
         binder_type: ExprPtr<'a>,
         body: ExprPtr<'a>,
         num_loose_bvars: u16,
+        binder_style: BinderStyle,
         has_fvars: bool,
+        has_univ_params: bool,
     },
     Let {
-        hash: u64,
         binder_name: NamePtr<'a>,
         binder_type: ExprPtr<'a>,
         val: ExprPtr<'a>,
         body: ExprPtr<'a>,
         num_loose_bvars: u16,
-        has_fvars: bool,
-        nondep: bool
+        flags: SubExprFlags,
     },
     /// A free variable with binder information, and either a unique
     /// identifier, or a deBruijn level.
     Local {
-        hash: u64,
         binder_name: NamePtr<'a>,
-        binder_style: BinderStyle,
         binder_type: ExprPtr<'a>,
         id: FVarId,
+        binder_style: BinderStyle,
+        has_univ_params: bool,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<Expr<'static>>() == 20);
 
 /// Free variable identifiers, which are either unique IDs taken from
 /// a monotonically increasing counter, or a deBruijn level.
@@ -111,23 +135,33 @@ pub enum FVarId {
 }
 
 impl<'a> Expr<'a> {
+    #[inline]
     pub(crate) fn get_hash(&self) -> u64 {
-        match self {
-            Var { hash, .. }
-            | Sort { hash, .. }
-            | Const { hash, .. }
-            | App { hash, .. }
-            | Pi { hash, .. }
-            | Lambda { hash, .. }
-            | Let { hash, .. }
-            | Local { hash, .. }
-            | StringLit { hash, .. }
-            | NatLit { hash, .. }
-            | Proj { hash, .. } => *hash,
+        match *self {
+            Var { dbj_idx } => crate::hash64!(VAR_HASH, dbj_idx),
+            Sort { level, .. } => crate::hash64!(SORT_HASH, level),
+            Const { name, levels, .. } => crate::hash64!(CONST_HASH, name, levels),
+            App { fun, arg, .. } => crate::hash64!(APP_HASH, fun, arg),
+            Pi { binder_name, binder_style, binder_type, body, .. } => {
+                crate::hash64!(PI_HASH, binder_name, binder_style, binder_type, body)
+            }
+            Lambda { binder_name, binder_style, binder_type, body, .. } => {
+                crate::hash64!(LAMBDA_HASH, binder_name, binder_style, binder_type, body)
+            }
+            Let { binder_name, binder_type, val, body, flags, .. } => {
+                crate::hash64!(LET_HASH, binder_name, binder_type, val, body, flags.nondep())
+            }
+            Local { binder_name, binder_style, binder_type, id, .. } => {
+                crate::hash64!(LOCAL_HASH, binder_name, binder_style, binder_type, id)
+            }
+            StringLit { ptr } => crate::hash64!(STRING_LIT_HASH, ptr),
+            NatLit { ptr } => crate::hash64!(NAT_LIT_HASH, ptr),
+            Proj { ty_name, idx, structure, .. } => crate::hash64!(PROJ_HASH, ty_name, idx, structure),
         }
     }
 }
 impl<'a> std::hash::Hash for Expr<'a> {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) { state.write_u64(self.get_hash()) }
 }
 
@@ -151,10 +185,13 @@ pub enum BinderStyle {
 
 impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub(crate) fn alpha_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        if self.expr_cache.alpha_eq_visited.capacity() > 1024 { 
-            self.expr_cache.alpha_eq_visited = crate::util::new_fx_hash_set(); 
-        } else { 
-            self.expr_cache.alpha_eq_visited.clear(); 
+        if x == y {
+            return true;
+        }
+        if self.expr_cache.alpha_eq_visited.capacity() > 65536 {
+            self.expr_cache.alpha_eq_visited = crate::util::new_fx_hash_set();
+        } else {
+            self.expr_cache.alpha_eq_visited.clear();
         } 
         let mut todo = vec![(x, y)];
         while let Some((x, y)) = todo.pop() {
@@ -176,9 +213,9 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     todo.push((b, d));
                 }
                 (
-                    Let { binder_type: a, val: v, body: b, nondep: n, .. },
-                    Let { binder_type: c, val: w, body: d, nondep: m, .. },
-                ) if n == m => {
+                    Let { binder_type: a, val: v, body: b, flags: n, .. },
+                    Let { binder_type: c, val: w, body: d, flags: m, .. },
+                ) if n.nondep() == m.nondep() => {
                     todo.push((a, c));
                     todo.push((v, w));
                     todo.push((b, d));
@@ -215,56 +252,158 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
 
     /// Instantiate `e` with the substitutions in `substs`
     pub fn inst(&mut self, e: ExprPtr<'t>, substs: &[ExprPtr<'t>]) -> ExprPtr<'t> {
-        if self.expr_cache.inst_cache.capacity() > 1024 { 
-            self.expr_cache.inst_cache = crate::util::new_fx_hash_map(); 
-        } else { 
-            self.expr_cache.inst_cache.clear(); 
+        if self.num_loose_bvars(e) == 0 || substs.is_empty() {
+            return e;
+        }
+        if self.expr_cache.inst_cache.capacity() > 65536 {
+            self.expr_cache.inst_cache = crate::util::new_fx_hash_map();
+        } else {
+            self.expr_cache.inst_cache.clear();
         }
         self.inst_aux(e, substs, 0)
     }
 
-    fn inst_aux(&mut self, e: ExprPtr<'t>, substs: &[ExprPtr<'t>], offset: u16) -> ExprPtr<'t> {
-        if self.num_loose_bvars(e) <= offset {
-            e
-        } else if let Some(cached) = self.expr_cache.inst_cache.get(&(e, offset)) {
-            *cached
-        } else {
-            let calcd = match self.read_expr(e) {
-                // These expressions should be unreachable since they return `n_loose_bvars() == 0`
-                Sort { .. } | Const { .. } | Local { .. } | StringLit { .. } | NatLit { .. } => panic!(),
-                Var { dbj_idx, .. } => {
-                    debug_assert!(dbj_idx >= offset);
-                    substs.iter().rev().nth((dbj_idx - offset) as usize).copied().unwrap_or(e)
-                }
-                App { fun, arg, .. } => {
-                    let fun = self.inst_aux(fun, substs, offset);
-                    let arg = self.inst_aux(arg, substs, offset);
-                    self.mk_app(fun, arg)
-                }
-                Pi { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.inst_aux(binder_type, substs, offset);
-                    let body = self.inst_aux(body, substs, offset + 1);
-                    self.mk_pi(binder_name, binder_style, binder_type, body)
-                }
-                Lambda { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.inst_aux(binder_type, substs, offset);
-                    let body = self.inst_aux(body, substs, offset + 1);
-                    self.mk_lambda(binder_name, binder_style, binder_type, body)
-                }
-                Let { binder_name, binder_type, val, body, nondep, .. } => {
-                    let binder_type = self.inst_aux(binder_type, substs, offset);
-                    let val = self.inst_aux(val, substs, offset);
-                    let body = self.inst_aux(body, substs, offset + 1);
-                    self.mk_let(binder_name, binder_type, val, body, nondep)
-                }
-                Proj { ty_name, idx, structure, .. } => {
-                    let structure = self.inst_aux(structure, substs, offset);
-                    self.mk_proj(ty_name, idx, structure)
-                }
-            };
-            self.expr_cache.inst_cache.insert((e, offset), calcd);
-            calcd
+    fn inst_aux(&mut self, root: ExprPtr<'t>, substs: &[ExprPtr<'t>], start_offset: u16) -> ExprPtr<'t> {
+        if self.num_loose_bvars(root) <= start_offset || substs.is_empty() {
+            return root;
         }
+        if let Some(&cached) = self.expr_cache.inst_cache.get(&(root, start_offset)) {
+            return cached;
+        }
+        let mut stack: Vec<(ExprPtr<'t>, u16, bool)> = vec![(root, start_offset, false)];
+        while let Some((e, offset, ready)) = stack.pop() {
+            if self.expr_cache.inst_cache.contains_key(&(e, offset)) {
+                continue;
+            }
+            let node = self.read_expr(e);
+            if !ready {
+                match node {
+                    Sort { .. } | Const { .. } | Local { .. } | StringLit { .. } | NatLit { .. } => panic!(),
+                    Var { dbj_idx, .. } => {
+                        debug_assert!(dbj_idx >= offset);
+                        let idx = (dbj_idx - offset) as usize;
+                        let calcd = if idx < substs.len() {
+                            substs[substs.len() - 1 - idx]
+                        } else {
+                            e
+                        };
+                        self.expr_cache.inst_cache.insert((e, offset), calcd);
+                    }
+                    App { fun, arg, .. } => {
+                        stack.push((e, offset, true));
+                        if self.num_loose_bvars(arg) > offset
+                            && !self.expr_cache.inst_cache.contains_key(&(arg, offset))
+                        {
+                            stack.push((arg, offset, false));
+                        }
+                        if self.num_loose_bvars(fun) > offset
+                            && !self.expr_cache.inst_cache.contains_key(&(fun, offset))
+                        {
+                            stack.push((fun, offset, false));
+                        }
+                    }
+                    Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } => {
+                        let next_offset = offset + 1;
+                        stack.push((e, offset, true));
+                        if self.num_loose_bvars(body) > next_offset
+                            && !self.expr_cache.inst_cache.contains_key(&(body, next_offset))
+                        {
+                            stack.push((body, next_offset, false));
+                        }
+                        if self.num_loose_bvars(binder_type) > offset
+                            && !self.expr_cache.inst_cache.contains_key(&(binder_type, offset))
+                        {
+                            stack.push((binder_type, offset, false));
+                        }
+                    }
+                    Let { binder_type, val, body, .. } => {
+                        let next_offset = offset + 1;
+                        stack.push((e, offset, true));
+                        if self.num_loose_bvars(body) > next_offset
+                            && !self.expr_cache.inst_cache.contains_key(&(body, next_offset))
+                        {
+                            stack.push((body, next_offset, false));
+                        }
+                        if self.num_loose_bvars(val) > offset
+                            && !self.expr_cache.inst_cache.contains_key(&(val, offset))
+                        {
+                            stack.push((val, offset, false));
+                        }
+                        if self.num_loose_bvars(binder_type) > offset
+                            && !self.expr_cache.inst_cache.contains_key(&(binder_type, offset))
+                        {
+                            stack.push((binder_type, offset, false));
+                        }
+                    }
+                    Proj { structure, .. } => {
+                        stack.push((e, offset, true));
+                        if self.num_loose_bvars(structure) > offset
+                            && !self.expr_cache.inst_cache.contains_key(&(structure, offset))
+                        {
+                            stack.push((structure, offset, false));
+                        }
+                    }
+                }
+            } else {
+                let resolve = |s: &Self, child: ExprPtr<'t>, off: u16| -> ExprPtr<'t> {
+                    if s.num_loose_bvars(child) <= off {
+                        child
+                    } else {
+                        s.expr_cache.inst_cache[&(child, off)]
+                    }
+                };
+                let calcd = match node {
+                    App { fun, arg, .. } => {
+                        let new_fun = resolve(self, fun, offset);
+                        let new_arg = resolve(self, arg, offset);
+                        if new_fun == fun && new_arg == arg {
+                            e
+                        } else {
+                            self.mk_app(new_fun, new_arg)
+                        }
+                    }
+                    Pi { binder_name, binder_style, binder_type, body, .. } => {
+                        let new_ty = resolve(self, binder_type, offset);
+                        let new_body = resolve(self, body, offset + 1);
+                        if new_ty == binder_type && new_body == body {
+                            e
+                        } else {
+                            self.mk_pi(binder_name, binder_style, new_ty, new_body)
+                        }
+                    }
+                    Lambda { binder_name, binder_style, binder_type, body, .. } => {
+                        let new_ty = resolve(self, binder_type, offset);
+                        let new_body = resolve(self, body, offset + 1);
+                        if new_ty == binder_type && new_body == body {
+                            e
+                        } else {
+                            self.mk_lambda(binder_name, binder_style, new_ty, new_body)
+                        }
+                    }
+                    Let { binder_name, binder_type, val, body, flags, .. } => {
+                        let new_ty = resolve(self, binder_type, offset);
+                        let new_val = resolve(self, val, offset);
+                        let new_body = resolve(self, body, offset + 1);
+                        if new_ty == binder_type && new_val == val && new_body == body {
+                            e
+                        } else {
+                            self.mk_let(binder_name, new_ty, new_val, new_body, flags.nondep())
+                        }
+                    }
+                    Proj { ty_name, idx, structure, .. } => {
+                        let new_s = resolve(self, structure, offset);
+                        if new_s == structure {
+                            e
+                        } else {
+                            self.mk_proj(ty_name, idx as usize, new_s)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.expr_cache.inst_cache.insert((e, offset), calcd);
+            }
+        }
+        self.expr_cache.inst_cache[&(root, start_offset)]
     }
 
     /// From `e[x_1..x_n/v_1..v_n]`, abstract and re-inst, creating `e[y_1..y_n/v_1..v_n]`.
@@ -279,180 +418,497 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     }
 
     /// Abstraction with deBruijn levels instead of unique identifiers.
-    fn abstr_aux_levels(&mut self, e: ExprPtr<'t>, start_pos: u16, num_open_binders: u16) -> ExprPtr<'t> {
-        if !self.has_fvars(e) {
-            e
-        } else if let Some(cached) = self.expr_cache.abstr_cache_levels.get(&(e, start_pos, num_open_binders)) {
-            *cached
-        } else {
-            let calcd = match self.read_expr(e) {
-                Local { id: FVarId::DbjLevel(serial), .. } =>
-                    if serial < start_pos {
-                        e
-                    } else {
-                        self.fvar_to_bvar(num_open_binders, serial)
-                    },
-                Local { id: FVarId::Unique(..), .. } => e,
-                App { fun, arg, .. } => {
-                    let fun = self.abstr_aux_levels(fun, start_pos, num_open_binders);
-                    let arg = self.abstr_aux_levels(arg, start_pos, num_open_binders);
-                    self.mk_app(fun, arg)
-                }
-                Pi { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.abstr_aux_levels(binder_type, start_pos, num_open_binders);
-                    let body = self.abstr_aux_levels(body, start_pos, num_open_binders + 1);
-                    self.mk_pi(binder_name, binder_style, binder_type, body)
-                }
-                Lambda { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.abstr_aux_levels(binder_type, start_pos, num_open_binders);
-                    let body = self.abstr_aux_levels(body, start_pos, num_open_binders + 1);
-                    self.mk_lambda(binder_name, binder_style, binder_type, body)
-                }
-                Let { binder_name, binder_type, val, body, nondep, .. } => {
-                    let binder_type = self.abstr_aux_levels(binder_type, start_pos, num_open_binders);
-                    let val = self.abstr_aux_levels(val, start_pos, num_open_binders);
-                    let body = self.abstr_aux_levels(body, start_pos, num_open_binders + 1);
-                    self.mk_let(binder_name, binder_type, val, body, nondep)
-                }
-                StringLit { .. } | NatLit { .. } => panic!(),
-                Proj { ty_name, idx, structure, .. } => {
-                    let structure = self.abstr_aux_levels(structure, start_pos, num_open_binders);
-                    self.mk_proj(ty_name, idx, structure)
-                }
-                Var { .. } | Sort { .. } | Const { .. } => panic!("should flag as no locals"),
-            };
-            self.expr_cache.abstr_cache_levels.insert((e, start_pos, num_open_binders), calcd);
-            calcd
+    fn abstr_aux_levels(&mut self, root: ExprPtr<'t>, start_pos: u16, start_binders: u16) -> ExprPtr<'t> {
+        if !self.has_fvars(root) {
+            return root;
         }
+        if let Some(&cached) = self
+            .expr_cache
+            .abstr_cache_levels
+            .get(&(root, start_pos, start_binders))
+        {
+            return cached;
+        }
+        let mut stack: Vec<(ExprPtr<'t>, u16, bool)> = vec![(root, start_binders, false)];
+        while let Some((e, num_open_binders, ready)) = stack.pop() {
+            if self
+                .expr_cache
+                .abstr_cache_levels
+                .contains_key(&(e, start_pos, num_open_binders))
+            {
+                continue;
+            }
+            let node = self.read_expr(e);
+            if !ready {
+                match node {
+                    Local { id: FVarId::DbjLevel(serial), .. } => {
+                        let calcd = if serial < start_pos {
+                            e
+                        } else {
+                            self.fvar_to_bvar(num_open_binders, serial)
+                        };
+                        self.expr_cache
+                            .abstr_cache_levels
+                            .insert((e, start_pos, num_open_binders), calcd);
+                    }
+                    Local { id: FVarId::Unique(..), .. } => {
+                        self.expr_cache
+                            .abstr_cache_levels
+                            .insert((e, start_pos, num_open_binders), e);
+                    }
+                    App { fun, arg, .. } => {
+                        stack.push((e, num_open_binders, true));
+                        if self.has_fvars(arg)
+                            && !self
+                                .expr_cache
+                                .abstr_cache_levels
+                                .contains_key(&(arg, start_pos, num_open_binders))
+                        {
+                            stack.push((arg, num_open_binders, false));
+                        }
+                        if self.has_fvars(fun)
+                            && !self
+                                .expr_cache
+                                .abstr_cache_levels
+                                .contains_key(&(fun, start_pos, num_open_binders))
+                        {
+                            stack.push((fun, num_open_binders, false));
+                        }
+                    }
+                    Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } => {
+                        let next_binders = num_open_binders + 1;
+                        stack.push((e, num_open_binders, true));
+                        if self.has_fvars(body)
+                            && !self
+                                .expr_cache
+                                .abstr_cache_levels
+                                .contains_key(&(body, start_pos, next_binders))
+                        {
+                            stack.push((body, next_binders, false));
+                        }
+                        if self.has_fvars(binder_type)
+                            && !self
+                                .expr_cache
+                                .abstr_cache_levels
+                                .contains_key(&(binder_type, start_pos, num_open_binders))
+                        {
+                            stack.push((binder_type, num_open_binders, false));
+                        }
+                    }
+                    Let { binder_type, val, body, .. } => {
+                        let next_binders = num_open_binders + 1;
+                        stack.push((e, num_open_binders, true));
+                        if self.has_fvars(body)
+                            && !self
+                                .expr_cache
+                                .abstr_cache_levels
+                                .contains_key(&(body, start_pos, next_binders))
+                        {
+                            stack.push((body, next_binders, false));
+                        }
+                        if self.has_fvars(val)
+                            && !self
+                                .expr_cache
+                                .abstr_cache_levels
+                                .contains_key(&(val, start_pos, num_open_binders))
+                        {
+                            stack.push((val, num_open_binders, false));
+                        }
+                        if self.has_fvars(binder_type)
+                            && !self
+                                .expr_cache
+                                .abstr_cache_levels
+                                .contains_key(&(binder_type, start_pos, num_open_binders))
+                        {
+                            stack.push((binder_type, num_open_binders, false));
+                        }
+                    }
+                    Proj { structure, .. } => {
+                        stack.push((e, num_open_binders, true));
+                        if self.has_fvars(structure)
+                            && !self
+                                .expr_cache
+                                .abstr_cache_levels
+                                .contains_key(&(structure, start_pos, num_open_binders))
+                        {
+                            stack.push((structure, num_open_binders, false));
+                        }
+                    }
+                    StringLit { .. } | NatLit { .. } => panic!(),
+                    Var { .. } | Sort { .. } | Const { .. } => panic!("should flag as no locals"),
+                }
+            } else {
+                let resolve = |s: &Self, child: ExprPtr<'t>, nb: u16| -> ExprPtr<'t> {
+                    if !s.has_fvars(child) {
+                        child
+                    } else {
+                        s.expr_cache.abstr_cache_levels[&(child, start_pos, nb)]
+                    }
+                };
+                let calcd = match node {
+                    App { fun, arg, .. } => {
+                        let new_fun = resolve(self, fun, num_open_binders);
+                        let new_arg = resolve(self, arg, num_open_binders);
+                        if new_fun == fun && new_arg == arg {
+                            e
+                        } else {
+                            self.mk_app(new_fun, new_arg)
+                        }
+                    }
+                    Pi { binder_name, binder_style, binder_type, body, .. } => {
+                        let new_ty = resolve(self, binder_type, num_open_binders);
+                        let new_body = resolve(self, body, num_open_binders + 1);
+                        if new_ty == binder_type && new_body == body {
+                            e
+                        } else {
+                            self.mk_pi(binder_name, binder_style, new_ty, new_body)
+                        }
+                    }
+                    Lambda { binder_name, binder_style, binder_type, body, .. } => {
+                        let new_ty = resolve(self, binder_type, num_open_binders);
+                        let new_body = resolve(self, body, num_open_binders + 1);
+                        if new_ty == binder_type && new_body == body {
+                            e
+                        } else {
+                            self.mk_lambda(binder_name, binder_style, new_ty, new_body)
+                        }
+                    }
+                    Let { binder_name, binder_type, val, body, flags, .. } => {
+                        let new_ty = resolve(self, binder_type, num_open_binders);
+                        let new_val = resolve(self, val, num_open_binders);
+                        let new_body = resolve(self, body, num_open_binders + 1);
+                        if new_ty == binder_type && new_val == val && new_body == body {
+                            e
+                        } else {
+                            self.mk_let(binder_name, new_ty, new_val, new_body, flags.nondep())
+                        }
+                    }
+                    Proj { ty_name, idx, structure, .. } => {
+                        let new_s = resolve(self, structure, num_open_binders);
+                        if new_s == structure {
+                            e
+                        } else {
+                            self.mk_proj(ty_name, idx as usize, new_s)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.expr_cache
+                    .abstr_cache_levels
+                    .insert((e, start_pos, num_open_binders), calcd);
+            }
+        }
+        self.expr_cache.abstr_cache_levels[&(root, start_pos, start_binders)]
     }
 
     pub fn abstr_levels(&mut self, e: ExprPtr<'t>, start_pos: u16) -> ExprPtr<'t> {
-        if self.expr_cache.abstr_cache_levels.capacity() > 1024 { 
-            self.expr_cache.abstr_cache_levels = crate::util::new_fx_hash_map(); 
-        } else { 
-            self.expr_cache.abstr_cache_levels.clear(); 
-        } 
+        if !self.has_fvars(e) {
+            return e;
+        }
+        if self.expr_cache.abstr_cache_levels.capacity() > 65536 {
+            self.expr_cache.abstr_cache_levels = crate::util::new_fx_hash_map();
+        } else {
+            self.expr_cache.abstr_cache_levels.clear();
+        }
         self.abstr_aux_levels(e, start_pos, self.dbj_level_counter)
     }
 
-    fn abstr_aux(&mut self, e: ExprPtr<'t>, locals: &[ExprPtr<'t>], offset: u16) -> ExprPtr<'t> {
-        if !self.has_fvars(e) {
-            e
-        } else if let Some(cached) = self.expr_cache.abstr_cache.get(&(e, offset)) {
-            *cached
-        } else {
-            let calcd = match self.read_expr(e) {
-                Local { .. } => 
-                    locals
-                    .iter()
-                    .rev()
-                    .position(|x| *x == e)
-                    .map(|pos| self.mk_var(u16::try_from(pos).unwrap() + offset))
-                    .unwrap_or(e),
-                App { fun, arg, .. } => {
-                    let fun = self.abstr_aux(fun, locals, offset);
-                    let arg = self.abstr_aux(arg, locals, offset);
-                    self.mk_app(fun, arg)
-                }
-                Pi { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.abstr_aux(binder_type, locals, offset);
-                    let body = self.abstr_aux(body, locals, offset + 1);
-                    self.mk_pi(binder_name, binder_style, binder_type, body)
-                }
-                Lambda { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.abstr_aux(binder_type, locals, offset);
-                    let body = self.abstr_aux(body, locals, offset + 1);
-                    self.mk_lambda(binder_name, binder_style, binder_type, body)
-                }
-                Let { binder_name, binder_type, val, body, nondep, .. } => {
-                    let binder_type = self.abstr_aux(binder_type, locals, offset);
-                    let val = self.abstr_aux(val, locals, offset);
-                    let body = self.abstr_aux(body, locals, offset + 1);
-                    self.mk_let(binder_name, binder_type, val, body, nondep)
-                }
-                StringLit { .. } | NatLit { .. } => panic!(),
-                Proj { ty_name, idx, structure, .. } => {
-                    let structure = self.abstr_aux(structure, locals, offset);
-                    self.mk_proj(ty_name, idx, structure)
-                }
-                Var { .. } | Sort { .. } | Const { .. } => panic!("should flag as no locals"),
-            };
-
-            self.expr_cache.abstr_cache.insert((e, offset), calcd);
-            calcd
+    fn abstr_aux(&mut self, root: ExprPtr<'t>, locals: &[ExprPtr<'t>], start_offset: u16) -> ExprPtr<'t> {
+        if !self.has_fvars(root) || locals.is_empty() {
+            return root;
         }
+        if let Some(&cached) = self.expr_cache.abstr_cache.get(&(root, start_offset)) {
+            return cached;
+        }
+        let mut stack: Vec<(ExprPtr<'t>, u16, bool)> = vec![(root, start_offset, false)];
+        while let Some((e, offset, ready)) = stack.pop() {
+            if self.expr_cache.abstr_cache.contains_key(&(e, offset)) {
+                continue;
+            }
+            let node = self.read_expr(e);
+            if !ready {
+                match node {
+                    Local { .. } => {
+                        let calcd = locals
+                            .iter()
+                            .rev()
+                            .position(|x| *x == e)
+                            .map(|pos| self.mk_var(u16::try_from(pos).unwrap() + offset))
+                            .unwrap_or(e);
+                        self.expr_cache.abstr_cache.insert((e, offset), calcd);
+                    }
+                    App { fun, arg, .. } => {
+                        stack.push((e, offset, true));
+                        if self.has_fvars(arg) && !self.expr_cache.abstr_cache.contains_key(&(arg, offset)) {
+                            stack.push((arg, offset, false));
+                        }
+                        if self.has_fvars(fun) && !self.expr_cache.abstr_cache.contains_key(&(fun, offset)) {
+                            stack.push((fun, offset, false));
+                        }
+                    }
+                    Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } => {
+                        let next_offset = offset + 1;
+                        stack.push((e, offset, true));
+                        if self.has_fvars(body) && !self.expr_cache.abstr_cache.contains_key(&(body, next_offset)) {
+                            stack.push((body, next_offset, false));
+                        }
+                        if self.has_fvars(binder_type)
+                            && !self.expr_cache.abstr_cache.contains_key(&(binder_type, offset))
+                        {
+                            stack.push((binder_type, offset, false));
+                        }
+                    }
+                    Let { binder_type, val, body, .. } => {
+                        let next_offset = offset + 1;
+                        stack.push((e, offset, true));
+                        if self.has_fvars(body) && !self.expr_cache.abstr_cache.contains_key(&(body, next_offset)) {
+                            stack.push((body, next_offset, false));
+                        }
+                        if self.has_fvars(val) && !self.expr_cache.abstr_cache.contains_key(&(val, offset)) {
+                            stack.push((val, offset, false));
+                        }
+                        if self.has_fvars(binder_type)
+                            && !self.expr_cache.abstr_cache.contains_key(&(binder_type, offset))
+                        {
+                            stack.push((binder_type, offset, false));
+                        }
+                    }
+                    Proj { structure, .. } => {
+                        stack.push((e, offset, true));
+                        if self.has_fvars(structure)
+                            && !self.expr_cache.abstr_cache.contains_key(&(structure, offset))
+                        {
+                            stack.push((structure, offset, false));
+                        }
+                    }
+                    StringLit { .. } | NatLit { .. } => panic!(),
+                    Var { .. } | Sort { .. } | Const { .. } => panic!("should flag as no locals"),
+                }
+            } else {
+                let resolve = |s: &Self, child: ExprPtr<'t>, off: u16| -> ExprPtr<'t> {
+                    if !s.has_fvars(child) {
+                        child
+                    } else {
+                        s.expr_cache.abstr_cache[&(child, off)]
+                    }
+                };
+                let calcd = match node {
+                    App { fun, arg, .. } => {
+                        let new_fun = resolve(self, fun, offset);
+                        let new_arg = resolve(self, arg, offset);
+                        if new_fun == fun && new_arg == arg {
+                            e
+                        } else {
+                            self.mk_app(new_fun, new_arg)
+                        }
+                    }
+                    Pi { binder_name, binder_style, binder_type, body, .. } => {
+                        let new_ty = resolve(self, binder_type, offset);
+                        let new_body = resolve(self, body, offset + 1);
+                        if new_ty == binder_type && new_body == body {
+                            e
+                        } else {
+                            self.mk_pi(binder_name, binder_style, new_ty, new_body)
+                        }
+                    }
+                    Lambda { binder_name, binder_style, binder_type, body, .. } => {
+                        let new_ty = resolve(self, binder_type, offset);
+                        let new_body = resolve(self, body, offset + 1);
+                        if new_ty == binder_type && new_body == body {
+                            e
+                        } else {
+                            self.mk_lambda(binder_name, binder_style, new_ty, new_body)
+                        }
+                    }
+                    Let { binder_name, binder_type, val, body, flags, .. } => {
+                        let new_ty = resolve(self, binder_type, offset);
+                        let new_val = resolve(self, val, offset);
+                        let new_body = resolve(self, body, offset + 1);
+                        if new_ty == binder_type && new_val == val && new_body == body {
+                            e
+                        } else {
+                            self.mk_let(binder_name, new_ty, new_val, new_body, flags.nondep())
+                        }
+                    }
+                    Proj { ty_name, idx, structure, .. } => {
+                        let new_s = resolve(self, structure, offset);
+                        if new_s == structure {
+                            e
+                        } else {
+                            self.mk_proj(ty_name, idx as usize, new_s)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.expr_cache.abstr_cache.insert((e, offset), calcd);
+            }
+        }
+        self.expr_cache.abstr_cache[&(root, start_offset)]
     }
 
     /// Abstraction of unique identifiers; replaces free variables with the appropriate
     /// bound variable, if the free variable is in `locals`.
     pub fn abstr(&mut self, e: ExprPtr<'t>, locals: &[ExprPtr<'t>]) -> ExprPtr<'t> {
-        if self.expr_cache.abstr_cache.capacity() > 1024 { 
-            self.expr_cache.abstr_cache = crate::util::new_fx_hash_map(); 
-        } else { 
-            self.expr_cache.abstr_cache.clear(); 
-        } 
+        if !self.has_fvars(e) || locals.is_empty() {
+            return e;
+        }
+        if self.expr_cache.abstr_cache.capacity() > 65536 {
+            self.expr_cache.abstr_cache = crate::util::new_fx_hash_map();
+        } else {
+            self.expr_cache.abstr_cache.clear();
+        }
         self.abstr_aux(e, locals, 0u16)
     }
 
-    fn subst_aux(&mut self, e: ExprPtr<'t>, ks: LevelsPtr<'t>, vs: LevelsPtr<'t>) -> ExprPtr<'t> {
-        if let Some(cached) = self.expr_cache.subst_cache.get(&(e, ks, vs)) {
-            *cached
-        } else {
-            let r = match self.read_expr(e) {
-                Var { .. } | NatLit { .. } | StringLit { .. } => e,
-                Sort { level, .. } => {
-                    let level = self.subst_level(level, ks, vs);
-                    self.mk_sort(level)
-                }
-                Const { name, levels, .. } => {
-                    let levels = self.subst_levels(levels, ks, vs);
-                    self.mk_const(name, levels)
-                }
-                App { fun, arg, .. } => {
-                    let fun = self.subst_aux(fun, ks, vs);
-                    let arg = self.subst_aux(arg, ks, vs);
-                    self.mk_app(fun, arg)
-                }
-                Pi { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.subst_aux(binder_type, ks, vs);
-                    let body = self.subst_aux(body, ks, vs);
-                    self.mk_pi(binder_name, binder_style, binder_type, body)
-                }
-                Lambda { binder_name, binder_style, binder_type, body, .. } => {
-                    let binder_type = self.subst_aux(binder_type, ks, vs);
-                    let body = self.subst_aux(body, ks, vs);
-                    self.mk_lambda(binder_name, binder_style, binder_type, body)
-                }
-                Let { binder_name, binder_type, val, body, nondep, .. } => {
-                    let binder_type = self.subst_aux(binder_type, ks, vs);
-                    let val = self.subst_aux(val, ks, vs);
-                    let body = self.subst_aux(body, ks, vs);
-                    self.mk_let(binder_name, binder_type, val, body, nondep)
-                }
-                // Level subst is only used in const inference, and when unfolding definitions;
-                // in both cases you're substituting in expressions that were just pulled out of the
-                // environment, so they should have no locals.
-                Local { .. } => panic!("level substitution should not find locals"),
-                Proj { ty_name, idx, structure, .. } => {
-                    let structure = self.subst_aux(structure, ks, vs);
-                    self.mk_proj(ty_name, idx, structure)
-                }
-            };
-            self.expr_cache.subst_cache.insert((e, ks, vs), r);
-            r
+    fn subst_aux(&mut self, root: ExprPtr<'t>, ks: LevelsPtr<'t>, vs: LevelsPtr<'t>) -> ExprPtr<'t> {
+        if !self.has_univ_params(root) {
+            return root;
         }
+        if let Some(&cached) = self.expr_cache.subst_cache.get(&(root, ks, vs)) {
+            return cached;
+        }
+        let mut stack: Vec<(ExprPtr<'t>, bool)> = vec![(root, false)];
+        while let Some((e, ready)) = stack.pop() {
+            if self.expr_cache.subst_cache.contains_key(&(e, ks, vs)) {
+                continue;
+            }
+            let node = self.read_expr(e);
+            if !ready {
+                match node {
+                    Var { .. } | NatLit { .. } | StringLit { .. } => {
+                        self.expr_cache.subst_cache.insert((e, ks, vs), e);
+                    }
+                    Sort { level, .. } => {
+                        let new_level = self.subst_level(level, ks, vs);
+                        let res = if new_level == level { e } else { self.mk_sort(new_level) };
+                        self.expr_cache.subst_cache.insert((e, ks, vs), res);
+                    }
+                    Const { name, levels, .. } => {
+                        let new_levels = self.subst_levels(levels, ks, vs);
+                        let res = if new_levels == levels { e } else { self.mk_const(name, new_levels) };
+                        self.expr_cache.subst_cache.insert((e, ks, vs), res);
+                    }
+                    App { fun, arg, .. } => {
+                        stack.push((e, true));
+                        if self.has_univ_params(arg) && !self.expr_cache.subst_cache.contains_key(&(arg, ks, vs)) {
+                            stack.push((arg, false));
+                        }
+                        if self.has_univ_params(fun) && !self.expr_cache.subst_cache.contains_key(&(fun, ks, vs)) {
+                            stack.push((fun, false));
+                        }
+                    }
+                    Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } => {
+                        stack.push((e, true));
+                        if self.has_univ_params(body) && !self.expr_cache.subst_cache.contains_key(&(body, ks, vs)) {
+                            stack.push((body, false));
+                        }
+                        if self.has_univ_params(binder_type)
+                            && !self.expr_cache.subst_cache.contains_key(&(binder_type, ks, vs))
+                        {
+                            stack.push((binder_type, false));
+                        }
+                    }
+                    Let { binder_type, val, body, .. } => {
+                        stack.push((e, true));
+                        if self.has_univ_params(body) && !self.expr_cache.subst_cache.contains_key(&(body, ks, vs)) {
+                            stack.push((body, false));
+                        }
+                        if self.has_univ_params(val) && !self.expr_cache.subst_cache.contains_key(&(val, ks, vs)) {
+                            stack.push((val, false));
+                        }
+                        if self.has_univ_params(binder_type)
+                            && !self.expr_cache.subst_cache.contains_key(&(binder_type, ks, vs))
+                        {
+                            stack.push((binder_type, false));
+                        }
+                    }
+                    Local { .. } => panic!("level substitution should not find locals"),
+                    Proj { structure, .. } => {
+                        stack.push((e, true));
+                        if self.has_univ_params(structure)
+                            && !self.expr_cache.subst_cache.contains_key(&(structure, ks, vs))
+                        {
+                            stack.push((structure, false));
+                        }
+                    }
+                }
+            } else {
+                let resolve = |s: &Self, child: ExprPtr<'t>| -> ExprPtr<'t> {
+                    if !s.has_univ_params(child) {
+                        child
+                    } else {
+                        s.expr_cache.subst_cache[&(child, ks, vs)]
+                    }
+                };
+                let r = match node {
+                    App { fun, arg, .. } => {
+                        let new_fun = resolve(self, fun);
+                        let new_arg = resolve(self, arg);
+                        if new_fun == fun && new_arg == arg {
+                            e
+                        } else {
+                            self.mk_app(new_fun, new_arg)
+                        }
+                    }
+                    Pi { binder_name, binder_style, binder_type, body, .. } => {
+                        let new_ty = resolve(self, binder_type);
+                        let new_body = resolve(self, body);
+                        if new_ty == binder_type && new_body == body {
+                            e
+                        } else {
+                            self.mk_pi(binder_name, binder_style, new_ty, new_body)
+                        }
+                    }
+                    Lambda { binder_name, binder_style, binder_type, body, .. } => {
+                        let new_ty = resolve(self, binder_type);
+                        let new_body = resolve(self, body);
+                        if new_ty == binder_type && new_body == body {
+                            e
+                        } else {
+                            self.mk_lambda(binder_name, binder_style, new_ty, new_body)
+                        }
+                    }
+                    Let { binder_name, binder_type, val, body, flags, .. } => {
+                        let new_ty = resolve(self, binder_type);
+                        let new_val = resolve(self, val);
+                        let new_body = resolve(self, body);
+                        if new_ty == binder_type && new_val == val && new_body == body {
+                            e
+                        } else {
+                            self.mk_let(binder_name, new_ty, new_val, new_body, flags.nondep())
+                        }
+                    }
+                    Proj { ty_name, idx, structure, .. } => {
+                        let new_s = resolve(self, structure);
+                        if new_s == structure {
+                            e
+                        } else {
+                            self.mk_proj(ty_name, idx as usize, new_s)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.expr_cache.subst_cache.insert((e, ks, vs), r);
+            }
+        }
+        self.expr_cache.subst_cache[&(root, ks, vs)]
     }
 
     pub fn subst_expr_levels(&mut self, e: ExprPtr<'t>, ks: LevelsPtr<'t>, vs: LevelsPtr<'t>) -> ExprPtr<'t> {
-        if let Some(cached) = self.expr_cache.dsubst_cache.get(&(e, ks, vs)).copied() {
-            return cached
+        let ks_len = self.read_levels(ks).len();
+        assert_eq!(ks_len, self.read_levels(vs).len());
+        assert!(!self.has_fvars(e), "level substitution should not find locals");
+        if ks_len == 0 || ks == vs || !self.has_univ_params(e) {
+            return e;
         }
-        if self.expr_cache.subst_cache.capacity() > 1024 { 
-            self.expr_cache.subst_cache = crate::util::new_fx_hash_map(); 
-        } else { 
-            self.expr_cache.subst_cache.clear(); 
-        } 
-        assert_eq!(self.read_levels(ks).len(), self.read_levels(vs).len());
+        if let Some(cached) = self.expr_cache.dsubst_cache.get(&(e, ks, vs)).copied() {
+            return cached;
+        }
+        if self.expr_cache.subst_cache.capacity() > 65536 {
+            self.expr_cache.subst_cache = crate::util::new_fx_hash_map();
+        } else {
+            self.expr_cache.subst_cache.clear();
+        }
         let out = self.subst_aux(e, ks, vs);
         self.expr_cache.dsubst_cache.insert((e, ks, vs), out);
         out
@@ -483,27 +939,22 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         e
     }
 
-    /// From `f a_0 .. a_N`, return `(f, [a_0, ..a_N])`
-    pub fn unfold_apps(&self, mut e: ExprPtr<'t>) -> (ExprPtr<'t>, Vec<ExprPtr<'t>>) {
-        let mut args = Vec::new();
-        loop {
-            match self.read_expr(e) {
-                App { fun, arg, .. } => {
-                    e = fun;
-                    args.push(arg);
-                },
-                _ => break
-            }
+    /// From `f a_0 .. a_N`, return `(f, [a_0, ..a_N])` using a stack-inline buffer for `<= 8` args.
+    pub fn unfold_apps(&self, mut e: ExprPtr<'t>) -> (ExprPtr<'t>, AppArgs<'t>) {
+        let mut args = AppArgs::new();
+        while let App { fun, arg, .. } = self.read_expr(e) {
+            e = fun;
+            args.push(arg);
         }
         args.reverse();
         (e, args)
     }
-    
+
     /// If this is a const application, return (Const {..}, name, levels, args)
     pub fn unfold_const_apps(
         &self,
         e: ExprPtr<'t>,
-    ) -> Option<(ExprPtr<'t>, NamePtr<'t>, LevelsPtr<'t>, Vec<ExprPtr<'t>>)> {
+    ) -> Option<(ExprPtr<'t>, NamePtr<'t>, LevelsPtr<'t>, AppArgs<'t>)> {
         let (f, args) = self.unfold_apps(e);
         match self.read_expr(f) {
             Const { name, levels, .. } => Some((f, name, levels, args)),
@@ -670,24 +1121,36 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     }
 
     pub(crate) fn c_bool_true(&mut self) -> Option<ExprPtr<'t>> {
+        if let Some(p) = self.export_file.const_cache.c_bool_true {
+            return Some(p);
+        }
         let n = self.export_file.name_cache.bool_true?;
         let levels = self.alloc_levels_slice(&[]);
         Some(self.mk_const(n, levels))
     }
 
     pub(crate) fn c_bool_false(&mut self) -> Option<ExprPtr<'t>> {
+        if let Some(p) = self.export_file.const_cache.c_bool_false {
+            return Some(p);
+        }
         let n = self.export_file.name_cache.bool_false?;
         let levels = self.alloc_levels_slice(&[]);
         Some(self.mk_const(n, levels))
     }
 
     pub(crate) fn c_nat_zero(&mut self) -> Option<ExprPtr<'t>> {
+        if let Some(p) = self.export_file.const_cache.c_nat_zero {
+            return Some(p);
+        }
         let n = self.export_file.name_cache.nat_zero?;
         let levels = self.alloc_levels_slice(&[]);
         Some(self.mk_const(n, levels))
     }
 
     pub(crate) fn c_nat_succ(&mut self) -> Option<ExprPtr<'t>> {
+        if let Some(p) = self.export_file.const_cache.c_nat_succ {
+            return Some(p);
+        }
         let n = self.export_file.name_cache.nat_succ?;
         let levels = self.alloc_levels_slice(&[]);
         Some(self.mk_const(n, levels))
@@ -695,6 +1158,9 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
 
     /// Make `Const("Nat", [])`
     pub(crate) fn nat_type(&mut self) -> Option<ExprPtr<'t>> {
+        if let Some(p) = self.export_file.const_cache.nat_type {
+            return Some(p);
+        }
         let n = self.export_file.name_cache.nat?;
         let levels = self.alloc_levels_slice(&[]);
         Some(self.mk_const(n, levels))
@@ -702,6 +1168,9 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
 
     /// Make `Const("String", [])`
     pub(crate) fn string_type(&mut self) -> Option<ExprPtr<'t>> {
+        if let Some(p) = self.export_file.const_cache.string_type {
+            return Some(p);
+        }
         let n = self.export_file.name_cache.string?;
         let levels = self.alloc_levels_slice(&[]);
         Some(self.mk_const(n, levels))
@@ -754,64 +1223,74 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
 
     pub(crate) fn find_e<F>(&self, e: ExprPtr<'t>, pred: F) -> bool
     where
-        F: FnOnce(ExprPtr<'t>) -> bool + Copy, {
-        let mut cache = crate::util::new_fx_hash_map();
-        self.find_aux(e, pred, &mut cache)
-    }
-
-    fn find_aux<F>(&self, e: ExprPtr<'t>, pred: F, cache: &mut FxHashMap<ExprPtr<'t>, bool>) -> bool
-    where
-        F: FnOnce(ExprPtr<'t>) -> bool + Copy, {
-        if let Some(cached) = cache.get(&e) {
-            *cached
-        } else {
-            let r = match self.read_expr(e) {
-                Var { .. } | Sort { .. } | NatLit { .. } | StringLit { .. } | Const { .. } => pred(e),
-                App { fun, arg, .. } => pred(e) || self.find_aux(fun, pred, cache) || self.find_aux(arg, pred, cache),
-                Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } =>
-                    pred(e) || self.find_aux(binder_type, pred, cache) || self.find_aux(body, pred, cache),
-                Let { binder_type, val, body, .. } =>
-                    pred(e) 
-                        || self.find_aux(binder_type, pred, cache)
-                        || self.find_aux(val, pred, cache)
-                        || self.find_aux(body, pred, cache),
-                Local { binder_type, .. } => pred(e) || self.find_aux(binder_type, pred, cache),
-                Proj { structure, .. } => pred(e) || self.find_aux(structure, pred, cache),
-            };
-            cache.insert(e, r);
-            r
+        F: FnOnce(ExprPtr<'t>) -> bool + Copy,
+    {
+        let mut seen = crate::util::new_fx_hash_set();
+        let mut stack = vec![e];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if pred(cur) {
+                return true;
+            }
+            match self.read_expr(cur) {
+                Var { .. } | Sort { .. } | NatLit { .. } | StringLit { .. } | Const { .. } => {}
+                App { fun, arg, .. } => {
+                    stack.push(arg);
+                    stack.push(fun);
+                }
+                Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } => {
+                    stack.push(body);
+                    stack.push(binder_type);
+                }
+                Let { binder_type, val, body, .. } => {
+                    stack.push(body);
+                    stack.push(val);
+                    stack.push(binder_type);
+                }
+                Local { binder_type, .. } => stack.push(binder_type),
+                Proj { structure, .. } => stack.push(structure),
+            }
         }
+        false
     }
 
     pub(crate) fn find_const<F>(&self, e: ExprPtr<'t>, pred: F) -> bool
     where
-        F: FnOnce(NamePtr<'t>) -> bool + Copy, {
-        let mut cache = crate::util::new_fx_hash_map();
-        self.find_const_aux(e, pred, &mut cache)
-    }
-
-    fn find_const_aux<F>(&self, e: ExprPtr<'t>, pred: F, cache: &mut FxHashMap<ExprPtr<'t>, bool>) -> bool
-    where
-        F: FnOnce(NamePtr<'t>) -> bool + Copy, {
-        if let Some(cached) = cache.get(&e) {
-            *cached
-        } else {
-            let r = match self.read_expr(e) {
-                Var { .. } | Sort { .. } | NatLit { .. } | StringLit { .. } => false,
-                Const { name, .. } => pred(name),
-                App { fun, arg, .. } => self.find_const_aux(fun, pred, cache) || self.find_const_aux(arg, pred, cache),
-                Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } =>
-                    self.find_const_aux(binder_type, pred, cache) || self.find_const_aux(body, pred, cache),
-                Let { binder_type, val, body, .. } =>
-                    self.find_const_aux(binder_type, pred, cache)
-                        || self.find_const_aux(val, pred, cache)
-                        || self.find_const_aux(body, pred, cache),
-                Local { binder_type, .. } => self.find_const_aux(binder_type, pred, cache),
-                Proj { structure, .. } => self.find_const_aux(structure, pred, cache),
-            };
-            cache.insert(e, r);
-            r
+        F: FnOnce(NamePtr<'t>) -> bool + Copy,
+    {
+        let mut seen = crate::util::new_fx_hash_set();
+        let mut stack = vec![e];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            match self.read_expr(cur) {
+                Var { .. } | Sort { .. } | NatLit { .. } | StringLit { .. } => {}
+                Const { name, .. } => {
+                    if pred(name) {
+                        return true;
+                    }
+                }
+                App { fun, arg, .. } => {
+                    stack.push(arg);
+                    stack.push(fun);
+                }
+                Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } => {
+                    stack.push(body);
+                    stack.push(binder_type);
+                }
+                Let { binder_type, val, body, .. } => {
+                    stack.push(body);
+                    stack.push(val);
+                    stack.push(binder_type);
+                }
+                Local { binder_type, .. } => stack.push(binder_type),
+                Proj { structure, .. } => stack.push(structure),
+            }
         }
+        false
     }
 
     /// Return the number of leading `Pi` binders on this expression.
@@ -854,45 +1333,47 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub(crate) fn num_loose_bvars(&self, e: ExprPtr<'t>) -> u16 { self.read_expr(e).num_loose_bvars() }
 
     pub(crate) fn has_fvars(&self, e: ExprPtr<'t>) -> bool { self.read_expr(e).has_fvars() }
-    
-    pub(crate) fn collect_uparams_aux(&self, e: ExprPtr<'t>, seen: &mut FxHashSet<ExprPtr<'t>>, params: &mut FxHashSet<LevelPtr<'t>>) { 
-        if seen.contains(&e) {
-            return
+
+    pub(crate) fn has_univ_params(&self, e: ExprPtr<'t>) -> bool { self.read_expr(e).has_univ_params() }
+
+    pub(crate) fn collect_uparams(&self, e: ExprPtr<'t>) -> FxHashSet<LevelPtr<'t>> {
+        assert!(!self.has_fvars(e));
+        let mut params = new_fx_hash_set();
+        if !self.has_univ_params(e) {
+            return params;
         }
-        match self.read_expr(e) {
-            Sort{ level, .. } => { self.collect_params_aux(level, params); },
-            Const {levels, ..} => {
-                for level in self.read_levels(levels).iter().copied() {
-                    self.collect_params_aux(level, params);
-                }
+        let mut seen = new_fx_hash_set();
+        let mut stack = vec![e];
+        while let Some(cur) = stack.pop() {
+            if !self.has_univ_params(cur) || !seen.insert(cur) {
+                continue;
             }
-            Local {..} => panic!(),
-            StringLit { .. } | NatLit { .. } | Var {..} => (),
-                App { fun, arg, .. } => {
-                    self.collect_uparams_aux(fun, seen, params);
-                    self.collect_uparams_aux(arg, seen, params);
+            match self.read_expr(cur) {
+                Sort { level, .. } => self.collect_params_aux(level, &mut params),
+                Const { levels, .. } => {
+                    for level in self.read_levels(levels).iter().copied() {
+                        self.collect_params_aux(level, &mut params);
+                    }
                 }
-                Pi { binder_type, body, .. } 
-                | Lambda { binder_type, body, .. } => {
-                    self.collect_uparams_aux(binder_type, seen, params);
-                    self.collect_uparams_aux(body, seen, params);
+                Local { .. } => panic!(),
+                StringLit { .. } | NatLit { .. } | Var { .. } => {}
+                App { fun, arg, .. } => {
+                    stack.push(arg);
+                    stack.push(fun);
+                }
+                Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } => {
+                    stack.push(body);
+                    stack.push(binder_type);
                 }
                 Let { binder_type, val, body, .. } => {
-                    self.collect_uparams_aux(binder_type, seen, params);
-                    self.collect_uparams_aux(val, seen, params);
-                    self.collect_uparams_aux(body, seen, params);
+                    stack.push(body);
+                    stack.push(val);
+                    stack.push(binder_type);
                 }
-                Proj { structure, .. } => {
-                    self.collect_uparams_aux(structure, seen, params);
-                }
+                Proj { structure, .. } => stack.push(structure),
+            }
         }
-        seen.insert(e);
-    }
-    
-    pub(crate) fn collect_uparams(&self, e: ExprPtr<'t>) -> FxHashSet<LevelPtr<'t>>  {
-        let mut levels = new_fx_hash_set();
-        self.collect_uparams_aux(e, &mut new_fx_hash_set(), &mut levels);
-        levels
+        params
     }
 }
 
@@ -918,8 +1399,164 @@ impl<'t> Expr<'t> {
             App { has_fvars, .. }
             | Pi { has_fvars, .. }
             | Lambda { has_fvars, .. }
-            | Let { has_fvars, .. }
             | Proj { has_fvars, .. } => *has_fvars,
+            Let { flags, .. } => flags.has_fvars(),
+        }
+    }
+
+    pub(crate) fn has_univ_params(&self) -> bool {
+        match self {
+            Var { .. } | NatLit { .. } | StringLit { .. } => false,
+            Sort { has_univ_params, .. }
+            | Const { has_univ_params, .. }
+            | App { has_univ_params, .. }
+            | Pi { has_univ_params, .. }
+            | Lambda { has_univ_params, .. }
+            | Proj { has_univ_params, .. }
+            | Local { has_univ_params, .. } => *has_univ_params,
+            Let { flags, .. } => flags.has_univ_params(),
+        }
+    }
+}
+
+/// Stack-inline buffer for `unfold_apps`: holds up to 8 `ExprPtr`s inline without heap allocation,
+/// spilling to `Vec` only for >8-argument spines.
+#[derive(Debug, Clone)]
+pub enum AppArgs<'t> {
+    Inline { buf: [ExprPtr<'t>; 8], len: u8 },
+    Heap(Vec<ExprPtr<'t>>),
+}
+
+impl<'t> AppArgs<'t> {
+    #[inline]
+    pub fn new() -> Self {
+        let dummy = crate::util::Ptr::from(crate::util::DagMarker::ExportFile, 0);
+        Self::Inline { buf: [dummy; 8], len: 0 }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[ExprPtr<'t>] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, x: ExprPtr<'t>) {
+        match self {
+            Self::Inline { buf, len } => {
+                let l = *len as usize;
+                if l < 8 {
+                    buf[l] = x;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(16);
+                    v.extend_from_slice(buf);
+                    v.push(x);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(x),
+        }
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<ExprPtr<'t>> {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    Some(buf[*len as usize])
+                }
+            }
+            Self::Heap(v) => v.pop(),
+        }
+    }
+
+    #[inline]
+    pub fn reverse(&mut self) {
+        match self {
+            Self::Inline { buf, len } => buf[..*len as usize].reverse(),
+            Self::Heap(v) => v.reverse(),
+        }
+    }
+}
+
+impl<'t> std::ops::Deref for AppArgs<'t> {
+    type Target = [ExprPtr<'t>];
+    #[inline]
+    fn deref(&self) -> &[ExprPtr<'t>] {
+        self.as_slice()
+    }
+}
+
+pub enum AppArgsIter<'t> {
+    Inline { buf: [ExprPtr<'t>; 8], start: u8, end: u8 },
+    Heap(std::vec::IntoIter<ExprPtr<'t>>),
+}
+
+impl<'t> Iterator for AppArgsIter<'t> {
+    type Item = ExprPtr<'t>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline { buf, start, end } => {
+                if *start < *end {
+                    let x = buf[*start as usize];
+                    *start += 1;
+                    Some(x)
+                } else {
+                    None
+                }
+            }
+            Self::Heap(it) => it.next(),
+        }
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.len();
+        (n, Some(n))
+    }
+}
+
+impl<'t> DoubleEndedIterator for AppArgsIter<'t> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline { buf, start, end } => {
+                if *start < *end {
+                    *end -= 1;
+                    Some(buf[*end as usize])
+                } else {
+                    None
+                }
+            }
+            Self::Heap(it) => it.next_back(),
+        }
+    }
+}
+
+impl<'t> ExactSizeIterator for AppArgsIter<'t> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { start, end, .. } => (*end - *start) as usize,
+            Self::Heap(it) => it.len(),
+        }
+    }
+}
+
+impl<'t> IntoIterator for AppArgs<'t> {
+    type Item = ExprPtr<'t>;
+    type IntoIter = AppArgsIter<'t>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Inline { buf, len } => AppArgsIter::Inline { buf, start: 0, end: len },
+            Self::Heap(v) => AppArgsIter::Heap(v.into_iter()),
         }
     }
 }

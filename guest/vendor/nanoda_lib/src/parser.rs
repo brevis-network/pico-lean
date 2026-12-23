@@ -1,12 +1,12 @@
 use crate::env::{
     ConstructorData, Declar, DeclarInfo, InductiveData, Notation, RecursorData, ReducibilityHint,
 };
-use crate::expr::{BinderStyle, Expr};
+use crate::expr::{BinderStyle, Expr, SubExprFlags};
 use crate::hash64;
 use crate::level::Level;
 use crate::name::Name;
 use crate::util::{
-    new_fx_hash_map, new_fx_index_map, new_fx_hash_set, BigUintPtr, Config, DagMarker, ExprPtr, FxHashMap, FxHashSet, FxIndexMap,
+    new_fx_hash_map, new_fx_hash_set, BigUintPtr, Config, DagCapacities, DagMarker, ExprPtr, FxHashMap, FxHashSet, FxIndexMap,
     LeanDag, LevelPtr, LevelsPtr, NamePtr, StringPtr,
 };
 use num_bigint::BigUint;
@@ -47,7 +47,8 @@ pub struct Parser<'a, R: BufRead> {
     /// Tracks axiom names that were found in the export file, but not white-listed,
     /// for use when `unpermitted_axiom_hard_error: false`
     skipped: Vec<String>,
-    mutual_block_sizes: FxHashMap<NamePtr<'a>, (usize, usize)>
+    mutual_block_sizes: FxHashMap<NamePtr<'a>, (usize, usize)>,
+    levels_buf: Vec<LevelPtr<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -312,7 +313,7 @@ enum ExportJsonVal<'a> {
     ExprProj {
         #[serde(rename = "typeName")]
         type_name: u32,
-        idx: usize,
+        idx: u32,
         #[serde(rename = "struct")]
         structure: u32,
     },
@@ -428,6 +429,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
     }
     
     let name_cache = parser.dag.mk_name_cache();
+    let const_cache = parser.dag.mk_const_cache(&name_cache);
     // Maps inductive names to exported recursor names. This is later reused in the inductive
     // module to require that the set of derived recursors matches the set of exported recursors,
     // so that additional "unassociated" recursors cannot be added to the environment.
@@ -456,6 +458,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
         declars: parser.declars,
         notations: parser.notations,
         name_cache,
+        const_cache,
         config: parser.config,
         mutual_block_sizes: parser.mutual_block_sizes,
         ind_name_to_recursor_names,
@@ -466,15 +469,20 @@ impl<'a, R: BufRead> Parser<'a, R> {
 
 impl<'a, R: BufRead> Parser<'a, R> {
     pub fn new(buf_reader: R, config: Config) -> Self {
+        Self::with_capacities(buf_reader, config, DagCapacities::default())
+    }
+
+    pub(crate) fn with_capacities(buf_reader: R, config: Config, caps: DagCapacities) -> Self {
         Self {
             buf_reader,
             line_num: 0usize,
-            dag: LeanDag::new(&config),
-            declars: new_fx_index_map(),
+            dag: LeanDag::with_capacities(&config, caps),
+            declars: FxIndexMap::with_capacity_and_hasher(caps.declars, Default::default()),
             notations: new_fx_hash_map(),
             config,
             skipped: Vec::new(),
-            mutual_block_sizes: new_fx_hash_map()
+            mutual_block_sizes: new_fx_hash_map(),
+            levels_buf: Vec::with_capacity(8),
         }
     }
     
@@ -488,6 +496,31 @@ impl<'a, R: BufRead> Parser<'a, R> {
     }
 
     fn has_fvars(&self, e: ExprPtr<'a>) -> bool { self.dag.exprs.get_index(e.idx()).unwrap().has_fvars() }
+
+    fn has_univ_params(&self, e: ExprPtr<'a>) -> bool {
+        self.dag.exprs.get_index(e.idx()).unwrap().has_univ_params()
+    }
+
+    fn level_has_param(&self, l: LevelPtr<'a>) -> bool {
+        let mut stack = vec![l];
+        while let Some(cur) = stack.pop() {
+            match self.dag.levels.get_index(cur.idx()).copied().unwrap() {
+                Level::Zero => {}
+                Level::Param(..) => return true,
+                Level::Succ(mut v, ..) => {
+                    while let Level::Succ(pred, ..) = self.dag.levels.get_index(v.idx()).copied().unwrap() {
+                        v = pred;
+                    }
+                    stack.push(v);
+                }
+                Level::Max(a, b, ..) | Level::IMax(a, b, ..) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+            }
+        }
+        false
+    }
 
     fn get_name_ptr(&self, idx: u32) -> NamePtr<'a> {
         let out = crate::util::Ptr::from(DagMarker::ExportFile, idx as usize);
@@ -509,30 +542,39 @@ impl<'a, R: BufRead> Parser<'a, R> {
         names
     }
 
+    fn intern_levels_buf(&mut self) -> LevelsPtr<'a> {
+        let idx = if let Some(idx) = self.dag.uparams.get_index_of(self.levels_buf.as_slice()) {
+            idx
+        } else {
+            self.dag.uparams.insert_full(Arc::from(self.levels_buf.as_slice())).0
+        };
+        LevelsPtr::from(DagMarker::ExportFile, idx)
+    }
+
     fn get_uparams_ptr(&mut self, name_idxs: &[u32]) -> LevelsPtr<'a> {
-        let mut levels = Vec::new();
+        self.levels_buf.clear();
         for name_idx in name_idxs.iter().copied() {
             let name_ptr = self.get_name_ptr(name_idx);
             let hash = hash64!(crate::level::PARAM_HASH, name_ptr);
             // Has to already exist
             match self.dag.levels.get_index_of(&Level::Param(name_ptr, hash)) {
                 Some(idx) => {
-                    levels.push(LevelPtr::from(DagMarker::ExportFile, idx as usize));
+                    self.levels_buf.push(LevelPtr::from(DagMarker::ExportFile, idx as usize));
                 }
                 None => {
                     panic!("universe parameter {:?} must already exist as a in export file", self.name_to_string(name_ptr))
                 }
             }
         }
-        LevelsPtr::from(DagMarker::ExportFile, self.dag.uparams.insert_full(Arc::from(levels)).0)
+        self.intern_levels_buf()
     }
 
     fn get_levels_ptr(&mut self, idxs: &[u32]) -> LevelsPtr<'a> {
-        let mut levels = Vec::new();
+        self.levels_buf.clear();
         for idx in idxs.iter().copied() {
-            levels.push(self.get_level_ptr(idx));
+            self.levels_buf.push(self.get_level_ptr(idx));
         }
-        LevelsPtr::from(DagMarker::ExportFile, self.dag.uparams.insert_full(Arc::from(levels)).0)
+        self.intern_levels_buf()
     }
 
     /// Check ownership before flattening a block into the declaration map. The
@@ -602,24 +644,31 @@ impl<'a, R: BufRead> Parser<'a, R> {
     }
 
     // Used for the axiom whitelist feature.
-    fn name_to_string(&self, n: NamePtr<'a>) -> String {
-        match self.dag.names.get_index(n.idx()).copied().unwrap() {
-            Name::Anon => String::new(),
-            Name::Str(pfx, sfx, _) => {
-                let mut s = self.name_to_string(pfx);
-                if !s.is_empty() {
-                    s.push('.');
+    fn name_to_string(&self, mut n: NamePtr<'a>) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        loop {
+            match self.dag.names.get_index(n.idx()).copied().unwrap() {
+                Name::Anon => break,
+                Name::Str(pfx, sfx, _) => {
+                    parts.push(self.dag.strings.get_index(sfx.idx()).unwrap().to_string());
+                    n = pfx;
                 }
-                s + self.dag.strings.get_index(sfx.idx()).unwrap()
-            }
-            Name::Num(pfx, sfx, _) => {
-                let mut s = self.name_to_string(pfx);
-                if !s.is_empty() {
-                    s.push('.');
+                Name::Num(pfx, sfx, _) => {
+                    parts.push(sfx.to_string());
+                    n = pfx;
                 }
-                s + format!("{}", sfx).as_str()
             }
         }
+        let mut out = String::new();
+        for p in parts.into_iter().rev() {
+            if !out.is_empty() && !p.is_empty() {
+                out.push('.');
+            } else if !out.is_empty() && p.is_empty() {
+                out.push('.');
+            }
+            out.push_str(&p);
+        }
+        out
     }
 
     fn go1(&mut self, line: &str) -> Result<(), Box<dyn Error>> {
@@ -668,15 +717,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
                     ))
                 }
                 let num_ptr = BigUintPtr::from(DagMarker::ExportFile, self.dag.bignums.as_mut().unwrap().insert_full(big_uint).0);
-                let insert_result = {
-                    let hash = hash64!(crate::expr::NAT_LIT_HASH, num_ptr);
-                    self.dag.exprs.insert_full(Expr::NatLit { ptr: num_ptr, hash })
-                };
-                if !self.config.nat_extension {
-                    return Err(Box::<dyn Error>::from(
-                        format!("Nat lit extension disallowed by checker execution config, found at record {}", self.line_num + 1)
-                    ))
-                }
+                let insert_result = self.dag.exprs.insert_full(Expr::NatLit { ptr: num_ptr });
                 assigned_idx.unwrap().assert_ie(insert_result);
             }
             StrLit(cow_str) => {
@@ -690,10 +731,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
                     DagMarker::ExportFile,
                     self.dag.strings.insert_full(crate::util::CowStr::Owned(s)).0
                 );
-                let insert_result = {
-                    let hash = hash64!(crate::expr::STRING_LIT_HASH, string_ptr);
-                    self.dag.exprs.insert_full(Expr::StringLit { ptr: string_ptr, hash })
-                };
+                let insert_result = self.dag.exprs.insert_full(Expr::StringLit { ptr: string_ptr });
                 assigned_idx.unwrap().assert_ie(insert_result);
             }
             LevelSucc(l) => {
@@ -732,10 +770,8 @@ impl<'a, R: BufRead> Parser<'a, R> {
             }
             ExprSort(level) => {
                 let level = self.get_level_ptr(level);
-                let insert_result = {
-                    let hash = hash64!(crate::expr::SORT_HASH, level);
-                    self.dag.exprs.insert_full(Expr::Sort { level, hash })
-                };
+                let has_univ_params = self.level_has_param(level);
+                let insert_result = self.dag.exprs.insert_full(Expr::Sort { level, has_univ_params });
                 assigned_idx.unwrap().assert_ie(insert_result);
             }
             ExprMData {..} => {
@@ -745,28 +781,30 @@ impl<'a, R: BufRead> Parser<'a, R> {
             ExprConst {name, levels} => {
                 let name = self.get_name_ptr(name);
                 let levels = self.get_levels_ptr(&levels);
-                let insert_result = {
-                    let hash = hash64!(crate::expr::CONST_HASH, name, levels);
-                    self.dag.exprs.insert_full(Expr::Const { name, levels, hash })
-                };
+                let has_univ_params = self
+                    .dag
+                    .uparams
+                    .get_index(levels.idx())
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .any(|l| self.level_has_param(l));
+                let insert_result = self.dag.exprs.insert_full(Expr::Const { name, levels, has_univ_params });
                 assigned_idx.unwrap().assert_ie(insert_result);
             }
             ExprApp {fun, arg} => {
                 let fun = self.get_expr_ptr(fun);
                 let arg = self.get_expr_ptr(arg);
                 let insert_result = {
-                    let hash = hash64!(crate::expr::APP_HASH, fun, arg);
                     let num_bvars = self.num_loose_bvars(fun).max(self.num_loose_bvars(arg));
                     let locals = self.has_fvars(fun) || self.has_fvars(arg);
-                    self.dag.exprs.insert_full(Expr::App { fun, arg, num_loose_bvars: num_bvars, has_fvars: locals, hash })
+                    let univs = self.has_univ_params(fun) || self.has_univ_params(arg);
+                    self.dag.exprs.insert_full(Expr::App { fun, arg, num_loose_bvars: num_bvars, has_fvars: locals, has_univ_params: univs })
                 };
                 assigned_idx.unwrap().assert_ie(insert_result);
             }
             ExprBVar(dbj_idx) => {
-                let insert_result = {
-                    let hash = hash64!(crate::expr::VAR_HASH, dbj_idx);
-                    self.dag.exprs.insert_full(Expr::Var { dbj_idx, hash })
-                };
+                let insert_result = self.dag.exprs.insert_full(Expr::Var { dbj_idx });
                 assigned_idx.unwrap().assert_ie(insert_result);
             }
             ExprLambda {binder_name, binder_type, binder_info, body} => {
@@ -774,9 +812,9 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 let binder_type = self.get_expr_ptr(binder_type);
                 let body = self.get_expr_ptr(body);
                 let insert_result = {
-                    let hash = hash64!(crate::expr::LAMBDA_HASH, binder_name, binder_info, binder_type, body);
                     let num_bvars = self.num_loose_bvars(binder_type).max(self.num_loose_bvars(body).saturating_sub(1));
                     let locals = self.has_fvars(binder_type) || self.has_fvars(body);
+                    let univs = self.has_univ_params(binder_type) || self.has_univ_params(body);
                     self.dag.exprs.insert_full(Expr::Lambda {
                         binder_name,
                         binder_style: binder_info,
@@ -784,7 +822,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         body,
                         num_loose_bvars: num_bvars,
                         has_fvars: locals,
-                        hash,
+                        has_univ_params: univs,
                     })
                 };
                 assigned_idx.unwrap().assert_ie(insert_result);
@@ -794,9 +832,9 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 let binder_type = self.get_expr_ptr(binder_type);
                 let body = self.get_expr_ptr(body);
                 let insert_result = {
-                    let hash = hash64!(crate::expr::PI_HASH, binder_name, binder_info, binder_type, body);
                     let num_bvars = self.num_loose_bvars(binder_type).max(self.num_loose_bvars(body).saturating_sub(1));
                     let locals = self.has_fvars(binder_type) || self.has_fvars(body);
+                    let univs = self.has_univ_params(binder_type) || self.has_univ_params(body);
                     self.dag.exprs.insert_full(Expr::Pi {
                         binder_name,
                         binder_style: binder_info,
@@ -804,7 +842,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         body,
                         num_loose_bvars: num_bvars,
                         has_fvars: locals,
-                        hash,
+                        has_univ_params: univs,
                     })
                 };
                 assigned_idx.unwrap().assert_ie(insert_result);
@@ -815,20 +853,18 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 let val = self.get_expr_ptr(value);
                 let body = self.get_expr_ptr(body);
                 let insert_result = {
-                    let hash = hash64!(crate::expr::LET_HASH, binder_name, binder_type, val, body, nondep);
                     let num_bvars = self
                         .num_loose_bvars(binder_type)
                         .max(self.num_loose_bvars(val).max(self.num_loose_bvars(body).saturating_sub(1)));
                     let locals = self.has_fvars(binder_type) || self.has_fvars(val) || self.has_fvars(body);
+                    let univs = self.has_univ_params(binder_type) || self.has_univ_params(val) || self.has_univ_params(body);
                     self.dag.exprs.insert_full(Expr::Let {
                         binder_name,
                         binder_type,
                         val,
                         body,
                         num_loose_bvars: num_bvars,
-                        has_fvars: locals,
-                        hash,
-                        nondep
+                        flags: SubExprFlags::new(locals, univs, nondep),
                     })
                 };
                 assigned_idx.unwrap().assert_ie(insert_result);
@@ -837,16 +873,16 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 let ty_name = self.get_name_ptr(type_name);
                 let structure = self.get_expr_ptr(struct_);
                 let insert_result = {
-                    let hash = hash64!(crate::expr::PROJ_HASH, ty_name, idx, structure);
                     let num_bvars = self.num_loose_bvars(structure);
                     let locals = self.has_fvars(structure);
+                    let univs = self.has_univ_params(structure);
                     self.dag.exprs.insert_full(Expr::Proj {
                         ty_name,
                         idx,
                         structure,
                         num_loose_bvars: num_bvars,
                         has_fvars: locals,
-                        hash,
+                        has_univ_params: univs,
                     })
                 };
                 assigned_idx.unwrap().assert_ie(insert_result);

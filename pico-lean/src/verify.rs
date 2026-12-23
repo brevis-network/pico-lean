@@ -9,9 +9,12 @@ use anyhow::{Context, Result};
 use crate::{
     checker::Checker,
     groth16, layout, public,
-    stmt::{self, PublicStatement},
+    stmt::{self, PublicStatement, SegmentStatement, EMPTY_PRIV_ROOT},
     vkey::{normalize_vkey, vkey_of_bundle},
 };
+
+/// Upper bound on segment count in a chained proof directory.
+pub const MAX_SEGMENTS: usize = 4096;
 
 pub struct VerifyArgs {
     pub public_dir: PathBuf,
@@ -245,6 +248,129 @@ pub fn judge(expected: &PublicStatement, committed: &[u8]) -> Result<(), Failure
     Err(Failure::StatementMismatch(diffs))
 }
 
+/// Verify that a non-empty ordered list of authenticated `SegmentStatement` byte slices forms a
+/// valid private-environment chain `(EMPTY_PRIV_ROOT -> ... -> priv_root_K)` under one shared
+/// `chain_commitment` and proves `expected` at the final segment.
+pub fn judge_segment_chain(
+    expected: &PublicStatement,
+    seg_committeds: &[Vec<u8>],
+) -> Result<(), Failure> {
+    if seg_committeds.is_empty() {
+        return Err(Failure::StatementMismatch(vec![FieldDiff {
+            field: "segments",
+            expected: "at least 1 segment".into(),
+            found: "0 segments".into(),
+        }]));
+    }
+    let mut segs = Vec::with_capacity(seg_committeds.len());
+    for (idx, raw) in seg_committeds.iter().enumerate() {
+        match SegmentStatement::decode(raw) {
+            Ok(s) => {
+                if s.encode() != *raw {
+                    return Err(Failure::StatementMismatch(vec![FieldDiff {
+                        field: "encoding",
+                        expected: format!("segment {idx:04} canonical"),
+                        found: "non-canonical".into(),
+                    }]));
+                }
+                segs.push(s);
+            }
+            Err(e) => {
+                return Err(Failure::StatementMismatch(vec![FieldDiff {
+                    field: "committed bytes",
+                    expected: format!("segment {idx:04} SegmentStatement"),
+                    found: format!("undecodable ({e})"),
+                }]));
+            }
+        }
+    }
+
+    let mut diffs = Vec::new();
+    let expected_chain = segs[0].chain_commitment;
+    if segs[0].priv_root_in != EMPTY_PRIV_ROOT {
+        diffs.push(FieldDiff {
+            field: "priv_root_in",
+            expected: stmt::hex32(&EMPTY_PRIV_ROOT),
+            found: stmt::hex32(&segs[0].priv_root_in),
+        });
+    }
+
+    let last_idx = segs.len() - 1;
+    for (i, s) in segs.iter().enumerate() {
+        let mut cmp = |field, e: String, f: String| {
+            if e != f {
+                diffs.push(FieldDiff {
+                    field,
+                    expected: e,
+                    found: f,
+                });
+            }
+        };
+        cmp(
+            "checker_id",
+            stmt::hex32(&expected.checker_id),
+            stmt::hex32(&s.checker_id),
+        );
+        cmp(
+            "lean_export_format",
+            expected.lean_export_format.clone(),
+            s.lean_export_format.clone(),
+        );
+        cmp(
+            "public_env_root",
+            stmt::hex32(&expected.public_env_root),
+            stmt::hex32(&s.public_env_root),
+        );
+        cmp(
+            "axiom_whitelist_digest",
+            stmt::hex32(&expected.axiom_whitelist_digest),
+            stmt::hex32(&s.axiom_whitelist_digest),
+        );
+        cmp(
+            "verifier_challenge",
+            stmt::hex32(&expected.verifier_challenge),
+            stmt::hex32(&s.verifier_challenge),
+        );
+        cmp(
+            "chain_commitment",
+            stmt::hex32(&expected_chain),
+            stmt::hex32(&s.chain_commitment),
+        );
+        if i < last_idx {
+            if s.is_final {
+                cmp(
+                    "is_final",
+                    "false (intermediate segment)".into(),
+                    "true".into(),
+                );
+            }
+            if s.priv_root_out != segs[i + 1].priv_root_in {
+                cmp(
+                    "priv_root_chain",
+                    stmt::hex32(&s.priv_root_out),
+                    stmt::hex32(&segs[i + 1].priv_root_in),
+                );
+            }
+        } else {
+            if !s.is_final {
+                cmp("is_final", "true (final segment)".into(), "false".into());
+            }
+            cmp("target", expected.target.clone(), s.target.clone());
+            cmp(
+                "statement_digest",
+                stmt::hex32(&expected.statement_digest),
+                stmt::hex32(&s.statement_digest),
+            );
+        }
+    }
+
+    if diffs.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::StatementMismatch(diffs))
+    }
+}
+
 /// Upper bound on any file read from the prover's `public/` (a COMPRESS proof is about 250 KB).
 const MAX_PUBLIC_FILE: u64 = 256 << 20;
 
@@ -350,15 +476,122 @@ fn refuse_contradictory_arguments(checker: Checker, committed: &[u8]) -> Result<
     }
 }
 
+fn read_and_verify_segments(
+    public_dir: &Path,
+    segments_dir: &Path,
+    expected_vkey: String,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    let meta = std::fs::symlink_metadata(segments_dir)
+        .with_context(|| format!("cannot read `{}`", segments_dir.display()))?;
+    if !meta.is_dir() {
+        return Err(Failure::Input(anyhow::anyhow!(
+            "`{}` is not a directory",
+            segments_dir.display()
+        )));
+    }
+    let bundle = read(public_dir, layout::BUNDLE)?;
+    let found_vkey = vkey_of_bundle(&bundle).map_err(|e| Failure::ProofRejected(e.to_string()))?;
+    if found_vkey != expected_vkey {
+        return Err(Failure::VkeyMismatch {
+            expected: expected_vkey,
+            found: found_vkey,
+            shown_by: IdShownBy::Bundle,
+        });
+    }
+
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(segments_dir)
+        .with_context(|| format!("cannot read `{}`", segments_dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading `{}`", segments_dir.display()))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 entry in `{}`", segments_dir.display()))?;
+        let ft = entry
+            .file_type()
+            .with_context(|| format!("`{}`", entry.path().display()))?;
+        if !ft.is_dir() {
+            return Err(Failure::Input(anyhow::anyhow!(
+                "unexpected non-directory `{}` inside `{}`",
+                name,
+                segments_dir.display()
+            )));
+        }
+        names.push(name);
+    }
+    names.sort();
+    if names.is_empty() || names.len() > MAX_SEGMENTS {
+        return Err(Failure::Input(anyhow::anyhow!(
+            "`{}` holds {} segment(s); expected 1..={MAX_SEGMENTS}",
+            segments_dir.display(),
+            names.len()
+        )));
+    }
+    let mut committeds = Vec::with_capacity(names.len());
+    for (idx, name) in names.iter().enumerate() {
+        let want = format!("{idx:04}");
+        if name != &want {
+            return Err(Failure::Input(anyhow::anyhow!(
+                "expected segment directory `{want}` in `{}`, found `{name}`",
+                segments_dir.display()
+            )));
+        }
+        let seg_dir = segments_dir.join(name);
+        let proof = read(&seg_dir, layout::PROOF)?;
+        let committed = read(&seg_dir, layout::COMMITTED)?;
+        pico_verifier::verify_compress(&bundle, &proof, &committed)
+            .map_err(|e| Failure::ProofRejected(format!("segment {want}: {e}")))?;
+        committeds.push(committed);
+    }
+    Ok(committeds)
+}
+
 pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
     let expected_vkey = normalize_vkey(&a.vkey)?;
-    let committed = read(&a.public_dir, layout::COMMITTED)?;
-    if let Some(vk) = &a.groth16_vk {
-        verify_groth16(&a.public_dir, vk, &expected_vkey, &committed)?;
-    } else {
-        verify_compress(&a.public_dir, expected_vkey, &committed)?;
+    let segments_dir = a.public_dir.join(layout::SEGMENTS_DIR);
+    let has_segments = std::fs::symlink_metadata(&segments_dir).is_ok();
+    let has_single = [layout::COMMITTED, layout::PROOF, layout::GROTH16_PROOF]
+        .iter()
+        .any(|f| std::fs::symlink_metadata(a.public_dir.join(f)).is_ok());
+    if has_segments && has_single {
+        return Err(Failure::Input(anyhow::anyhow!(
+            "ambiguous proof directory `{}`: contains both single-proof files and `segments/`",
+            a.public_dir.display()
+        )));
     }
-    refuse_contradictory_arguments(a.checker, &committed)?;
+
+    enum VerifiedBytes {
+        Single(Vec<u8>),
+        Segmented(Vec<Vec<u8>>),
+    }
+
+    let verified_bytes = if has_segments {
+        if a.groth16_vk.is_some() {
+            return Err(Failure::Input(anyhow::anyhow!(
+                "--groth16 cannot verify a multi-segment COMPRESS proof directory"
+            )));
+        }
+        if a.checker != Checker::Nanoda {
+            return Err(Failure::Input(anyhow::anyhow!(
+                "segmented proofs require `--checker nanoda`"
+            )));
+        }
+        VerifiedBytes::Segmented(read_and_verify_segments(
+            &a.public_dir,
+            &segments_dir,
+            expected_vkey,
+        )?)
+    } else {
+        let committed = read(&a.public_dir, layout::COMMITTED)?;
+        if let Some(vk) = &a.groth16_vk {
+            verify_groth16(&a.public_dir, vk, &expected_vkey, &committed)?;
+        } else {
+            verify_compress(&a.public_dir, expected_vkey, &committed)?;
+        }
+        refuse_contradictory_arguments(a.checker, &committed)?;
+        VerifiedBytes::Single(committed)
+    };
 
     // The target is the verifier's choice, never the prover's.
     let target = a.theorem;
@@ -375,7 +608,10 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
         statement: e.statement,
         target_type,
     };
-    judge(&expected.statement, &committed)?;
+    match &verified_bytes {
+        VerifiedBytes::Single(committed) => judge(&expected.statement, committed)?,
+        VerifiedBytes::Segmented(segs) => judge_segment_chain(&expected.statement, segs)?,
+    }
     Ok(expected)
 }
 
@@ -652,6 +888,89 @@ mod tests {
             verifier_challenge: None,
         });
         assert!(matches!(r, Err(Failure::Input(_))));
+    }
+
+    fn valid_two_seg_chain() -> (PublicStatement, Vec<SegmentStatement>) {
+        let exp = st();
+        let s0 = SegmentStatement {
+            format_version: stmt::SEGMENT_FORMAT_VERSION,
+            checker_id: exp.checker_id,
+            lean_export_format: exp.lean_export_format.clone(),
+            is_final: false,
+            target: String::new(),
+            statement_digest: [0; 32],
+            public_env_root: exp.public_env_root,
+            axiom_whitelist_digest: exp.axiom_whitelist_digest,
+            verifier_challenge: exp.verifier_challenge,
+            chain_commitment: [9; 32],
+            priv_root_in: EMPTY_PRIV_ROOT,
+            priv_root_out: [7; 32],
+        };
+        let s1 = SegmentStatement {
+            format_version: stmt::SEGMENT_FORMAT_VERSION,
+            checker_id: exp.checker_id,
+            lean_export_format: exp.lean_export_format.clone(),
+            is_final: true,
+            target: exp.target.clone(),
+            statement_digest: exp.statement_digest,
+            public_env_root: exp.public_env_root,
+            axiom_whitelist_digest: exp.axiom_whitelist_digest,
+            verifier_challenge: exp.verifier_challenge,
+            chain_commitment: [9; 32],
+            priv_root_in: [7; 32],
+            priv_root_out: [8; 32],
+        };
+        (exp, vec![s0, s1])
+    }
+
+    #[test]
+    fn segment_chain_enforces_every_link_and_binding() {
+        let (exp, chain) = valid_two_seg_chain();
+        let enc = |v: &[SegmentStatement]| v.iter().map(|s| s.encode()).collect::<Vec<_>>();
+        judge_segment_chain(&exp, &enc(&chain)).unwrap();
+
+        let mut bad = chain.clone();
+        bad[0].priv_root_in = [1; 32];
+        assert!(matches!(
+            judge_segment_chain(&exp, &enc(&bad)),
+            Err(Failure::StatementMismatch(d)) if d[0].field == "priv_root_in"
+        ));
+
+        let mut bad = chain.clone();
+        bad[1].priv_root_in = [6; 32];
+        assert!(matches!(
+            judge_segment_chain(&exp, &enc(&bad)),
+            Err(Failure::StatementMismatch(d)) if d[0].field == "priv_root_chain"
+        ));
+
+        let mut bad = chain.clone();
+        bad[1].chain_commitment = [10; 32];
+        assert!(matches!(
+            judge_segment_chain(&exp, &enc(&bad)),
+            Err(Failure::StatementMismatch(d)) if d[0].field == "chain_commitment"
+        ));
+
+        let mut bad = chain.clone();
+        bad[0].is_final = true;
+        assert!(matches!(
+            judge_segment_chain(&exp, &enc(&bad)),
+            Err(Failure::StatementMismatch(d)) if d[0].field == "is_final"
+        ));
+        let mut bad = chain.clone();
+        bad[1].is_final = false;
+        bad[1].target.clear();
+        bad[1].statement_digest = [0; 32];
+        assert!(matches!(
+            judge_segment_chain(&exp, &enc(&bad)),
+            Err(Failure::StatementMismatch(d)) if d[0].field == "is_final"
+        ));
+
+        let mut bad = chain.clone();
+        bad[1].statement_digest[0] ^= 1;
+        assert!(matches!(
+            judge_segment_chain(&exp, &enc(&bad)),
+            Err(Failure::StatementMismatch(d)) if d[0].field == "statement_digest"
+        ));
     }
 
     /// The same statement as each guest commits it differs in the checker id alone, and the

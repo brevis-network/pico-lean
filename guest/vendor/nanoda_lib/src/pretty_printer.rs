@@ -1,6 +1,5 @@
 use crate::env::Declar;
 use crate::expr::{BinderStyle, Expr::*, FVarId};
-use crate::hash64;
 use crate::level::Level;
 use crate::name::Name;
 use crate::util::{ExportFile, ExprPtr, LevelPtr, LevelsPtr, NamePtr, StringPtr, TcCtx};
@@ -917,9 +916,8 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
 
     fn swap_local_binding_name(&mut self, e: ExprPtr<'t>, new_name: NamePtr<'t>) -> ExprPtr<'t> {
         match self.read_expr(e) {
-            Local { binder_style, binder_type, id: id @ FVarId::Unique(_), .. } => {
-                let hash = hash64!(crate::expr::LOCAL_HASH, new_name, binder_style, binder_type, id);
-                self.alloc_expr(Local { binder_name: new_name, binder_style, binder_type, id, hash })
+            Local { binder_style, binder_type, id: id @ FVarId::Unique(_), has_univ_params, .. } => {
+                self.alloc_expr(Local { binder_name: new_name, binder_style, binder_type, id, has_univ_params })
             }
             _ => panic!(),
         }

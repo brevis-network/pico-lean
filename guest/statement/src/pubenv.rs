@@ -17,8 +17,13 @@ pub use crate::merkle::{
     NonMembershipProof, PublicEnvTree,
 };
 use crate::{
+    axiom_whitelist_digest,
     canon::{name_key_of_str, parse_export, strip_unsafe, whitelist_of, Analysis, Kind},
-    AxiomSpec, Error, PublicWitness, DEFAULT_AXIOMS, KERNEL_NAMES, NEVER_ADMITTED,
+    chain_commitment, checker_id, encode_export, encode_segment_request, encode_segment_witness,
+    priv_env::{priv_key, PrivEnvTree},
+    AxiomSpec, Digest32, Error, GuestRequest, PublicWitness, SegmentRequest, SegmentStatement,
+    SegmentWitness, DEFAULT_AXIOMS, KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED,
+    SEGMENT_FORMAT_VERSION,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -684,4 +689,440 @@ fn record_id(line: &[u8]) -> Result<(Tab, u64), Error> {
         }
     }
     Err(Error::Parse("record without id".into()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Automatic topological slicing of a pruned export into chained segments (`priv_root_in -> priv_root_out`).
+
+/// One self-contained segment input and its expected committed [`SegmentStatement`].
+pub struct PreparedSegment {
+    pub request: SegmentRequest,
+    pub request_bytes: Vec<u8>,
+    pub export_bin: Vec<u8>,
+    pub witness: SegmentWitness,
+    pub witness_bytes: Vec<u8>,
+    pub expected_statement: SegmentStatement,
+}
+
+/// Partition `costs` (`1` entry per private unit in topological order) into contiguous `[start, end)`
+/// slices whose individual cost sum stays within `budget` (at least 1 unit per slice).
+pub fn partition_private_units(costs: &[u64], budget: u64) -> Vec<(usize, usize)> {
+    if costs.is_empty() {
+        return Vec::new();
+    }
+    let budget = budget.max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 0u64;
+    for (i, &c) in costs.iter().enumerate() {
+        let weight = c.max(1);
+        if i > start && acc.saturating_add(weight) > budget {
+            ranges.push((start, i));
+            start = i;
+            acc = weight;
+        } else {
+            acc = acc.saturating_add(weight);
+        }
+    }
+    ranges.push((start, costs.len()));
+    ranges
+}
+
+/// Partition `pruned_export_ndjson` (output of [`prune_for_guest`]) using `private_unit_costs`
+/// and `budget`, and build every segment's binary export, `PLW\x02` witness, request, and expected
+/// [`SegmentStatement`].
+pub fn plan_segments(
+    pruned_export_ndjson: &[u8],
+    tree: &PublicEnvTree,
+    private_unit_costs: &[u64],
+    budget: u64,
+    chain_salt: Digest32,
+    base_request: &GuestRequest,
+) -> Result<Vec<PreparedSegment>, Error> {
+    let ranges = partition_private_units(private_unit_costs, budget);
+    slice_pruned_export_by_ranges(
+        pruned_export_ndjson,
+        tree,
+        &ranges,
+        chain_salt,
+        base_request,
+    )
+}
+
+/// Slice `pruned_export_ndjson` along explicit private-unit index ranges `ranges` (`[start, end)`
+/// covering `0..num_private_units` contiguously). Parses the NDJSON once and emits each segment's
+/// minimal reachable sub-export without re-parsing JSON lines.
+pub fn slice_pruned_export_by_ranges(
+    pruned_export_ndjson: &[u8],
+    tree: &PublicEnvTree,
+    ranges: &[(usize, usize)],
+    chain_salt: Digest32,
+    base_request: &GuestRequest,
+) -> Result<Vec<PreparedSegment>, Error> {
+    if ranges.is_empty() {
+        return Err(Error::Policy("empty segment ranges".into()));
+    }
+    let ef = parse_export(pruned_export_ndjson)?;
+    let a = Analysis::new(&ef)?;
+    drop(ef);
+
+    let num_units = a.units.len();
+    let mut is_public_unit = vec![false; num_units];
+    let mut priv_units = Vec::new();
+    let mut priv_rank = vec![usize::MAX; num_units];
+    for u in 0..num_units {
+        let (s, e, _) = a.units[u];
+        if (s..e).all(|i| tree.get(&a.keys[i]).is_some()) {
+            is_public_unit[u] = true;
+        } else {
+            priv_rank[u] = priv_units.len();
+            priv_units.push(u);
+        }
+    }
+
+    let total_priv = priv_units.len();
+    let mut cursor = 0usize;
+    for &(s, e) in ranges {
+        if s != cursor || s >= e || e > total_priv {
+            return Err(Error::Policy(format!(
+                "invalid segment private-unit range [{s}, {e}) for {total_priv} private units"
+            )));
+        }
+        cursor = e;
+    }
+    if cursor != total_priv {
+        return Err(Error::Policy(
+            "segment ranges do not cover all private units".into(),
+        ));
+    }
+
+    let target_decl = a
+        .find_key(&name_key_of_str(&base_request.target))
+        .ok_or_else(|| Error::Policy("target not found in pruned export".into()))?;
+    let target_u = a.unit_of[target_decl];
+    if a.kinds[target_decl] != Kind::Theorem || is_public_unit[target_u] {
+        return Err(Error::Policy("target must be a private theorem".into()));
+    }
+    let (final_statement_digest, _) = a.statement(&base_request.target)?;
+
+    // One-time parse of `pruned_export_ndjson` into dense table slots and pre-stripped decl lines.
+    let lines: Vec<&[u8]> = pruned_export_ndjson
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Err(Error::Parse("empty export".into()));
+    }
+    let meta_line = lines[0];
+
+    struct DeclLine {
+        line_ix: usize,
+        unit_ix: usize,
+        full_val: Value,
+        full_refs: Vec<(Tab, u64)>,
+        stub_val: Value,
+        stub_refs: Vec<(Tab, u64)>,
+    }
+
+    let mut names_map: HashMap<u64, (u64, NamePart)> = HashMap::new();
+    let mut table_recs: [Vec<Option<(usize, Vec<(Tab, u64)>, Value)>>; 3] =
+        [Vec::new(), Vec::new(), Vec::new()];
+    let mut decl_lines: Vec<DeclLine> = Vec::with_capacity(num_units);
+
+    for (li, &line) in lines.iter().enumerate().skip(1) {
+        let v: Value = serde_json::from_slice(line).map_err(|e| Error::Parse(e.to_string()))?;
+        if is_decl_line(line) {
+            let first = decl_member_name_ids(&v).first().copied().unwrap_or(0);
+            let key = json_key(&names_map, first);
+            let decl_ix = a
+                .find_key(&key)
+                .ok_or_else(|| Error::Parse("declaration key missing from analysis".into()))?;
+            let unit_ix = a.unit_of[decl_ix];
+            let mut full_refs = Vec::new();
+            refs_of(&v, &mut full_refs);
+            let mut stub_val = v.clone();
+            if let Some(b) = stub_val.get_mut("thm") {
+                let ty = b.get("type").cloned().unwrap_or(Value::Null);
+                b["value"] = ty;
+            }
+            let mut stub_refs = Vec::new();
+            refs_of(&stub_val, &mut stub_refs);
+            decl_lines.push(DeclLine {
+                line_ix: li,
+                unit_ix,
+                full_val: v,
+                full_refs,
+                stub_val,
+                stub_refs,
+            });
+            continue;
+        }
+        let (t, id) = if let Some(i) = v.get("in").and_then(Value::as_u64) {
+            if let Some((nid, pre, part)) = json_name(&v) {
+                names_map.insert(nid, (pre, part));
+            }
+            (Tab::Name, i)
+        } else if let Some(i) = v.get("il").and_then(Value::as_u64) {
+            (Tab::Level, i)
+        } else if let Some(i) = v.get("ie").and_then(Value::as_u64) {
+            (Tab::Expr, i)
+        } else {
+            return Err(Error::Parse(format!("unknown record on line {}", li + 1)));
+        };
+        let mut r = Vec::new();
+        refs_of(&v, &mut r);
+        let slot_vec = &mut table_recs[t as usize];
+        let idx = id as usize;
+        if slot_vec.len() <= idx {
+            slot_vec.resize_with(idx + 1, || None);
+        }
+        slot_vec[idx] = Some((li, r, v));
+    }
+
+    let kernel_units: Vec<usize> = KERNEL_NAMES
+        .iter()
+        .filter_map(|k| a.find_key(&name_key_of_str(k)).map(|i| a.unit_of[i]))
+        .collect();
+
+    let whitelist_digest = axiom_whitelist_digest(&base_request.axiom_whitelist);
+    let c_id = checker_id();
+    let chain_comm = chain_commitment(&chain_salt);
+    let num_segs = ranges.len();
+    let mut priv_tree = PrivEnvTree::new();
+    let mut segments = Vec::with_capacity(num_segs);
+
+    // Role codes per segment: 0 = Drop, 1 = Public, 2 = PriorPrivate, 3 = NewPrivate.
+    for (seg_idx, &(p_start, p_end)) in ranges.iter().enumerate() {
+        let is_final = seg_idx + 1 == num_segs;
+        let priv_root_in = priv_tree.root();
+
+        let mut role = vec![0u8; num_units];
+        let mut u_stack = Vec::new();
+        for &u in &priv_units[p_start..p_end] {
+            role[u] = 3;
+            u_stack.push(u);
+        }
+        for &ku in &kernel_units {
+            if role[ku] == 0 {
+                role[ku] = 1;
+                u_stack.push(ku);
+            }
+        }
+        if is_final && role[target_u] == 0 {
+            role[target_u] = if priv_rank[target_u] < p_start { 2 } else { 3 };
+            u_stack.push(target_u);
+        }
+
+        while let Some(u) = u_stack.pop() {
+            let with_proofs = role[u] == 3;
+            let (deps, missing) = unit_deps(&a, u, with_proofs);
+            if missing {
+                return Err(Error::Policy(format!(
+                    "{} refers to a constant missing from the export",
+                    a.names[a.units[u].0]
+                )));
+            }
+            for d in deps {
+                if role[d] == 0 {
+                    role[d] = if is_public_unit[d] {
+                        1
+                    } else if priv_rank[d] < p_start {
+                        2
+                    } else if priv_rank[d] < p_end {
+                        3
+                    } else {
+                        return Err(Error::Policy(
+                            "forward dependency across topological segments".into(),
+                        ));
+                    };
+                    u_stack.push(d);
+                }
+            }
+        }
+
+        let mut witness = SegmentWitness {
+            public_leaf_count: tree.len(),
+            ..Default::default()
+        };
+        for u in 0..num_units {
+            let (s, e, unit_digest) = a.units[u];
+            match role[u] {
+                0 => {}
+                1 => {
+                    for i in s..e {
+                        let key = &a.keys[i];
+                        witness.public.push((
+                            key.clone(),
+                            tree.membership(key).expect("public key in tree"),
+                        ));
+                    }
+                }
+                2 => {
+                    for i in s..e {
+                        let key = &a.keys[i];
+                        let pk = priv_key(&chain_salt, key);
+                        let mp = priv_tree.membership(&pk).ok_or_else(|| {
+                            Error::Witness(format!(
+                                "prior private declaration {} missing from private SMT",
+                                a.names[i]
+                            ))
+                        })?;
+                        witness.prior_private.push((key.clone(), mp));
+                    }
+                }
+                3 => {
+                    for i in s..e {
+                        let key = &a.keys[i];
+                        let nonmem = tree.non_membership(key).ok_or_else(|| {
+                            Error::Witness(format!(
+                                "private declaration {} reuses a public name",
+                                a.names[i]
+                            ))
+                        })?;
+                        let pk = priv_key(&chain_salt, key);
+                        let ins = priv_tree.insert(pk, unit_digest)?;
+                        witness.new_private.push((key.clone(), nonmem, ins));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let priv_root_out = priv_tree.root();
+
+        // Reachability over dense Name / Level / Expr IDs using flat boolean vectors.
+        let mut live: [Vec<bool>; 3] = [
+            vec![false; table_recs[0].len()],
+            vec![false; table_recs[1].len()],
+            vec![false; table_recs[2].len()],
+        ];
+        let mut ref_stack: Vec<(Tab, u64)> = Vec::new();
+        for dl in &decl_lines {
+            match role[dl.unit_ix] {
+                0 => {}
+                1 | 2 => ref_stack.extend_from_slice(&dl.stub_refs),
+                3 => ref_stack.extend_from_slice(&dl.full_refs),
+                _ => unreachable!(),
+            }
+        }
+        while let Some((t, id)) = ref_stack.pop() {
+            let ti = t as usize;
+            let idx = id as usize;
+            if (t != Tab::Expr && idx == 0) || live[ti][idx] {
+                continue;
+            }
+            live[ti][idx] = true;
+            if let Some((_, r, _)) = &table_recs[ti][idx] {
+                ref_stack.extend_from_slice(r);
+            }
+        }
+
+        let mut remap: [Vec<u64>; 3] = [
+            vec![u64::MAX; table_recs[0].len().max(1)],
+            vec![u64::MAX; table_recs[1].len().max(1)],
+            vec![u64::MAX; table_recs[2].len()],
+        ];
+        for t in [Tab::Name, Tab::Level, Tab::Expr] {
+            let ti = t as usize;
+            let base = if t == Tab::Expr { 0u64 } else { 1u64 };
+            if t != Tab::Expr {
+                remap[ti][0] = 0;
+            }
+            let mut next_id = base;
+            for (idx, &is_live) in live[ti].iter().enumerate() {
+                if is_live {
+                    remap[ti][idx] = next_id;
+                    next_id += 1;
+                }
+            }
+        }
+        let map_fn = |t: Tab, i: u64| -> u64 {
+            let mapped = remap[t as usize][i as usize];
+            debug_assert_ne!(mapped, u64::MAX, "reference to unmapped record");
+            mapped
+        };
+
+        // Emit records in their original line order (`1..lines.len()`).
+        let mut line_items: Vec<(usize, Value)> = Vec::new();
+        for t in [Tab::Name, Tab::Level, Tab::Expr] {
+            let ti = t as usize;
+            for (idx, &is_live) in live[ti].iter().enumerate() {
+                if is_live {
+                    let (li, _, val) = table_recs[ti][idx].as_ref().expect("live record exists");
+                    let mut cloned = val.clone();
+                    remap_refs(&mut cloned, &map_fn);
+                    line_items.push((*li, cloned));
+                }
+            }
+        }
+        for dl in &decl_lines {
+            let mut cloned = match role[dl.unit_ix] {
+                0 => continue,
+                1 | 2 => dl.stub_val.clone(),
+                3 => dl.full_val.clone(),
+                _ => unreachable!(),
+            };
+            remap_refs(&mut cloned, &map_fn);
+            line_items.push((dl.line_ix, cloned));
+        }
+        line_items.sort_unstable_by_key(|(li, _)| *li);
+
+        let mut seg_ndjson = Vec::with_capacity(line_items.len() * 64);
+        seg_ndjson.extend_from_slice(meta_line);
+        seg_ndjson.push(b'\n');
+        for (_, val) in &line_items {
+            serde_json::to_writer(&mut seg_ndjson, val)
+                .map_err(|e| Error::Encoding(e.to_string()))?;
+            seg_ndjson.push(b'\n');
+        }
+        let export_bin = encode_export(&seg_ndjson)?;
+
+        let seg_target = if is_final {
+            base_request.target.clone()
+        } else {
+            String::new()
+        };
+        let seg_stmt_digest = if is_final {
+            final_statement_digest
+        } else {
+            [0u8; 32]
+        };
+
+        let request = SegmentRequest {
+            target: seg_target.clone(),
+            axiom_whitelist: base_request.axiom_whitelist.clone(),
+            public_env_root: base_request.public_env_root,
+            verifier_challenge: base_request.verifier_challenge,
+            chain_salt,
+            priv_root_in,
+            priv_root_out,
+            is_final,
+        };
+        let request_bytes = encode_segment_request(&request);
+        let witness_bytes = encode_segment_witness(&witness);
+        let expected_statement = SegmentStatement {
+            format_version: SEGMENT_FORMAT_VERSION,
+            checker_id: c_id,
+            lean_export_format: LEAN_EXPORT_FORMAT.to_string(),
+            is_final,
+            target: seg_target,
+            statement_digest: seg_stmt_digest,
+            public_env_root: base_request.public_env_root,
+            axiom_whitelist_digest: whitelist_digest,
+            verifier_challenge: base_request.verifier_challenge,
+            chain_commitment: chain_comm,
+            priv_root_in,
+            priv_root_out,
+        };
+
+        segments.push(PreparedSegment {
+            request,
+            request_bytes,
+            export_bin,
+            witness,
+            witness_bytes,
+            expected_statement,
+        });
+    }
+
+    Ok(segments)
 }

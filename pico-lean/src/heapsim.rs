@@ -388,6 +388,11 @@ pub fn stop() -> Stats {
     })
 }
 
+/// Cumulative bytes requested so far while the model is active (does not allocate).
+pub fn current_bytes() -> u64 {
+    with_model(|m| m.bytes)
+}
+
 /// The guest's heap size for `elf`: from the end of its image (`_heap_start`, right after
 /// `.bss`) to Pico's fixed `HEAP_END`.
 pub fn guest_heap_bytes(elf: &[u8]) -> anyhow::Result<u64> {
@@ -515,8 +520,8 @@ mod tests {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../guest/elf/pico-lean-guest.elf");
         let Ok(elf) = std::fs::read(p) else { return };
-        // `_heap_start` 0x2be050 to `_heap_end` 0x777f0000 in the shipped ELF.
-        assert_eq!(guest_heap_bytes(&elf).unwrap(), 0x777f_0000 - 0x2b_e050);
+        // `_heap_start` 0x2ce050 to `_heap_end` 0x777f0000 in the shipped ELF.
+        assert_eq!(guest_heap_bytes(&elf).unwrap(), 0x777f_0000 - 0x2c_e050);
         // Program headers past the end of the file are an error, not a panic.
         let mut bad = elf[..64].to_vec();
         bad[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());

@@ -453,7 +453,7 @@ impl<'b> R<'b> {
             },
             tag::PROJ => ExprProj {
                 type_name: self.u32()?,
-                idx: usize::try_from(self.u64()?)?,
+                idx: self.u32()?,
                 structure: self.u32()?,
             },
             tag::SORT => ExprSort(self.u32()?),
@@ -566,6 +566,242 @@ impl<'b> R<'b> {
     }
 }
 
+/// Fast allocation-free 1-pass scan over an `NDBX\x01` buffer to count exact table sizes so
+/// `LeanDag` and `declars` allocate once with zero `2x` growth reallocations or fragmentation.
+/// Returns `None` on malformed bytes, letting `parse_export_binary`'s main loop produce the exact
+/// validation error.
+fn prescan_counts(bytes: &[u8]) -> Option<crate::util::DagCapacities> {
+    if !bytes.starts_with(MAGIC) {
+        return None;
+    }
+    struct S<'b> {
+        b: &'b [u8],
+        pos: usize,
+    }
+    impl<'b> S<'b> {
+        #[inline]
+        fn byte(&mut self) -> Option<u8> {
+            let x = *self.b.get(self.pos)?;
+            self.pos += 1;
+            Some(x)
+        }
+        #[inline]
+        fn u(&mut self) -> Option<u64> {
+            let mut out = 0u64;
+            let mut shift = 0u32;
+            loop {
+                let b = self.byte()?;
+                if shift == 63 && b > 1 {
+                    return None;
+                }
+                out |= ((b & 0x7f) as u64) << shift;
+                if b & 0x80 == 0 {
+                    return Some(out);
+                }
+                shift += 7;
+                if shift > 63 {
+                    return None;
+                }
+            }
+        }
+        #[inline]
+        fn len(&mut self) -> Option<usize> {
+            let n = usize::try_from(self.u()?).ok()?;
+            if n > self.b.len() - self.pos {
+                return None;
+            }
+            Some(n)
+        }
+        #[inline]
+        fn bytes(&mut self) -> Option<()> {
+            let n = self.len()?;
+            self.pos += n;
+            Some(())
+        }
+        #[inline]
+        fn v(&mut self) -> Option<()> {
+            let n = self.len()?;
+            for _ in 0..n {
+                self.u()?;
+            }
+            Some(())
+        }
+    }
+
+    let mut s = S { b: bytes, pos: MAGIC.len() };
+    // `Anon` and `Zero` occupy slot 0 of `names` and `levels`.
+    let mut caps = crate::util::DagCapacities {
+        names: 1,
+        levels: 1,
+        ..Default::default()
+    };
+    while s.pos < s.b.len() {
+        match s.byte()? {
+            tag::META => {
+                for _ in 0..5 {
+                    s.bytes()?;
+                }
+            }
+            tag::NAME_STR => {
+                s.u()?;
+                s.bytes()?;
+                caps.names += 1;
+                caps.strings += 1;
+            }
+            tag::NAME_NUM => {
+                s.u()?;
+                s.u()?;
+                caps.names += 1;
+            }
+            tag::LVL_SUCC | tag::LVL_PARAM => {
+                s.u()?;
+                caps.levels += 1;
+            }
+            tag::LVL_MAX | tag::LVL_IMAX => {
+                s.u()?;
+                s.u()?;
+                caps.levels += 1;
+            }
+            tag::NAT_LIT => {
+                s.bytes()?;
+                caps.exprs += 1;
+                caps.bignums += 1;
+            }
+            tag::STR_LIT => {
+                s.bytes()?;
+                caps.exprs += 1;
+                caps.strings += 1;
+            }
+            tag::MDATA => {
+                s.u()?;
+            }
+            tag::LET => {
+                for _ in 0..4 {
+                    s.u()?;
+                }
+                s.byte()?;
+                caps.exprs += 1;
+            }
+            tag::CONST => {
+                s.u()?;
+                s.v()?;
+                caps.exprs += 1;
+            }
+            tag::APP => {
+                s.u()?;
+                s.u()?;
+                caps.exprs += 1;
+            }
+            tag::PI | tag::LAM => {
+                s.u()?;
+                s.u()?;
+                s.u()?;
+                s.byte()?;
+                caps.exprs += 1;
+            }
+            tag::PROJ => {
+                s.u()?;
+                s.u()?;
+                s.u()?;
+                caps.exprs += 1;
+            }
+            tag::SORT | tag::BVAR => {
+                s.u()?;
+                caps.exprs += 1;
+            }
+            tag::AXIOM => {
+                s.u()?;
+                s.v()?;
+                s.u()?;
+                s.byte()?;
+                caps.declars += 1;
+            }
+            tag::THM => {
+                s.u()?;
+                s.v()?;
+                s.u()?;
+                s.u()?;
+                caps.declars += 1;
+            }
+            tag::DEFN => {
+                s.u()?;
+                s.v()?;
+                s.u()?;
+                s.u()?;
+                if s.byte()? == 2 {
+                    s.u()?;
+                }
+                s.byte()?;
+                caps.declars += 1;
+            }
+            tag::OPAQUE => {
+                s.u()?;
+                s.v()?;
+                s.u()?;
+                s.u()?;
+                s.byte()?;
+                caps.declars += 1;
+            }
+            tag::QUOT => {
+                s.u()?;
+                s.v()?;
+                s.u()?;
+                s.byte()?;
+                caps.declars += 1;
+            }
+            tag::INDUCTIVE => {
+                let n_ind = s.len()?;
+                for _ in 0..n_ind {
+                    s.u()?;
+                    s.v()?;
+                    s.u()?;
+                    s.v()?;
+                    s.v()?;
+                    s.byte()?;
+                    s.byte()?;
+                    s.u()?;
+                    s.u()?;
+                    s.u()?;
+                    s.byte()?;
+                }
+                let n_ctor = s.len()?;
+                for _ in 0..n_ctor {
+                    s.u()?;
+                    s.v()?;
+                    s.u()?;
+                    s.byte()?;
+                    s.u()?;
+                    s.u()?;
+                    s.u()?;
+                    s.u()?;
+                }
+                let n_rec = s.len()?;
+                for _ in 0..n_rec {
+                    s.u()?;
+                    s.v()?;
+                    s.u()?;
+                    s.byte()?;
+                    s.u()?;
+                    s.u()?;
+                    s.u()?;
+                    s.u()?;
+                    let m = s.len()?;
+                    for _ in 0..m {
+                        s.u()?;
+                        s.u()?;
+                        s.u()?;
+                    }
+                    s.v()?;
+                    s.byte()?;
+                }
+                caps.declars += n_ind + n_ctor + n_rec;
+            }
+            _ => return None,
+        }
+    }
+    Some(caps)
+}
+
 /// Binary counterpart of [`parse_export_file`]: same records, same `Parser::apply`, same
 /// post-processing, so the resulting `ExportFile` is identical to the JSON path's. Also returns
 /// the format version of the first record, which must be the metadata record. An unsafe or
@@ -578,7 +814,8 @@ pub fn parse_export_binary<'p>(
     if !bytes.starts_with(MAGIC) {
         return Err("binary export: bad magic".into());
     }
-    let mut parser = Parser::new(&[][..], config);
+    let caps = prescan_counts(bytes).unwrap_or_default();
+    let mut parser = Parser::with_capacities(&[][..], config, caps);
     let mut r = R { b: bytes, pos: MAGIC.len() };
     let mut format_version = None;
     while r.pos < bytes.len() {

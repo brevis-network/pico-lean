@@ -321,7 +321,8 @@ impl Analysis {
                 return Err(Error::Encoding("two declarations share a name".into()));
             }
         }
-        // Units: inductive blocks from the parser's block table, the rest singletons.
+        // Units: inductive blocks from the parser's block table, the rest singletons,
+        // ordered strictly by declaration start index `0..n` (export topological order).
         let mut blocks: Vec<(usize, usize)> = ef
             .declars
             .values()
@@ -333,27 +334,38 @@ impl Analysis {
                 _ => None,
             })
             .collect();
-        blocks.sort();
+        blocks.sort_unstable();
         blocks.dedup();
+        let mut prev_end = 0usize;
         for &(s, e) in &blocks {
-            if e > n || (s..e).any(|i| a.unit_of[i] != usize::MAX) {
+            if s < prev_end || e > n {
                 return Err(Error::Encoding("overlapping inductive blocks".into()));
             }
-            let u = a.units.len();
-            let mut members: Vec<(&Vec<u8>, &Digest32)> =
-                (s..e).map(|i| (&a.keys[i], &a.decl_digests[i])).collect();
-            members.sort();
-            let mut buf = Vec::new();
-            buf.extend_from_slice(&(members.len() as u64).to_le_bytes());
-            for (k, d) in members {
-                put_bytes(&mut buf, k);
-                buf.extend_from_slice(d);
+            if s >= e {
+                return Err(Error::Encoding("inductive member outside a block".into()));
             }
-            a.units.push((s, e, sha256(&[DOMAIN_BLOCK, &buf])));
-            a.unit_of[s..e].fill(u);
+            prev_end = e;
         }
-        for i in 0..n {
-            if a.unit_of[i] == usize::MAX {
+        let mut i = 0usize;
+        let mut b = 0usize;
+        while i < n {
+            if b < blocks.len() && blocks[b].0 == i {
+                let (s, e) = blocks[b];
+                let u = a.units.len();
+                let mut members: Vec<(&Vec<u8>, &Digest32)> =
+                    (s..e).map(|idx| (&a.keys[idx], &a.decl_digests[idx])).collect();
+                members.sort();
+                let mut buf = Vec::new();
+                buf.extend_from_slice(&(members.len() as u64).to_le_bytes());
+                for (k, d) in members {
+                    put_bytes(&mut buf, k);
+                    buf.extend_from_slice(d);
+                }
+                a.units.push((s, e, sha256(&[DOMAIN_BLOCK, &buf])));
+                a.unit_of[s..e].fill(u);
+                i = e;
+                b += 1;
+            } else {
                 if matches!(
                     a.kinds[i],
                     Kind::Constructor | Kind::Recursor | Kind::Inductive
@@ -362,6 +374,7 @@ impl Analysis {
                 }
                 a.unit_of[i] = a.units.len();
                 a.units.push((i, i + 1, a.decl_digests[i]));
+                i += 1;
             }
         }
         Ok(a)
@@ -524,7 +537,7 @@ fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
 }
 
 /// Encoder over one parsed export, memoising names and expressions.
-struct Canon<'c, 't, 'p> {
+pub(crate) struct Canon<'c, 't, 'p> {
     ctx: &'c TcCtx<'t, 'p>,
     names: DetMap<NamePtr<'t>, Vec<u8>>,
     exprs: DetMap<ExprPtr<'t>, Digest32>,
@@ -598,26 +611,29 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
     }
 
     fn level(&mut self, l: LevelPtr<'t>, out: &mut Vec<u8>) {
-        match self.ctx.read_level(l) {
-            Level::Zero => out.push(0),
-            Level::Succ(a, _) => {
-                out.push(1);
-                self.level(a, out);
-            }
-            Level::Max(a, b, _) => {
-                out.push(2);
-                self.level(a, out);
-                self.level(b, out);
-            }
-            Level::IMax(a, b, _) => {
-                out.push(3);
-                self.level(a, out);
-                self.level(b, out);
-            }
-            Level::Param(n, _) => {
-                out.push(4);
-                let k = self.name_key(n);
-                put_bytes(out, &k);
+        let mut stack = vec![l];
+        while let Some(cur) = stack.pop() {
+            match self.ctx.read_level(cur) {
+                Level::Zero => out.push(0),
+                Level::Succ(a, _) => {
+                    out.push(1);
+                    stack.push(a);
+                }
+                Level::Max(a, b, _) => {
+                    out.push(2);
+                    stack.push(b);
+                    stack.push(a);
+                }
+                Level::IMax(a, b, _) => {
+                    out.push(3);
+                    stack.push(b);
+                    stack.push(a);
+                }
+                Level::Param(n, _) => {
+                    out.push(4);
+                    let k = self.name_key(n);
+                    put_bytes(out, &k);
+                }
             }
         }
     }
@@ -632,7 +648,11 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
 
     /// Digest of an expression, computed iteratively (exports nest deeply).
     fn expr(&mut self, root: ExprPtr<'t>) -> Result<Digest32, Error> {
+        if let Some(&h) = self.exprs.get(&root) {
+            return Ok(h);
+        }
         let mut stack = vec![(root, false)];
+        let mut buf = Vec::with_capacity(128);
         while let Some((e, ready)) = stack.pop() {
             if self.exprs.contains_key(&e) {
                 continue;
@@ -640,34 +660,44 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
             let node = self.ctx.read_expr(e);
             if !ready {
                 stack.push((e, true));
-                let children: Vec<ExprPtr<'t>> = match node {
-                    Expr::App { fun, arg, .. } => vec![fun, arg],
+                let push_child = |ch: ExprPtr<'t>, stack: &mut Vec<(ExprPtr<'t>, bool)>| {
+                    if !self.exprs.contains_key(&ch) {
+                        stack.push((ch, false));
+                    }
+                };
+                match node {
+                    Expr::App { fun, arg, .. } => {
+                        push_child(fun, &mut stack);
+                        push_child(arg, &mut stack);
+                    }
                     Expr::Pi {
                         binder_type, body, ..
                     }
                     | Expr::Lambda {
                         binder_type, body, ..
                     } => {
-                        vec![binder_type, body]
+                        push_child(binder_type, &mut stack);
+                        push_child(body, &mut stack);
                     }
                     Expr::Let {
                         binder_type,
                         val,
                         body,
                         ..
-                    } => vec![binder_type, val, body],
-                    Expr::Proj { structure, .. } => vec![structure],
-                    _ => vec![],
-                };
-                for ch in children {
-                    if !self.exprs.contains_key(&ch) {
-                        stack.push((ch, false));
+                    } => {
+                        push_child(binder_type, &mut stack);
+                        push_child(val, &mut stack);
+                        push_child(body, &mut stack);
                     }
+                    Expr::Proj { structure, .. } => {
+                        push_child(structure, &mut stack);
+                    }
+                    _ => {}
                 }
                 continue;
             }
             let d = |s: &Self, p: ExprPtr<'t>| s.exprs[&p];
-            let mut buf = Vec::new();
+            buf.clear();
             match node {
                 Expr::Var { dbj_idx, .. } => {
                     buf.push(0);
@@ -706,11 +736,11 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                     binder_type,
                     val,
                     body,
-                    nondep,
+                    flags,
                     ..
                 } => {
                     buf.push(6);
-                    buf.push(nondep as u8);
+                    buf.push(flags.nondep() as u8);
                     buf.extend_from_slice(&d(self, binder_type));
                     buf.extend_from_slice(&d(self, val));
                     buf.extend_from_slice(&d(self, body));
@@ -761,6 +791,12 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
     fn decl(&mut self, d: &Declar<'t>) -> Result<(Vec<u8>, Digest32), Error> {
         let info = d.info();
         let key = self.name_key(info.name);
+        let digest = self.decl_digest_with_key(d, &key)?;
+        Ok((key, digest))
+    }
+
+    fn decl_digest_with_key(&mut self, d: &Declar<'t>, key: &[u8]) -> Result<Digest32, Error> {
+        let info = d.info();
         let mut buf = Vec::new();
         buf.push(match d {
             Declar::Axiom { .. } => 0,
@@ -772,7 +808,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
             Declar::Constructor(_) => 6,
             Declar::Recursor(_) => 7,
         });
-        put_bytes(&mut buf, &key);
+        put_bytes(&mut buf, key);
         self.levels(info.uparams, &mut buf);
         let ty = self.expr(info.ty)?;
         buf.extend_from_slice(&ty);
@@ -825,7 +861,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 }
             }
         }
-        Ok((key, sha256(&[DOMAIN_DECL, &buf])))
+        Ok(sha256(&[DOMAIN_DECL, &buf]))
     }
 
     /// Every constant `e` mentions, projection structure names included (deduplicated per call).
@@ -878,5 +914,321 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 _ => {}
             }
         }
+    }
+}
+
+fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(bytes);
+    h.finish()
+}
+
+/// Write the structured name key of `n` directly into `out`, reusing `chain` without per-name
+/// heap allocations.
+fn append_name_key<'t, 'p>(
+    ctx: &TcCtx<'t, 'p>,
+    n: NamePtr<'t>,
+    chain: &mut Vec<NamePtr<'t>>,
+    out: &mut Vec<u8>,
+) {
+    chain.clear();
+    let mut cur = n;
+    while !matches!(ctx.read_name(cur), Name::Anon) {
+        chain.push(cur);
+        cur = match ctx.read_name(cur) {
+            Name::Anon => unreachable!(),
+            Name::Str(pfx, _, _) | Name::Num(pfx, _, _) => pfx,
+        };
+    }
+    for &node in chain.iter().rev() {
+        match ctx.read_name(node) {
+            Name::Anon => unreachable!(),
+            Name::Str(_, s, _) => {
+                let bytes = ctx.read_string(s).as_bytes();
+                out.push(1);
+                out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
+            Name::Num(_, i, _) => {
+                out.push(2);
+                out.extend_from_slice(&i.to_be_bytes());
+            }
+        }
+    }
+}
+
+/// Arena-packed structural index for guest verification. Avoids per-declaration `Vec<u8>`/`String`
+/// allocations and defers SHA-256 expression hashing until demanded by public units or `target`'s
+/// statement type closure.
+pub(crate) struct GuestIndex {
+    key_arena: Vec<u8>,
+    key_offsets: Vec<u32>,
+    pub kinds: Vec<Kind>,
+    pub unit_of: Vec<u32>,
+    pub units: Vec<(u32, u32)>,
+    by_hash: DetMap<u64, u32>,
+    collisions: DetMap<u64, Vec<u32>>,
+}
+
+impl GuestIndex {
+    pub fn new<'p>(ef: &ExportFile<'p>, ctx: &TcCtx<'_, 'p>) -> Result<Self, Error> {
+        let n = ef.declars.len();
+        let n_u32 = u32::try_from(n).map_err(|_| Error::Encoding("too many declarations".into()))?;
+        let mut key_arena = Vec::with_capacity(n.saturating_mul(28));
+        let mut key_offsets = Vec::with_capacity(n + 1);
+        key_offsets.push(0);
+        let mut kinds = Vec::with_capacity(n);
+        let mut chain = Vec::with_capacity(16);
+
+        for d in ef.declars.values() {
+            append_name_key(ctx, d.info().name, &mut chain, &mut key_arena);
+            let off = u32::try_from(key_arena.len())
+                .map_err(|_| Error::Encoding("name key arena overflow".into()))?;
+            key_offsets.push(off);
+            kinds.push(kind(d));
+        }
+        drop(chain);
+
+        let mut by_hash = DetMap::with_capacity_and_hasher(n, Default::default());
+        let mut collisions: DetMap<u64, Vec<u32>> = DetMap::default();
+        for i in 0..n_u32 {
+            let start = key_offsets[i as usize] as usize;
+            let end = key_offsets[i as usize + 1] as usize;
+            let k = &key_arena[start..end];
+            let h = fx_hash_bytes(k);
+            if let Some(&first) = by_hash.get(&h) {
+                let fs = key_offsets[first as usize] as usize;
+                let fe = key_offsets[first as usize + 1] as usize;
+                if &key_arena[fs..fe] == k {
+                    return Err(Error::Encoding("two declarations share a name".into()));
+                }
+                let list = collisions.entry(h).or_default();
+                for &other in list.iter() {
+                    let os = key_offsets[other as usize] as usize;
+                    let oe = key_offsets[other as usize + 1] as usize;
+                    if &key_arena[os..oe] == k {
+                        return Err(Error::Encoding("two declarations share a name".into()));
+                    }
+                }
+                list.push(i);
+            } else {
+                by_hash.insert(h, i);
+            }
+        }
+
+        let mut unit_of = vec![u32::MAX; n];
+        let mut units: Vec<(u32, u32)> = Vec::with_capacity(n);
+        let mut blocks: Vec<(usize, usize)> = ef
+            .declars
+            .values()
+            .filter_map(|d| match d {
+                Declar::Inductive(i) => ef
+                    .mutual_block_sizes
+                    .get(&i.info.name)
+                    .map(|&(s, k)| (s, s + k)),
+                _ => None,
+            })
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let mut prev_end = 0usize;
+        for &(s, e) in &blocks {
+            if s < prev_end || e > n {
+                return Err(Error::Encoding("overlapping inductive blocks".into()));
+            }
+            if s >= e {
+                return Err(Error::Encoding("inductive member outside a block".into()));
+            }
+            prev_end = e;
+        }
+        let mut i = 0usize;
+        let mut b = 0usize;
+        while i < n {
+            if b < blocks.len() && blocks[b].0 == i {
+                let (s, e) = blocks[b];
+                let u = units.len() as u32;
+                units.push((s as u32, e as u32));
+                unit_of[s..e].fill(u);
+                i = e;
+                b += 1;
+            } else {
+                if matches!(kinds[i], Kind::Constructor | Kind::Recursor | Kind::Inductive) {
+                    return Err(Error::Encoding("inductive member outside a block".into()));
+                }
+                unit_of[i] = units.len() as u32;
+                units.push((i as u32, (i + 1) as u32));
+                i += 1;
+            }
+        }
+        drop(blocks);
+
+        Ok(Self {
+            key_arena,
+            key_offsets,
+            kinds,
+            unit_of,
+            units,
+            by_hash,
+            collisions,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
+    #[inline]
+    pub fn key(&self, i: usize) -> &[u8] {
+        let s = self.key_offsets[i] as usize;
+        let e = self.key_offsets[i + 1] as usize;
+        &self.key_arena[s..e]
+    }
+
+    pub fn find_key(&self, key: &[u8]) -> Option<usize> {
+        let h = fx_hash_bytes(key);
+        let &first = self.by_hash.get(&h)?;
+        if self.key(first as usize) == key {
+            return Some(first as usize);
+        }
+        self.collisions
+            .get(&h)?
+            .iter()
+            .copied()
+            .map(|j| j as usize)
+            .find(|&j| self.key(j) == key)
+    }
+}
+
+/// On-demand canonical digest computer over `GuestIndex`.
+pub(crate) struct GuestDigests<'c, 't, 'p> {
+    ef: &'c ExportFile<'p>,
+    index: &'c GuestIndex,
+    canon: Canon<'c, 't, 'p>,
+    decl_digests: Vec<Option<Digest32>>,
+    unit_digests: Vec<Option<Digest32>>,
+}
+
+impl<'c, 't, 'p: 't> GuestDigests<'c, 't, 'p> {
+    pub fn new(ef: &'c ExportFile<'p>, index: &'c GuestIndex, ctx: &'c TcCtx<'t, 'p>) -> Self {
+        Self {
+            ef,
+            index,
+            canon: Canon::new(ctx),
+            decl_digests: vec![None; index.len()],
+            unit_digests: vec![None; index.units.len()],
+        }
+    }
+
+    pub fn decl_digest(&mut self, i: usize) -> Result<Digest32, Error> {
+        if let Some(d) = self.decl_digests[i] {
+            return Ok(d);
+        }
+        let (_, decl) = self.ef.declars.get_index(i).unwrap();
+        let d = self.canon.decl_digest_with_key(decl, self.index.key(i))?;
+        self.decl_digests[i] = Some(d);
+        Ok(d)
+    }
+
+    pub fn unit_digest(&mut self, u: usize) -> Result<Digest32, Error> {
+        if let Some(ud) = self.unit_digests[u] {
+            return Ok(ud);
+        }
+        let (s, e) = self.index.units[u];
+        let (s, e) = (s as usize, e as usize);
+        let ud = if e - s == 1
+            && !matches!(
+                self.index.kinds[s],
+                Kind::Inductive | Kind::Constructor | Kind::Recursor
+            )
+        {
+            self.decl_digest(s)?
+        } else {
+            let mut members: Vec<(&[u8], Digest32)> = Vec::with_capacity(e - s);
+            for i in s..e {
+                members.push((self.index.key(i), self.decl_digest(i)?));
+            }
+            members.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&(members.len() as u64).to_le_bytes());
+            for (k, d) in &members {
+                put_bytes(&mut buf, k);
+                buf.extend_from_slice(d);
+            }
+            sha256(&[DOMAIN_BLOCK, &buf])
+        };
+        self.unit_digests[u] = Some(ud);
+        Ok(ud)
+    }
+
+    /// Statement digest of private theorem `t` (`kinds[t] == Kind::Theorem`), visiting ONLY units
+    /// reachable from `t`'s type via `type_deps` and `meaning_deps` (never `proof_deps`).
+    pub fn statement_digest(&mut self, t: usize) -> Result<Digest32, Error> {
+        let mut names_buf: Vec<NamePtr<'t>> = Vec::new();
+        let (_, target_decl) = self.ef.declars.get_index(t).unwrap();
+        self.canon.consts_in(target_decl.info().ty, &mut names_buf);
+        let mut work: Vec<Option<usize>> = names_buf
+            .iter()
+            .map(|n| self.ef.declars.get_index_of(n))
+            .collect();
+
+        let mut seen_units = DetSet::default();
+        let mut members: BTreeMap<&'c [u8], Digest32> = BTreeMap::new();
+        while let Some(d) = work.pop() {
+            let d = d.ok_or_else(|| {
+                Error::Encoding("statement closure refers to a missing constant".into())
+            })?;
+            if d == t {
+                continue;
+            }
+            let u = self.index.unit_of[d] as usize;
+            if !seen_units.insert(u) {
+                continue;
+            }
+            let (s, e) = self.index.units[u];
+            let (s, e) = (s as usize, e as usize);
+            let digest = self.unit_digest(u)?;
+            let key = (s..e).map(|i| self.index.key(i)).min().unwrap();
+            members.insert(key, digest);
+            for m in s..e {
+                let (_, decl_m) = self.ef.declars.get_index(m).unwrap();
+                names_buf.clear();
+                self.canon.consts_in(decl_m.info().ty, &mut names_buf);
+                work.extend(names_buf.iter().map(|n| self.ef.declars.get_index_of(n)));
+
+                names_buf.clear();
+                match decl_m {
+                    Declar::Definition { val, .. } | Declar::Opaque { val, .. } => {
+                        self.canon.consts_in(*val, &mut names_buf);
+                    }
+                    Declar::Theorem { .. } | Declar::Axiom { .. } | Declar::Quot { .. } => {}
+                    Declar::Inductive(ind) => {
+                        names_buf.extend(ind.all_ind_names.iter().copied());
+                        names_buf.extend(ind.all_ctor_names.iter().copied());
+                    }
+                    Declar::Constructor(k) => names_buf.push(k.inductive_name),
+                    Declar::Recursor(r) => {
+                        names_buf.extend(r.all_inductives.iter().copied());
+                        for rule in r.rec_rules.iter() {
+                            names_buf.push(rule.ctor_name);
+                            self.canon.consts_in(rule.val, &mut names_buf);
+                        }
+                    }
+                }
+                work.extend(names_buf.iter().map(|n| self.ef.declars.get_index_of(n)));
+            }
+        }
+
+        let mut buf = Vec::new();
+        put_bytes(&mut buf, self.index.key(t));
+        let t_digest = self.decl_digest(t)?;
+        buf.extend_from_slice(&t_digest);
+        buf.extend_from_slice(&(members.len() as u64).to_le_bytes());
+        for (k, d) in &members {
+            put_bytes(&mut buf, k);
+            buf.extend_from_slice(d);
+        }
+        Ok(sha256(&[DOMAIN_STATEMENT, &buf]))
     }
 }

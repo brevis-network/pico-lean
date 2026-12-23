@@ -9,7 +9,9 @@ pub const GROTH16_PROOF: &str = "proof.data";
 pub const BUNDLE: &str = "bundle.bin";
 pub const COMMITTED: &str = "committed.bin";
 pub const STATEMENT_JSON: &str = "statement.json";
-/// Every file `public/` holds; `verify` reads nothing else.
+pub const SEGMENTS_DIR: &str = "segments";
+/// Every top-level file `public/` holds in single-proof mode; segmented mode holds `bundle.bin`,
+/// `statement.json`, and `segments/<NNNN>/{proof.bin,committed.bin}`.
 pub const PUBLIC_FILES: [&str; 5] = [PROOF, BUNDLE, GROTH16_PROOF, COMMITTED, STATEMENT_JSON];
 
 pub struct Layout {
@@ -43,6 +45,10 @@ impl Layout {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
+        }
+        match std::fs::remove_dir_all(self.public.join(SEGMENTS_DIR)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
         Ok(())
     }
