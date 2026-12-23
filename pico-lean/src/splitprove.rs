@@ -459,6 +459,63 @@ fn stored_root(path: &Path, bundle: &[u8], record: &[u8]) -> Result<Option<Vec<u
     Ok(Some(envelope))
 }
 
+/// Run leaves of a checked split in Pico's emulator, with no proof: each must commit the
+/// record of its native check. Prints the cycles, the chunks and the seconds of each, which is
+/// what a proof of the leaf spends emulating.
+pub fn execute_leaves(
+    checked: &Checked,
+    dir: &Path,
+    settings: &Settings,
+    only: Option<&[usize]>,
+    term: &Terminal,
+) -> Result<()> {
+    let parts = checked.leaves.len();
+    let mut stages = Stages::new(dir, "leaves, emulated");
+    for (i, done) in checked.leaves.iter().enumerate() {
+        let n = i + 1;
+        if only.is_some_and(|only| !only.contains(&n)) {
+            continue;
+        }
+        let leaf_dir = leaf::leaf_dir(dir, &done.units);
+        let input =
+            leaf::read_input(&leaf_dir).with_context(|| format!("the input of leaf {n}"))?;
+        let mut stdin = Stdin::new();
+        for element in &input {
+            stdin.write_bytes(element);
+        }
+        let mut builder = Prover::builder(Program::Leaf.embedded_elf()?)
+            .shipped_whitelist()
+            .chunk_size(1 << settings.chunk_log2);
+        if let Some(workers) = settings.emulation_workers {
+            builder = builder.emulation_workers(workers);
+        }
+        let log = leaf_dir.join("execute.log");
+        stages.begin(format!("leaf {n}, emulated"));
+        let execution = {
+            let _quiet = safety::Redirect::to_file(&log)?;
+            builder.execute_chunked(stdin)
+        }
+        .map_err(|e| {
+            anyhow!(
+                "leaf {n} of {parts}: the leaf guest rejected its input: {e} (guest output in \
+                 {}, private)",
+                log.display()
+            )
+        })?;
+        let seconds = stages.end();
+        ensure!(
+            execution.committed_bytes == done.checked.record.encode(),
+            "the leaf guest committed another record for leaf {n} than its native check returned"
+        );
+        term.line(&format!(
+            "leaf {n} of {parts}: executed in {seconds:.0} s, {} cycles in {} chunk(s); commits \
+             the record of its native check",
+            execution.cycles, execution.chunks
+        ));
+    }
+    Ok(())
+}
+
 /// Prove leaves of a checked split, each from the input its native check was given, held to
 /// the record that check returned, and keep each root in the leaf's directory. `dir` is
 /// `private/split/`.

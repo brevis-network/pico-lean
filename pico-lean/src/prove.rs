@@ -871,12 +871,25 @@ impl StoredArgs {
 /// `pico-lean prove-leaf`: prove leaves of a checked split from their stored inputs, each to
 /// its root, kept in the leaf's directory. `leaves` counts from 1; empty is every leaf. A leaf
 /// that already has its proof is skipped, so the command can be run again after it was stopped.
-pub fn prove_leaves_cmd(a: StoredArgs, leaves: &[std::num::NonZeroUsize]) -> Result<()> {
+pub fn prove_leaves_cmd(
+    a: StoredArgs,
+    leaves: &[std::num::NonZeroUsize],
+    execute_only: bool,
+) -> Result<()> {
     let (_, dir, checked, how) = a.open()?;
     let (_, unchecked) = split_faults(&a.faults)?;
-    how.announce(true);
+    how.announce(!execute_only);
     let only: Vec<usize> = leaves.iter().map(|n| n.get()).collect();
     let term = safety::Terminal::stderr()?;
+    if execute_only {
+        return splitprove::execute_leaves(
+            &checked,
+            &dir,
+            &how.split(unchecked),
+            (!only.is_empty()).then_some(&only[..]),
+            &term,
+        );
+    }
     splitprove::prove_leaves(
         &checked,
         &dir,

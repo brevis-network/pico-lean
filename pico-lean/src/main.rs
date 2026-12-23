@@ -158,6 +158,9 @@ enum Cmd {
         /// [default: every leaf].
         #[arg(long = "leaf", value_name = "N")]
         leaves: Vec<std::num::NonZeroUsize>,
+        /// Testing: run the leaves in the emulator, no proof; prints cycles, chunks and seconds.
+        #[arg(long)]
+        execute_only: bool,
         #[command(flatten)]
         how: HowToProve,
     },
@@ -392,7 +395,12 @@ fn run(cmd: Cmd) -> ExitCode {
             split_heap_mib,
             faults,
         }),
-        Cmd::ProveLeaf { out, leaves, how } => prove::prove_leaves_cmd(how.stored(out), &leaves),
+        Cmd::ProveLeaf {
+            out,
+            leaves,
+            execute_only,
+            how,
+        } => prove::prove_leaves_cmd(how.stored(out), &leaves, execute_only),
         Cmd::Aggregate { out, how } => prove::aggregate_cmd(how.stored(out)),
         Cmd::Statement {
             challenge,
