@@ -276,8 +276,8 @@ executed in these cases, so "L1" here is the leaf precheck and the native aggreg
 | ID | Case | Input | Expected |
 |---|---|---|---|
 | SP1 | `--split always` on a proof that fits one leaf | examples/quick | 1 leaf; committed statement == `statement` |
-| SP2 | a cycle budget below one declaration (`--split-cycles 1000000`) | examples/quick | 2 leaves, each one declaration over the budget alone; same statement |
-| SP3 | a small budget (`--split-cycles 20000000`) | examples/sum-list-reverse | 2 or more leaves; same statement |
+| SP2 | a cap on cycles below one declaration (`--split-cycles 1000000`) | examples/quick | 2 leaves, each one declaration over the cap alone; same statement |
+| SP3 | a small cap (`--split-cycles 20000000`) | examples/sum-list-reverse | 2 or more leaves; same statement |
 | SP4 | every two-leaf cut, and one unit a leaf (`--fault split-at:<positions>`) | examples/sum-list-reverse | every cut accepted with the same statement |
 | SP5 | the same split twice | examples/sum-list-reverse | same `committed.bin`, another leaf record (fresh salt per leaf) |
 | SP6 | a leaf's witness changed after the host built it (`--fault leaf-witness-flip:0`) | examples/sum-list-reverse | **the leaf's check** refuses it (the error is in that leaf's `precheck.log`); no `committed.bin` |
@@ -302,7 +302,8 @@ leaf check run in-process (`split::tests`, which needs no Lean toolchain except 
 | `a_declaration_passed_off_as_assumed_is_refused_by_the_aggregator` | a leaf told that a declaration it should check is assumed passes its own check and is refused by `aggregate` |
 | `the_aggregator_and_the_claims_refuse_lists_and_orders_no_leaf_run_gave` | a shortened list, swapped leaves, a dropped target leaf, another salt |
 | `a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused`, `a_leaf_measured_over_the_row_limit_is_cut_again` | the re-cut after a leaf precheck, and the refusal when one declaration alone is over a limit |
-| `cutter::tests` | the cutting rule on hand-made tables: budgets, the cost of loaded interfaces, shared terms, refusals by name, and that every unit is in exactly one leaf |
+| `cutter::tests` | the cutting rule on hand-made tables: a leaf filled to the row limit less the margin, the heap budget and the optional cap on cycles, the cost of loaded interfaces, shared terms, a reference priced at the width of the leaf's own tables, refusals by name, and that every unit is in exactly one leaf |
+| `cutter::tests::the_fitted_model_predicts_measured_guest_runs`, `prove::tests::estimate_matches_measured_guest_runs` | the cycle model against 14 guest runs measured in the emulator (1.4 M to 280 G cycles): within 8% above five million cycles |
 
 ## Leak checks
 

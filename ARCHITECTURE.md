@@ -140,25 +140,53 @@ limit of one proof), step 6's precheck is replaced by these, all native and all 
 - *Profile* (`profile.rs`). The unsplit check once more in a child, without a heap limit and on
   a deep stack. Through the observer the statement crate gives host builds
   (`check_export_binary_observed`) it reads the allocator model's counters around the check of
-  every private declaration: bytes requested, live bytes and their peak, the model's bump
-  pointer, the stack depth. The observer is told an index only, so the run requests what the
-  guest requests.
+  every private declaration: bytes requested and in how many requests, live bytes and their
+  peak, the model's bump pointer, the stack depth. The observer is told an index only, so the
+  run requests what the guest requests. The same run records, per check, which declarations
+  the checker looked up in its environment: a recorder in the vendored nanoda
+  (`guest/vendor/nanoda_lib/src/lookup.rs`) that exists in host builds only (the feature
+  `lookups`, which the statement crate's `host` feature turns on and a build for the guest's
+  target refuses), is told the index of a declaration the environment has just found, and is
+  read by nothing in the checker.
 - *Table* (`table.rs`). Per unit of the guest export: what the profile measured, the units it
-  refers to (from `Analysis`), and what loading it costs. The export's names, levels and
-  expressions are one graph with an estimated binary size per record, so a term shared by
-  several declarations counts once per leaf.
+  refers to (from `Analysis`), the units its checks looked up, and what it adds to an export.
+  The export's names, levels and expressions are one graph, so a term shared by several
+  declarations counts once per leaf. A record's size is kept without its references to other
+  records: a reference is an index, written in as many bytes as it needs, and a leaf's tables
+  are numbered afresh, so the same reference is shorter in a leaf than in the whole export.
 - *Cut* (`cutter.rs`, pure). Walk the private units in checked order with a current leaf; a unit
-  joins it while the leaf's estimate stays within the budgets of cycles, heap and global rows.
-  The estimate counts the leaf's own units whole and the interface of every public and assumed
-  unit they reach. A unit over a budget alone gets a leaf of its own; one over the whole heap or
-  the row limit alone is refused.
-- *Leaves* (`leaf.rs`). For each leaf, `pubenv::prune_for_leaf` writes its export and
-  `LeafWitness`, and `check_leaf`, the code the leaf guest runs, is run on exactly the leaf's
-  four input vectors in a child under the heap model. It returns the leaf's 173-byte record and
-  the two lists the record commits to. A leaf over the heap or measured over the row limit is
-  cut in two. A leaf whose check is refused ends the run (`split::check`): a checked theorem is
-  an axiom from then on in every leaf, so no other cut would pass. The single run does not
-  seal, so a proof refused only for this reason passes in one run, which the advice says.
+  joins it while the high end of the leaf's estimated global rows stays within Pico's limit
+  less a margin (`ROW_MARGIN_PERCENT`), its estimated heap within the heap budget, and its
+  predicted cycles within `--split-cycles` when that is set. The estimate counts the leaf's
+  own units whole and the interface of every public and assumed unit it is given. Cycles are
+  predicted from the bytes of the leaf's export and from the bytes and requests its checks
+  made of the allocator in the profile run (`CostModel`), and the rows from the cycles
+  (`rows.rs`). A unit over a budget alone gets a leaf of its own; one over the whole heap, or
+  whose rows are over the limit even at the low end of the estimate, is refused.
+- *Leaves* (`leaf.rs`). For each leaf, `pubenv::prune_for_leaf_keeping` writes its export and
+  `LeafWitness`: the leaf's own units whole, and of the other units only those its checks
+  looked up in the profile run, plus, in the leaf that establishes the target, those the
+  target's statement reaches. `check_leaf`, the code the leaf guest runs, is run on exactly
+  the leaf's four input vectors in a child under the heap model. It returns the leaf's
+  173-byte record and the two lists the record commits to. A leaf over the heap or measured
+  over the row limit is cut in two. A leaf whose check is refused ends the run
+  (`split::check`): a checked theorem is an axiom from then on in every leaf, so no other cut
+  would pass. The single run does not seal, so a proof refused only for this reason passes in
+  one run, which the advice says.
+
+  What a leaf is given is the prover's choice of input, as the whole export is. It cannot make
+  a false statement accepted: the guest binds every declaration it is given, and one that is
+  absent is at most a constant the checker never opens. It can change which proofs are
+  accepted, but only for inputs this tool does not write. The tool's leaves agree with a
+  sealed single run because a check that finds in its leaf every declaration it found in that
+  run, and none it did not, performs the same computation; the tests follow every leaf of
+  every cut of the fixtures and examples with the recorder and require the same lookups and
+  the same outcome, declaration by declaration. The leaf's own check on the reduced input is
+  the gate before any proof. Should it refuse, the leaf is run once more with everything its
+  units reach, and the run counts such leaves and warns (`Checked::refused_when_reduced`):
+  none is expected. What could make a guest run differ from the native check of the same
+  bytes is what could make it differ from today's precheck: the stack and heap limits, and
+  the build.
 - *Aggregator* (`split::aggregate`). `aggregate`, the code the aggregator guest runs, walks the
   leaves' lists. Its claims are compared with the SHA-256 of the records the leaf runs returned,
   which stands natively for Pico checking each claim against a leaf proof, and its statement
