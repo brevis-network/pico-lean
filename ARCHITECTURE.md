@@ -2,7 +2,8 @@
 
 How `pico-lean` is put together: who runs what, what crosses from the prover to the verifier, what
 each side has to trust, and where each piece lives in the code. [README.md](README.md) covers
-installation and usage; this file assumes you have read its "How it works" section.
+installation and usage, [VERIFYING.md](VERIFYING.md) the verifier's steps; this file assumes you
+have read the README's "How it works" section.
 
 ## The idea in one paragraph
 
@@ -178,8 +179,8 @@ trace, and so its public commitments, different for every proof.
 4. Print the theorem's type, pretty-printed from the verifier's own export (`pretty::target_type`),
    and `VERIFIED`.
 
-`statement.json` is never read. The exit codes (`verify::Failure::exit_code`) are listed in the
-README.
+`statement.json` is never read. The exit codes (`verify::Failure::exit_code`) are listed in
+[VERIFYING.md](VERIFYING.md#failures).
 
 ## Data formats
 

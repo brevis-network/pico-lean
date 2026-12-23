@@ -14,12 +14,15 @@ By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` 
 > Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
 
 For the components, data formats and trust assumptions, see [ARCHITECTURE.md](ARCHITECTURE.md).
+To verify a proof, starting with the example proofs shipped in this repository, see
+[VERIFYING.md](VERIFYING.md).
 
 ## How it works
 
 1. The prover and the verifier agree on `Challenge.lean` (the theorem statement with proof `sorry`)
    and the verifier picks a random 32-byte **verifier challenge** (`openssl rand -hex 32`). The
-   proof commits that value, so it cannot be presented to anyone else.
+   proof commits that value, so it was made after the verifier chose it and is not an older proof
+   replayed. It does not name who made it.
 2. The prover runs `pico-lean prove`. It builds the project with `lake`, exports the theorem and its
    dependency closure with Lean's built-in `leanexport`, and splits that closure. Declarations of
    the **public environment** (see below) keep only what the guest needs (types, definition
@@ -67,7 +70,7 @@ pico-lean verify out/public --theorem nonceReuse_gives_key_cost \
 
 | | Prover | Verifier |
 |---|---|---|
-| OS | Linux x86_64 or macOS on Apple silicon. GPU proving: Linux, NVIDIA GPU, CUDA Toolkit | Linux or macOS |
+| OS | Linux x86_64 or macOS on Apple silicon. GPU proving: Linux, NVIDIA GPU, CUDA Toolkit | Linux x86_64 or macOS on Apple silicon |
 | Lean | [elan](https://github.com/leanprover/elan) with `leanprover/lean4:v4.36.0` | same |
 | Rust | [rustup](https://rustup.rs) with `nightly-2026-09-27` | same |
 | Memory | Depends on the proof; see [Expected cost](#expected-cost) and [Memory](#memory) | a few GB |
@@ -154,7 +157,7 @@ pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean
 
 # 3. Verify, as the verifier would, from Challenge.lean and out/public only.
 pico-lean verify out/public --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --vkey 0x001bbc3c76a4bff77618c86101117158318226e0077838727679fb195a86abc1
+  --verifier-challenge $VC --vkey "$(pico-lean vkey)"
 ```
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
@@ -171,8 +174,11 @@ All under `examples/`. Each is a lake project with `Challenge.lean` and `MyProof
 | `ethlib-smart-mov` | `secp256k1_resists_smart_and_mov` | EthLib, Mathlib | secp256k1 is not anomalous, and its embedding degree exceeds 100 |
 | `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost` | EthLib, Mathlib | One procedure of at most 7 scalar-field operations returns the private key from any two valid ECDSA signatures that share a nonce and sign different message hashes. The procedure model `Prog`, with its value and cost, is public in `Defs.lean`, so the verifier needs that file too |
 
+`quick`, `sum-list-reverse`, `ethlib-nonce-reuse` and `ethlib-smart-mov` ship a proof of their
+theorem in `proof/public/`, which [VERIFYING.md](VERIFYING.md) verifies without proving anything.
+
 The EthLib examples download Mathlib's prebuilt files: run `lake exe cache get` in the example
-first (about 8 GB of disk per example). Only the ~40 EthLib modules the example imports are then
+first (about 9 GB of disk per example). Only the ~40 EthLib modules the example imports are then
 built from source, in under a minute. On Linux, raise the open-file limit first
 (`ulimit -n 65536`); with the common default of 1024, `cache get` fails with "No file descriptors
 available (os error 24)". Their sources live in a subdirectory, so from the root of the checkout
@@ -210,8 +216,9 @@ GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with con
 export and precheck.
 
 Verify times assume the public environment is cached. The first run for a project also builds that
-cache: 17–47 s and about 1 GB for Lean core only; about 2–2.5 minutes and 5 GB more for each EthLib
-example (about 310,000 public leaves: EthLib plus the Mathlib modules its Challenge imports).
+cache: under a minute and about 1 GB for Lean core only; a few minutes and about 5 GB for each
+EthLib example (about 310,000 public leaves: EthLib plus the Mathlib modules its Challenge
+imports). [VERIFYING.md](VERIFYING.md) has the verifier's costs.
 
 On a 24 GB Apple Silicon Mac, use `--execute-only` and `verify` only. A full proof needs a Linux
 host with about 72 GB of RAM or more (below 95 GiB `prove` picks 2^22 chunks, which peak at about
@@ -453,47 +460,9 @@ Linux: very large dependencies like Mathlib may need a higher `vm.max_map_count`
 
 ## Verifier
 
-You need the proof's `public/` directory, your own lake project containing `Challenge.lean` (same
-toolchain, the same dependency revisions in `lake-manifest.json`, and the same `--public-module`
-list as agreed), and the expected program id. The project must also hold every project-local
-module the Challenge imports, such as `Defs.lean` in `sum-list-reverse`. Those files are part of
-the agreed challenge: read and agree to them (or write them yourself) as you do `Challenge.lean`,
-and never take them unread from the prover. `MyProof.lean` is never shared.
-
-```sh
-cd ChallengeProject
-pico-lean verify path/to/out/public --challenge Challenge.lean --theorem Foo.my_add_comm \
-  --verifier-challenge 0x<the challenge you gave the prover> --vkey 0x<expected program id>
-```
-
-Before `VERIFIED` it prints the theorem's type as the checker sees it, pretty-printed from **your**
-Challenge export, and the full committed statement.
-
-`--vkey` is the guest program id: the 8-word `vm_vk` digest a whitelist-mode proof names, as
-`pico-lean vkey` prints it. Take it from a source you trust: this README for the shipped ELF, or
-`pico-lean vkey` on **your own** build of the guest from source. Never compute it from an ELF the
-prover sent you; that only shows the proof matches the prover's program. `--theorem` is required:
-the verifier, not the prover, names the theorem.
-
-Cost: the STARK check itself takes well under a second. The rest is recomputing the
-public-environment root locally, once per toolchain, dependency set and module list (cached
-afterwards): under a minute and about 1 GB for a Challenge that imports only Lean core, about
-2 minutes and 5 GB for the EthLib examples.
-
-Exit codes:
-
-| Exit | Meaning |
-|---|---|
-| 0 | `VERIFIED` |
-| 1 | cannot verify: a file is missing (or is not a regular file, or is over 256 MiB), an argument value is malformed (such as `--vkey` or a challenge that is not 32 bytes of hex), the local Lean build/export failed, `--theorem` is not in your Challenge, or the Groth16 backend could not run or read its key |
-| 2 | a missing or unknown command-line argument (from the argument parser) |
-| 3 | the COMPRESS bundle names a different guest program |
-| 4 | proof verification failed, including a Groth16 public input mismatch |
-| 5 | the proof is valid but proves another statement (theorem, statement digest, public-environment root, axiom whitelist, verifier challenge, checker or format differ) |
-
-Build prover and verifier from the same checkout (or release): the verifier pins the recursion keys'
-whitelist root built into it, so a proof from a different Pico version fails verification with exit
-4 even with the same program id.
+[VERIFYING.md](VERIFYING.md) is the verifier's guide: what `VERIFIED` means, what to install, how
+to verify the shipped example proofs and a proof someone sends you, where each trusted value comes
+from, how to establish the public-environment root, and what each failure and exit code means.
 
 Other commands:
 
@@ -506,34 +475,6 @@ pico-lean decode out/public/committed.bin                     # committed bytes 
 
 Without `--verifier-challenge`, `statement` uses an all-zero challenge (as `--no-verifier-challenge`
 does).
-
-### The public-environment root
-
-`verify` takes the root from your own project: your Challenge's imports, your `--public-module`
-list, your toolchain and the dependency revisions in your `lake-manifest.json`. No option accepts
-a root from the prover or from anywhere else. `pico-lean env-root` prints the same value:
-
-```sh
-cd ChallengeProject
-pico-lean env-root --refresh-env Challenge.lean [--public-module M]...
-```
-
-The root is computed once and then read from the cache (step 3 of [Prover](#prover)), whose key
-does not cover `.lake/packages`. Pass `--refresh-env`, to `env-root` and to `verify` alike,
-whenever the files there may have changed since the root was stored, for example after
-`lake exe cache get` or after rebuilding the dependencies from source, and whenever you compare
-roots.
-
-[`env-roots/roots.json`](env-roots/roots.json) records the roots of the shipped examples and of
-Lean core alone, each with its inputs. The roots are deterministic, and
-`python3 env-roots/check.py` recomputes every recorded one. A published root is something to
-compare your own result with, never a substitute for computing it from your own Challenge, and
-it holds for exactly the recorded imports, flags and revisions. A match shows that both sides
-hold the same declarations, not that anything checked them. When you set a challenge, publish
-your `env-root` and `statement` output next to it, so that both sides see they agree before
-anyone proves. [ARCHITECTURE.md](ARCHITECTURE.md#the-public-environment-root) says what a root
-depends on, what recomputing it establishes for a source build and for Mathlib's cache, and why
-it is deterministic.
 
 ## Security and limitations
 
@@ -579,7 +520,8 @@ checking, and their axiom-cleanliness flags are computed from the same build out
 (including one downloaded with `lake exe cache get`) can contain declarations added without kernel
 checking. Either trust the dependencies' builds, or replay them yourself with `leanchecker` or a
 native nanoda run; `pico-lean` does not do this replay. See
-[The public-environment root](#the-public-environment-root) for how to establish the root.
+[The public-environment root](VERIFYING.md#the-public-environment-root) for how to establish the
+root.
 
 **Other guest checks.** An export with any unsafe or partial declaration is rejected. Private
 declarations cannot be axioms or `Quot`, and the kernel's special names (`Nat`, `Eq`, `Quot`, ...)
@@ -616,6 +558,8 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   parameters.
 - Prover and verifier must use the same toolchain, dependency revisions and `--public-module` list;
   otherwise the public-environment roots differ and verification fails with exit 5.
+- Prover and verifier must build `pico-lean` from the same commit: a proof made with another guest
+  or another Pico revision is rejected with exit 3 or 4.
 - Both sides must spell `--theorem` the same way: `foo.bar` and `«foo».bar` name the same theorem,
   but verification fails with exit 5.
 - A private `partial def` or `unsafe def` anywhere in the proof's closure makes the export rejected,
