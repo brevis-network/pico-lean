@@ -680,7 +680,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
              for `{}`; matches the challenge's: {}",
             checked.refused_when_reduced().len(),
             checked.statement.target,
-            committed == expected.encode()
+            committed == expected.clone().with_split_checker().encode()
         );
         return Ok(());
     }
@@ -799,6 +799,8 @@ fn finish_split(
     expected: &PublicStatement,
     parts: usize,
 ) -> Result<()> {
+    // The aggregator commits the single run's statement under the split checker's identity.
+    let expected = &expected.clone().with_split_checker();
     ensure!(
         proof.committed == expected.encode(),
         "the aggregator committed a statement other than the challenge's; no public files \

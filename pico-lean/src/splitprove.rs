@@ -189,7 +189,7 @@ fn native_claims(request: &[u8]) -> Result<stmt::Aggregated> {
     let request = stmt::decode_agg_request(request)?;
     let programs = [LeafProgram {
         leaf_id: id_words(&vm_vk(Program::Leaf)?),
-        checker_id: stmt::checker_id(),
+        checker_id: stmt::checker_id_split(),
     }];
     stmt::aggregate(&programs, &request)
         .map_err(|e| anyhow!("the aggregator refuses its input: {e}"))

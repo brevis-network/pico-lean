@@ -124,13 +124,13 @@ impl From<anyhow::Error> for Failure {
 /// The table of leaf programs the native aggregator walk is given.
 ///
 /// In the aggregator guest this is a constant of its source: the leaf ELF's program id beside
-/// the leaf's checker identity. No leaf ELF exists on this path, and natively nothing compares
+/// the split checker's identity. No leaf ELF exists on this path, and natively nothing compares
 /// the id with a program, so it is zeros here; the checker identity is the real one, which makes
 /// the native statement the one the aggregator guest will commit.
 pub fn native_programs() -> [LeafProgram; 1] {
     [LeafProgram {
         leaf_id: [0; 8],
-        checker_id: stmt::checker_id(),
+        checker_id: stmt::checker_id_split(),
     }]
 }
 
@@ -836,8 +836,9 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         }
         None => anyhow::anyhow!("{}. Nothing was proved", f.public),
     })?;
+    // The aggregator commits the single run's statement under the split checker's identity.
     ensure!(
-        checked.statement.encode() == a.expected.encode(),
+        checked.statement == a.expected.clone().with_split_checker(),
         "the leaves and the aggregator accept the proof, but for a different statement than the \
          challenge's. Nothing was proved"
     );
