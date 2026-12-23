@@ -853,7 +853,12 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
     let planned: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
     let entries: u64 = planned.iter().map(|e| e.established + e.assumed).sum();
     let agg = cutter::aggregator_estimate(planned.len() as u64, entries);
-    for line in cutter::describe("split plan", &planned, &agg, &budgets) {
+    let units: Vec<usize> = leaves.iter().map(|l| l.units.len()).collect();
+    let listed = cutter::Listed {
+        units: &units,
+        counted: false,
+    };
+    for line in cutter::describe("split plan", &planned, listed, &agg, &budgets) {
         eprintln!("{line}");
     }
 
@@ -921,9 +926,15 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
     for line in checked.emulated_lines(budgets.row_limit) {
         eprintln!("{line}");
     }
+    let units: Vec<usize> = checked.leaves.iter().map(|l| l.units.len()).collect();
+    let listed = cutter::Listed {
+        units: &units,
+        counted: checked.leaves.iter().all(|l| l.counted.is_some()),
+    };
     for line in cutter::describe(
         "split as checked natively",
         &checked.costs(),
+        listed,
         &checked.aggregator(),
         &budgets,
     ) {

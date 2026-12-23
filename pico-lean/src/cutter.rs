@@ -650,12 +650,24 @@ pub fn aggregator_estimate(leaves: u64, entries: u64) -> AggEstimate {
     }
 }
 
+/// What a listing of leaves is made of, beside their figures.
+#[derive(Clone, Copy, Debug)]
+pub struct Listed<'a> {
+    /// How many units each leaf holds, in the order of the leaves.
+    pub units: &'a [usize],
+    /// Whether the leaves' guests have run in the emulator. Their exact global rows are printed
+    /// with those runs, so the listing gives no estimate of them and no leaf is over a budget
+    /// for its rows.
+    pub counted: bool,
+}
+
 /// The plan as the terminal shows it: one line per leaf with its estimated cycles, chunks, heap
 /// and global rows, then the aggregator and the total. No name and no count of declarations:
 /// both are private.
 pub fn describe(
     title: &str,
     leaves: &[LeafEstimate],
+    listed: Listed<'_>,
     agg: &AggEstimate,
     b: &Budgets,
 ) -> Vec<String> {
@@ -673,23 +685,40 @@ pub fn describe(
         b.heap >> 20
     )];
     for (i, e) in leaves.iter().enumerate() {
-        let alone = if within(e, b) {
+        // A leaf of one unit can be over a budget alone. One of several is over only by what
+        // was measured of it after the plan was made.
+        let alone = listed.units.get(i).is_none_or(|&units| units == 1);
+        let fits = if listed.counted {
+            e.heap <= b.heap.min(b.heap_alone) && e.cycles <= b.cycles
+        } else {
+            within(e, b)
+        };
+        let over = if fits {
             ""
-        } else if e.rows.high > b.row_limit {
+        } else if !alone {
+            " (over the plan's budget)"
+        } else if e.rows.high > b.row_limit && !listed.counted {
             " (one declaration, over the budget alone: only its run in the emulator tells \
              whether its global rows fit one proof)"
         } else {
             " (one declaration, over the budget alone)"
         };
+        let rows = if listed.counted {
+            String::new()
+        } else {
+            format!(
+                ", global rows estimated at {} of the limit",
+                e.rows.of_limit(b.row_limit)
+            )
+        };
         out.push(format!(
-            "  leaf {}: about {} cycles ({} of it loading), {} chunk(s), guest heap {} MiB, \
-             global rows estimated at {} of the limit{alone}",
+            "  leaf {}: about {} cycles ({} of it loading), {} chunk(s), guest heap {} MiB\
+             {rows}{over}",
             i + 1,
             millions(e.cycles),
             millions(e.loading),
             e.cycles.div_ceil(cycles_per_chunk(b.chunk_log2)).max(1),
             e.heap.div_ceil(1 << 20),
-            e.rows.of_limit(b.row_limit),
         ));
     }
     // No count of entries: it is the number of private declarations, established plus assumed.
@@ -783,6 +812,15 @@ pub(crate) mod tests {
             row_limit: u64::MAX,
             row_margin_percent: 0,
             chunk_log2: 23,
+        }
+    }
+
+    /// A listing of a plan whose leaves hold one unit each.
+    fn planned(leaves: &[LeafEstimate]) -> Listed<'static> {
+        const ONE: [usize; 64] = [1; 64];
+        Listed {
+            units: &ONE[..leaves.len()],
+            counted: false,
         }
     }
 
@@ -1174,7 +1212,13 @@ pub(crate) mod tests {
         assert_eq!(leaves[1].estimate.heap, 9200);
         assert!(within(&leaves[0].estimate, &b) && !within(&leaves[1].estimate, &b));
         let estimates: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
-        let lines = describe("split plan", &estimates, &aggregator_estimate(2, 2), &b);
+        let lines = describe(
+            "split plan",
+            &estimates,
+            planned(&estimates),
+            &aggregator_estimate(2, 2),
+            &b,
+        );
         assert!(lines[2].contains("over the budget alone"), "{}", lines[2]);
         assert!(!lines[1].contains("over the budget alone"), "{}", lines[1]);
         // With one byte more of heap the unit is within it alone, and no longer marked.
@@ -1191,7 +1235,13 @@ pub(crate) mod tests {
         let leaves = cut(&t, &m, &b).unwrap();
         assert_eq!(ranges(&leaves), [0..1, 1..2]);
         let estimates: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
-        let lines = describe("split plan", &estimates, &aggregator_estimate(2, 2), &b);
+        let lines = describe(
+            "split plan",
+            &estimates,
+            planned(&estimates),
+            &aggregator_estimate(2, 2),
+            &b,
+        );
         assert!(
             lines[1].ends_with(
                 "only its run in the emulator tells whether its global rows fit one proof)"
@@ -1309,7 +1359,7 @@ pub(crate) mod tests {
             agg.cycles,
             AGG_CYCLES_BASE + 2 * AGG_CYCLES_PER_LEAF + 2 * AGG_CYCLES_PER_ENTRY
         );
-        let lines = describe("split plan", &estimates, &agg, &b);
+        let lines = describe("split plan", &estimates, planned(&estimates), &agg, &b);
         assert_eq!(lines.len(), 6);
         assert_eq!(
             lines[0],
@@ -1322,7 +1372,13 @@ pub(crate) mod tests {
             row_margin_percent: 5,
             ..b
         };
-        let title = &describe("split plan", &estimates, &agg, &unbounded)[0];
+        let title = &describe(
+            "split plan",
+            &estimates,
+            planned(&estimates),
+            &agg,
+            &unbounded,
+        )[0];
         assert!(
             title.ends_with("reaches 95% of the limit, or 1024 MiB of heap"),
             "{title}"
@@ -1337,14 +1393,14 @@ pub(crate) mod tests {
             row_limit: estimates[0].rows.high - 1,
             ..b
         };
-        let lines = describe("split plan", &estimates, &agg, &tight);
+        let lines = describe("split plan", &estimates, planned(&estimates), &agg, &tight);
         assert!(lines[1].ends_with("fit one proof)"), "{}", lines[1]);
         assert!(
             lines[1].contains("global rows estimated at"),
             "{}",
             lines[1]
         );
-        let lines = describe("split plan", &estimates, &agg, &b);
+        let lines = describe("split plan", &estimates, planned(&estimates), &agg, &b);
         assert!(!lines[2].contains("over the budget"), "{}", lines[2]);
         assert!(lines[1].contains("0.0M of it loading"), "{}", lines[1]);
         assert!(
@@ -1359,5 +1415,65 @@ pub(crate) mod tests {
         );
         assert!(lines[5].contains("10% fewer to 13% more"), "{}", lines[5]);
         assert!(lines.iter().all(|l| !l.contains("u0") && !l.contains("u1")));
+
+        // A leaf of several units that is over the budget is not "one declaration": it was
+        // within the budget when it was planned, and measured over it.
+        let listed = |units: &'static [usize], counted| Listed { units, counted };
+        let lines = describe("split plan", &estimates, listed(&[3, 1], false), &agg, &b);
+        assert!(
+            lines[1].ends_with("of the limit (over the plan's budget)"),
+            "{}",
+            lines[1]
+        );
+        let lines = describe(
+            "split plan",
+            &estimates,
+            listed(&[3, 1], false),
+            &agg,
+            &tight,
+        );
+        assert!(
+            lines[1].ends_with("(over the plan's budget)"),
+            "{}",
+            lines[1]
+        );
+        // Once the guests have run in the emulator the listing estimates no rows, sends
+        // nobody to the emulator, and counts no leaf over a budget for its rows.
+        let lines = describe(
+            "split plan",
+            &estimates,
+            listed(&[1, 1], true),
+            &agg,
+            &tight,
+        );
+        assert!(
+            lines[1].ends_with("MiB (one declaration, over the budget alone)"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[2].ends_with("MiB"), "{}", lines[2]);
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("rows") || l.contains("split plan")));
+        let rows_only = Budgets {
+            cycles: u64::MAX,
+            ..tight
+        };
+        let lines = describe(
+            "split plan",
+            &estimates,
+            listed(&[1, 1], true),
+            &agg,
+            &rows_only,
+        );
+        assert!(lines[1].ends_with("MiB"), "{}", lines[1]);
+        let lines = describe(
+            "split plan",
+            &estimates,
+            listed(&[1, 1], false),
+            &agg,
+            &rows_only,
+        );
+        assert!(lines[1].ends_with("fit one proof)"), "{}", lines[1]);
     }
 }

@@ -1436,7 +1436,12 @@ fn plan_of_a_profiled_input() {
     let estimates: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
     let entries: u64 = estimates.iter().map(|e| e.established + e.assumed).sum();
     let agg = cutter::aggregator_estimate(estimates.len() as u64, entries);
-    for line in cutter::describe("split plan", &estimates, &agg, &b) {
+    let units: Vec<usize> = leaves.iter().map(|l| l.units.len()).collect();
+    let listed = cutter::Listed {
+        units: &units,
+        counted: false,
+    };
+    for line in cutter::describe("split plan", &estimates, listed, &agg, &b) {
         println!("{line}");
     }
     let sum = |f: fn(&LeafEstimate) -> u64| estimates.iter().map(f).sum::<u64>();
