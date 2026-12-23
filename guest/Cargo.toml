@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Pico guest: checks a Lean export with nanoda_lib and commits the PublicStatement"
 
-# Built on its own by `cargo pico build`, outside the lean-proof workspace.
+# Built on its own by `cargo pico build`, outside the pico-lean workspace.
 [workspace]
 
 [dependencies]
