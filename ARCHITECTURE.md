@@ -644,7 +644,7 @@ ELFs together with `leaf_id.rs`, reinstall `pico-lean`, and update the ids in th
 and a test of the CLI (`vkey.rs`) and one of `guest/elf-tests` fail if the constant is not the
 id of the committed leaf ELF.
 
-After every rebuild run the tests of the ELFs:
+The script ends, in both modes, with the tests of the ELFs it built:
 
 ```sh
 cargo test --release -p pico-lean-elf-tests
@@ -674,14 +674,29 @@ has to be the id of this program and of no other:
   proof, with a digest of zero and none of its claims checked, and nothing a verifier reads
   would show it.
 
-`guest/agg/src/main.rs` has no `unsafe` code and no other way to end. Since the property is
-one of the ELF, `guest/elf-tests` reads it from the ELF (`tests/halt.rs`): the `COMMIT`,
-`COMMIT_DEFERRED_PROOFS` and `HALT` ecalls exist only as one straight run of eight, eight and
-one inside the SDK's halt, and no jump, call, branch or code address in the data leads into
-that run. `tests/controls.rs` applies the same check to copies of the aggregator ELF with a
-few instructions overwritten, each of which it must refuse; two of them run in the emulator to
-a successful halt with the honest statement and no digest of claims, which is the program the
-check is there to exclude.
+`guest/agg/src/main.rs` has no `unsafe` code and no other way to end. Both properties are
+properties of the ELF, which a new toolchain or SDK can change with no change of the source,
+and no later step would show the loss. So `guest/elf-tests` holds the ELF to them, with two
+tests that cover different halves, and both are the condition for publishing an aggregator
+id:
+
+- **`tests/halt.rs` reads the ELF.** The `COMMIT`, `COMMIT_DEFERRED_PROOFS` and `HALT` ecalls
+  exist only as one straight run of eight, eight and one inside the SDK's halt, and no jump,
+  call, branch or code address in the data leads into that run. This establishes one thing:
+  a run that commits its output and halts has also committed a digest of claims. It does not
+  establish that the digest is the one the claims were folded into, nor that `main` makes
+  its claims at all: an aggregator that committed eight zero words, or whose `main` skipped
+  its loop of claims, passes it. `tests/controls.rs` applies the check to copies of the
+  aggregator ELF with a few instructions overwritten, each of which it must refuse; two of
+  them run in the emulator to a successful halt with the honest statement and no digest of
+  claims, which is the program the check is there to exclude.
+- **The emulated chain test runs the ELF** (`tests/emulated.rs`, and
+  `the_aggregator_elf_claims_each_leaf_once_and_in_order` in `tests/refusals.rs`). The digest
+  the aggregator ELF commits at its halt must be the fold, in leaf order, of the leaf ELF's id
+  with the SHA-256 of what each leaf ELF run committed. This is what shows that the digest
+  holds the claims, each once and in order, under the id of the committed leaf.
+
+`guest/build-elfs.sh` ends with both, so that a rebuild cannot pass without them.
 
 A new program id also invalidates the example proofs shipped in `examples/*/proof/public`, each of
 which is bound to the id it was made under. Regenerate them in the same change, with a `pico-lean`

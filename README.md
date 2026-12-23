@@ -159,7 +159,8 @@ whatever `RUSTUP_HOME` is. If you use other Pico versions, back that directory u
 cargo install --locked --git https://github.com/brevis-network/pico --rev 88ae199c9d32494f54891139645dc21a36092590 pico-cli
 cargo pico install
 
-guest/build-elfs.sh --check        # rebuilds the four ELFs; fails if one differs from the committed file
+guest/build-elfs.sh --check        # rebuilds the four ELFs; fails if one differs from the committed file,
+                                   # then runs the tests of the ELFs (a few minutes)
 pico-lean vkey                     # the id of the default guest
 pico-lean vkey --checker both      # of the second guest
 pico-lean vkey --program leaf      # and of the other two (`--program agg`)
@@ -168,9 +169,9 @@ pico-lean vkey --program leaf      # and of the other two (`--program agg`)
 The script builds the leaf first, writes its program id into the aggregator's source
 (`guest/agg/src/leaf_id.rs`; the aggregator accepts proofs of that program only), then builds the
 aggregator, the single-run guest and the second guest. It asks `pico-lean vkey --elf` for the id,
-so install `pico-lean` first. With `--check` it also fails if that id or `guest/Cargo.lock`
-changes. With `--elf`, `vkey` says on stderr which of the two embedded single-run guests the file
-is, if either.
+so install `pico-lean` first. With `--check` it also fails if that id or `guest/Cargo.lock` is not
+the committed one. In both modes it ends with `cargo test --release -p pico-lean-elf-tests`. With
+`--elf`, `vkey` says on stderr which of the two embedded single-run guests the file is, if either.
 
 The guests depend on `pico-sdk` by git revision, so the ELFs do not depend on where the checkout
 lives or on the Cargo home; the second guest takes `con-ron-core` by git revision in the same way.
