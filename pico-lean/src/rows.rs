@@ -1,5 +1,5 @@
 //! The global row count: Pico's limit on the cross-chunk rows of one run, the precheck's estimate
-//! of a run's count, and the exact count from an emulation or a finished proof.
+//! of a run's count, and the exact count from an emulation.
 //!
 //! Memory carried from one chunk to another and syscalls handed to precompile chunks go through
 //! one lookup argument that spans the run (Pico's global LogUp). Its soundness needs fewer rows
@@ -14,17 +14,13 @@ use std::{
     sync::{mpsc, Mutex},
 };
 
-use pico_mle_core::{
-    config::{riscv_params_with_128_bits_security, SystemParams},
-    p3_field::PrimeField32,
-};
+use pico_mle_core::config::{riscv_params_with_128_bits_security, SystemParams};
 use pico_prover::ProveError;
 use pico_vm::{
     compiler::riscv::compiler::{Compiler, SourceType},
     configs::stark_config::KoalaBearPoseidon2,
     emulator::{
         opts::{EmulatorOpts, ReplayWorkers, SnapshotMainMode},
-        recursion::public_values::RECURSION_PUBLIC_VALUES_COL_MAP,
         riscv::{
             chunk_split::{event_limit_scale, event_limits_off},
             emulator::EmulationError,
@@ -45,17 +41,6 @@ use pico_vm::{
 
 /// The most the shares of one run may add up to, in Pico's unit of 1024 rows: 2,076,672.
 pub const LIMIT: u64 = global_logup::MAX_COUNT;
-
-/// What the limit is and what follows from it, for every message about it.
-pub fn limit_note(limit: u64) -> String {
-    format!(
-        "Pico bounds the cross-chunk rows of one proof (memory carried between chunks, syscalls \
-         handed to precompile chunks) at {limit} units of 1024 rows. The bound comes from the \
-         size of the proof system's field, and no setting changes it. A run over it cannot be \
-         proved in one proof, and pico-lean does not split a run over several: only a run that \
-         checks less fits (fewer or smaller private declarations)"
-    )
-}
 
 /// `count` as a share of `limit`, for display: `0.04%`, `1.2%`, `118%`.
 pub fn percent(count: u64, limit: u64) -> String {
@@ -310,17 +295,6 @@ fn share_of_shape(params: &SystemParams, log_height: impl Fn(&str) -> Option<usi
     global_logup::chunk_count(params, |air| {
         Some(log_height(air_name(air)?)?.max(MLE_MIN_LOG_HEIGHT))
     })
-}
-
-/// The global row count a COMPRESS proof publishes, from its envelope (`proof.bin`).
-pub fn in_compress_proof(envelope: &[u8]) -> Result<u64, String> {
-    let proof =
-        pico_verifier::envelope::decode_compress_proof_v5(envelope).map_err(|e| e.to_string())?;
-    let values = pico_verifier::public_values::recursion_public_values(&proof.public_values)
-        .map_err(|e| e.to_string())?;
-    Ok(u64::from(
-        values[RECURSION_PUBLIC_VALUES_COL_MAP.global_row_count].as_canonical_u32(),
-    ))
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
