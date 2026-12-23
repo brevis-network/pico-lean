@@ -6,6 +6,10 @@ use std::{fs, process::Command};
 use pico_lean_statement::{self as stmt, pubenv, GuestRequest, PublicEnvTree};
 
 #[test]
+#[cfg_attr(
+    not(pico_lean_embedded_elf),
+    ignore = "needs the guest ELFs (guest/elf), which this build does not embed"
+)]
 fn the_child_counts_for_the_tier_it_is_told() {
     // The fixture `Chain` as one leaf: its `Lib` part public, its proof private.
     let export = fs::read(concat!(
