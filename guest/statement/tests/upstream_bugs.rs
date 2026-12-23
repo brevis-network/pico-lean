@@ -4,26 +4,42 @@
 
 use pico_lean_statement::{build_witness, check_export, Error, GuestRequest, PublicEnvTree};
 
-fn run(file: &str, target: &str) -> Result<(), Error> {
-    let export = std::fs::read(format!(
+/// Run `f` on a thread with a deep stack and wait half a minute for it. The exports here are
+/// small and check in milliseconds, but on some of them nanoda alone does not return: a check
+/// that hangs fails its test. A panic comes back as its message.
+fn on_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (tx, rx) = channel();
+    let thread = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .unwrap();
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(v) => Ok(v),
+        Err(RecvTimeoutError::Timeout) => panic!("the check did not return in 30 s"),
+        Err(RecvTimeoutError::Disconnected) => {
+            let panic = thread.join().unwrap_err();
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()));
+            Err(message.unwrap_or_default())
+        }
+    }
+}
+
+fn read(file: &str) -> Vec<u8> {
+    std::fs::read(format!(
         "{}/tests/upstream/{file}",
         env!("CARGO_MANIFEST_DIR")
     ))
-    .unwrap();
-    let tree = PublicEnvTree::new(Vec::new()).unwrap();
-    let w = build_witness(&tree, &export)?;
-    let req = GuestRequest {
-        target: target.into(),
-        axiom_whitelist: vec![],
-        public_env_root: tree.root(),
-        verifier_challenge: [0; 32],
-    };
-    std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(move || check_export(&req, &export, &w).map(|_| ()))
-        .unwrap()
-        .join()
-        .unwrap()
+    .unwrap()
+}
+
+fn run(file: &str, target: &str) -> Result<(), Error> {
+    run_bytes(read(file), target)
 }
 
 fn assert_refused(file: &str, target: &str) {
@@ -83,21 +99,21 @@ fn with_ctor_type(extra: &[&str], ctor_type: usize) -> Vec<u8> {
     (lines.join("\n") + "\n").into_bytes()
 }
 
+/// The whole check with an empty public environment, so every declaration is private.
 fn run_bytes(export: Vec<u8>, target: &str) -> Result<(), Error> {
-    let tree = PublicEnvTree::new(Vec::new()).unwrap();
-    let w = build_witness(&tree, &export)?;
-    let req = GuestRequest {
-        target: target.into(),
-        axiom_whitelist: vec![],
-        public_env_root: tree.root(),
-        verifier_challenge: [0; 32],
-    };
-    std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(move || check_export(&req, &export, &w).map(|_| ()))
-        .unwrap()
-        .join()
-        .unwrap()
+    let target = target.to_string();
+    on_thread(move || {
+        let tree = PublicEnvTree::new(Vec::new()).unwrap();
+        let w = build_witness(&tree, &export)?;
+        let req = GuestRequest {
+            target,
+            axiom_whitelist: vec![],
+            public_env_root: tree.root(),
+            verifier_challenge: [0; 32],
+        };
+        check_export(&req, &export, &w).map(|_| ())
+    })
+    .unwrap_or_else(|m| panic!("nanoda refused the export: {m}"))
 }
 
 fn assert_refused_with(export: Vec<u8>, needle: &str) {
@@ -263,11 +279,10 @@ fn block_free_let_and_beta_redex_pass_staging() {
 
 /// nanoda reduces a constructor's type before it checks it; Lean's kernel takes it as written. A
 /// type that only reduces to a telescope, through a definition or a `let` in head position,
-/// hides its fields from a rule that reads the type as written. These four blocks declare
+/// hides its fields from a rule that reads the type as written. These blocks declare
 /// `Foo (α : Type) : Type` with `mk : {α : Type} → K Foo α`, where `K F α` unfolds to
-/// `F α → F α`, to the self-nested `F (F Prop) → F α`, or to `F (F α) → F α`. Without the
-/// written-out rule the first two are accepted as they stand, and on the last two the check does
-/// not return.
+/// `F α → F α`, to the self-nested `F (F Prop) → F α`, or to `F (F α) → F α`. nanoda alone
+/// accepts the first two as they stand. Lean's kernel refuses all of them.
 #[test]
 fn constructor_type_behind_a_definition_is_refused() {
     assert_not_written_out("ctor_behind_def_101.ndjson");
@@ -303,6 +318,95 @@ fn assert_not_written_out(file: &str) {
         ),
         other => panic!("{file}: expected a staging refusal, got {other:?}"),
     }
+}
+
+/// nanoda_lib#101 through a container. `Box (F : Type → Type) | mk : F (F Prop) → Box F` is an
+/// ordinary earlier type, and `Foo (α : Type) | mk : Box Foo → Foo α` has its constructor type
+/// written out, with no block type inside the arguments of a block type. nanoda makes a copy of
+/// `Box` with `F := Foo`, whose field is the self-nested `Foo (Foo Prop)`. Lean's kernel refuses
+/// the block for the `Foo` that stands without its parameter, and so does the staging rule.
+#[test]
+fn self_nested_through_a_container_is_refused() {
+    assert_not_applied_to_parameters("self_nested_through_container_101.ndjson");
+}
+
+/// The same with `Box F α | mk : F (F α) → Box F α` and `mk : Box Foo α → Foo α`.
+#[test]
+fn looping_self_nested_through_a_container_is_refused() {
+    assert_not_applied_to_parameters("self_nested_loop_through_container_101.ndjson");
+}
+
+/// Across a mutual block: `A α | mk : Box B → A α` and `B α | mk : B α`.
+#[test]
+fn self_nested_through_a_container_across_a_mutual_block_is_refused() {
+    assert_not_applied_to_parameters("self_nested_through_container_mutual_101.ndjson");
+}
+
+/// `Box F α | mk : F α → Box F α` and `Foo α | mk : Box Foo α → Foo α`. Nothing self-nested
+/// comes out of this one and nanoda accepts it, but Lean's kernel refuses a block type without
+/// its parameter here as well.
+#[test]
+fn block_type_handed_to_a_container_without_its_parameter_is_refused() {
+    assert_not_applied_to_parameters("block_type_without_parameter_in_container.ndjson");
+}
+
+fn assert_not_applied_to_parameters(file: &str) {
+    match run(file, "Evil.t") {
+        Err(Error::Policy(m)) => assert!(
+            m.contains("staged form") && m.contains("applied to the block's parameters"),
+            "{file}: {m}"
+        ),
+        other => panic!("{file}: expected a staging refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn block_type_without_an_argument_is_refused() {
+    // {α : Sort u} → (a : Evil.Foo) → Evil.Foo α
+    let e = with_ctor_type(
+        &[
+            r#"{"forallE":{"binderInfo":"default","body":6,"name":10,"type":4},"ie":46}"#,
+            r#"{"forallE":{"binderInfo":"implicit","body":46,"name":4,"type":0},"ie":47}"#,
+        ],
+        47,
+    );
+    assert_refused_with(e, "applied to the block's parameters");
+}
+
+/// The parameters are the constructor's leading binders, counted from where the occurrence
+/// stands: under one more binder the same parameter is one index further out.
+#[test]
+fn block_type_applied_to_a_variable_that_is_not_the_parameter_is_refused() {
+    // {α : Sort u} → (a : (c : Sort u) → Evil.Foo c) → Evil.Foo α
+    let e = with_ctor_type(
+        &[
+            r#"{"forallE":{"binderInfo":"default","body":9,"name":10,"type":0},"ie":46}"#,
+            r#"{"forallE":{"binderInfo":"default","body":6,"name":10,"type":46},"ie":47}"#,
+            r#"{"forallE":{"binderInfo":"implicit","body":47,"name":4,"type":0},"ie":48}"#,
+        ],
+        48,
+    );
+    assert_refused_with(e, "applied to the block's parameters");
+    // {α : Sort u} → (a : (c : Sort u) → Evil.Foo α) → Evil.Foo α
+    let e = with_ctor_type(
+        &[
+            r#"{"forallE":{"binderInfo":"default","body":6,"name":10,"type":0},"ie":46}"#,
+            r#"{"forallE":{"binderInfo":"default","body":6,"name":10,"type":46},"ie":47}"#,
+            r#"{"forallE":{"binderInfo":"implicit","body":47,"name":4,"type":0},"ie":48}"#,
+        ],
+        48,
+    );
+    staging_only(e).unwrap();
+}
+
+/// What Lean v4.36.0 accepts and exports around containers, all private here. `Box F α` has a
+/// type constructor for its first parameter. `Rose α` is nested through `Box Opt (Rose α)`.
+/// `Ix : Type → Type`, with an index and no parameter, is itself handed to `Box`; so is
+/// `Px α`, a type with a parameter and an index, applied to its parameter. `Fn α` has an
+/// occurrence under a binder of a field's type. `Hid : Arrow` has a definition for its type.
+#[test]
+fn containers_and_a_type_behind_a_definition_pass() {
+    run("staged_containers.ndjson", "Staged.c").unwrap();
 }
 
 #[test]
