@@ -197,11 +197,19 @@ pub fn judge(expected: &PublicStatement, committed: &[u8]) -> Result<(), Failure
 const MAX_PUBLIC_FILE: u64 = 256 << 20;
 
 /// Reads a prover-supplied file: a regular file (a link to one is fine) of bounded size, so a link
-/// to a device or a FIFO cannot hang or exhaust the verifier.
+/// to a device or a FIFO cannot hang or exhaust the verifier. The type is checked on the opened
+/// file, so swapping the path afterwards changes nothing; opening never blocks.
 fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
-    use std::io::Read;
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
     let p = dir.join(name);
-    let meta = std::fs::metadata(&p).with_context(|| format!("missing `{}`", p.display()))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&p)
+        .with_context(|| format!("missing `{}`", p.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot read `{}`", p.display()))?;
     anyhow::ensure!(meta.is_file(), "`{}` is not a regular file", p.display());
     let too_big = || {
         anyhow::anyhow!(
@@ -214,8 +222,8 @@ fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
         return Err(too_big());
     }
     let mut b = Vec::new();
-    std::fs::File::open(&p)
-        .and_then(|f| f.take(MAX_PUBLIC_FILE + 1).read_to_end(&mut b))
+    file.take(MAX_PUBLIC_FILE + 1)
+        .read_to_end(&mut b)
         .with_context(|| format!("cannot read `{}`", p.display()))?;
     if b.len() as u64 > MAX_PUBLIC_FILE {
         return Err(too_big());
@@ -378,6 +386,10 @@ mod tests {
         let big = std::fs::File::create(d.path().join("big")).unwrap();
         big.set_len(MAX_PUBLIC_FILE + 1).unwrap();
         assert!(read(d.path(), "big").is_err());
+        // A FIFO with no writer: refused without blocking on open.
+        let fifo = std::ffi::CString::new(d.path().join("fifo").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(read(d.path(), "fifo").is_err());
         std::fs::write(d.path().join("ok"), b"x").unwrap();
         assert_eq!(read(d.path(), "ok").unwrap(), b"x");
     }
