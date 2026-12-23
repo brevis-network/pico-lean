@@ -122,6 +122,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "con-ron-core"
+version = "0.1.0"
+source = "git+https://github.com/leanprover/con-ron?rev=204009c7a601a060ccbbfb5c823013f36bf48591#204009c7a601a060ccbbfb5c823013f36bf48591"
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -686,9 +691,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "pico-lean-conron"
+version = "0.1.0"
+dependencies = [
+ "con-ron-core",
+ "pico-lean-statement",
+ "sha2",
+]
+
+[[package]]
 name = "pico-lean-guest"
 version = "0.2.1"
 dependencies = [
+ "pico-lean-statement",
+ "pico-sdk",
+]
+
+[[package]]
+name = "pico-lean-guest-both"
+version = "0.1.0"
+dependencies = [
+ "pico-lean-conron",
  "pico-lean-statement",
  "pico-sdk",
 ]

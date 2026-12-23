@@ -1,0 +1,15 @@
+[package]
+name = "pico-lean-guest-both"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pico guest: a Lean export must pass both con-ron and nanoda before the PublicStatement is committed"
+
+# A member of the guest workspace (../Cargo.toml), which sets the release profile and the sha2
+# patch. Built with `cargo pico build` from this directory.
+
+[dependencies]
+# The same revision as the default guest.
+pico-sdk = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590" }
+pico-lean-statement = { path = "../statement", default-features = false }
+pico-lean-conron = { path = "../conron", default-features = false }
