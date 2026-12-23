@@ -1,13 +1,15 @@
-//! A proof checked in several parts, natively: every leaf's check, then the aggregator's walk
-//! over the leaves' lists.
+//! A proof checked in several parts: every leaf's check, natively and then by its guest in the
+//! emulator, and the aggregator's walk over the leaves' lists.
 //!
 //! This is the precheck of a split proof. The leaves are the cutter's; each is built from the
-//! unsplit guest export and run through the leaf check, the code the leaf guest runs. A leaf
-//! that does not fit is cut again. Then the aggregator's function, the code the aggregator guest
+//! unsplit guest export and run through the leaf check, the code the leaf guest runs, and then
+//! through the leaf guest itself in the emulator, which counts its global rows. A leaf that
+//! does not fit is cut again. Then the aggregator's function, the code the aggregator guest
 //! runs, walks the leaves' lists.
 //!
-//! Where the proofs are made later: each leaf's input goes to the leaf guest (`LeafInput::
-//! elements`), its committed bytes must be the record its native run returned, and the
+//! Where the proofs are made later, nothing is built again: a leaf's four input vectors are
+//! the files its check left in its directory (a second build would draw another salt and
+//! match no record), its committed bytes must be the record stored beside them, and the
 //! aggregator guest is given `Checked::request`.
 
 use std::{
@@ -124,9 +126,9 @@ impl From<anyhow::Error> for Failure {
 /// The table of leaf programs the native aggregator walk is given.
 ///
 /// In the aggregator guest this is a constant of its source: the leaf ELF's program id beside
-/// the split checker's identity. No leaf ELF exists on this path, and natively nothing compares
-/// the id with a program, so it is zeros here; the checker identity is the real one, which makes
-/// the native statement the one the aggregator guest will commit.
+/// the split checker's identity. Natively nothing compares the id with a program, so it is
+/// zeros here; the checker identity is the real one, which makes the native statement the one
+/// the aggregator guest will commit.
 pub fn native_programs() -> [LeafProgram; 1] {
     [LeafProgram {
         leaf_id: [0; 8],

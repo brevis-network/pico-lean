@@ -73,8 +73,8 @@ impl LeafInput {
         })
     }
 
-    /// The four vectors as the leaf guest reads them with `read_vec`. Where the leaf's proof is
-    /// made, these are written to its stdin.
+    /// The four vectors as the leaf guest reads them with `read_vec`. They are written to the
+    /// leaf's directory when it is checked, and its emulation and its proof read them there.
     pub fn elements(&self) -> [&[u8]; 4] {
         [&self.salt, &self.request, &self.export, &self.witness]
     }
@@ -380,7 +380,7 @@ const EMULATE_LOG: &str = "emulate.log";
 
 /// The embedded leaf guest in Pico's emulator, one child process per leaf, over the files the
 /// leaf's precheck was given. The emulator hands its records on one at a time
-/// (`rows::execute`), so a run holds `counters` of them at most, whatever its length.
+/// (`rows::execute`), so a run holds `counters` of them and one more, whatever its length.
 pub struct Emulated {
     /// The `pico-lean` to run as the child.
     pub exe: PathBuf,

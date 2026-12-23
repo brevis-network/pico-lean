@@ -175,9 +175,9 @@ pub(crate) fn emulator_opts(chunk_size: u32) -> EmulatorOpts {
 ///
 /// Pico's SDK hands back no records, so this drives the VM itself, on one interpreter: it makes
 /// the records the prover's emulation makes, and it waits while `counters` threads shape the
-/// records it has handed on, so the run never holds more than `counters` of them. Shaping a
-/// record costs about as much as emulating it, which makes this run several times slower than
-/// `execute_chunked`.
+/// records it has handed on, so the run never holds more than `counters` of them and the one
+/// it waits to hand on. Shaping a record costs about as much as emulating it, which makes this
+/// run several times slower than `execute_chunked`.
 pub fn execute(
     elf: &[u8],
     input: &[Vec<u8>],
