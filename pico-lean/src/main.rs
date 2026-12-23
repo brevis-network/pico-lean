@@ -19,6 +19,7 @@ mod public;
 mod rows;
 mod safety;
 mod split;
+mod splitprove;
 mod stmt;
 mod table;
 mod verify;

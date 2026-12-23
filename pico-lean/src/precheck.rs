@@ -38,26 +38,26 @@ fn parse_unit_bytes(line: &str) -> Option<Vec<u64>> {
 }
 
 /// What the precheck child measured, from which the guest's cost is estimated.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Estimate {
     /// Guest heap the check takes, under a model of the guest's allocator.
     pub heap_peak: u64,
     /// Bytes requested during the check.
     pub bytes: u64,
+    /// Those of `bytes` requested before type checking started; 0 when the child does not say.
+    pub load_bytes: u64,
 }
 
 impl Estimate {
     pub(crate) fn parse(line: &str) -> Option<Self> {
-        let mut e = Estimate {
-            heap_peak: 0,
-            bytes: 0,
-        };
+        let mut e = Estimate::default();
         for kv in line.split_whitespace() {
             let (k, v) = kv.split_once('=')?;
             let v: u64 = v.parse().ok()?;
             match k {
                 "heap_peak" => e.heap_peak = v,
                 "bytes" => e.bytes = v,
+                "load_bytes" => e.load_bytes = v,
                 _ => {}
             }
         }

@@ -11,9 +11,9 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 use crate::{
-    cutter::{CostModel, Table, Terms, Unit},
+    cutter::{self, CostModel, Table, Terms, Unit},
     profile::Profile,
-    stmt::{self, canon::Analysis, PublicEnvTree},
+    stmt::{self, canon::Analysis, pubenv::PrivateUnit},
 };
 
 /// A table with the cost model fitted to the same profile.
@@ -236,11 +236,13 @@ impl Records {
 }
 
 /// Build the table of `guest_export` (NDJSON, as the pruner wrote it for the unsplit guest),
-/// whose binary form has `binary_len` bytes, from the rows of its profile run.
+/// whose binary form has `binary_len` bytes, from the rows of its profile run. `private` are
+/// its private units in checked order (`pubenv::private_units`), the numbering the pruner cuts
+/// leaves by.
 pub fn build(
     guest_export: &[u8],
     binary_len: u64,
-    tree: &PublicEnvTree,
+    private: Vec<PrivateUnit>,
     profile: &Profile,
 ) -> Result<Built> {
     let a = Analysis::new(&stmt::parse_export(guest_export)?)?;
@@ -370,17 +372,14 @@ pub fn build(
     }
 
     // The private units in checked order, as the statement crate's pruner numbers them.
-    let mut private = Vec::new();
+    let mut positions = Vec::new();
     let mut position_of = HashMap::new();
-    for (position, unit) in stmt::pubenv::private_units(guest_export, tree)?
-        .into_iter()
-        .enumerate()
-    {
+    for (position, unit) in private.into_iter().enumerate() {
         let first = unit.keys.first().context("a private unit without a name")?;
         let declaration = a
             .find_key(first)
             .context("a private unit is not in the export")?;
-        private.push(rank_of(declaration));
+        positions.push(rank_of(declaration));
         for name in unit.names {
             position_of.insert(name, position);
         }
@@ -391,21 +390,23 @@ pub fn build(
         .map(rank_of)
         .collect();
 
+    let table = Table {
+        units,
+        private: positions,
+        always,
+        terms,
+        byte_scale: binary_len as f64 / raw_total.max(1) as f64,
+    };
+    // What loading the whole export cost in the profile run, against what the model's figures
+    // give for it: the leaves' loading is scaled by the same factor.
     let mut model = CostModel::default();
-    if binary_len > 0 && profile.ready.bytes > 0 {
-        // What loading this export cost in the profile run, per byte of it: reading and decoding
-        // it, the analysis, the witness and the rules.
-        model.load_alloc_per_export_byte = profile.ready.bytes as f64 / binary_len as f64;
-        model.load_heap_per_export_byte = profile.ready.bump as f64 / binary_len as f64;
+    let (export_bytes, hashed_bytes, declarations) = cutter::whole_load(&table);
+    let modelled = model.load_alloc(export_bytes, hashed_bytes, declarations);
+    if modelled > 0 && profile.ready.bytes > 0 {
+        model.load_scale = (profile.ready.bytes as f64 / modelled as f64).clamp(0.25, 4.0);
     }
     Ok(Built {
-        table: Table {
-            units,
-            private,
-            always,
-            terms,
-            byte_scale: binary_len as f64 / raw_total.max(1) as f64,
-        },
+        table,
         model,
         position_of,
     })

@@ -53,6 +53,8 @@ pub struct Job<'a> {
 pub struct Measured {
     pub export_bytes: u64,
     pub cycles: u64,
+    /// The cycles before the first check.
+    pub loading: u64,
     pub heap: u64,
     pub rows: rows::Estimate,
 }
@@ -282,6 +284,7 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                         Measured {
                             export_bytes,
                             cycles,
+                            loading: job.model.cycles(m.load_bytes, export_bytes),
                             heap: m.heap_peak,
                             rows: job.model.rows.estimate(
                                 cycles,
@@ -453,6 +456,7 @@ impl Checked {
                 Some(m) => LeafEstimate {
                     export_bytes: m.export_bytes,
                     cycles: m.cycles,
+                    loading: m.loading,
                     heap: m.heap,
                     rows: m.rows,
                     ..l.estimate
@@ -474,15 +478,18 @@ impl Checked {
                     "established": l.checked.established.len(),
                     "assumed": l.checked.assumed.len(),
                     "reports_target": l.checked.record.target.is_some(),
+                    "public": l.estimate.public,
                     "estimated": {
                         "export_bytes": l.estimate.export_bytes,
                         "cycles": l.estimate.cycles,
+                        "loading_cycles": l.estimate.loading,
                         "heap": l.estimate.heap,
                         "stack": l.estimate.stack,
                     },
                     "measured": l.measured.map(|m| serde_json::json!({
                         "export_bytes": m.export_bytes,
                         "cycles": m.cycles,
+                        "loading_cycles": m.loading,
                         "heap": m.heap,
                     })),
                     "record_sha256": hex::encode(Sha256::digest(l.checked.record.encode())),
@@ -578,20 +585,24 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
          challenge's: the theorem's statement, the axiom whitelist or the public environment \
          does not match"
     );
-    let built =
-        crate::table::build(a.guest_export, a.binary_len, a.tree, &profile).map_err(|e| {
+    let built = stmt::pubenv::private_units(a.guest_export, a.tree)
+        .map_err(anyhow::Error::from)
+        .and_then(|private| crate::table::build(a.guest_export, a.binary_len, private, &profile))
+        .map_err(|e| {
             let log = private_log("table.log", &format!("{e:#}"));
             anyhow::anyhow!(
-            "the costs of the private declarations could not be tabulated; details in {} (private)",
-            log.display()
-        )
+                "the costs of the private declarations could not be tabulated; details in {} \
+                 (private)",
+                log.display()
+            )
         })?;
     let unsplit_cycles = built.model.cycles(profile.bytes, a.binary_len);
     eprintln!(
-        "estimate, in one run: guest heap {} of {} MiB; about {} cycles",
+        "estimate, in one run: guest heap {} of {} MiB; about {} cycles, {} of it loading",
         profile.heap_peak.div_ceil(1 << 20),
         a.guest_heap >> 20,
-        millions(unsplit_cycles)
+        millions(unsplit_cycles),
+        millions(built.model.cycles(profile.ready.bytes, a.binary_len))
     );
     let deepest = built.table.units.iter().map(|u| u.stack).max().unwrap_or(0);
     if deepest > DEEP_STACK {

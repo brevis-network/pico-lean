@@ -93,7 +93,7 @@ impl Case {
         let built = table::build(
             &pruned.export,
             binary.len() as u64,
-            &tree,
+            private_units(&pruned.export, &tree).unwrap(),
             &Profile::default(),
         )
         .unwrap();
@@ -581,6 +581,7 @@ impl Runner for Measures {
                 measured: Some(precheck::Estimate {
                     heap_peak: 0,
                     bytes: units.len() as u64 * 1_000_000,
+                    load_bytes: 250_000,
                 }),
             },
             other => other,
@@ -608,6 +609,9 @@ fn a_leaf_measured_over_the_row_limit_is_cut_again() {
     assert!(costs
         .iter()
         .all(|c| c.cycles == model.cycles(1_000_000, c.export_bytes)));
+    assert!(costs
+        .iter()
+        .all(|c| c.loading == model.cycles(250_000, c.export_bytes)));
     // Below what one unit takes, no cut helps.
     case.budgets.row_limit = 1;
     let refused = case.split(&[], &Measures, false).unwrap_err();
@@ -616,4 +620,132 @@ fn a_leaf_measured_over_the_row_limit_is_cut_again() {
         "{}",
         refused.public
     );
+}
+
+/// The plan the cutter gives for an input profiled elsewhere, without running a leaf: for
+/// looking at inputs too large to check in a test.
+///
+/// `PICO_LEAN_PLAN_DIR` holds the unsplit guest input as `prove` leaves it in `private/`
+/// (`guest-export.ndjson`, `guest-export.bin`, `witness.bin`) and `profile.txt`, which
+/// `pico-lean __profile guest-export.bin request.bin witness.bin profile.txt` writes.
+/// `PICO_LEAN_PLAN_CYCLES` is the cycle budget of a leaf (default: the tool's). With
+/// `PICO_LEAN_PLAN_CUTS`, a file of lines `<first> <end>` in declaration indices of the export,
+/// the leaves are those and not the cutter's.
+#[test]
+#[ignore = "needs PICO_LEAN_PLAN_DIR"]
+fn plan_of_a_profiled_input() {
+    use crate::prove::millions;
+    let dir = PathBuf::from(std::env::var_os("PICO_LEAN_PLAN_DIR").expect("PICO_LEAN_PLAN_DIR"));
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let guest_export = read("guest-export.ndjson");
+    let binary_len = std::fs::metadata(dir.join("guest-export.bin"))
+        .unwrap()
+        .len();
+    let profile = Profile::read(&dir.join("profile.txt")).unwrap();
+    // The private units, in checked order: those the witness lists as private.
+    let witness = stmt::decode_witness(&read("witness.bin")).unwrap();
+    let listed: std::collections::HashSet<&[u8]> =
+        witness.private.iter().map(|(k, _)| k.as_slice()).collect();
+    let a = stmt::canon::Analysis::new(&stmt::parse_export(&guest_export).unwrap()).unwrap();
+    let mut units: Vec<(usize, usize)> = a
+        .units
+        .iter()
+        .map(|&(s, e, _)| (s, e))
+        .filter(|&(s, _)| listed.contains(a.keys[s].as_slice()))
+        .collect();
+    units.sort_unstable();
+    let private = units
+        .iter()
+        .map(|&(s, e)| stmt::pubenv::PrivateUnit {
+            names: a.names[s..e].to_vec(),
+            keys: a.keys[s..e].to_vec(),
+        })
+        .collect();
+    let built = table::build(&guest_export, binary_len, private, &profile).unwrap();
+    let (t, m) = (&built.table, &built.model);
+
+    let elf = format!(
+        "{}/../guest/elf/pico-lean-guest.elf",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let guest_heap = crate::heapsim::guest_heap_bytes(&std::fs::read(elf).unwrap()).unwrap();
+    let cycles = std::env::var("PICO_LEAN_PLAN_CYCLES")
+        .map_or(cutter::DEFAULT_LEAF_CYCLES, |c| c.parse().unwrap());
+    let b = Budgets {
+        cycles,
+        heap: guest_heap / 100 * cutter::DEFAULT_LEAF_HEAP_PERCENT,
+        heap_alone: guest_heap,
+        row_limit: rows::LIMIT,
+        chunk_log2: 23,
+    };
+    println!(
+        "{} private declarations in {} units, {} public; export {} bytes; loading scale {:.3}",
+        built.position_of.len(),
+        t.private.len(),
+        a.keys.len() - built.position_of.len(),
+        binary_len,
+        m.load_scale
+    );
+    println!(
+        "in one run: guest heap {} MiB; about {} cycles, {} of it loading",
+        profile.heap_peak >> 20,
+        millions(m.cycles(profile.bytes, binary_len)),
+        millions(m.cycles(profile.ready.bytes, binary_len))
+    );
+    let leaves = match std::env::var_os("PICO_LEAN_PLAN_CUTS") {
+        None => cutter::cut(t, m, &b).unwrap_or_else(|r| {
+            panic!(
+                "{}; the declaration: {:?}",
+                r.public_message(),
+                r.private_name()
+            )
+        }),
+        Some(file) => {
+            // A leaf starts at the unit that holds the declaration index named first.
+            let position = |declaration: usize| built.position_of[&a.names[declaration]];
+            let cuts: Vec<usize> = std::fs::read_to_string(file)
+                .unwrap()
+                .lines()
+                .skip(1)
+                .map(|l| position(l.split_whitespace().next().unwrap().parse().unwrap()))
+                .collect();
+            cutter::leaves_at(t, m, &b, &cuts)
+        }
+    };
+    let estimates: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
+    let entries: u64 = estimates.iter().map(|e| e.established + e.assumed).sum();
+    let agg = cutter::aggregator_estimate(estimates.len() as u64, entries);
+    for line in cutter::describe("split plan", &estimates, &agg, &b) {
+        println!("{line}");
+    }
+    let sum = |f: fn(&LeafEstimate) -> u64| estimates.iter().map(f).sum::<u64>();
+    println!(
+        "lists: {} established and {} assumed declarations; {} public declarations loaded in all",
+        sum(|e| e.established),
+        sum(|e| e.assumed),
+        sum(|e| e.public)
+    );
+    println!(
+        "largest leaf {} cycles; heap {} to {} MiB; exports {} bytes in all",
+        millions(estimates.iter().map(|e| e.cycles).max().unwrap()),
+        estimates.iter().map(|e| e.heap).min().unwrap() >> 20,
+        estimates.iter().map(|e| e.heap).max().unwrap() >> 20,
+        sum(|e| e.export_bytes)
+    );
+    println!("leaf\tunits\testablished\tassumed\tpublic\texport_bytes\tcycles\tloading\theap");
+    for (i, l) in leaves.iter().enumerate() {
+        let e = &l.estimate;
+        println!(
+            "{i}\t{}-{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            l.units.start,
+            l.units.end,
+            e.established,
+            e.assumed,
+            e.public,
+            e.export_bytes,
+            e.cycles,
+            e.loading,
+            e.heap
+        );
+    }
 }

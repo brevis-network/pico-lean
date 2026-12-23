@@ -178,6 +178,16 @@ pub fn leaf_dir(root: &Path, units: &Range<usize>) -> PathBuf {
     root.join(format!("leaf-{:06}-{:06}", units.start, units.end))
 }
 
+/// The four input vectors of the leaf whose directory is `dir`, as its precheck was given them,
+/// in the order the leaf guest reads them.
+pub fn read_input(dir: &Path) -> Result<[Vec<u8>; 4]> {
+    let read = |name: &str| {
+        let path = dir.join(name);
+        std::fs::read(&path).with_context(|| format!("`{}`", path.display()))
+    };
+    Ok([read(SALT)?, read(REQUEST)?, read(EXPORT)?, read(WITNESS)?])
+}
+
 /// The check in a child process under the allocator model, as the unsplit precheck runs: one
 /// child per leaf, each with the leaf guest's heap as its limit.
 pub struct Children {
@@ -301,6 +311,8 @@ pub fn check_in_process(dir: &Path, heap_limit: u64) -> Result<()> {
     let request = stmt::decode_request(&std::fs::read(dir.join(REQUEST))?)?;
     let export = std::fs::read(dir.join(EXPORT))?;
     let witness = stmt::decode_leaf_witness(&std::fs::read(dir.join(WITNESS))?)?;
+    // Bytes requested before type checking starts.
+    let mut load_bytes = 0;
     let checked =
         stmt::check_leaf_observed(
             &request,
@@ -308,9 +320,10 @@ pub fn check_in_process(dir: &Path, heap_limit: u64) -> Result<()> {
             &witness,
             &salt,
             &mut |event| match event {
+                CheckEvent::Ready => load_bytes = heapsim::mark().bytes,
                 CheckEvent::Before(i) => note(i as u64),
                 CheckEvent::After(_) => note(u64::MAX),
-                _ => {}
+                CheckEvent::Loaded => {}
             },
         )?;
     eprintln!("leaf precheck passed");
@@ -319,7 +332,10 @@ pub fn check_in_process(dir: &Path, heap_limit: u64) -> Result<()> {
     let (record, lists) = write_checked(&request, &checked);
     std::fs::write(dir.join(RECORD), record)?;
     std::fs::write(dir.join(LISTS), lists)?;
-    println!("heap_peak={} bytes={}", stats.heap_peak, stats.bytes);
+    println!(
+        "heap_peak={} bytes={} load_bytes={load_bytes}",
+        stats.heap_peak, stats.bytes
+    );
     Ok(())
 }
 

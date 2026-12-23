@@ -38,11 +38,13 @@ pub struct Model {
     pub fixed: u64,
 }
 
-/// The default guest (nanoda). Provisional: 147 to 223 units per million cycles were measured on
-/// five proofs of this guest at 2^23; each end is moved outwards here.
+/// The default guest (nanoda). Provisional: 147 to 223 units per million true cycles were
+/// measured on five proofs of this guest at 2^23, and the guest has run up to 25% more cycles
+/// than predicted; per predicted cycle the high end is therefore near 290, and the low end is
+/// moved outwards as well.
 pub const NANODA_GUEST: Model = Model {
-    per_million_cycles: (130.0, 245.0),
-    per_million_cycles_small_chunks: (130.0, 330.0),
+    per_million_cycles: (130.0, 290.0),
+    per_million_cycles_small_chunks: (130.0, 390.0),
     fixed: 3000,
 };
 
@@ -111,11 +113,11 @@ mod tests {
     fn the_band_grows_with_cycles_and_heap_and_meets_the_limit_in_order() {
         let m = NANODA_GUEST;
         let small = m.estimate(1_000_000, 0, 23);
-        assert_eq!((small.low, small.high), (130, 3000 + 245));
+        assert_eq!((small.low, small.high), (130, 3000 + 290));
         // The heap adds one row per 8-byte word, in units of 1024 rows.
         assert_eq!(m.estimate(1_000_000, 8 << 20, 23).high, small.high + 1024);
         assert!(m.estimate(1_000_000, 0, 22).high > small.high);
-        // 6 G cycles and a full heap fit; 9 G may not; 20 G cannot.
+        // 6 G predicted cycles and a full heap fit; 9 G may not; 20 G cannot.
         let heap = 1_900 << 20;
         assert_eq!(
             m.estimate(6_000_000_000, heap, 23).outlook(LIMIT),

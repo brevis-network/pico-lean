@@ -76,6 +76,13 @@ impl Profile {
         out
     }
 
+    /// The profile a child wrote to `path`.
+    pub fn read(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("the profile wrote no `{}`", path.display()))?;
+        Self::decode(&text).with_context(|| format!("`{}`", path.display()))
+    }
+
     fn decode(text: &str) -> Result<Self> {
         let mut p = Profile::default();
         let mut seen = [false; 4];
@@ -168,9 +175,7 @@ pub fn run(
          in-guest checker would reject it too",
         log.display()
     );
-    let text = std::fs::read_to_string(out)
-        .with_context(|| format!("the profile wrote no `{}`", out.display()))?;
-    Profile::decode(&text).with_context(|| format!("`{}`", out.display()))
+    Profile::read(out)
 }
 
 /// The child: the unsplit check under the allocator model without a limit, measured around each

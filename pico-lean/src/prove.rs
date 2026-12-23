@@ -465,19 +465,49 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             cuts,
             corrupt_leaf,
         })?;
-        // From here on a split proof needs the leaf and aggregator guests, which this build
-        // does not have: `--execute-only` would run each leaf's input (`LeafInput::elements`)
-        // and then `checked.request` in the emulator, and a proof would prove the leaves, then
-        // the aggregator over their roots.
         let parts = checked.leaves.len();
-        ensure!(
-            a.execute_only,
-            "this proof needs {parts} leaf proof(s) and an aggregator proof, and this build \
-             cannot make them yet: it checks a split natively only. Every leaf and the \
-             aggregator accept the proof natively (plan in {}, private). Nothing was proved. \
-             --split never proves in one run where one run fits",
-            out.private("split").join(split::PLAN).display()
-        );
+        if !a.execute_only {
+            // The proofs of a split: every leaf, then the aggregator over the leaves' roots.
+            // Both are made behind `splitprove::prove_leaf` and `splitprove::prove_aggregator`,
+            // which this build does not have yet.
+            let proof =
+                crate::splitprove::prove(&checked, &out.private("split")).with_context(|| {
+                    format!(
+                        "this proof needs {parts} leaf proof(s) and an aggregator proof, and \
+                         this build cannot make them yet: it checks a split natively only. \
+                         Every leaf and the aggregator accept the proof natively (plan in {}, \
+                         private). Nothing was proved. --split never proves in one run where \
+                         one run fits",
+                        out.private("split").join(split::PLAN).display()
+                    )
+                })?;
+            ensure!(
+                proof.committed == expected.encode(),
+                "the aggregator committed a statement other than the challenge's; no public \
+                 files written"
+            );
+            pico_verifier::verify_compress(&proof.vk_bundle, &proof.envelope, &proof.committed)
+                .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
+            let vkey = vkey_of_bundle(&proof.vk_bundle)?;
+            std::fs::write(out.public(layout::PROOF), &proof.envelope)?;
+            std::fs::write(out.public(layout::BUNDLE), &proof.vk_bundle)?;
+            std::fs::write(out.public(layout::COMMITTED), &proof.committed)?;
+            write_statement_json(&out, expected, Some(&vkey))?;
+            println!(
+                "proved `{}` in {parts} leaf proof(s) and an aggregator proof",
+                a.theorem
+            );
+            println!("vkey: {vkey}");
+            println!("public env root: {}", stmt::hex32(&env.root));
+            println!(
+                "hand to the verifier: {} (never {})",
+                out.public.display(),
+                out.private.display()
+            );
+            return Ok(());
+        }
+        // `--execute-only`: here each leaf's input and then the aggregator's would be run in
+        // the emulator, once their guest programs exist.
         let committed = checked.statement.encode();
         std::fs::write(out.public(layout::COMMITTED), &committed)?;
         write_statement_json(&out, &checked.statement, None)?;
@@ -1047,6 +1077,10 @@ pub(crate) fn millions(n: u64) -> String {
     }
 }
 
+pub(crate) fn seconds(ms: u64) -> String {
+    format!("{} s", ms.div_ceil(1000))
+}
+
 fn minutes(ms: u64) -> String {
     match ms.div_ceil(60_000) {
         m if m < 120 => format!("{m} min"),
@@ -1138,7 +1172,12 @@ mod tests {
     fn auto_splits_when_one_run_is_over_the_heap_or_may_be_over_the_row_limit() {
         use crate::precheck::{Estimate, Outcome};
         let fits = |bytes: u64, heap_peak: u64| {
-            super::one_run_does_not_fit(&Outcome::Passed(Estimate { heap_peak, bytes }), 0, 23)
+            let estimate = Estimate {
+                heap_peak,
+                bytes,
+                ..Estimate::default()
+            };
+            super::one_run_does_not_fit(&Outcome::Passed(estimate), 0, 23)
         };
         // 10.3 cycles a requested byte: 6 G cycles fit one proof, 9 G may not.
         assert_eq!(fits(6_000_000_000 * 10 / 103, 1 << 30), None);
@@ -1183,6 +1222,7 @@ mod tests {
             let e = crate::precheck::Estimate {
                 heap_peak: 0,
                 bytes,
+                ..Default::default()
             };
             let p = super::predicted_cycles(&e, export) as f64 / cycles as f64;
             assert!((0.9..1.1).contains(&p), "{bytes} bytes: {p}");
