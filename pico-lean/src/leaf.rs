@@ -334,9 +334,7 @@ fn input_digest(input: &[Vec<u8>; 4]) -> String {
 /// `row_limit`. An error says what is wrong: no count (the leaf was never run in the emulator),
 /// a count taken on another input or at another chunk size, or a count over the limit. For
 /// the step that proves a leaf, before it spends a proof on a run Pico would refuse at its
-/// root; the caller decides whether a missing count stops it. Nothing in this build proves a
-/// leaf yet, so nothing calls it outside the tests.
-#[cfg_attr(not(test), allow(dead_code))]
+/// root; the caller decides whether a missing count stops it.
 pub fn count_before_proving(dir: &Path, chunk_log2: u8, row_limit: u64) -> Result<Counted> {
     let path = dir.join(COUNT);
     let line = std::fs::read_to_string(&path).with_context(|| {
@@ -419,6 +417,14 @@ impl Emulated {
 
 impl Counter for Emulated {
     fn count(&self, units: &Range<usize>, _input: &LeafInput, _record: &[u8]) -> Result<Counted> {
+        self.count_stored(units)
+    }
+}
+
+impl Emulated {
+    /// Run the leaf whose files are stored under [`Self::root`] in the emulator, and keep its
+    /// count in its directory. The guest must commit the record stored there.
+    pub fn count_stored(&self, units: &Range<usize>) -> Result<Counted> {
         // Wait for one of the slots; give it back when this run is over, however it ends.
         struct Slot<'a>(&'a Emulated);
         impl Drop for Slot<'_> {

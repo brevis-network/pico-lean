@@ -449,7 +449,8 @@ parts: **leaves**, each a run that checks a consecutive segment of the private d
 takes the earlier private declarations it uses as assumed, and one **aggregator** run that ties
 the leaves together and commits the statement an unsplit proof commits, byte for byte.
 
-`prove` checks all parts first (below), then proves them: every leaf to a proof of its
+`prove` checks all parts first (below), runs each leaf's guest in the emulator for its exact
+count of global rows, then proves them: every leaf to a proof of its
 own, kept in the leaf's directory under `out/private/split/`, and the aggregator over those
 proofs, to COMPRESS. `public/` then holds the same files as for an unsplit proof. **The program
 id of such a proof is the aggregator's** (`pico-lean vkey --program agg`), not the single-run
@@ -465,7 +466,9 @@ pico-lean aggregate out      # the aggregator over the stored leaf proofs; write
 ```
 
 A leaf that already has its proof is skipped, so `prove-leaf` goes on where a run stopped, and
-leaves can be proved one at a time and in any order. Before the aggregator is proved, each
+leaves can be proved one at a time and in any order. A leaf is proved only with its count of
+global rows, taken at the chunk size it is proved with and within the limit of one proof
+(`prove-leaf --execute-only` counts again; `--uncounted` proves a leaf that has no count). Before the aggregator is proved, each
 stored leaf proof is held to what the aggregator will claim: a missing, stale or foreign file
 is refused in seconds, by leaf. Not in this version: `--groth16` for a proof made in several
 parts. A build with `cuda` proves the leaves (`prove-leaf --gpu`) and not the aggregator, which

@@ -158,9 +158,14 @@ enum Cmd {
         /// [default: every leaf].
         #[arg(long = "leaf", value_name = "N")]
         leaves: Vec<std::num::NonZeroUsize>,
-        /// Testing: run the leaves in the emulator, no proof; prints cycles, chunks and seconds.
-        #[arg(long)]
+        /// Run the leaves in the emulator, no proof: counts each run's global rows exactly and
+        /// keeps the count with the leaf, where proving reads it.
+        #[arg(long, conflicts_with = "uncounted")]
         execute_only: bool,
+        /// Prove a leaf whose global rows were not counted in the emulator. A run over the
+        /// limit of one proof then fails only at its end.
+        #[arg(long)]
+        uncounted: bool,
         #[command(flatten)]
         how: HowToProve,
     },
@@ -401,8 +406,9 @@ fn run(cmd: Cmd) -> ExitCode {
             out,
             leaves,
             execute_only,
+            uncounted,
             how,
-        } => prove::prove_leaves_cmd(how.stored(out), &leaves, execute_only),
+        } => prove::prove_leaves_cmd(how.stored(out), &leaves, execute_only, uncounted),
         Cmd::Aggregate { out, how } => prove::aggregate_cmd(how.stored(out)),
         Cmd::Statement {
             challenge,

@@ -269,8 +269,8 @@ the corpus tests over a directory of exports.
 A proof too large for one run of the guest is checked as several leaves and one aggregator
 (`prove --split`). These cases check a split natively: every leaf's check and the aggregator's
 function run as host code, the same code the leaf and aggregator guests run. No proof is made
-in them, so "L1" here is the leaf precheck and the native aggregator walk; SP7 runs the leaf
-guest in the emulator.
+in them, so "L1" here is the leaf precheck and the native aggregator walk; the leaf guests run in the
+emulator only.
 
 `run_split.sh` drives the CLI (`PL` built with `test-faults`):
 
@@ -290,6 +290,7 @@ guest in the emulator.
 | SP12 | the stored split of SP2 through the leaf guest in the emulator (`prove-leaf --execute-only`) | examples/quick | every leaf commits the record of its native check |
 | SP13 | `aggregate` on a split whose leaves have no proof; `prove-leaf --leaf 3` on two leaves | examples/quick | refused at once: "leaf 1 of 2 has no proof yet", with the command that proves it; "there is no leaf 3"; no `proof.bin` |
 | SP14 | a stored leaf record changed by one bit, then `prove-leaf` | examples/quick | refused when the split is read back |
+| SP15 | a stored leaf whose count of global rows was deleted, then `prove-leaf` | examples/quick | refused before any keygen: the leaf has no count; `--execute-only` counts it again |
 
 ## Split proofs (proved)
 

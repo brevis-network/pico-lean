@@ -139,6 +139,18 @@ PY
 ok=0; [[ $RC != 0 ]] && grep -qE 'disagree|does not hold together' "$D/stderr" && ok=1
 record SP14 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 
+# SP15: a leaf is not proved without its count of global rows: refused at once, before the leaf
+# program's keys are made. `prove-leaf --execute-only` takes the count again.
+D=$W/SP15; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+rm -f "$D/out/private/split/leaf-000000-000001/emulated.txt"
+"$PL" prove-leaf "$D/out" --leaf 1 >"$D/stdout" 2>"$D/stderr"; RC=$?
+ok=0
+[[ $RC != 0 && ! -e $D/out/private/split/leaf-000000-000001/root.v3 ]] &&
+  grep -q 'leaf 1 of 2 is not proved' "$D/stderr" && ! grep -q 'keygen' "$D/stderr" && ok=1
+"$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout2" 2>"$D/stderr2"; r2=$?
+[[ $r2 == 0 && -s $D/out/private/split/leaf-000000-000001/emulated.txt ]] || ok=0
+record SP15 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90); counted again rc=$r2"
+
 # SP9, SP10: a proof that needs the proof of an earlier private theorem unfolded. The statement
 # crate's fixture `Unfold` as a project: its `Lib` part and the target's statement are the
 # Challenge, the whole file is the proof. `UnfoldDef` states that theorem as a definition.

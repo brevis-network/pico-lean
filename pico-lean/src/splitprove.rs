@@ -33,7 +33,7 @@ use pico_vm::mle::machine::{
 
 use crate::{
     aggtree::{self, RootFacts, Unchecked},
-    leaf,
+    leaf, rows,
     safety::{self, Terminal},
     split::Checked,
     stmt::{self, Claim, LeafProgram},
@@ -65,6 +65,10 @@ pub struct Settings {
     /// Chunk and recursion proofs in flight at once.
     pub concurrency: NonZeroUsize,
     pub emulation_workers: Option<NonZeroUsize>,
+    /// Prove a leaf whose global rows were not counted (or were counted on another input or
+    /// at another chunk size). Off: such a leaf is not proved. A count over the limit of one
+    /// proof stops the leaf whatever this says.
+    pub uncounted: bool,
     /// Testing: host-side checks left out. All off in a release build.
     pub unchecked: Unchecked,
 }
@@ -459,10 +463,11 @@ fn stored_root(path: &Path, bundle: &[u8], record: &[u8]) -> Result<Option<Vec<u
     Ok(Some(envelope))
 }
 
-/// Run leaves of a checked split in Pico's emulator, with no proof: each must commit the
-/// record of its native check. Prints the cycles, the chunks and the seconds of each, which is
-/// what a proof of the leaf spends emulating.
-pub fn execute_leaves(
+/// Run leaves of a checked split in Pico's emulator, with no proof, and count each run's
+/// global rows exactly: each leaf's guest must commit the record of its native check, and the
+/// count is kept in the leaf's directory, where [`prove_leaves`] reads it before it proves the
+/// leaf. The emulation hands its records on one at a time and keeps none.
+pub fn count_leaves(
     checked: &Checked,
     dir: &Path,
     settings: &Settings,
@@ -471,47 +476,35 @@ pub fn execute_leaves(
 ) -> Result<()> {
     let parts = checked.leaves.len();
     let mut stages = Stages::new(dir, "leaves, emulated");
+    let emulator = leaf::Emulated::new(
+        std::env::current_exe()?,
+        dir.to_path_buf(),
+        settings.chunk_log2,
+        NonZeroUsize::new(4).expect("not zero"),
+        NonZeroUsize::MIN,
+    );
     for (i, done) in checked.leaves.iter().enumerate() {
         let n = i + 1;
         if only.is_some_and(|only| !only.contains(&n)) {
             continue;
         }
-        let leaf_dir = leaf::leaf_dir(dir, &done.units);
-        let input =
-            leaf::read_input(&leaf_dir).with_context(|| format!("the input of leaf {n}"))?;
-        let mut stdin = Stdin::new();
-        for element in &input {
-            stdin.write_bytes(element);
-        }
-        let mut builder = Prover::builder(Program::Leaf.embedded_elf()?)
-            .shipped_whitelist()
-            .chunk_size(1 << settings.chunk_log2);
-        if let Some(workers) = settings.emulation_workers {
-            builder = builder.emulation_workers(workers);
-        }
-        let log = leaf_dir.join("execute.log");
         stages.begin(format!("leaf {n}, emulated"));
-        let execution = {
-            let _quiet = safety::Redirect::to_file(&log)?;
-            builder.execute_chunked(stdin)
-        }
-        .map_err(|e| {
-            anyhow!(
-                "leaf {n} of {parts}: the leaf guest rejected its input: {e} (guest output in \
-                 {}, private)",
-                log.display()
-            )
-        })?;
+        let counted = emulator
+            .count_stored(&done.units)
+            .with_context(|| format!("leaf {n} of {parts}"))?;
         let seconds = stages.end();
-        ensure!(
-            execution.committed_bytes == done.checked.record.encode(),
-            "the leaf guest committed another record for leaf {n} than its native check returned"
-        );
         term.line(&format!(
-            "leaf {n} of {parts}: executed in {seconds:.0} s, {} cycles in {} chunk(s); commits \
-             the record of its native check",
-            execution.cycles, execution.chunks
+            "leaf {n} of {parts}: executed in {seconds:.0} s, {} cycles in {} chunk(s), global \
+             rows {} of the limit of one proof; commits the record of its native check",
+            counted.cycles,
+            counted.chunks,
+            rows::percent(counted.rows, rows::LIMIT)
         ));
+        ensure!(
+            counted.rows <= rows::LIMIT,
+            "leaf {n} of {parts} is over the limit of global rows of one proof: it cannot be \
+             proved, and the proof has to be planned again"
+        );
     }
     Ok(())
 }
@@ -566,18 +559,43 @@ pub fn prove_leaves(
                 path.display()
             )),
         }
+        let input =
+            leaf::read_input(&leaf_dir).with_context(|| format!("the input of leaf {n}"))?;
+        // The run's exact count of global rows, taken in the emulator when the split was
+        // checked: a leaf over the limit of one proof would be proved to its end and refused
+        // at its root.
+        match leaf::count_before_proving(&leaf_dir, settings.chunk_log2, rows::LIMIT) {
+            Ok(counted) => term.line(&format!(
+                "leaf {n} of {parts}: proving, {} cycles in {} chunk(s), global rows {} of the \
+                 limit of one proof",
+                crate::prove::millions(counted.cycles),
+                counted.chunks,
+                rows::percent(counted.rows, rows::LIMIT)
+            )),
+            Err(e) if settings.uncounted && !leaf_dir.join(leaf::COUNT).is_file() => {
+                term.line(&format!(
+                    "leaf {n} of {parts}: proving, about {} cycles; WARNING: its global rows \
+                     were not counted ({e:#}), and a run over the limit of one proof fails \
+                     only at its end",
+                    crate::prove::millions(costs[i].cycles)
+                ))
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "leaf {n} of {parts} is not proved. `pico-lean prove-leaf <OUT> --leaf \
+                         {n} --execute-only` runs it in the emulator and counts its global \
+                         rows; --uncounted proves a leaf that has no count"
+                    )
+                })
+            }
+        }
         if prover.is_none() {
             term.line("keygen for the leaf program (whitelist mode)");
             stages.begin("leaf keygen");
             prover = Some(LeafProver::new(settings)?);
             stages.end();
         }
-        let input =
-            leaf::read_input(&leaf_dir).with_context(|| format!("the input of leaf {n}"))?;
-        term.line(&format!(
-            "leaf {n} of {parts}: proving, about {} cycles",
-            crate::prove::millions(costs[i].cycles)
-        ));
         let log = leaf_dir.join(LEAF_LOG);
         stages.begin(format!("leaf {n}"));
         let proof = {

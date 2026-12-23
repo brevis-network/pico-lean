@@ -216,6 +216,7 @@ impl How {
             chunk_log2: self.chunk_log2,
             concurrency: self.concurrency,
             emulation_workers: self.workers,
+            uncounted: false,
             unchecked,
         }
     }
@@ -572,16 +573,17 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             || std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
             |n| n.get(),
         );
-        // A dry run also runs every leaf's guest in the emulator, which counts its global rows
-        // exactly. The leaf guest is the embedded one.
+        // Every leaf's guest is run in the emulator, which counts its global rows exactly: in a
+        // dry run to show them, and before the leaves are proved so that none is proved over
+        // the limit of one proof. The leaf guest is the embedded one.
         let leaf_elf = crate::vkey::Program::Leaf.embedded_elf().ok();
-        let emulated = match (a.execute_only, leaf_elf) {
-            (true, Some(_)) => {
+        let emulated = match leaf_elf {
+            Some(_) => {
                 let counters = EMULATION_ROW_COUNTERS.min(jobs).max(1);
                 let at_once = emulations_at_once(how.mem_gib, jobs);
                 eprintln!(
-                    "the dry run runs each leaf's guest in the emulator: {at_once} at a time, \
-                     {counters} row counter(s) each"
+                    "each leaf's guest is run in the emulator, for its exact count of global \
+                     rows: {at_once} at a time, {counters} row counter(s) each"
                 );
                 Some(crate::leaf::Emulated::new(
                     std::env::current_exe()?,
@@ -591,14 +593,13 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                     std::num::NonZeroUsize::new(at_once).expect("at least one"),
                 ))
             }
-            (true, None) => {
+            None => {
                 eprintln!(
                     "the leaf guest is not built into this pico-lean: no leaf is run in the \
                      emulator, and the global rows of the leaves stay estimates"
                 );
                 None
             }
-            (false, _) => None,
         };
         let checked = split::run(&split::RunArgs {
             dir: &out.private("split"),
@@ -882,17 +883,22 @@ pub fn prove_leaves_cmd(
     a: StoredArgs,
     leaves: &[std::num::NonZeroUsize],
     execute_only: bool,
+    uncounted: bool,
 ) -> Result<()> {
     let (_, dir, checked, how) = a.open()?;
     let (_, unchecked) = split_faults(&a.faults)?;
     how.announce(!execute_only);
     let only: Vec<usize> = leaves.iter().map(|n| n.get()).collect();
     let term = safety::Terminal::stderr()?;
+    let settings = splitprove::Settings {
+        uncounted,
+        ..how.split(unchecked)
+    };
     if execute_only {
-        return splitprove::execute_leaves(
+        return splitprove::count_leaves(
             &checked,
             &dir,
-            &how.split(unchecked),
+            &settings,
             (!only.is_empty()).then_some(&only[..]),
             &term,
         );
@@ -900,7 +906,7 @@ pub fn prove_leaves_cmd(
     splitprove::prove_leaves(
         &checked,
         &dir,
-        &how.split(unchecked),
+        &settings,
         (!only.is_empty()).then_some(&only[..]),
         &term,
     )?;
