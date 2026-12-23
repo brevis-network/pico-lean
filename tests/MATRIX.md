@@ -287,10 +287,10 @@ emulator only.
 | SP10 | the same proof with that theorem stated as a definition, one unit a leaf | `split/UnfoldDef.lean` as a project | accepted, same statement |
 | SP12 | the leaf guests of SP3 in the emulator | examples/sum-list-reverse | every leaf's guest ran, committed the record of its native check, and left its exact count of global rows in its directory (`emulated.txt`, with the chunk size and the digest of its input) and in `plan.json` |
 | SP11 | every leaf given everything its units reach (`--fault split-whole-reach:`), against leaves given only what their checks look up (SP4) | examples/sum-list-reverse | same statement; the reduced leaves load fewer public declarations; the run's summary counts 6 of 6 inputs reduced and 0 refused when reduced (0 of 6 reduced under the fault) |
-| SP12 | the stored split of SP2 through the leaf guest in the emulator (`prove-leaf --execute-only`) | examples/quick | every leaf commits the record of its native check |
-| SP13 | `aggregate` on a split whose leaves have no proof; `prove-leaf --leaf 3` on two leaves | examples/quick | refused at once: "leaf 1 of 2 has no proof yet", with the command that proves it; "there is no leaf 3"; no `proof.bin` |
-| SP14 | a stored leaf record changed by one bit, then `prove-leaf` | examples/quick | refused when the split is read back |
-| SP15 | a stored leaf whose count of global rows was deleted, then `prove-leaf` | examples/quick | refused before any keygen: the leaf has no count; `--execute-only` counts it again |
+| SP13 | the stored split of SP2 through the leaf guest in the emulator (`prove-leaf --execute-only`) | examples/quick | every leaf commits the record of its native check |
+| SP14 | `aggregate` on a split whose leaves have no proof; `prove-leaf --leaf 3` on two leaves | examples/quick | refused at once: "leaf 1 of 2 has no proof yet", with the command that proves it; "there is no leaf 3"; no `proof.bin` |
+| SP15 | a stored leaf record changed by one bit, then `prove-leaf` | examples/quick | refused when the split is read back |
+| SP16 | a stored leaf whose count of global rows was deleted, then `prove-leaf` | examples/quick | refused before any keygen: the leaf has no count; `--execute-only` counts it again |
 
 ## Split proofs (proved)
 

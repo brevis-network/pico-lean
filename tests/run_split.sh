@@ -109,39 +109,39 @@ ok=0
   grep -qE '^error: ' "$L/precheck.log" && ok=1
 record SP6 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 
-# SP12: the stored split of SP2 through the leaf guest in the emulator (`prove-leaf
+# SP13: the stored split of SP2 through the leaf guest in the emulator (`prove-leaf
 # --execute-only`): every leaf commits the record of its native check. No proof is made.
-D=$W/SP12; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+D=$W/SP13; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
 "$PL" prove-leaf "$D/out" --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
 ok=0
 [[ $RC == 0 && $(grep -c 'commits the record of its native check' "$D/stderr") == 2 ]] && ok=1
-record SP12 $ok "rc=$RC $(grep -c 'executed in' "$D/stderr") leaf run(s) in the emulator"
+record SP13 $ok "rc=$RC $(grep -c 'executed in' "$D/stderr") leaf run(s) in the emulator"
 
-# SP13: the aggregator is not proved over leaves that have no proof: refused by leaf, at once.
-D=$W/SP13; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+# SP14: the aggregator is not proved over leaves that have no proof: refused by leaf, at once.
+D=$W/SP14; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
 "$PL" aggregate "$D/out" >"$D/stdout" 2>"$D/stderr"; RC=$?
 ok=0
 [[ $RC != 0 && ! -e $D/out/public/proof.bin ]] &&
   grep -q 'leaf 1 of 2 has no proof yet' "$D/stderr" && grep -q 'prove-leaf' "$D/stderr" && ok=1
-record SP13 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+record SP14 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 "$PL" prove-leaf "$D/out" --leaf 3 >"$D/stdout" 2>"$D/stderr"; RC=$?
 ok=0; [[ $RC != 0 ]] && grep -q 'there is no leaf 3' "$D/stderr" && ok=1
-record SP13:leaf $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+record SP14:leaf $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 
-# SP14: a stored split is not trusted to be the one that was written: a changed record is
+# SP15: a stored split is not trusted to be the one that was written: a changed record is
 # refused when the split is read back, before anything is run or proved.
-D=$W/SP14; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+D=$W/SP15; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
 python3 -I - "$D/out/private/split/leaf-000000-000001/record.bin" <<'PY'
 import sys
 b = bytearray(open(sys.argv[1], 'rb').read()); b[150] ^= 1; open(sys.argv[1], 'wb').write(b)
 PY
 "$PL" prove-leaf "$D/out" --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
 ok=0; [[ $RC != 0 ]] && grep -qE 'disagree|does not hold together' "$D/stderr" && ok=1
-record SP14 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+record SP15 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 
-# SP15: a leaf is not proved without its count of global rows: refused at once, before the leaf
+# SP16: a leaf is not proved without its count of global rows: refused at once, before the leaf
 # program's keys are made. `prove-leaf --execute-only` takes the count again.
-D=$W/SP15; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+D=$W/SP16; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
 rm -f "$D/out/private/split/leaf-000000-000001/emulated.txt"
 "$PL" prove-leaf "$D/out" --leaf 1 >"$D/stdout" 2>"$D/stderr"; RC=$?
 ok=0
@@ -149,7 +149,7 @@ ok=0
   grep -q 'leaf 1 of 2 is not proved' "$D/stderr" && ! grep -q 'keygen' "$D/stderr" && ok=1
 "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout2" 2>"$D/stderr2"; r2=$?
 [[ $r2 == 0 && -s $D/out/private/split/leaf-000000-000001/emulated.txt ]] || ok=0
-record SP15 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90); counted again rc=$r2"
+record SP16 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90); counted again rc=$r2"
 
 # SP9, SP10: a proof that needs the proof of an earlier private theorem unfolded. The statement
 # crate's fixture `Unfold` as a project: its `Lib` part and the target's statement are the
