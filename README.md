@@ -78,14 +78,13 @@ pico-lean verify out/public --theorem nonceReuse_gives_key_cost \
 Only Lean **v4.36.0** is accepted: its built-in exporter writes export format 3.1.0, the only format
 the guest accepts. A project whose `lean-toolchain` pins anything else is refused.
 
-On a fresh machine:
+On a fresh machine, install Rust (skip if rustup is installed) and Lean (skip if elan is
+installed), put both on `PATH` in this shell (the installers add this to your shell profile for
+later shells), and install the two toolchains:
 
 ```sh
-# Rust (skip if rustup is installed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-# Lean (skip if elan is installed)
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
-# Put both on PATH in this shell (the installers add this to your shell profile for later shells)
 source "$HOME/.cargo/env"; source "$HOME/.elan/env"
 
 elan toolchain install leanprover/lean4:v4.36.0
@@ -99,9 +98,10 @@ same revision the guest is built with (`guest/Cargo.toml`). From the root of thi
 
 ```sh
 cargo install --locked --path pico-lean
-pico-lean vkey    # prints the guest program id; compare it with the one below
+pico-lean vkey
 ```
 
+`pico-lean vkey` prints the guest program id; compare it with the one below.
 The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest.elf`.
 Its program id is:
 
@@ -117,18 +117,22 @@ No, not to prove or verify: the Pico SDK is linked into `pico-lean`, and the gue
 
 You need Pico's CLI and guest toolchain only to rebuild the guest ELF from source, for example to
 confirm that the committed ELF and its program id match the source. The guest needs the CLI from
-the pinned Pico revision and its guest toolchain `pico-4e34c34`:
+the pinned Pico revision and its guest toolchain `pico-4e34c34`.
+
+`cargo pico install` deletes every other Pico guest toolchain under `~/.pico/toolchains`,
+whatever `RUSTUP_HOME` is. If you use other Pico versions, back that directory up first.
 
 ```sh
-# `cargo pico install` deletes every other Pico guest toolchain under ~/.pico/toolchains,
-# whatever RUSTUP_HOME is. If you use other Pico versions, back that directory up first.
 cargo install --locked --git https://github.com/brevis-network/pico --rev 88ae199c9d32494f54891139645dc21a36092590 pico-cli
 cargo pico install
 
 cd guest
-cargo pico build                                   # writes elf/riscv64im-pico-zkvm-elf
-pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf   # must print the id above (Linux x86_64)
+cargo pico build
+pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf
 ```
+
+`cargo pico build` writes `elf/riscv64im-pico-zkvm-elf`, and `pico-lean vkey --elf` must print the
+id above (Linux x86_64).
 
 The guest depends on `pico-sdk` by git revision, so the ELF does not depend on where the checkout
 lives. The committed ELF reproduces byte for byte on Linux x86_64; a build on macOS currently gives
@@ -142,23 +146,35 @@ so proving costs only the fixed overhead of a COMPRESS proof.
 
 ```sh
 cd examples/quick
-VC=0x$(openssl rand -hex 32)   # the verifier's challenge; here you play both sides
-
-# 1. Dry run: build, export, native check, guest execution. No proof. Under a minute the first
-#    time (the public environment is exported and cached), a few seconds afterwards.
-pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --out out --execute-only
-#    expect "executed: 1406425 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
-#    after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.5M cycles, 1 chunk(s)"
-
-# 2. Full proof to COMPRESS (see Expected cost).
-pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --out out
-
-# 3. Verify, as the verifier would, from Challenge.lean and out/public only.
-pico-lean verify out/public --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --vkey "$(pico-lean vkey)"
+VC=0x$(openssl rand -hex 32)
 ```
+
+`VC` is the verifier's challenge; here you play both sides.
+
+1. Dry run: build, export, native check, guest execution. No proof. Under a minute the first
+   time (the public environment is exported and cached), a few seconds afterwards.
+
+   ```sh
+   pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
+     --verifier-challenge $VC --out out --execute-only
+   ```
+
+   Expect "executed: 1406425 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.5M cycles, 1 chunk(s)".
+
+2. Full proof to COMPRESS (see Expected cost).
+
+   ```sh
+   pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
+     --verifier-challenge $VC --out out
+   ```
+
+3. Verify, as the verifier would, from Challenge.lean and out/public only.
+
+   ```sh
+   pico-lean verify out/public --theorem Quick.eq_chain --challenge Challenge.lean \
+     --verifier-challenge $VC --vkey "$(pico-lean vkey)"
+   ```
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
 prints is what drives proving time and memory.
@@ -398,11 +414,14 @@ from there. To build against a particular toolkit, make `/usr/local/cuda` point 
 `CUDA_PATH`, `CUDA_LIB_DIR` and `CUDA_VERSION` to that same version, for example:
 
 ```sh
-C=/usr/local/cuda-13.3   # /usr/local/cuda must point here too
+C=/usr/local/cuda-13.3
 export PATH=$C/bin:$PATH CUDA_PATH=$C CUDA_LIB_DIR=$C/lib64 CUDA_VERSION=13.3.1
 cargo install --locked --path pico-lean --features cuda
-ldd $(command -v pico-lean) | grep -E 'cudart|nvrtc'   # check: libraries of that same version
+ldd $(command -v pico-lean) | grep -E 'cudart|nvrtc'
 ```
+
+`/usr/local/cuda` must point at `$C` too. The last line is a check: it lists libraries of that
+same version.
 
 Changing only `PATH` gives a mixed build: kernels compiled by one `nvcc`, bindings and runtime from
 another.
@@ -466,12 +485,12 @@ from, how to establish the public-environment root, and what each failure and ex
 
 Other commands:
 
-```sh
-pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--verifier-challenge 0x…] [--public-module M]...  # expected PublicStatement
-pico-lean env-root Challenge.lean [--public-module M]...      # the public-environment root
-pico-lean vkey [--elf path]                                   # the guest program id
-pico-lean decode out/public/committed.bin                     # committed bytes as JSON
-```
+| Command | Prints |
+|---|---|
+| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--verifier-challenge 0x…] [--public-module M]...` | expected PublicStatement |
+| `pico-lean env-root Challenge.lean [--public-module M]...` | the public-environment root |
+| `pico-lean vkey [--elf path]` | the guest program id |
+| `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
 
 Without `--verifier-challenge`, `statement` uses an all-zero challenge (as `--no-verifier-challenge`
 does).

@@ -371,10 +371,11 @@ own project from source, start without `.lake`, do not run `lake exe cache get`,
 `pico-lean` never runs `leanchecker`. To run it yourself, in the Challenge's project:
 
 ```sh
-lake env leanchecker --fresh NonceReuseCost.Challenge   # the Challenge's module name
+lake env leanchecker --fresh NonceReuseCost.Challenge
 ```
 
-This replays every constant the Challenge's module imports or declares, Lean core included, into
+`NonceReuseCost.Challenge` is the Challenge's module name. This replays every constant the Challenge's
+module imports or declares, Lean core included, into
 an empty kernel environment; unsafe and partial constants are skipped. Run it again for each
 `--public-module`. For an environment of about 309,000 leaves (Lean core, Mathlib and EthLib) it
 takes about 5 minutes on one core and 3 GB of memory.
