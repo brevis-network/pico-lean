@@ -572,8 +572,11 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   single-constructor inductive family with indices),
   [nanoda_lib#87](https://github.com/ammkrn/nanoda_lib/issues/87) and
   [nanoda_lib#88](https://github.com/ammkrn/nanoda_lib/issues/88). Such a proof gets no COMPRESS proof; it is never wrongly accepted.
-- A private inductive type whose type or constructor types contain a `let` value or a β-redex
-  argument that mentions the type's own block is rejected (Lean's libraries have none).
+- A private inductive type is rejected if a constructor's type is not written out as its
+  parameters and fields followed by the type itself (a definition, or a `let` in head position,
+  standing for part of it), or if its type or constructor types contain a `let` value or a
+  β-redex argument that mentions the type's own block. Lean's own kernel refuses the first, and
+  Lean's libraries have none of the second.
 - Prover and verifier must use the same toolchain, dependency revisions and `--public-module` list;
   otherwise the public-environment roots differ and verification fails with exit 5.
 - Both sides must spell `--theorem` the same way: `foo.bar` and `«foo».bar` name the same theorem,

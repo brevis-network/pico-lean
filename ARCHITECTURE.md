@@ -135,7 +135,10 @@ binary form, and the `PublicWitness`. `check_export_binary` then:
    declaration digest, so a stronger axiom under the same name fails) and never `sorryAx`; the
    kernel's special names (`KERNEL_NAMES`) only from the public environment; private inductive
    blocks in Lean's staged form (`check_block_staging`, which also rules out upstream nanoda
-   issues #95, #100 and #101);
+   issues #95, #100 and #101). The rule reads types as written, and nanoda reduces a
+   constructor's type before checking it, so each private constructor's type must be a
+   written-out telescope of its parameters and fields that ends in its own inductive type:
+   nothing of it may sit behind a definition or a `let` in head position;
 5. requires the target to be a private theorem and computes its statement digest;
 6. turns public theorems into axioms of the same type (their proofs are never used), then
    type-checks every private declaration with nanoda, in export order.
