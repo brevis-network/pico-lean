@@ -502,8 +502,33 @@ pico-lean decode out/public/committed.bin                     # committed bytes 
 Without `--verifier-challenge`, `statement` uses an all-zero challenge (as `--no-verifier-challenge`
 does).
 
-Publishing the `env-root` and `statement` output next to a challenge lets both sides confirm they
-agree before anyone spends time proving.
+### The public-environment root
+
+`verify` takes the root from your own project: your Challenge's imports, your `--public-module`
+list, your toolchain and the dependency revisions in your `lake-manifest.json`. No option accepts
+a root from the prover or from anywhere else. `pico-lean env-root` prints the same value:
+
+```sh
+cd ChallengeProject
+pico-lean env-root --refresh-env Challenge.lean [--public-module M]...
+```
+
+The root is computed once and then read from the cache (step 3 of [Prover](#prover)), whose key
+does not cover `.lake/packages`. Pass `--refresh-env`, to `env-root` and to `verify` alike,
+whenever the files there may have changed since the root was stored, for example after
+`lake exe cache get` or after rebuilding the dependencies from source, and whenever you compare
+roots.
+
+[`env-roots/roots.json`](env-roots/roots.json) records the roots of the shipped examples and of
+Lean core alone, each with its inputs. The roots are deterministic, and
+`python3 env-roots/check.py` recomputes every recorded one. A published root is something to
+compare your own result with, never a substitute for computing it from your own Challenge, and
+it holds for exactly the recorded imports, flags and revisions. A match shows that both sides
+hold the same declarations, not that anything checked them. When you set a challenge, publish
+your `env-root` and `statement` output next to it, so that both sides see they agree before
+anyone proves. [ARCHITECTURE.md](ARCHITECTURE.md#the-public-environment-root) says what a root
+depends on, what recomputing it establishes for a source build and for Mathlib's cache, and why
+it is deterministic.
 
 ## Security and limitations
 
@@ -548,7 +573,8 @@ user or writable by everyone): never copy either from the prover.
 checking, and their axiom-cleanliness flags are computed from the same build output. A `.olean`
 (including one downloaded with `lake exe cache get`) can contain declarations added without kernel
 checking. Either trust the dependencies' builds, or replay them yourself with `leanchecker` or a
-native nanoda run; `pico-lean` does not do this replay.
+native nanoda run; `pico-lean` does not do this replay. See
+[The public-environment root](#the-public-environment-root) for how to establish the root.
 
 **Other guest checks.** An export with any unsafe or partial declaration is rejected. Private
 declarations cannot be axioms or `Quot`, and the kernel's special names (`Nat`, `Eq`, `Quot`, ...)

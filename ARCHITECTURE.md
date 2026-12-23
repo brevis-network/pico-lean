@@ -53,6 +53,7 @@ prover.
 | `guest/vendor/nanoda_lib/` | Vendored nanoda_lib at `7aa17cf`, with the one patch in [`guest/vendor/PATCHES.md`](guest/vendor/PATCHES.md). |
 | `guest/elf/pico-lean-guest.elf` | The prebuilt guest; `pico-lean/build.rs` embeds it into the CLI. |
 | `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. |
+| `env-roots/` | The recorded public-environment roots of the examples (`roots.json`) and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
 | `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 test, Lean fixtures and export generators. |
 | `bench/` | Phase-by-phase measurement of one sample ([`bench/README.md`](bench/README.md)). |
 
@@ -274,6 +275,8 @@ What a verifier relies on when it accepts:
 - **The public environment.** Its declarations are loaded without kernel checking, and their
   `axioms_ok` flags come from the same build output. A downloaded `.olean` cache is trusted as
   well. The verifier decides the `--public-module` list; any module added is trusted wholesale.
+  [The public-environment root](#the-public-environment-root) says what the root depends on and
+  what recomputing it establishes.
 - **The `pico-lean verify` binary**, built from the same source as the pinned guest.
 
 What a verifier does **not** rely on: anything the prover's host does (export, pruning, witness
@@ -284,6 +287,146 @@ guest's checks and the verifier's byte comparison stand between it and a false a
 
 The guarantee is about nanoda, not the official Lean kernel. Soundness bugs in nanoda are bugs of
 this tool.
+
+## The public-environment root
+
+The root is the one value through which a verifier trusts the libraries: the guest loads a public
+declaration only by Merkle proof against it. `pico-lean verify` takes it from the verifier's own
+project and from nowhere else: it computes it, or reads back what an earlier run on the same
+machine computed ([the cache](#the-cache-and---refresh-env)). No option accepts a root.
+
+### What determines it
+
+The root is a function of the declarations `leanexport` writes for the root modules, and of the
+leaf encoding ([Digests](#digests)). `leanexport` writes every constant in scope whose name is not
+internal, plus everything those refer to, and skips unsafe ones. So the tree holds the libraries'
+programs as well as their mathematics: of the 309,366 leaves of `ethlib-ecdsa`, 52,439 are in the
+`Lean` namespace (mostly Lean's own elaborator and compiler) and 1,594 in `EthLib`.
+
+| Input | Fixed by |
+|---|---|
+| The Lean toolchain: its prebuilt `Init`, `Std`, `Lean` and `Lake` libraries, the elaborator that builds every other module, and `leanexport` | `lean-toolchain`; only `leanprover/lean4:v4.36.0` is accepted |
+| The root modules: those `Challenge.lean` imports directly (`Init` among them), plus every `--public-module`. Only their transitive closure counts | the Challenge's `import` lines and the agreed flag list |
+| Every Lake package the closure reaches | its revision in `lake-manifest.json`. Nothing pins a `path` dependency |
+| The project-local modules the Challenge imports | their source, their module names, and the project's lakefile, which sets the options they are compiled with |
+| The leaf encoding | `canon.rs` and `merkle.rs` of the `pico-lean-statement` crate. The guest links them, so a change to the encoding comes with a new guest program id |
+| The tree builder: which records enter, and the axiom whitelist behind `axioms_ok` | host-only code of the same crate (`pubenv.rs`, `strip_unsafe` in `canon.rs`, the axiom list in `lib.rs`). A change there can move the root without a new guest program id |
+
+The root does not depend on the rest of `Challenge.lean` (the theorem and its local definitions
+are in the statement digest instead), on `MyProof.lean`, on the verifier challenge or on the
+guest program. Nor does it depend on where the project and its packages sit on disk or on how
+many cores build them. Mathlib's cache and a source build give the same root as long as the cache
+serves what the sources build ([Determinism](#determinism)).
+
+The root changes without any change to the mathematics when:
+
+- a module from outside the closure is imported by the Challenge or added with `--public-module`,
+  even one no proof uses, or such a module is dropped. Only the closure counts:
+  `--public-module Std` gives the root of a Challenge that says `import Std`, and adding `Std` to
+  `Lean` changes nothing, because `Lean` imports it.
+- a package revision moves and any declaration in the closure differs: an added lemma, a tactic's
+  implementation, a `def` turned into an `abbrev`, a renamed universe parameter, a private
+  declaration moved to another file (its name contains the module's).
+- the leaf encoding or the host's tree builder changes. Only the first comes with a new guest
+  program id.
+
+Binder names, comments and docstrings do not enter it. Attributes and notation enter only through
+the declarations they generate. A public theorem's proof is not hashed, but the auxiliary
+declarations it gives rise to are leaves, and its axioms decide `axioms_ok`. Unsafe and partial
+declarations are left out.
+
+### The cache and `--refresh-env`
+
+`prove`, `verify`, `statement` and `env-root` export the public environment once and store the
+root and its leaves as `env-<key>.json` in the cache directory. The key covers the `pico-lean`
+binary, the toolchain's version string, the text of `lake-manifest.json`, the compiled
+project-local modules (for a `path` dependency, its Lake traces) and the list of root modules. It
+does not cover the `.olean` files under `.lake/packages`. A later run with the same key returns
+the stored root and exports nothing.
+
+So a stored root describes `.lake/packages` as it was when the root was computed. Pass
+`--refresh-env`, to `env-root` and to `verify` alike, whenever those files may have changed since:
+after `lake exe cache get`, after replacing fetched files by a source build or the reverse, after
+any edit there. Pass it also whenever the point is to compare roots.
+
+### What recomputing it establishes
+
+Equal roots mean equal environments as far as the tree covers them: the same names, types,
+definition values, inductive blocks and `axioms_ok` flags. They do not mean that anything checked
+those declarations. That depends on where the `.olean` files came from:
+
+| Where the `.olean` files come from | What the root then describes | What that leaves you trusting |
+|---|---|---|
+| the toolchain archive (`Init`, `Std`, `Lean`, `Lake`) | what the Lean release ships | the Lean release |
+| `lake build` from source | what your own toolchain elaborated from the pinned sources, normally sending each declaration to the Lean kernel | the toolchain, and that nothing in the pinned sources (a metaprogram, `debug.skipKernelTC`) adds a declaration around the kernel |
+| `lake exe cache get` (Mathlib and its dependencies) | what Mathlib's cache served. Lake accepts a cached module by the hash of its inputs (source, imports, toolchain); nothing compares the `.olean` with the source | the same, and the cache server and everyone who can upload to it |
+| any of these, then `leanchecker` on the modules | the same files, each declaration in them well typed for the Lean kernel | the toolchain and its kernel, and, for cached files, that the cache's definitions and statements are those of the sources |
+
+`pico-lean` builds what `lake build` builds: a dependency from source, unless prebuilt files for it
+are already in place or Lake finds them in its artifact cache. To build the dependencies of your
+own project from source, start without `.lake`, do not run `lake exe cache get`, and set
+`LAKE_ARTIFACT_CACHE=false`, plus `MATHLIB_NO_CACHE_ON_UPDATE=1` if you run `lake update`.
+
+`pico-lean` never runs `leanchecker`. To run it yourself, in the Challenge's project:
+
+```sh
+lake env leanchecker --fresh Ecdsa.Challenge   # the Challenge's module name
+```
+
+This replays every constant the Challenge's module imports or declares, Lean core included, into
+an empty kernel environment; unsafe and partial constants are skipped. Run it again for each
+`--public-module`. For `ethlib-ecdsa` it takes about 5 minutes on one core and 3 GB of memory.
+
+### Recorded roots
+
+[`env-roots/roots.json`](env-roots/roots.json) records, for each shipped example and for Lean
+core alone, the inputs above (toolchain and its commit, root modules, package revisions, hashes
+of the project-local modules and of their lakefile), the leaf count, the root, and the command
+that gives it. `python3 env-roots/check.py` recomputes every entry from a clean copy of the
+project, with an empty cache, and fails on any difference. `--core` restricts it to the entries
+without packages, `--libs source` builds every library from source with Lake's artifact cache
+off, and `--inputs-only` compares the recorded inputs with the checkout without building
+anything.
+
+A recorded root is for comparison only. If `pico-lean env-root --refresh-env` prints the recorded
+value for the same inputs, your build produced the recorded environment. That rules out any
+difference in a name, type, definition value or `axioms_ok` flag, wherever it came from: a stale
+build directory, an edit under `.lake/packages`, another revision, a cache that served something
+else. It does not cover what the tree leaves out. A match is never a reason to skip computing the
+root from your own Challenge, and it holds for exactly those imports, flags and revisions: a
+Challenge with one more `import` from outside the closure has another root.
+
+When two roots differ, compare the inputs in the table above first. Then compare leaves: the
+cache file `env-<key>.json` lists each one as name, key, unit digest and `axioms_ok`.
+
+The record does not depend on the guest program and holds no program id: a new guest leaves the
+roots as they are unless it changes the leaf encoding. It names the domain tags of the digests
+it was computed under, and `check.py` verifies that the checkout still has them. The record goes
+stale
+when an example's toolchain, manifest, project-local module or the Challenge's imports change, or
+a digest tag does: `check.py --inputs-only` reports each of these without building anything. It
+also goes stale when the host's digest or tree code changes under the same tags, which shows as
+different roots when `check.py` recomputes them. `check.py --entry <name>` prints an entry as
+recomputed.
+
+### Determinism
+
+The same `.olean` files give the same root, and `python3 env-roots/check.py` recomputes every
+recorded one.
+
+- A given `pico-lean` computes the root from the `.olean` files of the closure alone. It does not
+  change with the path of the checkout, the number of cores, the build order or the time.
+- On Linux x86_64, a source build of the 6,270 files the examples reach in Mathlib (1,801
+  modules) and its dependencies gives, byte for byte, what `lake exe cache get` unpacks, so both
+  give the same root. EthLib's files are the same on 1, 32 and 192 cores. Lean does not guarantee
+  this for other modules or revisions, or for packages built from source on another platform:
+  there, a different root can come from the build and not from a changed library.
+- The toolchain's own 7,767 `.olean` files are byte-identical in its release archives for Linux
+  x86_64, Linux aarch64 and macOS arm64: the Lean core part of every environment is the same on
+  the three.
+- The guest program is not an input. The roots stayed the same across two changes of the guest,
+  each with a new program id.
+- `leanchecker --fresh` accepts the `ethlib-ecdsa` environment as Mathlib's cache serves it.
 
 ## Module map
 
@@ -334,6 +477,12 @@ install Pico?" for the build and reproducibility notes.
   the layer that must reject it; `tests/run_matrix.sh` drives them through the CLI and needs a
   `pico-lean` built with `--features test-faults` (below).
 - **Groth16:** `tests/run_groth16.sh` (slow; builds `pico-gnark` unless a backend is set).
+- **Recorded roots:** `python3 env-roots/check.py` recomputes every root in
+  `env-roots/roots.json` from a clean copy of its project. It needs a `pico-lean` installed from
+  this checkout, elan and network access, and takes about 14 minutes and 9 GB of disk (`--core`:
+  3 minutes). `--inputs-only` needs none of them and compares the recorded inputs with the
+  checkout. Run it after changing an example or the toolchain pin, and the full check after
+  changing the digest or tree code.
 
 ### Test faults
 
@@ -366,3 +515,8 @@ of the matrix.
 2. Run `pico-lean prove … --execute-only` and check `matches the challenge's: true` and the chunk
    count; then a full `prove` and `verify`.
 3. Add a row to the README's example table and, once measured, to its cost table.
+4. Add an entry to `env-roots/roots.json` with the example's `name`, `project`, `challenge`,
+   `public_modules` and, under `local_sources`, the names of the project-local modules the
+   Challenge imports and of their lakefile. `python3 env-roots/check.py --entry <name>` prints
+   the entry completed (root modules, package revisions, hashes, leaf count, root, command).
+   Paste it, then run `python3 env-roots/check.py <name>`.
