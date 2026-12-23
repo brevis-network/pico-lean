@@ -110,7 +110,7 @@ pub fn has_unsafe_marker(export_ndjson: &[u8]) -> bool {
     false
 }
 
-/// The three-pass search `has_unsafe_marker` replaced; kept to test that both agree.
+/// A plain search for each marker in turn, to test `has_unsafe_marker` against.
 #[cfg(all(test, feature = "host"))]
 pub(crate) fn has_unsafe_marker_reference(export_ndjson: &[u8]) -> bool {
     UNSAFE_MARKERS.iter().any(|m| find(export_ndjson, m))
