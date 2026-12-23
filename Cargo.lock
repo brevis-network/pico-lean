@@ -688,6 +688,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
+name = "con-ron-core"
+version = "0.1.0"
+source = "git+https://github.com/leanprover/con-ron?rev=204009c7a601a060ccbbfb5c823013f36bf48591#204009c7a601a060ccbbfb5c823013f36bf48591"
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2687,6 +2692,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "libc",
+ "pico-lean-conron",
  "pico-lean-statement",
  "pico-prover",
  "pico-verifier",
@@ -2698,6 +2704,15 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tikv-jemallocator",
+]
+
+[[package]]
+name = "pico-lean-conron"
+version = "0.1.0"
+dependencies = [
+ "con-ron-core",
+ "pico-lean-statement",
+ "sha2",
 ]
 
 [[package]]

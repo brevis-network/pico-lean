@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::{
+    checker::Checker,
     groth16, layout, public,
     stmt::{self, PublicStatement},
     vkey::{normalize_vkey, vkey_of_bundle},
@@ -19,6 +20,8 @@ pub struct VerifyArgs {
     pub vkey: String,
     pub groth16_vk: Option<PathBuf>,
     pub theorem: String,
+    /// The checker this verifier expects the guest to have run.
+    pub checker: Checker,
     pub env_args: crate::public::EnvArgs,
     /// The 32-byte challenge this verifier gave the prover; `None` expects zeros (replayable).
     pub verifier_challenge: Option<[u8; 32]>,
@@ -36,12 +39,26 @@ pub struct Verified {
 pub enum Failure {
     /// Missing/unreadable input, or the local Lean side failed. Exit 1.
     Input(anyhow::Error),
-    /// The bundle names another guest program. Exit 3.
-    VkeyMismatch { expected: String, found: String },
+    /// The proof is for another guest program: the COMPRESS bundle names it, or the Groth16
+    /// proof verifies under the id of this build's other guest. Exit 3.
+    VkeyMismatch {
+        expected: String,
+        found: String,
+        shown_by: IdShownBy,
+    },
     /// The proof or its binding to the public inputs is invalid. Exit 4.
     ProofRejected(String),
     /// The proof is valid but states something other than what this verifier expects. Exit 5.
     StatementMismatch(Vec<FieldDiff>),
+}
+
+/// How the program a refused proof is for became known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdShownBy {
+    /// The prover's `bundle.bin` names it. Nothing has been verified at that point.
+    Bundle,
+    /// The Groth16 proof verifies with that id as its public input.
+    Groth16,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,10 +83,33 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Failure::Input(e) => write!(f, "cannot verify: {e:#}"),
-            Failure::VkeyMismatch { expected, found } => write!(
-                f,
-                "REJECTED: the proof is for guest program {found}, not the expected {expected}"
-            ),
+            Failure::VkeyMismatch {
+                expected,
+                found,
+                shown_by,
+            } => {
+                write!(
+                    f,
+                    "REJECTED: the proof is for guest program {found}, not the expected {expected}"
+                )?;
+                // Which of this build's guests the two ids are, when they are any: the usual
+                // cause is a proof made with one `--checker` and verified as the other.
+                if let Some(c) = Checker::of_vkey(found) {
+                    let how = match shown_by {
+                        IdShownBy::Bundle => "the bundle names",
+                        IdShownBy::Groth16 => "the proof verifies under the id of",
+                    };
+                    write!(f, "\n  {how} this build's `--checker {}` guest", c.name())?;
+                }
+                if let Some(c) = Checker::of_vkey(expected) {
+                    write!(
+                        f,
+                        "\n  the expected id is this build's `--checker {}` guest",
+                        c.name()
+                    )?;
+                }
+                Ok(())
+            }
             Failure::ProofRejected(e) => write!(f, "REJECTED: the proof is invalid: {e}"),
             Failure::StatementMismatch(diffs) => {
                 write!(
@@ -85,6 +125,18 @@ impl std::fmt::Display for Failure {
                         printable(&d.expected),
                         printable(&d.found)
                     )?;
+                    if d.field == "checker_id" {
+                        if let Some(c) = Checker::ALL
+                            .into_iter()
+                            .find(|c| stmt::hex32(&c.checker_id()) == d.found)
+                        {
+                            write!(
+                                f,
+                                "\n  the proof commits the checker id of `--checker {}`",
+                                c.name()
+                            )?;
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -240,21 +292,73 @@ fn verify_compress(dir: &Path, expected_vkey: String, committed: &[u8]) -> Resul
         return Err(Failure::VkeyMismatch {
             expected: expected_vkey,
             found: found_vkey,
+            shown_by: IdShownBy::Bundle,
         });
     }
     pico_verifier::verify_compress(&bundle, &envelope, committed)
         .map_err(|e| Failure::ProofRejected(e.to_string()))
 }
 
+/// The program id is a public input of a Groth16 proof, so a proof for another guest fails the
+/// check like any invalid proof. For a verifier who pinned one guest of this build, a rejected
+/// proof that verifies under the id of the other guest is reported as that, as the COMPRESS path
+/// does. This only names the reason for a refusal: the proof stays refused, and for any other
+/// `--vkey` the refusal is what it was.
+fn verify_groth16(
+    dir: &Path,
+    vk: &Path,
+    expected_vkey: &str,
+    committed: &[u8],
+) -> Result<(), Failure> {
+    let proof = read(dir, layout::GROTH16_PROOF)?;
+    let refused = match groth16::verify(dir, vk, &proof, expected_vkey, committed) {
+        Err(Failure::ProofRejected(e)) => e,
+        other => return other,
+    };
+    let other_guest = Checker::of_vkey(expected_vkey).and_then(|pinned| {
+        Checker::ALL
+            .into_iter()
+            .filter(|c| *c != pinned)
+            .filter_map(Checker::embedded_vkey)
+            .find(|id| groth16::verify(dir, vk, &proof, id, committed).is_ok())
+    });
+    Err(match other_guest {
+        Some(found) => Failure::VkeyMismatch {
+            expected: expected_vkey.to_string(),
+            found: found.to_string(),
+            shown_by: IdShownBy::Groth16,
+        },
+        None => Failure::ProofRejected(refused),
+    })
+}
+
+/// The proof is valid for the program `--vkey` names. If that program committed the checker id
+/// of this build's other checker, `--vkey` and `--checker` name different guests: the verifier's
+/// two arguments disagree, and the proof is not at fault.
+fn refuse_contradictory_arguments(checker: Checker, committed: &[u8]) -> Result<(), Failure> {
+    let Ok(found) = PublicStatement::decode(committed) else {
+        return Ok(());
+    };
+    match Checker::of_checker_id(&found.checker_id) {
+        Some(other) if other != checker => Err(Failure::Input(anyhow::anyhow!(
+            "--vkey and --checker disagree: the proof is valid for the guest that --vkey names, \
+             and that guest commits the checker id of `--checker {}`, but --checker is {}",
+            other.name(),
+            checker.name()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
     let expected_vkey = normalize_vkey(&a.vkey)?;
     let committed = read(&a.public_dir, layout::COMMITTED)?;
     if let Some(vk) = &a.groth16_vk {
-        let proof = read(&a.public_dir, layout::GROTH16_PROOF)?;
-        groth16::verify(&a.public_dir, vk, &proof, &expected_vkey, &committed)?;
+        verify_groth16(&a.public_dir, vk, &expected_vkey, &committed)?;
     } else {
         verify_compress(&a.public_dir, expected_vkey, &committed)?;
     }
+    refuse_contradictory_arguments(a.checker, &committed)?;
 
     // The target is the verifier's choice, never the prover's.
     let target = a.theorem;
@@ -264,6 +368,7 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
         &target,
         &a.env_args,
         a.verifier_challenge.unwrap_or_default(),
+        a.checker,
     )?;
     let target_type = crate::pretty::target_type(&e.challenge_export, &target)?;
     let expected = Verified {
@@ -365,6 +470,7 @@ mod tests {
             Failure::VkeyMismatch {
                 expected: String::new(),
                 found: String::new(),
+                shown_by: IdShownBy::Bundle,
             }
             .exit_code(),
             Failure::ProofRejected(String::new()).exit_code(),
@@ -541,9 +647,94 @@ mod tests {
             vkey: "00".repeat(32),
             groth16_vk: None,
             theorem: "Foo.t".into(),
+            checker: Default::default(),
             env_args: Default::default(),
             verifier_challenge: None,
         });
         assert!(matches!(r, Err(Failure::Input(_))));
+    }
+
+    /// The same statement as each guest commits it differs in the checker id alone, and the
+    /// refusal names the checker the proof was made with.
+    #[test]
+    fn a_statement_of_one_guest_is_refused_as_the_other() {
+        for (expected, made_with) in [
+            (Checker::Nanoda, Checker::Both),
+            (Checker::Both, Checker::Nanoda),
+        ] {
+            let committed = made_with.stamp(st()).encode();
+            judge(&made_with.stamp(st()), &committed).unwrap();
+            let f = judge(&expected.stamp(st()), &committed).unwrap_err();
+            assert_eq!(f.exit_code(), 5);
+            match &f {
+                Failure::StatementMismatch(d) => {
+                    assert_eq!(d.len(), 1);
+                    assert_eq!(d[0].field, "checker_id");
+                }
+                other => panic!("{other:?}"),
+            }
+            let message = f.to_string();
+            let hint = format!("the checker id of `--checker {}`", made_with.name());
+            assert!(message.contains(&hint), "{message}");
+        }
+    }
+
+    /// A proof valid for the guest `--vkey` names that commits the other checker's id means the
+    /// verifier's `--vkey` and `--checker` disagree: an input error, before the Lean side runs.
+    #[test]
+    fn contradictory_vkey_and_checker_are_an_input_error() {
+        for (checker, made_with) in [
+            (Checker::Nanoda, Checker::Both),
+            (Checker::Both, Checker::Nanoda),
+        ] {
+            let committed = made_with.stamp(st()).encode();
+            refuse_contradictory_arguments(made_with, &committed).unwrap();
+            let f = refuse_contradictory_arguments(checker, &committed).unwrap_err();
+            assert_eq!(f.exit_code(), 1);
+            let message = f.to_string();
+            assert!(
+                message.contains("--vkey and --checker disagree")
+                    && message.contains(&format!("`--checker {}`", made_with.name()))
+                    && message.contains(&format!("--checker is {}", checker.name())),
+                "{message}"
+            );
+        }
+        // A checker id of no guest of this build, and bytes that are no statement, are left to
+        // the comparison with the expected statement.
+        refuse_contradictory_arguments(Checker::Nanoda, &st().encode()).unwrap();
+        refuse_contradictory_arguments(Checker::Both, b"junk").unwrap();
+    }
+
+    /// A proof for the other embedded guest is refused with exit 3, and the message says which
+    /// guest each id is.
+    #[test]
+    #[cfg(all(pico_lean_embedded_elf, pico_lean_embedded_elf_both))]
+    fn a_proof_for_the_other_guest_names_both_guests() {
+        let id = |c: Checker| c.embedded_vkey().unwrap().to_string();
+        for (shown_by, how) in [
+            (IdShownBy::Bundle, "the bundle names"),
+            (IdShownBy::Groth16, "the proof verifies under the id of"),
+        ] {
+            let f = Failure::VkeyMismatch {
+                expected: id(Checker::Nanoda),
+                found: id(Checker::Both),
+                shown_by,
+            };
+            assert_eq!(f.exit_code(), 3);
+            let message = f.to_string();
+            assert!(
+                message.contains(&format!("{how} this build's `--checker both` guest"))
+                    && message.contains("the expected id is this build's `--checker nanoda` guest"),
+                "{message}"
+            );
+        }
+        // An id of no guest of this build is not attributed to one.
+        let f = Failure::VkeyMismatch {
+            expected: id(Checker::Both),
+            found: "0x".to_string() + &"11".repeat(32),
+            shown_by: IdShownBy::Bundle,
+        };
+        let message = f.to_string();
+        assert_eq!(message.lines().count(), 2, "{message}");
     }
 }

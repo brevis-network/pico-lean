@@ -2,8 +2,8 @@
 # Benchmark one pico-lean sample, phase by phase. Run it on the machine that proves.
 #
 #   run.sh --bin <pico-lean> --file F.lean --challenge C.lean --theorem T [--project P] \
-#          [--verifier-challenge HEX32] [--elf ELF] [--vkey ID] [--public-module M]... \
-#          [--gpu N] [--skip-prove] [--out DIR] [--interval 30]
+#          [--verifier-challenge HEX32] [--checker nanoda|both] [--elf ELF] [--vkey ID] \
+#          [--public-module M]... [--gpu N] [--skip-prove] [--out DIR] [--interval 30]
 #
 # Without --verifier-challenge a random one is drawn and passed to prove and verify alike.
 #
@@ -13,7 +13,7 @@
 # Timing taken while the host is loaded is "contended"; summary.md prints the load beside every number.
 set -uo pipefail
 
-BIN=pico-lean FILE= CHALLENGE= THEOREM= PROJECT= GPU= SKIP_PROVE=0 OUT= INTERVAL=30 VC= ELF= VKEY=
+BIN=pico-lean FILE= CHALLENGE= THEOREM= PROJECT= GPU= SKIP_PROVE=0 OUT= INTERVAL=30 VC= ELF= VKEY= CHECKER=
 PUBMODS=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -22,6 +22,7 @@ while [ $# -gt 0 ]; do
     --skip-prove) SKIP_PROVE=1; shift;; --out) OUT=$2; shift 2;; --interval) INTERVAL=$2; shift 2;;
     --verifier-challenge) VC=$2; shift 2;; --elf) ELF=$2; shift 2;; --vkey) VKEY=$2; shift 2;;
     --public-module) PUBMODS+=(--public-module "$2"); shift 2;;
+    --checker) CHECKER=$2; shift 2;;
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
 done
@@ -33,6 +34,8 @@ VC=${VC:-0x$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')}
 # arguments shared by prove and verify: project, public modules, verifier challenge
 PARGS=(); [ -n "$PROJECT" ] && PARGS=(--project "$PROJECT")
 PARGS+=("${PUBMODS[@]}" --verifier-challenge "$VC")
+# the guest: --checker goes to prove and verify alike
+[ -n "$CHECKER" ] && PARGS+=(--checker "$CHECKER")
 ELFARG=(); [ -n "$ELF" ] && ELFARG=(--elf "$ELF")
 echo "$VC" > "$OUT/verifier-challenge.txt"
 GPUARG=(); CUDA_ENV=()

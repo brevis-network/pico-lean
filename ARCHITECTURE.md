@@ -16,6 +16,10 @@ verifier's challenge). Pico turns that run into a succinct proof. The verifier c
 recomputes the `PublicStatement` it expects from **its own** copy of the challenge, and accepts only
 if the committed bytes are exactly those.
 
+There are two guest programs. The default one is described first. The second
+(`--checker both`) also runs [con-ron](https://github.com/leanprover/con-ron) and commits only if
+both checkers accept; see [The second guest](#the-second-guest).
+
 ## Overview
 
 ```mermaid
@@ -53,13 +57,18 @@ prover.
 | `guest/src/main.rs` | The guest program: about 20 lines that read the input, call `check_export`, and commit or panic. |
 | `guest/vendor/nanoda_lib/` | Vendored nanoda_lib at `7aa17cf`, with the one patch in [`guest/vendor/PATCHES.md`](guest/vendor/PATCHES.md). |
 | `guest/elf/pico-lean-guest.elf` | The prebuilt guest; `pico-lean/build.rs` embeds it into the CLI. |
+| `guest/both/` | The second guest program, a member of the guest workspace: the same 20 lines, calling `check_export_binary_both`. |
+| `guest/conron/` | `pico-lean-conron`: con-ron driven the tool's way (`driver.rs`), a reader of the binary export for it (`frontend.rs`), and the check of the second guest. Shared by that guest and the host. |
+| `con-ron-core` (not in the tree) | A git dependency of `guest/conron`, pinned to commit `204009c` of [con-ron](https://github.com/leanprover/con-ron) and used unmodified. |
+| `guest/elf/pico-lean-guest-both.elf` | The prebuilt second guest, embedded into the CLI as well. |
 | `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. Those listed in `proofs.tsv` also ship a proof in `proof/public/`, made by `regen-proofs.sh`. |
 | `env-roots/` | The recorded public-environment roots of the examples (`roots.json`) and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
 | `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 test, Lean fixtures and export generators. |
 | `bench/` | Phase-by-phase measurement of one sample ([`bench/README.md`](bench/README.md)). |
 
-This repository is one Cargo workspace (`pico-lean` and `guest/statement`); the guest is a
-separate crate built with `cargo pico build`.
+This repository is one Cargo workspace (`pico-lean`, `guest/statement` and `guest/conron`); the
+guests are a separate workspace (`guest`, with `guest/both` as a member), each built with
+`cargo pico build` from its own directory.
 
 ### CLI subcommands (`pico-lean/src/main.rs`)
 
@@ -72,6 +81,10 @@ separate crate built with `cargo pico build`.
 | `vkey` | either | Prints the guest program id of an ELF (`vkey::vkey_of_elf`). |
 | `decode` | either | Decodes `committed.bin` to JSON. |
 | `__precheck` | internal | Hidden. The child process the precheck runs in (`precheck::check_in_process`). |
+
+`prove`, `verify`, `statement` and `vkey` take `--checker nanoda|both` (`checker::Checker`, default
+`nanoda`). It selects the embedded ELF, the check the precheck runs, and the `checker_id` of the
+expected statement.
 
 ### Prover pipeline (`prove::run`)
 
@@ -162,6 +175,98 @@ Any failure panics, so the run exits non-zero and no proof exists. On success th
 `PublicStatement::encode()`. The salt is read and never committed: it only makes the execution
 trace, and so its public commitments, different for every proof.
 
+### The second guest
+
+`guest/both/src/main.rs` reads the same four inputs and calls
+`pico_lean_conron::check_export_binary_both`, which runs two things in order and returns a
+statement only if both succeed.
+
+1. **con-ron on the private declarations** (`driver::check_private`).
+   - `frontend::read_binary` decodes the binary export, record by record, into the record
+     con-ron's own scanner produces for the same NDJSON line (`LineRec`), and hands each to
+     con-ron's record builder (`export_c::apply_line`). This decoder is written separately from
+     nanoda's: the two checkers read the same bytes with two readers.
+   - The names con-ron's records declare must be exactly the names the witness lists, public and
+     private, each once, and a record must be private as a whole or not at all.
+   - con-ron's stages run as in its own driver: reserved names, built-in prelude, the export,
+     preparation, index (`stream_index::build_index`), jobs (`checker::run_job`). The index is
+     built from every record without checking any; a job checks one record against the records
+     before it. Only the jobs of records that declare a private name, and of `Quot` records, are
+     run, so the job of any other public record is skipped. A theorem enters the index with its
+     type only, so public theorems need no proof here either.
+   - The run fails unless every private name was declared by a record whose job ran.
+2. **The default guest's check, unchanged** (`check_export_binary`, above): witness, policy,
+   statement digest, nanoda.
+
+What follows from this order:
+
+- The second guest accepts only what the default guest accepts on the same input, because step 2
+  is the default guest's whole check. con-ron can only add refusals.
+- When both steps pass, con-ron and nanoda have checked the same private names. Step 1 takes the
+  private set from the witness, which is the prover's claim at that point, and holds con-ron's
+  reading of the export to the witness's names. Step 2 holds the witness to nanoda's reading:
+  every declaration has exactly one entry, public only with a Merkle proof, private only with a
+  non-membership proof.
+- con-ron runs first, so an export it refuses never reaches the staging rule or nanoda: its
+  refusals depend on neither.
+- The statement carries its own `checker_id` (`checker_id_both`): SHA-256 of
+  `"pico-lean/checker-both/v1\0"`, the default `checker_id`, the con-ron commit and
+  `BINDING_VERSION`.
+
+**The pin list.** con-ron carries a list of "pins" (`kernel::pins_text`, about 45,800 records):
+for several Lean toolchains, the definitions and certificates it accepts for the built-in `Nat`
+and `String` operations. Its driver decodes the list and passes it to every job. The second guest
+passes an empty list, which is the list con-ron's decoder returns for a text with no record
+(`"con-ron-pins/2\nend 0\n"`). Why this loses nothing here:
+
+- A job reads the list in three loops and nowhere else: `check_str_cert_loop`, at the declaration
+  that stores `String`; `check_div_mod_pin_loop`, at a definition named `Nat.div`, `Nat.mod`,
+  `Nat.gcd`, `Nat.land`, `Nat.lor`, `Nat.xor`, `Nat.shiftLeft` or `Nat.shiftRight`; and
+  `check_of_list_loop`, at `String.ofList` and `Char.ofNat`. Each loop accepts if some entry of
+  the list passes and declines at the end of the list. Building the index does not read the list.
+- So with the empty list the job at one of these eleven names (`driver::GATED_NAMES`) refuses,
+  and the job of any other record does exactly what it does with the full list. The empty list
+  can turn an acceptance into a refusal, at those names only, and never a refusal into an
+  acceptance.
+- The eleven names are all in `KERNEL_NAMES`, which step 2 requires to be public. In an accepted
+  run their jobs are therefore never run, with either list. A test holds `GATED_NAMES` to
+  con-ron's own lists of these names.
+- The corpus test (`guest/conron/tests/corpus.rs`) compares the two lists record by record. On an
+  export of all of `Init` (58,547 records) the 11 gated records decline with the empty list and
+  the other 58,536 get the same verdict with both.
+
+The full list is not used because decoding it costs about 325M guest cycles in every run, and
+con-ron's decoder recurses once per record of the list, which does not fit the guest's 8 MiB stack.
+
+**What con-ron takes from a public record.** The unit digests of the public environment bind what
+nanoda reads. con-ron reads the same records its own way in two places.
+
+- A `Quot` record states its kind (type, constructor, lift or induction), and con-ron installs
+  its built-in quotient constant of that kind. nanoda does not read the kind and the digest does
+  not cover it. So the second guest runs con-ron's own job for every `Quot` record, public ones
+  included: the job holds the record to con-ron's quotient at the stated kind, and an export
+  whose `Quot.mk` record claims another kind is refused.
+- con-ron's preparation puts its own `Eq`, `Nat`, `Empty`, `False` and `Bool` first where the
+  export has no copy of them.
+
+Neither can make the second guest accept more than the default guest (step 2).
+
+**What con-ron's own theorem covers.** con-ron comes with a consistency theorem proved in Lean
+(`main_json_model` in its repository). The theorem is about con-ron's own driver in `--verified`
+mode: it reads an NDJSON export with con-ron's parser, checks every record and uses the embedded
+pin list. The second guest skips the jobs of public records other than `Quot` records, passes an
+empty pin list and reads the binary export with `frontend.rs`, so the theorem does not cover it. What the second guest
+uses is con-ron's per-record job, unmodified, as a second implementation that must agree with
+nanoda.
+
+**What it refuses that Lean accepts.** Everything the default guest refuses, and what con-ron
+does not accept. con-ron never unfolds the proof of a theorem, so a private proof that checks
+only by reducing another private theorem's proof (for example recursion on a private
+`Acc`-like proof, closed by `decide` or `rfl`) is rejected; con-ron also declines constructs it
+does not support. `tests/run_features.sh` dry-runs twenty proofs written to exercise different
+kernel features (`tests/fixtures/lean/Features`): the default guest accepts 18 and the second
+guest 17, and the one difference is of that kind.
+
 ### Verifier (`verify::run`)
 
 1. **Check the proof.**
@@ -170,7 +275,13 @@ trace, and so its public commitments, different for every proof.
    - Groth16 (`groth16::verify`): the verifying key must come from outside `public/`. The verifier
      builds gnark's public inputs itself, the program id in BN254 form
      (`vkey::vkey_hash_bn254(--vkey)`) and `committed.bin`, and runs `pico-gnark -cmd verify`. A
-     proof gnark rejects, including one for another program id, is exit 4.
+     proof gnark rejects, including one for another program id, is exit 4. One case is told
+     apart (`verify::verify_groth16`): when `--vkey` is the id of one of this build's guests, a
+     rejected proof that verifies under the id of the other one is exit 3, as in the COMPRESS
+     path.
+   - Either way the proof is now valid for the program `--vkey` names. If that program committed
+     the checker id of this build's other checker, `--vkey` and `--checker` name different
+     guests, and `verify` stops with exit 1 (`verify::refuse_contradictory_arguments`).
 2. **Rebuild the expected statement** (`public::expectation`): build and export **its own**
    Challenge, load **its own** public environment, and call `PublicStatement::expected`. The
    target name is the verifier's `--theorem`, never read from the proof.
@@ -206,7 +317,7 @@ trailing bytes. Integers are little-endian, strings are a `u32` length followed 
 | Field | Bytes | Meaning |
 |---|---|---|
 | `format_version` | u32 | `FORMAT_VERSION`, currently 1 |
-| `checker_id` | 32 | SHA-256 of `"pico-lean/checker/v1\0"`, the nanoda commit, the patch name and `GUEST_VERSION` (`checker_id()`) |
+| `checker_id` | 32 | SHA-256 of `"pico-lean/checker/v1\0"`, the nanoda commit, the patch name and `GUEST_VERSION` (`checker_id()`); for the second guest, `checker_id_both()` |
 | `lean_export_format` | string | always `"3.1.0"`, a constant, not the prover's claim |
 | `target` | string | the theorem's full name |
 | `statement_digest` | 32 | digest of the theorem's type and of every unit that type reaches (`Analysis::statement`) |
@@ -264,7 +375,8 @@ What a verifier relies on when it accepts:
 
 - **The guest program id** (`--vkey`). It names the exact guest ELF: nanoda at `7aa17cf` with the
   vendored patch, the `pico-lean-statement` crate, and `guest/src/main.rs`. Take it from a trusted
-  source or from your own build of the guest, never from the prover.
+  source or from your own build of the guest, never from the prover. The second guest has its own
+  id, which also covers `guest/both`, `guest/conron` and con-ron-core at `204009c`.
 - **Pico.** Its prover and verifier are sound, and the verifier's shipped recursion whitelist
   matches the prover's Pico revision (otherwise exit 4).
 - **For Groth16, the verifying key.** Whoever runs setup can forge proofs; `--setup` keys are for
@@ -287,7 +399,9 @@ guest's checks and the verifier's byte comparison stand between it and a false a
 `tests/MATRIX.md` re-runs every host rejection with the host bypassed.
 
 The guarantee is about nanoda, not the official Lean kernel. Soundness bugs in nanoda are bugs of
-this tool.
+this tool. With the second guest a private declaration must also pass con-ron, so a wrong
+acceptance needs both checkers to accept it; the policy, the witness check and the statement
+digest are the same code in both guests.
 
 ## The public-environment root
 
@@ -451,6 +565,7 @@ recorded one.
 | `pico-lean/src/pretty.rs` | pretty-print the target's type from the verifier's export |
 | `pico-lean/src/witness.rs` | test-only guest-input corruptions (`test-faults` feature) |
 | `pico-lean/src/stmt.rs` | re-export of the statement crate, hex helper |
+| `pico-lean/src/checker.rs` | `--checker`: which embedded ELF, which native check, which `checker_id` |
 | `guest/statement/src/lib.rs` | constants (`checker_id`, axioms, kernel names), I/O types, `PublicStatement` |
 | `guest/statement/src/canon.rs` | export parsing (binary in the guest, NDJSON on the host), canonical digests, units, statement digest, whitelist digest |
 | `guest/statement/src/checker.rs` | `check_export_binary` (the guest's check), `check_block_staging`, `build_witness` |
@@ -458,6 +573,10 @@ recorded one.
 | `guest/statement/src/pubenv.rs` | building the tree from a full export; `prune_for_guest` (host only) |
 | `guest/vendor/nanoda_lib/src/parser/binary.rs` | the binary export encoder (host) and decoder (guest) |
 | `guest/src/main.rs` | guest entry point |
+| `guest/both/src/main.rs` | entry point of the second guest |
+| `guest/conron/src/lib.rs` | `check_export_binary_both`, `checker_id_both` |
+| `guest/conron/src/driver.rs` | con-ron's stages, the jobs of private records, the pin-list argument (`GATED_NAMES`) |
+| `guest/conron/src/frontend.rs` | the binary export decoded into con-ron's records |
 
 ## Changing the guest
 
@@ -483,15 +602,49 @@ script writes it. `cargo test` fails when the id or any of those files changed. 
 EP fail when a proof no longer verifies: another id, another statement or another public
 environment.
 
+The second guest links all of the above, so every such change gives it a new id as well: rebuild
+it from `guest/both`, copy the ELF over `guest/elf/pico-lean-guest-both.elf` and update its id in
+the README. A change to `guest/conron` or to the pinned con-ron revision changes only the second
+guest; one that changes what it accepts should bump `BINDING_VERSION` (or `CONRON_COMMIT`).
+The second ELF also depends on the repository URL in `guest/conron/Cargo.toml`: Cargo writes
+the crate's source paths into the ELF with a hash of that URL, so the same commit taken from
+another URL gives another program id for the second guest.
+
+To move to another con-ron commit: set `rev` in `guest/conron/Cargo.toml` and `CONRON_COMMIT` in
+`guest/conron/src/lib.rs` (a test holds them equal); run `cargo update -p con-ron-core` at the
+repository root and in `guest`, which rewrites the two lock files; read the argument at
+`GATED_NAMES` in `guest/conron/src/driver.rs` again against the new source (which jobs read the
+pin list); run the crate's tests, the corpus tests included; rebuild the second ELF.
+
+The README gives, for each guest, its program id and its `checker_id`, which changes with
+`GUEST_VERSION`, `NANODA_PATCH`, `BINDING_VERSION` and `CONRON_COMMIT`. Update all four values
+together; the test `the_readme_gives_the_ids_of_the_embedded_guests` fails until they are current.
+
+The example proofs shipped in `examples/*/proof/public` are the default guest's: a change that
+gives only the second guest a new id leaves them valid.
+
 ## Tests
 
 - **Unit tests:** `cargo test` at the repository root runs the CLI's tests and the statement crate's
   tests (`guest/statement/src/tests.rs` and `guest/statement/tests/`, whose `upstream/` directory holds
   reproducers of nanoda upstream issues). One CLI test checks every shipped example proof against
   the program id the README states and against the recorded digest of its example's inputs.
+- **The second checker:** `cargo test` also runs `guest/conron/tests/both.rs`. Of the twelve
+  inductive blocks of `guest/statement/tests/upstream` that Lean's kernel refuses, con-ron
+  refuses nine for the block itself, among them the five that the vendored nanoda alone
+  accepts, and three because their exports carry no recursors. The second guest's check accepts
+  the valid exports of that directory and of `guest/conron/tests/fixtures`. Further tests run
+  it with a public environment (only the private record's job runs; a false public claim is
+  refused by the default check; a `Quot` record of the wrong kind is refused), compare the two
+  readers record by record, and hold the eleven pin-list names to con-ron's own lists.
+  `guest/conron/tests/corpus.rs` (ignored by default) runs over a directory of exports: the empty
+  pin list against con-ron's embedded one, the binary reader against con-ron's parser, and
+  whole-file verdicts against a table.
 - **Test matrix:** [`tests/MATRIX.md`](tests/MATRIX.md) lists every positive and negative case and
   the layer that must reject it; `tests/run_matrix.sh` drives them through the CLI and needs a
-  `pico-lean` built with `--features test-faults` (below).
+  `pico-lean` built with `--features test-faults` (below). `PL_CHECKER=both` runs the same cases,
+  except EP, against the second guest.
+- **Accepted proofs, per checker:** `tests/run_features.sh` (dry runs only).
 - **Groth16:** `tests/run_groth16.sh` (slow; builds `pico-gnark` unless a backend is set).
 - **Recorded roots:** `python3 env-roots/check.py` recomputes every root in
   `env-roots/roots.json` from a clean copy of its project. It needs a `pico-lean` installed from

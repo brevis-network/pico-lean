@@ -1,7 +1,9 @@
 //! `pico-lean`: prove with Pico that a public Lean 4 theorem has a proof the in-guest kernel
-//! checker (nanoda_lib) accepts, and verify such a proof, without the Lean proof leaving the
-//! prover's machine. The default COMPRESS proof is not zero-knowledge. See README.md.
+//! checker (nanoda_lib; with `--checker both`, con-ron as well) accepts, and verify such a proof,
+//! without the Lean proof leaving the prover's machine. The default COMPRESS proof is not
+//! zero-knowledge. See README.md.
 
+mod checker;
 mod gnark_build;
 mod groth16;
 mod heapsim;
@@ -21,6 +23,8 @@ use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+
+use crate::checker::Checker;
 
 #[global_allocator]
 static ALLOC: heapsim::GuestHeapModel = heapsim::GuestHeapModel;
@@ -58,6 +62,15 @@ impl ChallengeArg {
     }
 }
 
+/// Which checker the guest runs; prover and verifier must choose the same one.
+#[derive(clap::Args, Debug)]
+struct CheckerArg {
+    /// The guest's checker: `nanoda` (the default guest), or `both`, a second guest program in
+    /// which con-ron and nanoda must both accept. Each has its own program id.
+    #[arg(long, value_enum, default_value_t, value_name = "CHECKER")]
+    checker: Checker,
+}
+
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Check natively, then prove to COMPRESS (default, not zero-knowledge) or Groth16. Writes
@@ -81,9 +94,11 @@ enum Cmd {
         /// Prove on the GPU (needs a build with `--features cuda`).
         #[arg(long)]
         gpu: bool,
-        /// Guest ELF [default: the one embedded at build time].
+        /// Guest ELF [default: the one embedded at build time for --checker].
         #[arg(long)]
         elf: Option<PathBuf>,
+        #[command(flatten)]
+        checker_arg: CheckerArg,
         #[command(flatten)]
         env_args: public::EnvArgs,
         /// Testing: precheck and execute the guest, no proof; writes public/committed.bin.
@@ -151,6 +166,8 @@ enum Cmd {
         #[arg(long, requires = "groth16", value_name = "FILE")]
         groth16_vk: Option<PathBuf>,
         #[command(flatten)]
+        checker_arg: CheckerArg,
+        #[command(flatten)]
         env_args: public::EnvArgs,
         #[command(flatten)]
         challenge_arg: ChallengeArg,
@@ -163,6 +180,8 @@ enum Cmd {
         theorem: String,
         #[arg(long)]
         project: Option<PathBuf>,
+        #[command(flatten)]
+        checker_arg: CheckerArg,
         #[command(flatten)]
         env_args: public::EnvArgs,
         #[command(flatten)]
@@ -179,8 +198,11 @@ enum Cmd {
     },
     /// Print the guest program id (vkey) verifiers pin: the whitelist-mode `vm_vk` digest of the ELF.
     Vkey {
-        #[arg(long)]
+        /// An ELF to print the id of, instead of the embedded guest `--checker` selects.
+        #[arg(long, conflicts_with = "checker")]
         elf: Option<PathBuf>,
+        #[command(flatten)]
+        checker_arg: CheckerArg,
     },
     /// Decode a committed.bin into PublicStatement JSON.
     Decode { committed: PathBuf },
@@ -191,6 +213,8 @@ enum Cmd {
         witness: PathBuf,
         /// The guest's heap in bytes; 0 for no limit.
         heap_limit: u64,
+        #[arg(value_enum)]
+        checker: Checker,
     },
 }
 
@@ -212,6 +236,7 @@ fn run(cmd: Cmd) -> ExitCode {
             vkey,
             groth16: _,
             groth16_vk,
+            checker_arg,
             env_args,
             challenge_arg,
         } => {
@@ -226,6 +251,7 @@ fn run(cmd: Cmd) -> ExitCode {
                 vkey,
                 groth16_vk,
                 theorem,
+                checker: checker_arg.checker,
                 env_args,
                 verifier_challenge,
             });
@@ -238,6 +264,7 @@ fn run(cmd: Cmd) -> ExitCode {
             out,
             gpu,
             elf,
+            checker_arg,
             env_args,
             execute_only,
             groth16: _,
@@ -267,6 +294,7 @@ fn run(cmd: Cmd) -> ExitCode {
                 out,
                 gpu,
                 elf,
+                checker: checker_arg.checker,
                 env_args,
                 execute_only,
                 groth16: keys.map(|keys| groth16::Options { keys, setup }),
@@ -281,6 +309,7 @@ fn run(cmd: Cmd) -> ExitCode {
             challenge,
             theorem,
             project,
+            checker_arg,
             env_args,
             challenge_arg,
         } => (|| {
@@ -291,6 +320,7 @@ fn run(cmd: Cmd) -> ExitCode {
                 &theorem,
                 &env_args,
                 verifier_challenge,
+                checker_arg.checker,
             )?;
             print_statement(&e.statement)
         })(),
@@ -315,11 +345,19 @@ fn run(cmd: Cmd) -> ExitCode {
             );
             Ok(())
         })(),
-        Cmd::Vkey { elf } => (|| {
-            let elf = prove::load_elf(elf.as_deref())?;
+        Cmd::Vkey { elf, checker_arg } => (|| {
+            let given = elf.is_some();
+            let elf = checker_arg.checker.load_elf(elf.as_deref())?;
             let vkey = vkey::vkey_of_elf(&elf)?;
             println!("{vkey}");
             eprintln!("(BN254 form: {})", vkey::vkey_hash_bn254(&vkey)?);
+            if given {
+                // Both guests build to the same file name, so say which one this is.
+                match Checker::of_elf(&elf) {
+                    Some(c) => eprintln!("(this build's `--checker {}` guest)", c.name()),
+                    None => eprintln!("(not a guest embedded in this build)"),
+                }
+            }
             Ok(())
         })(),
         Cmd::Decode { committed } => (|| {
@@ -331,7 +369,8 @@ fn run(cmd: Cmd) -> ExitCode {
             request,
             witness,
             heap_limit,
-        } => precheck::check_in_process(&export, &request, &witness, heap_limit),
+            checker,
+        } => precheck::check_in_process(&export, &request, &witness, heap_limit, checker),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -356,13 +395,15 @@ fn verify_cmd(args: verify::VerifyArgs) -> ExitCode {
     if args.verifier_challenge.is_none() {
         eprintln!("warning: expecting a zero verifier challenge: this proof may be a replay");
     }
+    let checker = args.checker;
     match verify::run(args) {
         Ok(v) => {
             println!("theorem {} : {}", v.statement.target, v.target_type);
             print_statement(&v.statement).unwrap();
             println!(
-                "VERIFIED: `{}` has a proof accepted by the pinned checker",
-                v.statement.target
+                "VERIFIED: `{}` has a proof accepted by {}",
+                v.statement.target,
+                checker.accepted_by()
             );
             ExitCode::SUCCESS
         }
@@ -482,6 +523,65 @@ mod tests {
         // --theorem and --challenge are required.
         assert!(parse(&["prove", "MyProof.lean", "--challenge", "C.lean", nc]).is_err());
         assert!(parse(&["prove", "MyProof.lean", "--theorem", "T", nc]).is_err());
+    }
+
+    /// `--checker` defaults to the default guest everywhere, and takes only the two names.
+    #[test]
+    fn the_checker_is_nanoda_unless_asked() {
+        let nc = "--no-verifier-challenge";
+        let prove = [
+            "prove",
+            "P.lean",
+            "--theorem",
+            "T",
+            "--challenge",
+            "C.lean",
+            nc,
+        ];
+        let checker_of = |extra: &[&str]| match parse(&[&prove[..], extra].concat()).unwrap().cmd {
+            Cmd::Prove { checker_arg, .. } => checker_arg.checker,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(checker_of(&[]), Checker::Nanoda);
+        assert_eq!(checker_of(&["--checker", "nanoda"]), Checker::Nanoda);
+        assert_eq!(checker_of(&["--checker", "both"]), Checker::Both);
+        assert!(parse(&[&prove[..], &["--checker", "con-ron"]].concat()).is_err());
+
+        let verify = [
+            "verify",
+            "out/public",
+            "--theorem",
+            "T",
+            "--challenge",
+            "C.lean",
+            "--vkey",
+            "00",
+            nc,
+        ];
+        for (args, expected) in [
+            (vec![], Checker::Nanoda),
+            (vec!["--checker", "both"], Checker::Both),
+        ] {
+            match parse(&[&verify[..], &args[..]].concat()).unwrap().cmd {
+                Cmd::Verify { checker_arg, .. } => assert_eq!(checker_arg.checker, expected),
+                other => panic!("{other:?}"),
+            }
+        }
+        match parse(&["vkey", "--checker", "both"]).unwrap().cmd {
+            Cmd::Vkey { checker_arg, .. } => assert_eq!(checker_arg.checker, Checker::Both),
+            other => panic!("{other:?}"),
+        }
+        // `vkey` prints the id of one program: an ELF, or an embedded guest, not both.
+        assert!(parse(&["vkey", "--elf", "guest.elf"]).is_ok());
+        assert!(parse(&["vkey", "--elf", "guest.elf", "--checker", "both"]).is_err());
+        assert!(parse(&["vkey", "--elf", "guest.elf", "--checker", "nanoda"]).is_err());
+        match parse(&["statement", "C.lean", "--theorem", "T", "--checker", "both"])
+            .unwrap()
+            .cmd
+        {
+            Cmd::Statement { checker_arg, .. } => assert_eq!(checker_arg.checker, Checker::Both),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

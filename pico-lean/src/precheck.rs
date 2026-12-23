@@ -1,5 +1,5 @@
-//! Native fast-fail before proving: the statement crate's `check_export_binary`, the same code the
-//! guest runs, over the exact guest input. Nobody trusts its result; it only saves a long proof the
+//! Native fast-fail before proving: the check of the chosen guest (`Checker::check`), the same code
+//! the guest runs, over the exact guest input. Nobody trusts its result; it only saves a long proof the
 //! guest would reject.
 //!
 //! nanoda panics on ill-typed input and exits the process on some records (unsafe/partial
@@ -16,6 +16,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::{
+    checker::Checker,
     heapsim,
     stmt::{self, PublicStatement},
 };
@@ -56,15 +57,21 @@ fn gib(bytes: u64) -> f64 {
 #[cfg(feature = "test-faults")]
 pub const HANG_VAR: &str = "PICO_LEAN_PRECHECK_HANG";
 
+/// The guest input as the files `prove` wrote: what the child reads.
+pub struct Input<'a> {
+    pub export: &'a Path,
+    pub request: &'a Path,
+    pub witness: &'a Path,
+}
+
 /// Run [`check_in_process`] in a child and require it to produce `expected` within `limit`; past
 /// that the child is killed. The child's stderr (which can name private declarations) goes to
 /// `log` only.
 pub fn run(
-    export: &Path,
-    request: &Path,
-    witness: &Path,
+    input: Input<'_>,
     expected: &PublicStatement,
     heap_limit: u64,
+    checker: Checker,
     log: &Path,
     limit: Duration,
 ) -> Result<Estimate> {
@@ -72,8 +79,9 @@ pub fn run(
     let mut child = Command::new(exe);
     child
         .arg("__precheck")
-        .args([export, request, witness])
+        .args([input.export, input.request, input.witness])
         .arg(heap_limit.to_string())
+        .arg(checker.name())
         .stdin(Stdio::null())
         .stderr(std::fs::File::create(log)?);
     // A killed child has no exit code, so a timeout never reads as the heap exit below.
@@ -153,6 +161,7 @@ pub fn check_in_process(
     request: &Path,
     witness: &Path,
     heap_limit: u64,
+    checker: Checker,
 ) -> Result<()> {
     // Before the heap model starts, so a large input cannot end the child with the heap exit.
     #[cfg(feature = "test-faults")]
@@ -166,7 +175,7 @@ pub fn check_in_process(
     let export = std::fs::read(export)?;
     let request = stmt::decode_request(&std::fs::read(request)?)?;
     let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
-    let statement = stmt::check_export_binary(&request, &export, &witness)?;
+    let statement = checker.check(&request, &export, &witness)?;
     eprintln!("precheck passed");
     // Stop the model before the output below allocates.
     let stats = heapsim::stop();

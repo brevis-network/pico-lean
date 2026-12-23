@@ -44,10 +44,10 @@ The limits of each part are in the README's
 | Tools | `git`, `curl`, a C compiler reachable as `cc`, and `openssl` to draw a challenge value |
 | Rust | [rustup](https://rustup.rs); it fetches the nightly that the repository's `rust-toolchain` file names |
 | Lean | [elan](https://github.com/leanprover/elan) with `leanprover/lean4:v4.36.0`, exactly: no other version is accepted |
-| Disk | About 6.7 GB to install. Once `pico-lean` is installed, only the Lean toolchain (3.3 GB) and the binary are still needed. The first verification of a project also writes its public environment to a cache: 14 MB for Lean core, after 350 MB of temporary files |
+| Disk | About 6.8 GB to install. Once `pico-lean` is installed, only the Lean toolchain (3.3 GB) and the binary are still needed. The first verification of a project also writes its public environment to a cache: 14 MB for Lean core, after 350 MB of temporary files |
 | Memory | 1.1 GB at peak to verify a Challenge that imports only Lean core. The build needs more: its largest compiler process reaches 3.2 GB, and Cargo runs one per core |
 | Time | Install: about 2 minutes on 32 cores, most of it the build, which is about 11 CPU-minutes. First verification of a project that imports only Lean core: under a minute. Later ones: under 2 s |
-| Network | To install (about 1.3 GB) and to fetch a project's lake dependencies, if it has any. Verifying itself needs none |
+| Network | To install (about 1.4 GB) and to fetch a project's lake dependencies, if it has any. Verifying itself needs none |
 
 ## Install
 
@@ -67,8 +67,8 @@ cargo install --locked --path pico-lean
 verifier linked in, and puts it in `~/.cargo/bin`.
 
 Then fix the guest program id you will pin. The first command below takes it from the README's
-Install section. The last prints the id of the guest embedded in your build, which is the same
-value:
+Install section. The last prints the id of the default guest embedded in your build, which is the
+same value:
 
 ```sh
 VKEY=$(grep -oE '^0x[0-9a-f]{64}$' README.md | head -1)
@@ -228,11 +228,17 @@ out implicit arguments and does not expand definitions: what was proved is what 
 `committed.bin` from the directory; `statement.json` is informational and never read. For a
 Groth16 proof see the README's [Optional Groth16 wrap](README.md#optional-groth16-wrap).
 
+A proof made with `--checker both` is for the second guest program, in which con-ron and nanoda
+must both accept (README, [Two checkers](README.md#two-checkers)). Verify it with
+`--checker both` and with that guest's program id as `--vkey`: the second id of the README's
+Install section, which `pico-lean vkey --checker both` prints. Without `--checker both`,
+`verify` expects a proof of the default guest and refuses one of the second guest.
+
 ## Where each trusted value comes from
 
 | Value | Where it comes from |
 |---|---|
-| Guest program id | The README's Install section, at a commit of this repository you trust. `pico-lean vkey` prints the id of the guest embedded in your build, the committed `guest/elf/pico-lean-guest.elf`. To check that this ELF is what the source compiles to, rebuild it on Linux x86_64 (README, [Do I need to install Pico?](README.md#do-i-need-to-install-pico)); a build on macOS gives another id |
+| Guest program id | The README's Install section, at a commit of this repository you trust. `pico-lean vkey` prints the id of the default guest embedded in your build, the committed `guest/elf/pico-lean-guest.elf`. To check that this ELF is what the source compiles to, rebuild it on Linux x86_64 (README, [Do I need to install Pico?](README.md#do-i-need-to-install-pico)); a build on macOS gives another id |
 | Lean toolchain | `leanprover/lean4:v4.36.0` as elan downloads it from Lean's release server. `verify` requires the project's `lean-toolchain` to pin exactly this |
 | Library revisions | Your project's `lake-manifest.json`, and the compiled files Lake builds or downloads for those revisions (`lake exe cache get` for Mathlib). A downloaded cache is trusted as is. For the strictest check, build the dependencies from source and then pass `--refresh-env` (next section) |
 | `pico-lean` | Your own build of a commit you trust. `--locked` holds every crate to `Cargo.lock`; Pico is pinned by git revision in `pico-lean/Cargo.toml`. A proof from a build of another commit fails (exit 3 or 4) when the guest or the Pico revision differs |
@@ -277,10 +283,10 @@ statements (exit 5). Only exit 0 is an acceptance.
 
 | Exit | Output starts with | Meaning | What to do |
 |---|---|---|---|
-| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` or the challenge value is not 32 bytes of hex; your Lean project did not build or export; `--theorem` is not in your Challenge (`declaration … not found`); or, for Groth16, the backend could not run or read its key | Fix what the message names and run again |
-| 2 | `error:` and a usage line | A required argument is missing or unknown | Fix the command line |
-| 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than your `--vkey` | Check the id you pinned. If it is right, the proof was made by another program: reject it |
-| 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16, also a proof for another program id | Have the directory sent again; check that both sides built the same commit |
+| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` or the challenge value is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; `--theorem` is not in your Challenge (`declaration … not found`); or, for Groth16, the backend could not run or read its key | Fix what the message names and run again |
+| 2 | `error:`, then a usage line, or `[possible values: nanoda, both]` for `--checker` | A required argument is missing or unknown, or `--checker` has an unknown value | Fix the command line |
+| 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than your `--vkey`; for Groth16, the proof verifies under the id of the other `--checker`'s guest | Check the id you pinned. If it is right, the proof was made by another program: reject it |
+| 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16, also a proof for another program id, unless that id is the other `--checker`'s guest (exit 3) | Have the directory sent again; check that both sides built the same commit |
 | 5 | `REJECTED: the proof is valid but proves a different statement:` | A real proof of something else. The lines that follow name each field that differs | See below |
 
 Fields named at exit 5:

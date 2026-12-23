@@ -7,6 +7,8 @@ description = "Pico guest: checks a Lean export with nanoda_lib and commits the 
 
 # Built on its own by `cargo pico build`, outside the pico-lean workspace.
 [workspace]
+# The second guest (nanoda and con-ron); `cargo pico build` here still builds only this package.
+members = ["both"]
 
 [dependencies]
 # A git revision, not a path: the ELF (and so the program id) must not depend on where the

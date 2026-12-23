@@ -11,7 +11,7 @@ implements this table (case IDs match).
 | L0 | prover side: `lake build` / `leanexport` | no |
 | L1 | `pico-lean prove` native precheck | no |
 | L2 | guest: parse, Merkle / non-membership, kernel check, policy; panics, commits nothing | **yes** |
-| L3 | Pico verify inside `pico-lean verify`: bundle decode, `verify_compress`, committed-bytes binding (exit 4); with `--groth16`, gnark checks `proof.data` against the verifier's `--groth16-vk` with `--vkey` and the committed bytes as public inputs (all exit 4, so a wrong `--vkey` is exit 4 there, not V3; `tests/run_groth16.sh`) | **yes** |
+| L3 | Pico verify inside `pico-lean verify`: bundle decode, `verify_compress`, committed-bytes binding (exit 4); with `--groth16`, gnark checks `proof.data` against the verifier's `--groth16-vk` with `--vkey` and the committed bytes as public inputs (all exit 4, so a wrong `--vkey` is exit 4 there, not V3, except the id of the other `--checker`'s guest, which is named and is exit 3; `tests/run_groth16.sh`) | **yes** |
 | L4 | `pico-lean` statement compare: committed bytes == `PublicStatement::expected(...)` from the verifier's own Challenge + public env (`verify` exit 5; with `--execute-only` the runner compares `decode` with `statement`) | **yes** |
 | V3 | `pico-lean verify` vkey pin: bundle `vm_vk` == `--vkey` (exit 3) | **yes** |
 
@@ -51,7 +51,9 @@ same check natively; `diffdecl` lists declarations whose canonical digests diffe
 ## Shipped example proofs
 
 `examples/proofs.tsv` lists the proofs kept in `examples/<example>/proof/public` (made by
-`examples/regen-proofs.sh`). These cases only verify, so they are in the fast tier.
+`examples/regen-proofs.sh`). These cases only verify, so they are in the fast tier. The shipped
+proofs are the default guest's: these cases verify them without `--checker`, whatever
+`PL_CHECKER` is.
 
 | ID | Check | Expected |
 |---|---|---|
@@ -119,6 +121,8 @@ where this case is skipped.
 | N18 | proof bytes flipped at start / middle / end | S-P1 proof.bin | — | **L3** |
 | N19a | wrong `--vkey` | random hex | — | **V3** |
 | N19b | bundle `vm_vk` limb flipped (bincode body offset 8) | S-P1 bundle.bin | — | **V3** |
+| N26a | the proof verified as the other guest | S-P1 with `--checker` and `--vkey` of the other guest | — | **V3**, and the message names the guest the bundle is for |
+| N26b | `--vkey` and `--checker` of different guests | S-P1 with its own `--vkey` and the other `--checker` | — | exit 1: "--vkey and --checker disagree" |
 | N19c | proof from a guest that skips checking | evil guest ELF via `prove --elf` (planned) | — | **V3** |
 | N20a | bundle `vk_root` flipped (body offset 88) | S-P1 bundle.bin | — | **L3** |
 | N20b | bundle whitelist membership sibling flipped (body offset 204) | S-P1 bundle.bin | — | **L3** |
@@ -158,7 +162,8 @@ Driven with `--skip-precheck` and the raw export, so only the guest decides. The
 not produced by `scripts/`: #100 and #101 are the issues' own NDJSON reproducers, #95 is a Lean v4.36.0 export
 of a small inductive with its constructor's result universe rewritten to `imax 0 u`, and the others are T1's
 solution export with hand-written declarations appended. They are not committed; without `$EXP/U/` the runner
-reports these cases SKIP. Expected guest result after the
+reports these cases SKIP. U101b to U101d are three of the committed reproducers in
+`guest/statement/tests/upstream`, so they always run. Expected guest result after the
 block-staging policy (guest 0.1.1 and later):
 
 | id | fixture | issue | expected |
@@ -170,6 +175,9 @@ block-staging policy (guest 0.1.1 and later):
 | U94 | `U/i94-spoof` | #94 one-component name `«Quot.sound» : False` | L2 or H (private axiom) |
 | U68 | `U/i68-natadd` + `force-private:Nat.add` | #68 tampered `Nat.add` trusted by name | L2 (`KERNEL_NAMES` must be public) |
 | U96, U96u | `U/i96-defthm{,-use}` | #96 one object with `def` and `thm` | L2 |
+| U101b | `ctor_behind_def_101` | a constructor type behind a definition (the vendored nanoda alone accepts it) | L2 (staging) |
+| U101c | `ctor_behind_head_let_101` | the same behind a `let` in head position | L2 (staging) |
+| U101d | `block_type_without_parameter_in_container` | a block type handed to a container without its parameter | L2 (staging) |
 
 COMMIT = the guest committed a statement; there is no Challenge to compare with. COMMIT where L2 is expected is a
 BLOCKER.
@@ -240,6 +248,24 @@ untested) are re-run with the test-only `--fault force-private:<name>`, `force-p
 guest's binary form (the encoder keeps the format version and duplicate declarations, which the guest's decoder
 then refuses); the witness is still built from `--export` (`T1-solution`, of which the G15/G20 files are mutated
 copies), so the host never parses the raw file.
+
+## The second guest
+
+`PL_CHECKER=both run_matrix.sh ...` passes `--checker both` to every `prove`, `verify`, `statement`
+and `vkey` of the runner, so each case above except EP runs against the second guest (con-ron,
+then the default guest's check). The expected layers are the same: the second guest refuses everything the
+default guest refuses. `run_groth16.sh` takes `PL_CHECKER` the same way, and `bench/run.sh` takes
+`--checker`.
+
+`run_features.sh` covers the other direction, proofs Lean accepts. It dry-runs the twenty theorems
+of `fixtures/lean/Features`, each written to exercise one feature of a kernel checker, with each
+checker, and compares the verdicts and the reasons for the refusals with the table in the script:
+the default guest accepts 18 and the second guest 17 (it also refuses a proof that needs the proof
+of a private theorem unfolded).
+
+`guest/conron/tests` holds the second checker's own tests: con-ron on the inductive blocks of
+`guest/statement/tests/upstream` that Lean's kernel refuses, runs with a public environment, and
+the corpus tests over a directory of exports.
 
 ## Leak checks
 

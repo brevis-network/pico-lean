@@ -6,6 +6,12 @@ inside the Pico RISC-V guest. The prover keeps the Lean source, the proof terms 
 helper lemmas on their own machine. The verifier receives a succinct proof and a short public
 statement, and checks them against their own copy of the theorem statement.
 
+**Two kernel checkers.** `pico-lean` ships two guest programs, built on two Lean kernel checkers
+written independently of each other. The default guest checks a proof with nanoda_lib. The second
+guest, which `--checker both` selects, first checks every private declaration with
+[con-ron](https://github.com/leanprover/con-ron) and then runs the whole check of the default
+guest, so a proof passes only if both checkers accept it. See [Two checkers](#two-checkers).
+
 By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` checks it.
 **COMPRESS provides no zero-knowledge guarantee.** Both parties can opt into the
 [Groth16 wrap](#optional-groth16-wrap) with gnark. Read
@@ -111,6 +117,13 @@ Its program id is:
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
 
+It also embeds the second guest, `guest/elf/pico-lean-guest-both.elf`, which `--checker both`
+selects (see [Two checkers](#two-checkers)). `pico-lean vkey --checker both` prints its program id:
+
+```
+0x02e9962c266566ef4bbee9b377934fcb40bcc1ce138dff56644079163d523b4f
+```
+
 ### Do I need to install Pico?
 
 No, not to prove or verify: the Pico SDK is linked into `pico-lean`, and the guest ELF is embedded.
@@ -129,14 +142,23 @@ cargo pico install
 cd guest
 cargo pico build
 pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf
+
+cd both
+cargo pico build
+pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf
 ```
 
 `cargo pico build` writes `elf/riscv64im-pico-zkvm-elf`, and `pico-lean vkey --elf` must print the
-id above (Linux x86_64).
+id above (Linux x86_64). The last three lines do the same for the second guest, in `guest/both`:
+the build writes `elf/riscv64im-pico-zkvm-elf` there, and `vkey --elf` must print the second id
+above. With `--elf`, `vkey` also says on stderr which of the two embedded guests the file is, if
+either.
 
 The guest depends on `pico-sdk` by git revision, so the ELF does not depend on where the checkout
-lives. The committed ELF reproduces byte for byte on Linux x86_64; a build on macOS currently gives
+lives. The second guest takes `con-ron-core` by git revision in the same way. The committed ELF
+reproduces byte for byte on Linux x86_64; a build on macOS currently gives
 a different ELF and program id, so check reproducibility on Linux. To use a rebuilt ELF, copy it over `elf/pico-lean-guest.elf` and reinstall `pico-lean`.
+The same holds for the second guest and `elf/pico-lean-guest-both.elf`.
 
 ## Quick start
 
@@ -178,6 +200,22 @@ VC=0x$(openssl rand -hex 32)
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
 prints is what drives proving time and memory.
+
+For the second guest, add `--checker both` to all three commands and give `verify` the second
+program id:
+
+```sh
+pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
+  --verifier-challenge $VC --out out-both --checker both --execute-only
+pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
+  --verifier-challenge $VC --out out-both --checker both
+pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.lean \
+  --verifier-challenge $VC --checker both --vkey "$(pico-lean vkey --checker both)"
+```
+
+The first command is the dry run. Expect "executed: 3556526 cycle(s) in 1 chunk(s)" and "matches
+the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 4.7M
+cycles, 1 chunk(s)".
 
 ## Examples
 
@@ -231,6 +269,19 @@ GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with con
 85 GiB at concurrency 1. The EthLib GPU times include about 2.5 minutes of first public-environment
 export and precheck.
 
+With `--checker both` the guest runs longer, because con-ron checks every private declaration
+before nanoda does:
+
+| Example | Default guest: cycles (2^23 chunks) | `--checker both`: cycles (2^23 chunks) |
+|---|---|---|
+| `quick` | 1.41M (1) | 3.56M (1) |
+| `sum-list-reverse` | 133M (16) | 198M (24) |
+| `ethlib-smart-mov` | 580M (71) | 847M (102) |
+| `ethlib-nonce-reuse` | 510M (62) | 668M (81) |
+
+Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` peaks at 42 GB,
+against 33 GB with the default guest.
+
 Verify times assume the public environment is cached. The first run for a project also builds that
 cache: under a minute and about 1 GB for Lean core only; a few minutes and about 5 GB for each
 EthLib example (about 310,000 public leaves: EthLib plus the Mathlib modules its Challenge
@@ -240,6 +291,60 @@ On a 24 GB Apple Silicon Mac, use `--execute-only` and `verify` only. A full pro
 host with about 72 GB of RAM or more (below 95 GiB `prove` picks 2^22 chunks, which peak at about
 61 GiB at `--concurrency 1`), or a Linux host with an NVIDIA GPU; a 24 GB machine swaps heavily.
 See [Memory](#memory).
+
+## Two checkers
+
+`pico-lean` ships two guest programs. `--checker` selects one, on `prove`, `verify`, `statement`
+and `vkey`:
+
+| `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |
+|---|---|---|---|
+| `nanoda` (default) | nanoda | `0x001bbc3c76a4bff77618c86101117158318226e0077838727679fb195a86abc1` | `0x0ad3b1f3a05282b976e9fca02226135b18e34d5c22e096a167a9bb8e7146fa2d` |
+| `both` | con-ron and nanoda | `0x02e9962c266566ef4bbee9b377934fcb40bcc1ce138dff56644079163d523b4f` | `0xe2bb1aab753a92ade018d69529e8d96f1a182c26c45dd25c2e9250115a245e3d` |
+
+The second guest first checks every private declaration, and every `Quot` record of the export,
+with [con-ron](https://github.com/leanprover/con-ron), a Lean kernel checker written independently
+of nanoda (its `con-ron-core` crate, a dependency pinned to commit `204009c`). Then it runs the
+whole check of the default guest, unchanged: witness, policy, statement digest and nanoda. It
+commits a statement only if both pass. So it accepts nothing the default guest refuses, and its
+statement carries its own `checker_id`.
+
+Prover and verifier choose the same checker, and the verifier pins that guest's id. A proof that
+is for the other guest than the one `--vkey` names is refused with exit 3, for COMPRESS and for
+Groth16, and the message names the guest the proof is for. If the proof is for the guest `--vkey`
+names and `--checker` names the other one, the result is exit 1, and the message says that the
+two arguments disagree.
+
+**What it adds.** Every private declaration passes two independently written checkers, and
+con-ron's verdict depends neither on the default guest's staging rule nor on nanoda.
+`guest/statement/tests/upstream` holds twelve private inductive blocks that Lean's kernel
+refuses. The default guest refuses all twelve; five of them it refuses by its staging rule alone,
+because the vendored nanoda accepts them. con-ron refuses nine of the twelve for the block
+itself, those five included, before the staging rule and nanoda run
+(`guest/conron/tests/both.rs`). The exports of the other three carry no recursors for the block,
+which con-ron requires, and it refuses them for that.
+
+**What it costs.** About 2M cycles of fixed cost, 2M more when the export has `Quot` records, then
+con-ron's check of each private declaration on top of nanoda's. That is 1.3 to 3.4 times the
+default guest's cycles, the higher figures for proofs of a few million cycles (see
+[Expected cost](#expected-cost)), and about 9 GB more memory on a one-chunk CPU proof. The second
+ELF has three times the code of the first.
+
+**What it refuses.** Everything the default guest refuses, and every proof con-ron does not
+accept. con-ron never unfolds the proof of a theorem, so a proof that checks only by reducing the
+proof of a private theorem is refused; `decide` or `rfl` through recursion on a private
+`Acc`-like proof is an example. Of the twenty proofs in `tests/fixtures/lean/Features`, all of
+which Lean accepts, the default guest accepts 18 and the second guest 17
+(`tests/run_features.sh`). No zkVM proof is made for a refused Lean proof, and the dry run
+(`--execute-only`) shows the refusal before any proving.
+
+**What con-ron's own theorem covers.** con-ron comes with a consistency theorem proved in Lean.
+The theorem is about con-ron's own driver, which reads an NDJSON export, checks every record of
+it and uses con-ron's embedded pin list. The second guest calls con-ron's check on the private
+declarations and the `Quot` records only, with an empty pin list and its own reader of the binary
+export, so the theorem does not cover the second guest. The second guest's guarantee is the
+default guest's, with one more condition: con-ron at `204009c` accepted every private
+declaration. [ARCHITECTURE.md](ARCHITECTURE.md#the-second-guest) has the details.
 
 ## Prover
 
@@ -264,7 +369,8 @@ Building the Challenge runs its code on your machine: Lean executes `#eval`, `in
 you did not write (and the local modules it imports) as code before building it. Never pass a
 `--public-module` that is one of your private modules: its declarations would be hashed, unsalted,
 into the public-environment root. Prove only with the embedded guest or an `--elf` whose
-`pico-lean vkey` you checked.
+`pico-lean vkey` you checked. With `--checker both` every step below is the same, with the
+second guest and its check in the precheck (see [Two checkers](#two-checkers)).
 
 Steps, in order:
 
@@ -284,7 +390,10 @@ Steps, in order:
    stops before the guest runs, and nothing is proved (`--ignore-heap-estimate` runs the guest
    anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
    time. Only the heap limit gates proving; the cycle estimate is a guide, within about 10% on
-   the examples, but large literals can be underestimated by up to about 30%. `--execute-only`
+   the examples, but large literals can be underestimated by up to about 30%. The estimate is
+   fitted to the default guest. With `--checker both` it is within 12% from 35M cycles up and up
+   to 65% too high below that, on `quick`, `sum-list-reverse` and the feature proofs, and a proof
+   of several billion cycles costs about 25% more than it shows. `--execute-only`
    prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
    proved.
@@ -358,6 +467,10 @@ To choose the backend yourself, set exactly one of these. Docker is never chosen
 The backend handles private witness data. Use a dedicated key directory. No mode downloads keys
 or runs setup implicitly.
 
+With the second guest, pass `--checker both` to `prove` and `verify` as for COMPRESS, and pin
+`pico-lean vkey --checker both`. The keys belong to the circuit, not to the guest: one key
+directory serves both guests.
+
 For a local test in `examples/quick`, use a new key directory outside `public/`.
 The setup writes `pk`, `vk`, `ccs`, `manifest.json` and the Solidity verifier. Omit
 `--setup` on subsequent proofs to reuse these files for the same circuit and whitelist.
@@ -402,7 +515,8 @@ of the `pico-lean` binary if it is outside `PATH`.
 
 Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`; see
 Pico's [requirements](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
-GPU. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
+GPU. It takes `--gpu` on the dry run as well: `prove --execute-only` without it stops and asks for
+the flag. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
 Pico pins; Pico's `gpu-api` crate compiles them with `nvcc`.
 
 ```sh
@@ -437,6 +551,9 @@ CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 
 A 32 GB card fits every example above (29 GB used). Other cards are untested.
 
+With `--checker both` the card's use is the same, 29 GB, on `quick`, `sum-list-reverse` and
+`ethlib-nonce-reuse`; `ethlib-smart-mov` with it was not proved on a GPU.
+
 ### Memory
 
 Peak memory comes from the RISC-V phase: each chunk proved at once holds a full proving working
@@ -449,7 +566,8 @@ set, whose shape the whitelist fixes, so a CPU proof with many chunks peaks at a
 
 (measured on a 25-chunk guest with an earlier guest build. The peak is set by the per-chunk working
 set, not the cycle count, so the figures still hold; a guest with fewer chunks than the concurrency
-peaks lower, e.g. `quick` is one chunk.) The knobs:
+peaks lower, e.g. `quick` is one chunk.) The table is for the default guest; the second guest
+peaks about 9 GB higher on the one-chunk `quick`. The knobs:
 
 - `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. The default is the
   largest N up to 4 whose peak above, plus 10 GiB, fits in detected RAM: at 2^23, 1 below
@@ -487,9 +605,9 @@ Other commands:
 
 | Command | Prints |
 |---|---|
-| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--verifier-challenge 0x…] [--public-module M]...` | expected PublicStatement |
+| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--verifier-challenge 0x…] [--public-module M]... [--checker both]` | expected PublicStatement |
 | `pico-lean env-root Challenge.lean [--public-module M]...` | the public-environment root |
-| `pico-lean vkey [--elf path]` | the guest program id |
+| `pico-lean vkey [--elf path \| --checker both]` | the guest program id |
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
 
 Without `--verifier-challenge`, `statement` uses an all-zero challenge (as `--no-verifier-challenge`
@@ -524,8 +642,15 @@ the inductive shapes behind these three) and about eight accept-`False` bugs fix
 Any nanoda soundness bug is a bug of this tool, and its input is adversarial: a prover can
 hand-write an export.
 
+With `--checker both`, every private declaration is accepted by **con-ron at commit 204009c** as
+well as by nanoda_lib. A wrong acceptance then needs both checkers to accept the same
+declaration. It is still not the official Lean kernel's verdict; see
+[Two checkers](#two-checkers).
+
 **Trusted code.** nanoda_lib@7aa17cf with the vendored patch; the guest program (`guest`)
-and the `pico-lean-statement` crate (statement digest, Merkle tree, policy); Pico's prover, verifier
+and the `pico-lean-statement` crate (statement digest, Merkle tree, policy); with `--checker both`
+also `guest/both` and con-ron-core@204009c with its driver and reader in `guest/conron`, which can
+only add refusals; Pico's prover, verifier
 and shipped whitelist; `pico-lean verify`; your own Lean v4.36.0 toolchain, its `leanexport`, and the
 dependency revisions you build. Your project's `lakefile` and `lake-manifest.json` belong here too
 (lake runs the lakefile on your machine, and the manifest picks the dependencies you trust), as does
@@ -565,6 +690,9 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   single-constructor inductive family with indices),
   [nanoda_lib#87](https://github.com/ammkrn/nanoda_lib/issues/87) and
   [nanoda_lib#88](https://github.com/ammkrn/nanoda_lib/issues/88). Such a proof gets no COMPRESS proof; it is never wrongly accepted.
+- With `--checker both`, a proof must also pass con-ron, which never unfolds the proof of a
+  theorem, private ones included, and declines what it does not support. See
+  [Two checkers](#two-checkers).
 - A private inductive type is rejected if its type or constructor types contain a `let` value
   or a β-redex argument that mentions the type's own block, or if a type of the block occurs
   inside an index of a type of the block. Lean's kernel accepts some such types (in the index
@@ -591,6 +719,8 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   show it to the verifier who chose that challenge, and a proof made with `--no-verifier-challenge`
   can be shown to anyone.
 - The guest has about 1.9 GiB of memory: very large proof closures cannot be checked.
+- The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
+  with either checker.
 - Heavy computation must go through public lemmas. A direct kernel evaluation of a curve
   multiplication needs over 5 GiB under the guest's allocator; the precheck now rejects it in
   seconds (in the guest it ran out of heap after about 30 minutes).
@@ -610,3 +740,10 @@ Third-party code keeps its own license:
 - `tests/fixtures/comparator`: test projects from
   [leanprover/comparator](https://github.com/leanprover/comparator), Apache-2.0
   (`tests/fixtures/comparator/LICENSE`); see `tests/fixtures/comparator/SOURCE.md`.
+
+The second guest and `pico-lean` itself link the `con-ron-core` crate of
+[con-ron](https://github.com/leanprover/con-ron), Apache-2.0. Cargo fetches it from that
+repository at commit `204009c7a601a060ccbbfb5c823013f36bf48591` (`guest/conron/Cargo.toml`);
+none of its source is in this repository. The committed second ELF,
+`guest/elf/pico-lean-guest-both.elf`, contains it in compiled form; the license text is
+[LICENSE-APACHE](LICENSE-APACHE). con-ron has no `NOTICE` file at that commit.
