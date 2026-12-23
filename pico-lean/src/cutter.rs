@@ -368,7 +368,8 @@ impl<'t> Walk<'t> {
     }
 }
 
-fn within(e: &LeafEstimate, b: &Budgets) -> bool {
+/// Whether a leaf's estimate is within every budget.
+pub fn within(e: &LeafEstimate, b: &Budgets) -> bool {
     e.cycles <= b.cycles && e.heap <= b.heap.min(b.heap_alone) && e.rows.high <= b.row_limit
 }
 
@@ -459,22 +460,37 @@ pub fn leaves_at(t: &Table, m: &CostModel, b: &Budgets, cuts: &[usize]) -> Vec<L
         .collect()
 }
 
+/// The estimate of the leaf that establishes the private units at `units`.
+pub fn estimate(t: &Table, m: &CostModel, b: &Budgets, units: Range<usize>) -> LeafEstimate {
+    let mut walk = Walk::new(t);
+    let mut load = walk.begin();
+    for &unit in &t.private[units] {
+        walk.establish(&mut load, unit);
+    }
+    load.estimate(t, m, b)
+}
+
 /// Where to cut a leaf in two: the position, strictly inside it, that puts about half of its
-/// check work on either side. `None` for a leaf of one unit.
-pub fn halve(t: &Table, leaf: &Range<usize>) -> Option<usize> {
+/// check work on either side, or the nearest position to it that `allowed` admits. `None` when
+/// no position inside the leaf is allowed (a leaf of one unit has none).
+pub fn halve(t: &Table, leaf: &Range<usize>, allowed: impl Fn(usize) -> bool) -> Option<usize> {
     if leaf.len() < 2 {
         return None;
     }
     let bytes = |p: usize| t.units[t.private[p] as usize].check_bytes;
     let total: u64 = leaf.clone().map(bytes).sum();
     let mut before = 0;
+    let mut middle = leaf.end - 1;
     for p in leaf.start..leaf.end - 1 {
         before += bytes(p);
         if before * 2 >= total {
-            return Some(p + 1);
+            middle = p + 1;
+            break;
         }
     }
-    Some(leaf.end - 1)
+    (leaf.start + 1..leaf.end)
+        .filter(|&p| allowed(p))
+        .min_by_key(|&p| p.abs_diff(middle))
 }
 
 /// The estimated run of the aggregator over given leaves.
@@ -499,10 +515,15 @@ pub fn aggregator_estimate(leaves: u64, entries: u64) -> AggEstimate {
 /// The plan as the terminal shows it: one line per leaf with its estimated cycles, chunks, heap
 /// and global rows, then the aggregator and the total. No name and no count of declarations:
 /// both are private.
-pub fn describe(leaves: &[LeafEstimate], agg: &AggEstimate, b: &Budgets) -> Vec<String> {
+pub fn describe(
+    title: &str,
+    leaves: &[LeafEstimate],
+    agg: &AggEstimate,
+    b: &Budgets,
+) -> Vec<String> {
     use crate::prove::{cycles_per_chunk, millions};
     let mut out = vec![format!(
-        "split plan: {} leaf run(s) and one aggregator run; budget per leaf {} cycles, {} MiB heap",
+        "{title}: {} leaf run(s) and one aggregator run; budget per leaf {} cycles, {} MiB heap",
         leaves.len(),
         millions(b.cycles),
         b.heap >> 20
@@ -804,33 +825,29 @@ pub(crate) mod tests {
             }
             // Greedy: a leaf could not have taken the next unit as well.
             for pair in leaves.windows(2) {
-                let both = estimate_range(&t, &m, &b, pair[0].units.start..pair[1].units.start + 1);
+                let both = estimate(&t, &m, &b, pair[0].units.start..pair[1].units.start + 1);
                 assert!(!within(&both, &b), "round {round}");
             }
             assert_eq!(cut(&t, &m, &b).unwrap(), leaves);
         }
     }
 
-    fn estimate_range(t: &Table, m: &CostModel, b: &Budgets, r: Range<usize>) -> LeafEstimate {
-        let mut walk = Walk::new(t);
-        let mut load = walk.begin();
-        for &u in &t.private[r] {
-            walk.establish(&mut load, u);
-        }
-        load.estimate(t, m, b)
-    }
-
     #[test]
     fn a_leaf_is_halved_where_its_check_work_is() {
         let u = |bytes| -> (bool, u64, u64, u32, &'static [u32]) { (true, bytes, 0, 0, &[]) };
         let t = table(&[u(10), u(10), u(60), u(10), u(10)]);
-        assert_eq!(halve(&t, &(0..5)), Some(3));
-        assert_eq!(halve(&t, &(0..2)), Some(1));
-        assert_eq!(halve(&t, &(3..5)), Some(4));
+        let any = |_: usize| true;
+        assert_eq!(halve(&t, &(0..5), any), Some(3));
+        assert_eq!(halve(&t, &(0..2), any), Some(1));
+        assert_eq!(halve(&t, &(3..5), any), Some(4));
+        // Where the middle is not allowed, the nearest allowed position; the earlier of two.
+        assert_eq!(halve(&t, &(0..5), |p| p != 3), Some(2));
+        assert_eq!(halve(&t, &(0..5), |p| p == 1), Some(1));
+        assert_eq!(halve(&t, &(0..5), |_| false), None);
         // Both halves hold a unit even when the last unit has all the work.
         let t = table(&[u(0), u(0), u(100)]);
-        assert_eq!(halve(&t, &(0..3)), Some(2));
-        assert_eq!(halve(&t, &(2..3)), None);
+        assert_eq!(halve(&t, &(0..3), any), Some(2));
+        assert_eq!(halve(&t, &(2..3), any), None);
     }
 
     #[test]
@@ -845,7 +862,7 @@ pub(crate) mod tests {
             agg.cycles,
             AGG_CYCLES_BASE + 2 * AGG_CYCLES_PER_LEAF + 2 * AGG_CYCLES_PER_ENTRY
         );
-        let lines = describe(&estimates, &agg, &b);
+        let lines = describe("split plan", &estimates, &agg, &b);
         assert_eq!(lines.len(), 5);
         assert!(
             lines[0].starts_with("split plan: 2 leaf run(s)"),

@@ -11,10 +11,22 @@ use crate::{
     groth16, heapsim,
     layout::{self, Layout},
     lean::{self, Toolchain},
-    precheck, public, safety,
+    precheck, public, rows, safety, split,
     stmt::{self, GuestRequest, PublicStatement},
     vkey::{statement_json, vkey_of_bundle},
 };
+
+/// Whether a proof is made in one run of the guest, or in several parts: leaves that each check
+/// a segment of the private declarations, and an aggregator that ties them together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SplitMode {
+    /// One run when the precheck says it fits; several parts otherwise.
+    Auto,
+    /// Always one run.
+    Never,
+    /// Always several parts (testing).
+    Always,
+}
 
 pub struct ProveArgs {
     pub file: Option<PathBuf>,
@@ -34,6 +46,11 @@ pub struct ProveArgs {
     /// Seconds the native precheck may run before it is stopped.
     pub precheck_timeout: std::num::NonZeroU64,
     pub ignore_heap_estimate: bool,
+    /// `None`: one run, or the chained segments of `--segment-chunks` when one run does not fit.
+    pub split: Option<SplitMode>,
+    /// The budgets of one leaf: predicted cycles, and guest heap in MiB.
+    pub split_cycles: Option<std::num::NonZeroU64>,
+    pub split_heap_mib: Option<std::num::NonZeroU64>,
     pub faults: Vec<String>,
     /// Chunk/recursion proofs in flight at once (memory knob); `None` = Pico's default.
     pub concurrency: Option<std::num::NonZeroUsize>,
@@ -261,12 +278,62 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     let chunk_log2 = a
         .chunk_size_log2
         .unwrap_or_else(|| default_chunk_log2(mem_gib));
-    let can_auto_segment = !a.skip_precheck
+    if a.split.is_some() {
+        ensure!(
+            a.checker == Checker::Nanoda,
+            "--split is for the default checker: a proof made in several parts is checked by \
+             nanoda alone, and `--checker both` has no leaf or aggregator"
+        );
+    }
+    let can_auto_segment = a.split.is_none()
+        && !a.skip_precheck
         && a.segment_chunks > 0
         && a.faults.is_empty()
         && a.checker == Checker::Nanoda;
+    // `Some`: the proof is checked, and later proved, in several parts.
+    let mut split_reason = None;
     if a.skip_precheck {
+        ensure!(
+            a.split != Some(SplitMode::Always),
+            "--split always needs the native check: leave out --skip-precheck"
+        );
         eprintln!("warning: --skip-precheck: going to the guest without the native check");
+    } else if a.split == Some(SplitMode::Always) {
+        split_reason = Some("--split always");
+    } else if let Some(mode) = a.split {
+        eprintln!("native precheck (nanoda, same checker as the guest)");
+        let heap = heapsim::guest_heap_bytes(&elf)?;
+        let expected = expected.as_ref().context("no expected statement")?;
+        let limit = if a.ignore_heap_estimate { 0 } else { heap };
+        let outcome = precheck::run(
+            precheck::Input {
+                export: &guest_bin_path,
+                request: &request_path,
+                witness: &witness_path,
+            },
+            expected,
+            limit,
+            a.checker,
+            &out.private("precheck.log"),
+            std::time::Duration::from_secs(a.precheck_timeout.get()),
+        )?;
+        if mode == SplitMode::Never {
+            // One run or none: a check over the heap is an error.
+            outcome.in_one_run(limit)?;
+        }
+        if let precheck::Outcome::Passed(estimate) = &outcome {
+            report_estimate(
+                estimate,
+                elements[2].len() as u64,
+                heap,
+                chunk_log2,
+                !a.execute_only,
+                wrap.is_some(),
+            );
+        }
+        if mode == SplitMode::Auto {
+            split_reason = one_run_does_not_fit(&outcome, elements[2].len() as u64, chunk_log2);
+        }
     } else if !can_auto_segment {
         eprintln!(
             "native precheck ({})",
@@ -277,6 +344,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         );
         let heap = heapsim::guest_heap_bytes(&elf)?;
         let expected = expected.as_ref().context("no expected statement")?;
+        let limit = if a.ignore_heap_estimate { 0 } else { heap };
         let estimate = precheck::run(
             precheck::Input {
                 export: &guest_bin_path,
@@ -284,11 +352,12 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                 witness: &witness_path,
             },
             expected,
-            if a.ignore_heap_estimate { 0 } else { heap },
+            limit,
             a.checker,
             &out.private("precheck.log"),
             std::time::Duration::from_secs(a.precheck_timeout.get()),
-        )?;
+        )?
+        .in_one_run(limit)?;
         report_estimate(
             &estimate,
             elements[2].len() as u64,
@@ -360,7 +429,70 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             wrap.is_some(),
         );
     }
-
+    if let Some(reason) = split_reason {
+        eprintln!("checking the proof in several parts: {reason}");
+        let expected = expected.as_ref().context("no expected statement")?;
+        #[cfg(feature = "test-faults")]
+        let (cuts, corrupt_leaf) = (
+            crate::witness::faults::split_at(&a.faults)?,
+            crate::witness::faults::leaf_witness_flip(&a.faults)?,
+        );
+        #[cfg(not(feature = "test-faults"))]
+        let (cuts, corrupt_leaf) = (None, None);
+        let jobs = a.threads.map_or_else(
+            || std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+            |n| n.get(),
+        );
+        let checked = split::run(&split::RunArgs {
+            dir: &out.private("split"),
+            export_bin: &guest_bin_path,
+            request_bin: &request_path,
+            witness_bin: &witness_path,
+            guest_export: &guest_export,
+            binary_len: elements[2].len() as u64,
+            tree: &tree,
+            request: &request,
+            expected,
+            // The leaf guest is the unsplit guest with one more class of declaration, linked
+            // the same way: until its ELF exists, its heap is taken to be this guest's.
+            guest_heap: heapsim::guest_heap_bytes(&elf)?,
+            enforce_heap: !a.ignore_heap_estimate,
+            cycles: a.split_cycles.map(|n| n.get()),
+            heap_mib: a.split_heap_mib.map(|n| n.get()),
+            chunk_log2,
+            limit: std::time::Duration::from_secs(a.precheck_timeout.get()),
+            jobs,
+            cuts,
+            corrupt_leaf,
+        })?;
+        // From here on a split proof needs the leaf and aggregator guests, which this build
+        // does not have: `--execute-only` would run each leaf's input (`LeafInput::elements`)
+        // and then `checked.request` in the emulator, and a proof would prove the leaves, then
+        // the aggregator over their roots.
+        let parts = checked.leaves.len();
+        ensure!(
+            a.execute_only,
+            "this proof needs {parts} leaf proof(s) and an aggregator proof, and this build \
+             cannot make them yet: it checks a split natively only. Every leaf and the \
+             aggregator accept the proof natively (plan in {}, private). Nothing was proved. \
+             --split never proves in one run where one run fits",
+            out.private("split").join(split::PLAN).display()
+        );
+        let committed = checked.statement.encode();
+        std::fs::write(out.public(layout::COMMITTED), &committed)?;
+        write_statement_json(&out, &checked.statement, None)?;
+        eprintln!(
+            "the leaf and aggregator guests were not executed: this build checks a split \
+             natively only"
+        );
+        println!(
+            "checked in {parts} leaf run(s) and an aggregator run, natively: they accept a \
+             statement for `{}`; matches the challenge's: {}",
+            checked.statement.target,
+            committed == expected.encode()
+        );
+        return Ok(());
+    }
     let mut stdin = Stdin::new();
     for e in &elements {
         stdin.write_bytes(e);
@@ -569,6 +701,28 @@ const CPU_SETUP_MS: u64 = 700_000;
 const CPU_MS_PER_CHUNK: u64 = 20_000;
 /// The Pico wrap phases plus gnark proving with existing keys, on a CPU host.
 const GROTH16_WRAP_MS: u64 = 120_000;
+
+/// Under `--split auto`: why the proof is checked in several parts, or `None` when one run of
+/// the guest fits: the check stays within the guest's heap, and even the high end of the
+/// estimate of its global rows is within the limit of one proof.
+fn one_run_does_not_fit(
+    outcome: &precheck::Outcome,
+    export_bytes: u64,
+    chunk_log2: u8,
+) -> Option<&'static str> {
+    match outcome {
+        precheck::Outcome::OutOfHeap => Some("one run would not fit the guest's heap"),
+        precheck::Outcome::Passed(e) => {
+            let band = rows::NANODA_GUEST.estimate(
+                predicted_cycles(e, export_bytes),
+                e.heap_peak,
+                chunk_log2,
+            );
+            (band.outlook(rows::LIMIT) != rows::Outlook::Fits)
+                .then_some("the global rows of one run may not fit one proof")
+        }
+    }
+}
 
 fn predicted_cycles(e: &precheck::Estimate, export_bytes: u64) -> u64 {
     (e.bytes as f64 * CYCLES_PER_ALLOC_BYTE + export_bytes as f64 * CYCLES_PER_EXPORT_BYTE) as u64
@@ -978,6 +1132,22 @@ mod tests {
         }
         std::fs::write(&path, meta).unwrap();
         super::read_export(&path).unwrap();
+    }
+
+    #[test]
+    fn auto_splits_when_one_run_is_over_the_heap_or_may_be_over_the_row_limit() {
+        use crate::precheck::{Estimate, Outcome};
+        let fits = |bytes: u64, heap_peak: u64| {
+            super::one_run_does_not_fit(&Outcome::Passed(Estimate { heap_peak, bytes }), 0, 23)
+        };
+        // 10.3 cycles a requested byte: 6 G cycles fit one proof, 9 G may not.
+        assert_eq!(fits(6_000_000_000 * 10 / 103, 1 << 30), None);
+        assert!(fits(9_000_000_000 * 10 / 103, 1 << 30)
+            .unwrap()
+            .contains("global rows"));
+        assert!(super::one_run_does_not_fit(&Outcome::OutOfHeap, 0, 23)
+            .unwrap()
+            .contains("heap"));
     }
 
     #[test]

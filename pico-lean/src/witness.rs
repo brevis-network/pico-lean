@@ -53,6 +53,32 @@ pub mod faults {
         faults.iter().any(|f| f.starts_with("no-expect:"))
     }
 
+    /// `split-at:<p>,<q>,...`: check the proof in several parts, with a new leaf starting at each
+    /// of these positions of the private units in checked order, whatever the budgets say.
+    pub fn split_at(faults: &[String]) -> Result<Option<Vec<usize>>> {
+        let Some(list) = faults.iter().find_map(|f| f.strip_prefix("split-at:")) else {
+            return Ok(None);
+        };
+        list.split(',')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.parse().with_context(|| format!("split-at: `{p}`")))
+            .collect::<Result<Vec<usize>>>()
+            .map(Some)
+    }
+
+    /// `leaf-witness-flip:<p>`: flip a byte of the witness of the leaf that starts at position
+    /// `p`, after the host has built it.
+    pub fn leaf_witness_flip(faults: &[String]) -> Result<Option<usize>> {
+        faults
+            .iter()
+            .find_map(|f| f.strip_prefix("leaf-witness-flip:"))
+            .map(|p| {
+                p.parse()
+                    .with_context(|| format!("leaf-witness-flip: `{p}`"))
+            })
+            .transpose()
+    }
+
     /// A declaration's structured key, looked up by its display name in `export` (so numeric
     /// components such as `_private.M.0.f` resolve); falls back to the all-string spelling.
     fn key_of(export: &[u8], name: &str) -> Vec<u8> {
@@ -161,6 +187,8 @@ pub mod faults {
         match kind {
             // applied before/instead of pruning, or to the expected statement
             "forge-env" | "force-private" | "force-public" | "raw-export" | "no-expect" => {}
+            // applied to the split of the proof into leaves
+            "split-at" | "leaf-witness-flip" => {}
             "env-root" => req.public_env_root = crate::public::decode32(arg)?,
             "whitelist-add" => {
                 let mut extra = stmt::axiom_whitelist_from(export, &[arg])?;

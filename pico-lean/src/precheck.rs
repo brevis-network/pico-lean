@@ -47,7 +47,7 @@ pub struct Estimate {
 }
 
 impl Estimate {
-    fn parse(line: &str) -> Option<Self> {
+    pub(crate) fn parse(line: &str) -> Option<Self> {
         let mut e = Estimate {
             heap_peak: 0,
             bytes: 0,
@@ -80,6 +80,48 @@ pub struct Input<'a> {
     pub witness: &'a Path,
 }
 
+/// How a precheck that did not reject the proof ended.
+#[derive(Clone, Copy, Debug)]
+pub enum Outcome {
+    /// The check passed, for the expected statement.
+    Passed(Estimate),
+    /// The check takes more than the guest's heap under the guest's allocator.
+    OutOfHeap,
+}
+
+impl Outcome {
+    /// The estimate of a check that fits one run of the guest, whose heap is `heap_limit`
+    /// bytes; a check over the heap is an error.
+    pub fn in_one_run(self, heap_limit: u64) -> Result<Estimate> {
+        match self {
+            Outcome::Passed(estimate) => Ok(estimate),
+            Outcome::OutOfHeap => bail!(
+                "{}, or pass --split auto to have it checked in several parts",
+                OverHeap(heap_limit)
+            ),
+        }
+    }
+}
+
+/// The error of a check over the guest's heap of this many bytes: what [`run_bytes`] returns,
+/// and what [`run`] turns into [`Outcome::OutOfHeap`].
+#[derive(Debug)]
+pub struct OverHeap(pub u64);
+
+impl std::fmt::Display for OverHeap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the guest would run out of heap: checking this proof natively takes more than the \
+             guest's {:.2} GiB under the guest's allocator. Nothing was proved; pass \
+             --ignore-heap-estimate to run the guest anyway",
+            gib(self.0)
+        )
+    }
+}
+
+impl std::error::Error for OverHeap {}
+
 /// Run [`check_in_process`] in a child and require it to produce `expected` within `limit`; past
 /// that the child is killed. The child's stderr (which can name private declarations) goes to
 /// `log` only.
@@ -90,13 +132,18 @@ pub fn run(
     checker: Checker,
     log: &Path,
     limit: Duration,
-) -> Result<Estimate> {
-    Ok(run_bytes(input, &expected.encode(), heap_limit, checker, log, limit)?.estimate)
+) -> Result<Outcome> {
+    match run_bytes(input, &expected.encode(), heap_limit, checker, log, limit) {
+        Ok(profiled) => Ok(Outcome::Passed(profiled.estimate)),
+        Err(e) if e.is::<OverHeap>() => Ok(Outcome::OutOfHeap),
+        Err(e) => Err(e),
+    }
 }
 
 /// Run [`check_in_process`] in a child and require its committed bytes to equal
 /// `expected_committed`. Works for both single-proof [`PublicStatement`] and chained
 /// [`stmt::SegmentStatement`] runs, and returns per-private-unit allocation bytes when profiled.
+/// A check over the heap is the error [`OverHeap`].
 pub fn run_bytes(
     input: Input<'_>,
     expected_committed: &[u8],
@@ -126,12 +173,7 @@ pub fn run_bytes(
         );
     };
     if status.code() == Some(heapsim::EXIT_OUT_OF_HEAP) {
-        bail!(
-            "the guest would run out of heap: checking this proof natively takes more than the \
-             guest's {:.2} GiB under the guest's allocator. Nothing was proved; pass \
-             --ignore-heap-estimate to run the guest anyway",
-            gib(heap_limit)
-        );
+        return Err(OverHeap(heap_limit).into());
     }
     if !status.success() {
         bail!(
@@ -165,7 +207,7 @@ pub fn run_bytes(
 
 /// The command's exit status and stdout, or `None` if it was still running at `limit` and was
 /// killed. The end of its stdout is what signals the exit.
-fn output_within(
+pub(crate) fn output_within(
     cmd: &mut Command,
     limit: Duration,
 ) -> std::io::Result<Option<(ExitStatus, Vec<u8>)>> {

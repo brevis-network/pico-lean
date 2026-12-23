@@ -9,14 +9,18 @@ mod gnark_build;
 mod groth16;
 mod heapsim;
 mod layout;
+mod leaf;
 mod lean;
 mod precheck;
 mod pretty;
+mod profile;
 mod prove;
 mod public;
 mod rows;
 mod safety;
+mod split;
 mod stmt;
+mod table;
 mod verify;
 mod vkey;
 mod witness;
@@ -104,6 +108,18 @@ enum Cmd {
         /// Run the guest even when the precheck estimates it would run out of heap.
         #[arg(long)]
         ignore_heap_estimate: bool,
+        /// Check, and later prove, in several parts: `auto` when one run would not fit, `never`
+        /// (one run or nothing), or `always` (testing). Without it a proof that does not fit one
+        /// run is chained in segments (`--segment-chunks`). This build checks a split natively
+        /// and cannot prove it yet.
+        #[arg(long, value_enum, value_name = "WHEN", conflicts_with = "checker")]
+        split: Option<prove::SplitMode>,
+        /// Budget of predicted guest cycles per part [default: 6000000000].
+        #[arg(long, value_name = "CYCLES")]
+        split_cycles: Option<std::num::NonZeroU64>,
+        /// Budget of guest heap per part, in MiB [default: 85% of the guest's heap].
+        #[arg(long, value_name = "MIB")]
+        split_heap_mib: Option<std::num::NonZeroU64>,
         /// Testing (`test-faults` builds only): corrupt the guest input, `<kind>:<arg>`.
         #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
         faults: Vec<String>,
@@ -196,6 +212,19 @@ enum Cmd {
         #[arg(value_enum)]
         checker: Checker,
     },
+    #[command(name = "__profile", hide = true)]
+    Profile {
+        export: PathBuf,
+        request: PathBuf,
+        witness: PathBuf,
+        out: PathBuf,
+    },
+    #[command(name = "__leaf-precheck", hide = true)]
+    LeafPrecheck {
+        dir: PathBuf,
+        /// The leaf guest's heap in bytes; 0 for no limit.
+        heap_limit: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -248,6 +277,9 @@ fn run(cmd: Cmd) -> ExitCode {
             skip_precheck,
             precheck_timeout,
             ignore_heap_estimate,
+            split,
+            split_cycles,
+            split_heap_mib,
             faults,
             concurrency,
             threads,
@@ -275,6 +307,9 @@ fn run(cmd: Cmd) -> ExitCode {
             skip_precheck,
             precheck_timeout,
             ignore_heap_estimate,
+            split,
+            split_cycles,
+            split_heap_mib,
             faults,
         }),
         Cmd::Statement {
@@ -356,6 +391,13 @@ fn run(cmd: Cmd) -> ExitCode {
             heap_limit,
             checker,
         } => precheck::check_in_process(&export, &request, &witness, heap_limit, checker),
+        Cmd::Profile {
+            export,
+            request,
+            witness,
+            out,
+        } => profile::profile_in_process(&export, &request, &witness, &out),
+        Cmd::LeafPrecheck { dir, heap_limit } => leaf::check_in_process(&dir, heap_limit),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -459,6 +501,40 @@ mod tests {
         // --theorem and --challenge are required.
         assert!(parse(&["prove", "MyProof.lean", "--challenge", "C.lean"]).is_err());
         assert!(parse(&["prove", "MyProof.lean", "--theorem", "T"]).is_err());
+    }
+
+    #[test]
+    fn split_flags() {
+        let base = ["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"];
+        type Flags = (Option<prove::SplitMode>, Option<u64>, Option<u64>);
+        let split = |opts: &[&str]| -> Result<Flags, clap::Error> {
+            match parse(&[&base[..], opts].concat())?.cmd {
+                Cmd::Prove {
+                    split,
+                    split_cycles,
+                    split_heap_mib,
+                    ..
+                } => Ok((
+                    split,
+                    split_cycles.map(|n| n.get()),
+                    split_heap_mib.map(|n| n.get()),
+                )),
+                other => panic!("{other:?}"),
+            }
+        };
+        use prove::SplitMode::{Always, Auto, Never};
+        assert_eq!(split(&[]).unwrap(), (None, None, None));
+        assert_eq!(split(&["--split", "never"]).unwrap().0, Some(Never));
+        assert_eq!(split(&["--split", "always"]).unwrap().0, Some(Always));
+        assert_eq!(split(&["--split", "auto"]).unwrap().0, Some(Auto));
+        assert!(split(&["--split", "sometimes"]).is_err());
+        assert!(split(&["--split", "auto", "--checker", "both"]).is_err());
+        assert_eq!(
+            split(&["--split-cycles", "20000000", "--split-heap-mib", "512"]).unwrap(),
+            (None, Some(20_000_000), Some(512))
+        );
+        assert!(split(&["--split-cycles", "0"]).is_err());
+        assert!(split(&["--split-heap-mib", "0"]).is_err());
     }
 
     #[test]
