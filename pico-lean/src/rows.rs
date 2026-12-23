@@ -169,8 +169,9 @@ pub struct Executed {
 
 /// Every emulator option of a whitelist-mode prover, as Pico's SDK states them for
 /// `ProverBuilder::execute_chunked`. They decide where chunks end, and so the count:
-/// `tests::chunks_as_the_sdk_does` holds them to the SDK's.
-fn emulator_opts(chunk_size: u32) -> EmulatorOpts {
+/// `tests::chunks_as_the_sdk_does` holds them to the SDK's. Whatever else in this crate runs
+/// the emulator itself takes them from here, so that there is one copy to hold.
+pub(crate) fn emulator_opts(chunk_size: u32) -> EmulatorOpts {
     EmulatorOpts {
         chunk_size,
         chunk_batch_size: 1,
