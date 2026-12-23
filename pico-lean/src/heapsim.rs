@@ -212,11 +212,18 @@ impl Model {
                 return true;
             }
         }
-        let ok = self.alloc(new, align, new_host);
-        if ok {
-            self.dealloc(old, old_host);
+        let bump = self.bump;
+        if !self.alloc(new, align, new_host) {
+            return false;
         }
-        ok
+        if self.bump == bump {
+            self.dealloc(old, old_host);
+        } else {
+            // A fresh guest block is now last. Freeing the old one must not clear
+            // that marker when the host grew in place (old_host == new_host).
+            self.recycle(old_len);
+        }
+        true
     }
 }
 
@@ -447,6 +454,19 @@ mod tests {
         assert_eq!(m.bump, 208 + 4096);
         assert!(m.realloc(97, 3, 200, 8, 5));
         assert_eq!(m.bump, 208 + 4096 + 200);
+    }
+
+    #[test]
+    fn guest_growth_does_not_depend_on_whether_the_host_moves_the_block() {
+        for new_host in [1, 3] {
+            let mut m = Model::new();
+            assert!(m.alloc(8, 8, 1));
+            assert!(m.alloc(8, 8, 2));
+            // Only the host can grow block 1 in place. Its new guest block is now last.
+            assert!(m.realloc(8, 1, 16, 8, new_host));
+            assert!(m.realloc(16, new_host, 32, 8, new_host));
+            assert_eq!(m.bump, 8 + 8 + 32);
+        }
     }
 
     #[test]
