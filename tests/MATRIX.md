@@ -48,6 +48,21 @@ same check natively; `diffdecl` lists declarations whose canonical digests diffe
 | P10 | Challenge-local def written out in both the Challenge and the solution module (old T2 layout) | T2dup/MyProof.lean | cli | ACCEPT (measured: the closure names `Bar.sumList`, `.match_1`, `._f` carry no module name, and the statement digest equals T2's with the shared `Defs` module; only `_private` and hygienic names would carry one) |
 | C06, C14, C16–C18, C20 | comparator positives | see section C | cli | ACCEPT |
 
+## Shipped example proofs
+
+`examples/proofs.tsv` lists the proofs kept in `examples/<example>/proof/public` (made by
+`examples/regen-proofs.sh`). These cases only verify, so they are in the fast tier.
+
+| ID | Check | Expected |
+|---|---|---|
+| EP:\<example\> | `verify` the shipped proof against the example's own Challenge, with the listed verifier challenge and the program id the README states | ACCEPT (V3: the guest and its id changed and the proofs were not regenerated) |
+
+An example with lake dependencies that are not fetched is reported SKIP. `cargo test` covers every
+listed proof without Lean (`shipped_example_proofs_verify_under_the_readme_program_id`): the proof
+check under the README's id, the committed theorem, challenge and checker, and the digest of the
+example's inputs that `proofs.tsv` records, so an edited Challenge or manifest fails there even
+where this case is skipped.
+
 ## Negative cases
 
 | ID (cli / bypass) | Case | Input | First reject (cli) | Trusted reject |

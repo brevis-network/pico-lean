@@ -478,13 +478,16 @@ that embeds the new guest: `examples/regen-proofs.sh` proves every example liste
 four proofs in about 10 minutes on one card. A shipped proof also goes stale when its example's
 Challenge, another `.lean` file beside it except the proof file, its lakefile, `lean-toolchain` or
 `lake-manifest.json` changes: `proofs.tsv` records a digest of those files for each proof, and the
-script writes it.
+script writes it. `cargo test` fails when the id or any of those files changed. The matrix cases
+EP fail when a proof no longer verifies: another id, another statement or another public
+environment.
 
 ## Tests
 
 - **Unit tests:** `cargo test` at the repository root runs the CLI's tests and the statement crate's
   tests (`guest/statement/src/tests.rs` and `guest/statement/tests/`, whose `upstream/` directory holds
-  reproducers of nanoda upstream issues).
+  reproducers of nanoda upstream issues). One CLI test checks every shipped example proof against
+  the program id the README states and against the recorded digest of its example's inputs.
 - **Test matrix:** [`tests/MATRIX.md`](tests/MATRIX.md) lists every positive and negative case and
   the layer that must reject it; `tests/run_matrix.sh` drives them through the CLI and needs a
   `pico-lean` built with `--features test-faults` (below).

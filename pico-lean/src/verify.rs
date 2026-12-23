@@ -394,6 +394,143 @@ mod tests {
         assert_eq!(read(d.path(), "ok").unwrap(), b"x");
     }
 
+    /// The digest `examples/regen-proofs.sh` records in `examples/proofs.tsv` for the files a
+    /// shipped proof was made from: SHA-256 over the `sha256sum` lines, in byte order of the
+    /// paths, of `lean-toolchain`, `lakefile.toml`, a `lake-manifest.json` that lists packages,
+    /// and every `.lean` file of the example except the proof file.
+    fn example_inputs_digest(dir: &Path, proof: &str) -> String {
+        use sha2::{Digest, Sha256};
+        fn lean_files(dir: &Path, rel: &str, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                let path = if rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if entry.file_type().unwrap().is_dir() {
+                    if name != ".lake" {
+                        lean_files(&entry.path(), &path, out);
+                    }
+                } else if name.ends_with(".lean") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = vec!["lean-toolchain".to_string()];
+        if dir.join("lakefile.toml").is_file() {
+            files.push("lakefile.toml".into());
+        }
+        let manifest = std::fs::read_to_string(dir.join("lake-manifest.json")).unwrap_or_default();
+        if manifest.contains("\"url\"") {
+            files.push("lake-manifest.json".into());
+        }
+        lean_files(dir, "", &mut files);
+        files.retain(|f| f != proof);
+        files.sort();
+        files.dedup();
+        let mut lines = String::new();
+        for f in &files {
+            let bytes = std::fs::read(dir.join(f)).unwrap();
+            lines += &format!("{}  {f}\n", hex::encode(Sha256::digest(&bytes)));
+        }
+        hex::encode(Sha256::digest(lines.as_bytes()))
+    }
+
+    /// Every proof listed in `examples/proofs.tsv` is current. It passes the proof check under the
+    /// program id the README states, commits the listed theorem and verifier challenge and this
+    /// source's checker id, and was made from the example's files as they are now. The guide's
+    /// command for it names that theorem and passes that challenge value. The comparison with
+    /// the Challenge's statement needs Lean: `tests/run_matrix.sh`, cases EP.
+    #[test]
+    fn shipped_example_proofs_verify_under_the_readme_program_id() {
+        const REGENERATE: &str = "regenerate the proofs with examples/regen-proofs.sh";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        let is_id = |l: &&str| l.len() == 66 && normalize_vkey(l).is_ok_and(|id| id == **l);
+        let id = readme
+            .lines()
+            .find(is_id)
+            .expect("README.md states the program id on a line of its own");
+        let guide = std::fs::read_to_string(root.join("VERIFYING.md")).unwrap();
+        // The guide word by word: a command's flag is followed by its value.
+        let words: Vec<&str> = guide.split_whitespace().collect();
+        let mut listed = Vec::new();
+        let manifest = std::fs::read_to_string(root.join("examples/proofs.tsv")).unwrap();
+        let rows = manifest
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let mut checked = 0;
+        for row in rows {
+            let [example, theorem, _challenge, proof, vc, inputs] =
+                row.split('\t').collect::<Vec<_>>()[..]
+            else {
+                panic!("examples/proofs.tsv: expected 6 tab-separated fields in `{row}`")
+            };
+            let example_dir = root.join("examples").join(example);
+            let dir = example_dir.join("proof/public");
+            let committed = read(&dir, layout::COMMITTED).unwrap();
+            if let Err(e) = verify_compress(&dir, id.to_string(), &committed) {
+                panic!("{example}: {e}\n{REGENERATE}");
+            }
+            let committed = PublicStatement::decode(&committed).unwrap();
+            assert_eq!(committed.target, theorem, "{example}");
+            assert_eq!(
+                committed.verifier_challenge,
+                public::decode32(vc).unwrap(),
+                "{example}"
+            );
+            assert_eq!(
+                committed.checker_id,
+                stmt::checker_id(),
+                "{example}: the proof is from another version of the checker; {REGENERATE}"
+            );
+            assert_eq!(
+                example_inputs_digest(&example_dir, proof),
+                inputs,
+                "{example}: its Challenge, another .lean file (the proof file excepted), its \
+                 lakefile, lean-toolchain or lake-manifest.json changed since the proof was made; \
+                 {REGENERATE} {example} (with PL_RECHECK=1 if the statement and the public \
+                 environment are unchanged)"
+            );
+            // The guide's command for this example: `--theorem <theorem>`, then, within the same
+            // command, `--verifier-challenge <the listed value>`.
+            let command = words
+                .windows(2)
+                .position(|w| w[0] == "--theorem" && w[1] == theorem)
+                .unwrap_or_else(|| {
+                    panic!("VERIFYING.md has no command with `--theorem {theorem}`")
+                });
+            let passed = words[command..]
+                .windows(2)
+                .take(8)
+                .find(|w| w[0] == "--verifier-challenge")
+                .map(|w| w[1]);
+            assert_eq!(
+                passed,
+                Some(vc),
+                "VERIFYING.md: the command for `{theorem}` passes another verifier challenge \
+                 than examples/proofs.tsv lists"
+            );
+            listed.push(vc);
+            checked += 1;
+        }
+        assert!(checked > 0, "examples/proofs.tsv lists no proof");
+        // No command of the guide passes a 32-byte challenge value that the list does not have.
+        for w in words.windows(2) {
+            if w[0] == "--verifier-challenge" && w[1].len() == 66 && public::decode32(w[1]).is_ok()
+            {
+                assert!(
+                    listed.contains(&w[1]),
+                    "VERIFYING.md passes the verifier challenge {}, which examples/proofs.tsv \
+                     does not list",
+                    w[1]
+                );
+            }
+        }
+    }
+
     #[test]
     fn missing_public_file_is_input_failure() {
         let d = tempfile::tempdir().unwrap();
