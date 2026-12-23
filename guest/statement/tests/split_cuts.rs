@@ -216,7 +216,7 @@ fn where_unfolding_a_private_theorem_changes_the_verdict() {
         w.tree.root(),
         &w.request.axiom_whitelist,
     );
-    let expected = expected.unwrap().encode();
+    let expected = expected.unwrap().with_split_checker().encode();
     for v in verdicts(&w, &LeafOptions::default(), &cuts) {
         assert_eq!(v.ok(), Some(expected.clone()));
     }
@@ -544,7 +544,7 @@ fn another_target_needs_only_its_own_leaf_again() {
     // target can still be aggregated.
     assert_eq!(
         agg("Priv.target", &mixed).unwrap().statement,
-        expected("Priv.target")
+        expected("Priv.target").with_split_checker()
     );
 }
 

@@ -142,9 +142,9 @@ fn parts<'a>(
         .collect()
 }
 
-/// `cut` through the native `aggregate`: the statement must be the single run's. `false` if a
-/// leaf of the cut was refused.
-pub fn cut_natively(case: &Case, leaves: &Leaves, cut: &[usize], single: &Run) -> bool {
+/// `cut` through the native `aggregate`: the statement must be `expected`, the single run's
+/// under the split checker's identity. `false` if a leaf of the cut was refused.
+pub fn cut_natively(case: &Case, leaves: &Leaves, cut: &[usize], expected: &[u8]) -> bool {
     let Some(parts) = parts(case, leaves, cut) else {
         return false;
     };
@@ -153,20 +153,20 @@ pub fn cut_natively(case: &Case, leaves: &Leaves, cut: &[usize], single: &Run) -
         .unwrap_or_else(|e| panic!("cut {cut:?}: native aggregate: {e}"));
     assert_eq!(
         native.statement.encode(),
-        single.committed,
+        expected,
         "cut {cut:?}: native aggregate"
     );
     true
 }
 
-/// `cut` through the aggregator ELF, against the native `aggregate`, the single-run ELF and the
-/// leaf ELF's own runs. Returns a line of counts and cycles, or `None` if a leaf of the cut was
-/// refused.
+/// `cut` through the aggregator ELF, against the native `aggregate`, the statement `expected`
+/// (the single run's under the split checker's identity) and the leaf ELF's own runs. Returns a
+/// line of counts and cycles, or `None` if a leaf of the cut was refused.
 pub fn cut_through_the_aggregator(
     case: &Case,
     leaves: &Leaves,
     cut: &[usize],
-    single: &Run,
+    expected: &[u8],
 ) -> Option<String> {
     let elfs = elfs();
     let parts = parts(case, leaves, cut)?;
@@ -183,8 +183,8 @@ pub fn cut_through_the_aggregator(
         "cut {cut:?}: ELF against native"
     );
     assert_eq!(
-        run.committed, single.committed,
-        "cut {cut:?}: against the single-run ELF"
+        run.committed, expected,
+        "cut {cut:?}: against the single run's statement under the split checker"
     );
     // What the aggregator ELF claimed, against the leaf ELF's own runs: the id of the committed
     // leaf ELF with the SHA-256 of what each run committed, in order.
@@ -224,14 +224,17 @@ pub fn cut_through_the_aggregator(
 
 /// The cycles of the runs, as two tables in the test's scratch directory: `<name>-leaves.tsv`
 /// (one line per accepted leaf) and `<name>-cuts.tsv` (one line per cut through the aggregator).
-pub fn write_cycles(name: &str, single: &Run, leaves: &Leaves, cuts: &[String]) {
+pub fn write_cycles(name: &str, single: Option<&Run>, leaves: &Leaves, cuts: &[String]) {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     let mut file = std::fs::File::create(dir.join(format!("{name}-leaves.tsv"))).unwrap();
-    writeln!(
-        file,
-        "# single-run guest: {} cycles, {} chunk(s)",
-        single.cycles, single.chunks
-    )
+    match single {
+        Some(single) => writeln!(
+            file,
+            "# single-run guest: {} cycles, {} chunk(s)",
+            single.cycles, single.chunks
+        ),
+        None => writeln!(file, "# single-run guest: refused"),
+    }
     .unwrap();
     writeln!(file, "start\tend\tassumed\testablished\tcycles\tchunks").unwrap();
     let mut ranges: Vec<&Range<usize>> = leaves.keys().collect();

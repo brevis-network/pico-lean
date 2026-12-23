@@ -833,7 +833,10 @@ fn the_axioms_a_leaf_admits_are_the_ones_it_commits() {
     assert_eq!(case.unsplit().unwrap(), want);
     let split = case.split(&[12]).unwrap();
     assert!(oracle_accepts(&split.aggregated.claims, &split.leaves));
-    assert_eq!(split.aggregated.statement, want.clone().with_split_checker());
+    assert_eq!(
+        split.aggregated.statement,
+        want.clone().with_split_checker()
+    );
     for l in &split.leaves {
         let id = LeafOptions::default().checker_id;
         assert_eq!(

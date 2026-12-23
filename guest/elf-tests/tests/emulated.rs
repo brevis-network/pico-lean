@@ -18,10 +18,12 @@ use std::collections::HashSet;
 use common::*;
 use pico_lean_elf_tests::{
     emulate, fold_claims,
-    host::{leaf_main, salt_of, Case},
+    host::{fixture, leaf_main, salt_of, Case},
     sha256, Guest, Run, CHUNK_SIZE,
 };
-use pico_lean_statement::{build_leaf_witness, leaf_input_elements, pubenv::LeafPruned, Claim};
+use pico_lean_statement::{
+    build_leaf_witness, leaf_input_elements, pubenv::LeafPruned, Claim, PublicStatement,
+};
 use pico_prover::{Prover, Stdin};
 
 /// The cuts the aggregator ELF is run on, of all `cuts`: every cut into at most three leaves,
@@ -37,48 +39,85 @@ fn aggregator_cuts(cuts: &[Vec<usize>], units: usize, sample: usize) -> Vec<Vec<
 
 /// Every leaf of every cut of `case` natively and through the leaf ELF; every cut through the
 /// native aggregator; and the aggregator ELF on every cut into at most three leaves, the cut
-/// with one unit a leaf, and about `sample` of the others. Returns the single run.
-fn every_cut_through_the_elfs(name: &str, case: &Case, sample: usize) -> Run {
+/// with one unit a leaf, and about `sample` of the others. `expected` is the statement a
+/// verifier computes for the case: the single run commits it when it accepts, and every cut
+/// commits it under the split checker's identity. Returns the single run, `None` when the
+/// single run refuses the case (natively and through its ELF).
+fn every_cut_through_the_elfs(
+    name: &str,
+    case: &Case,
+    expected: &PublicStatement,
+    sample: usize,
+) -> Option<Run> {
     let units = case.units.len();
-    let single = single_both_ways(case);
+    let single = match case.single_native() {
+        Ok(statement) => {
+            assert_eq!(&statement, expected, "the single run, natively");
+            Some(single_both_ways(case))
+        }
+        Err(_) => {
+            refuses(
+                emulate(&elfs().single, &case.single_input()),
+                "the single-run ELF",
+            );
+            None
+        }
+    };
+    let expected = expected.clone().with_split_checker().encode();
 
     let ranges = every_range(units);
     let leaves = leaves_both_ways(case, &ranges);
     let refused = leaves.values().filter(|leaf| leaf.is_none()).count();
 
     let cuts = every_cut(units);
-    let accepted = in_parallel(&cuts, |cut| cut_natively(case, &leaves, cut, &single))
+    let accepted = in_parallel(&cuts, |cut| cut_natively(case, &leaves, cut, &expected))
         .iter()
         .filter(|accepted| **accepted)
         .count();
     let rows: Vec<String> = in_parallel(&aggregator_cuts(&cuts, units, sample), |cut| {
-        cut_through_the_aggregator(case, &leaves, cut, &single)
+        cut_through_the_aggregator(case, &leaves, cut, &expected)
     })
     .into_iter()
     .flatten()
     .collect();
 
     eprintln!(
-        "{name}: {units} private units; the single-run ELF {} cycles in {} chunk(s); {} of {} \
+        "{name}: {units} private units; the single-run ELF {}; {} of {} \
          leaves accepted, with the same record, by the leaf ELF and the native check, the other \
          {refused} refused by both; {accepted} of {} cuts have all their leaves accepted and \
-         give the single-run statement natively; {} of them through the aggregator ELF",
-        single.cycles,
-        single.chunks,
+         give the expected statement natively; {} of them through the aggregator ELF",
+        single
+            .as_ref()
+            .map_or("refuses it".to_string(), |s| format!(
+                "{} cycles in {} chunk(s)",
+                s.cycles, s.chunks
+            )),
         ranges.len() - refused,
         ranges.len(),
         cuts.len(),
         rows.len()
     );
     assert!(accepted > 0 && !rows.is_empty());
-    write_cycles(name, &single, &leaves, &rows);
+    write_cycles(name, single.as_ref(), &leaves, &rows);
     single
+}
+
+/// The statement a verifier computes for the fixture `name` with the target of `case`.
+fn verifier_expects(name: &str, target: &str, case: &Case) -> PublicStatement {
+    PublicStatement::expected(
+        &fixture(name),
+        target,
+        case.tree.root(),
+        &case.request.axiom_whitelist,
+    )
+    .unwrap()
 }
 
 #[test]
 fn every_cut_of_the_chain_through_the_elfs() {
     let case = Case::fixture("Chain", "Priv.target");
-    every_cut_through_the_elfs("chain", &case, 400);
+    let expected = verifier_expects("Chain", "Priv.target", &case);
+    every_cut_through_the_elfs("chain", &case, &expected, 400).expect("the single run accepts");
     // The honest proof of the fixture is accepted however it is cut.
     let units = case.units.len();
     let leaves = std::fs::read_to_string(
@@ -89,14 +128,24 @@ fn every_cut_of_the_chain_through_the_elfs() {
 }
 
 /// Two more fixtures, cut every way. `W` passes only while a private theorem is an axiom: the
-/// guests seal a checked theorem, so the single run and every cut here accept it. `UnfoldDef` is the
-/// proof that unfolds a definition, which a later leaf holds with its value.
+/// single run does not seal and refuses it, natively and through its ELF; a leaf seals a checked
+/// theorem, so every cut accepts it, with the statement a verifier expects. `UnfoldDef` is the
+/// proof that unfolds a definition, which a later leaf holds with its value; the single run and
+/// every cut accept it.
 #[test]
 fn every_cut_of_the_sealing_fixtures_through_the_elfs() {
-    for (fixture, target) in [("W", "Priv.w"), ("UnfoldDef", "Priv.target")] {
+    for (fixture, target, single_accepts) in
+        [("W", "Priv.w", false), ("UnfoldDef", "Priv.target", true)]
+    {
         let case = Case::fixture(fixture, target);
         let name = fixture.to_lowercase();
-        every_cut_through_the_elfs(&name, &case, 400);
+        let expected = verifier_expects(fixture, target, &case);
+        let single = every_cut_through_the_elfs(&name, &case, &expected, 400);
+        assert_eq!(
+            single.is_some(),
+            single_accepts,
+            "{fixture}: the single run"
+        );
         let units = case.units.len();
         let leaves = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-leaves.tsv")),
@@ -192,7 +241,10 @@ fn every_cut_of_the_given_proofs_through_the_elfs() {
             .parent()
             .and_then(|dir| dir.file_name())
             .map_or("proof".into(), |name| name.to_string_lossy().into_owned());
-        let single = every_cut_through_the_elfs(&name, &case, 400);
+        let expected = case
+            .single_native()
+            .expect("the single run accepts the given proof");
+        let single = every_cut_through_the_elfs(&name, &case, &expected, 400).unwrap();
         // What the run itself committed, if it executed the single-run guest.
         if let Ok(committed) = std::fs::read(out.join("public/committed.bin")) {
             assert_eq!(
