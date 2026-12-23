@@ -1,10 +1,18 @@
 //! Host builds only (feature `lookups`): which declarations a check looks up in the environment.
 //!
 //! The guest is built without the feature, so none of this is in it, and the one call to
-//! [`note`] in `env.rs` is compiled out. With the feature and no recording in progress, a lookup
-//! costs one thread-local read more.
+//! [`note`] in `env.rs` is compiled out; a build for the guest's target with the feature on does
+//! not compile. With the feature and no recording in progress, a lookup costs one thread-local
+//! read more.
+//!
+//! The recorder only observes. `note` is told the index of a declaration the environment has
+//! just found; nothing in the checker reads what is recorded, so a check takes the same path
+//! and gives the same verdict with a recording in progress as without one.
 
 use std::cell::Cell;
+
+#[cfg(target_os = "zkvm")]
+compile_error!("the feature `lookups` is for host builds: the guest is built without it");
 
 /// Records the declarations looked up on one thread, by their index in the export. Lookups come
 /// in batches: [`Lookups::take`] hands out a batch and starts the next.

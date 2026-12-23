@@ -356,9 +356,15 @@ pub fn prune_for_leaf(
 
 /// [`prune_for_leaf`], keeping of what the range's units reach only the units that have a name
 /// key in `wanted`. For a host that knows which declarations the leaf's checks look up
-/// ([`lookup`]): a leaf without the others checks the same, and the guest refuses a leaf that
-/// lacks one it needs, so a wrong `wanted` costs a proof and never soundness. A dropped
-/// private unit is not assumed by the leaf: it is in neither its export nor its witness.
+/// ([`lookup`]): a leaf without the others checks the same. A dropped private unit is not
+/// assumed by the leaf: it is in neither its export nor its witness, so not in its assumed list.
+///
+/// Which declarations a leaf is given is the prover's choice of input, as the whole export is,
+/// and gives the prover no power. The guest binds every declaration it is given (a Merkle
+/// proof, the assumed list, or its own check) whatever else is absent; a leaf that lacks a
+/// declaration its checks need is refused by the guest (the checker panics on a missing
+/// constant, leaves a term stuck, or the statement digest lacks a unit); and nothing the
+/// guest accepts depends on `wanted` or on how the host arrived at it.
 pub fn prune_for_leaf_keeping(
     export: &[u8],
     tree: &PublicEnvTree,
