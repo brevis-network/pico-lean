@@ -1,9 +1,20 @@
 //! The guest's checking procedure, also run natively by the host as a fast-failing precheck.
 //!
-//! A unit (one declaration, or a whole inductive block) is trusted without type checking only if
-//! every member name verifies against the public root with the unit digest computed here and
-//! `axioms_ok`. Everything else is type-checked by nanoda on the calling thread, in export
-//! order. Type errors panic inside nanoda; policy and witness errors return `Err`.
+//! A unit (one declaration, or a whole inductive block) is loaded without type checking in two
+//! cases only. It is public: every member name verifies against the public root with the unit
+//! digest computed here and `axioms_ok`. Or, in a leaf, it is assumed: the leaf commits its
+//! name and unit digest, and the aggregator accepts the leaf only if an earlier leaf
+//! type-checked a unit of that name and digest (`split::Walk`). Everything else is
+//! type-checked by nanoda on the calling thread, in export order. Type errors panic inside
+//! nanoda; policy and witness errors return `Err`.
+//!
+//! [`check_export_binary`] is the default guest's check of a whole export, and the segment
+//! functions its chained form. Beside them the check is also written as a sequence of steps,
+//! each once: [`load`], [`classify`] (one [`Class`] per declaration, from the witness),
+//! [`check_rules`] and [`check_declarations`]. [`check_unsplit`] makes the single run of them,
+//! for the host. [`check_leaf`] checks one segment of the private declarations of a proof that
+//! is proved in several parts: its export may also hold declarations it only assumes, and it
+//! returns the record a leaf commits (see [`split`](crate::split)).
 
 use nanoda_lib::{
     env::Declar,
@@ -23,10 +34,13 @@ use crate::{
     canon::{name_key_of_str, parse_export_binary, Analysis, GuestDigests, GuestIndex, Kind},
     chain_commitment, checker_id,
     merkle::{
-        verify_membership, verify_membership_raw, verify_non_membership,
-        verify_non_membership_raw, RawNeighbor,
+        verify_membership, verify_membership_raw, verify_non_membership, verify_non_membership_raw,
+        MembershipProof, NonMembershipProof, RawNeighbor,
     },
     priv_env::{priv_key, verify_and_insert_priv_raw, verify_priv_membership_raw},
+    split::{
+        list_digest, split_context, LeafRecord, LeafWitness, ListEntry, ListKind, TargetReport,
+    },
     AnyRequest, CheckedOutput, DetMap, DetSet, Digest32, Error, GuestRequest, PublicStatement,
     PublicWitness, Reader, SegmentRequest, SegmentStatement, FORMAT_VERSION, KERNEL_NAMES,
     LEAN_EXPORT_FORMAT, NEVER_ADMITTED, SEGMENT_FORMAT_VERSION, SEGMENT_WITNESS_MAGIC,
@@ -61,6 +75,46 @@ pub fn build_witness(tree: &PublicEnvTree, export_ndjson: &[u8]) -> Result<Publi
                     ))
                 })?;
                 w.private.push((k.clone(), p));
+            }
+        }
+    }
+    Ok(w)
+}
+
+/// Build the witness a leaf needs (host side), for a leaf export in which the private names in
+/// `assumed` are assumed and every other private name is established. Public units are found
+/// as in [`build_witness`].
+#[cfg(feature = "host")]
+pub fn build_leaf_witness(
+    tree: &PublicEnvTree,
+    export_ndjson: &[u8],
+    assumed: &std::collections::HashSet<Vec<u8>>,
+) -> Result<LeafWitness, Error> {
+    let ef = parse_export(export_ndjson)?;
+    let a = Analysis::new(&ef)?;
+    let mut w = LeafWitness {
+        leaf_count: tree.len(),
+        ..Default::default()
+    };
+    for &(s, e, digest) in &a.units {
+        let public = (s..e).all(|i| {
+            tree.get(&a.keys[i])
+                .is_some_and(|l| l.digest == digest && l.axioms_ok)
+        });
+        for i in s..e {
+            let k = &a.keys[i];
+            if public {
+                w.public.push((k.clone(), tree.membership(k).unwrap()));
+            } else if assumed.contains(k) {
+                w.assumed.push(k.clone());
+            } else {
+                let p = tree.non_membership(k).ok_or_else(|| {
+                    Error::Witness(format!(
+                        "private declaration {} reuses a public name",
+                        a.names[i]
+                    ))
+                })?;
+                w.established.push((k.clone(), p));
             }
         }
     }
@@ -206,7 +260,11 @@ fn check_parsed_export_with_witness<F>(
     verify_witness: F,
 ) -> Result<PublicStatement, Error>
 where
-    F: FnOnce(&Digest32, &GuestIndex, &mut GuestDigests<'_, '_, 'static>) -> Result<Vec<bool>, Error>,
+    F: FnOnce(
+        &Digest32,
+        &GuestIndex,
+        &mut GuestDigests<'_, '_, 'static>,
+    ) -> Result<Vec<bool>, Error>,
 {
     let (stmt, _) = check_parsed_export_with_witness_inner::<F, fn() -> u64>(
         request,
@@ -226,15 +284,19 @@ fn check_parsed_export_with_witness_inner<F, M>(
     meter: Option<M>,
 ) -> Result<(PublicStatement, Vec<u64>), Error>
 where
-    F: FnOnce(&Digest32, &GuestIndex, &mut GuestDigests<'_, '_, 'static>) -> Result<Vec<bool>, Error>,
+    F: FnOnce(
+        &Digest32,
+        &GuestIndex,
+        &mut GuestDigests<'_, '_, 'static>,
+    ) -> Result<Vec<bool>, Error>,
     M: Fn() -> u64,
 {
     if format != LEAN_EXPORT_FORMAT {
         return Err(Error::Policy("unsupported export format".into()));
     }
 
-    let (public, units, statement_digest) =
-        ef.with_ctx(|ctx| -> Result<(Vec<bool>, Vec<(u32, u32)>, Digest32), Error> {
+    let (public, units, statement_digest) = ef.with_ctx(
+        |ctx| -> Result<(Vec<bool>, Vec<(u32, u32)>, Digest32), Error> {
             let index = GuestIndex::new(&ef, ctx)?;
             let mut digests = GuestDigests::new(&ef, &index, ctx);
             let public = verify_witness(&request.public_env_root, &index, &mut digests)?;
@@ -297,7 +359,8 @@ where
                 Vec::new()
             };
             Ok((public, units, statement_digest))
-        })?;
+        },
+    )?;
 
     // A public theorem's leaf binds its type, not its proof, and nanoda unfolds theorem values:
     // the prover's proof body is never used. Trusted theorems enter as axioms of the same type.
@@ -954,8 +1017,573 @@ fn verify_raw_segment_witness(
     Ok(origins)
 }
 
+/// How one declaration of an export is bound. Derived once per unit from the witness, and the
+/// only thing the later steps look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Loaded by Merkle proof against the public-environment root, and not checked.
+    Public,
+    /// In a leaf only. Private, and checked by an earlier leaf: loaded without a proof and not
+    /// checked here. The leaf commits its name with the unit digest it computed from what it
+    /// loaded, and the aggregator requires an earlier leaf to have established exactly that.
+    Assumed,
+    /// Private: proved absent from the public tree, and type-checked here.
+    Established,
+}
+
+impl Class {
+    /// Whether the checker runs on the declaration here. The one predicate behind both
+    /// decisions of [`check_declarations`]: a theorem becomes an axiom exactly when this is
+    /// false, and a declaration is checked exactly when it is true.
+    fn is_checked(self) -> bool {
+        self == Class::Established
+    }
+}
+
+/// The witness entries by name key, one map per class. An entry leaves its map when its
+/// declaration uses it.
+struct Entries<'w> {
+    public: DetMap<&'w [u8], &'w MembershipProof>,
+    assumed: DetMap<&'w [u8], ()>,
+    established: DetMap<&'w [u8], &'w NonMembershipProof>,
+}
+
+/// One map of [`Entries`]; a key twice in one list is refused.
+fn index<'w, V>(
+    entries: impl Iterator<Item = (&'w [u8], V)>,
+    list: &str,
+) -> Result<DetMap<&'w [u8], V>, Error> {
+    let mut map = DetMap::default();
+    for (k, v) in entries {
+        if map.insert(k, v).is_some() {
+            return Err(Error::Witness(format!("duplicate {list} entry")));
+        }
+    }
+    Ok(map)
+}
+
+/// Decode a binary export, require the one format the guest accepts, and analyse it.
+fn load(export_bin: &[u8]) -> Result<(ExportFile<'static>, Analysis), Error> {
+    // An unsafe or partial record is refused while decoding, before nanoda would exit on it.
+    let (ef, format) = parse_export_binary(export_bin)?;
+    if format != LEAN_EXPORT_FORMAT {
+        return Err(Error::Policy("unsupported export format".into()));
+    }
+    let a = Analysis::new(&ef)?;
+    Ok((ef, a))
+}
+
+/// The class of every declaration. Every declaration needs exactly one witness entry, every
+/// entry must be used, and all members of a unit are in one class. A unit's class is the list
+/// that holds its first name; a name in no list is taken as established, and the entry it then
+/// lacks refuses it.
+fn classify(
+    a: &Analysis,
+    root: &Digest32,
+    leaf_count: u64,
+    mut w: Entries<'_>,
+) -> Result<Vec<Class>, Error> {
+    let n = leaf_count;
+    let mut class = vec![None; a.keys.len()];
+    for &(s, e, digest) in &a.units {
+        let first = a.keys[s].as_slice();
+        let unit = if w.public.contains_key(first) {
+            Class::Public
+        } else if w.assumed.contains_key(first) {
+            Class::Assumed
+        } else {
+            Class::Established
+        };
+        for i in s..e {
+            let k = a.keys[i].as_slice();
+            match unit {
+                Class::Public => {
+                    let p = w
+                        .public
+                        .remove(k)
+                        .ok_or_else(|| Error::Witness("unit is partly public".into()))?;
+                    if !verify_membership(root, n, k, &digest, true, p) {
+                        return Err(Error::Witness(
+                            "a unit claimed public is not a loadable public unit".into(),
+                        ));
+                    }
+                }
+                Class::Assumed => {
+                    w.assumed
+                        .remove(k)
+                        .ok_or_else(|| Error::Witness("unit is partly assumed".into()))?;
+                }
+                Class::Established => {
+                    let p = w
+                        .established
+                        .remove(k)
+                        .ok_or_else(|| Error::Witness("missing witness entry".into()))?;
+                    if !verify_non_membership(root, n, k, p) {
+                        return Err(Error::Witness(
+                            "a private declaration's name is in the public environment".into(),
+                        ));
+                    }
+                }
+            }
+            class[i] = Some(unit);
+        }
+    }
+    if !w.public.is_empty() || !w.assumed.is_empty() || !w.established.is_empty() {
+        return Err(Error::Witness("unused witness entries".into()));
+    }
+    // Every declaration is in one unit, so none is left without a class; if one were, it is
+    // refused, never given a default.
+    class
+        .into_iter()
+        .map(|c| c.ok_or_else(|| Error::Witness("missing witness entry".into())))
+        .collect()
+}
+
+/// The rules that need no type checking: the axiom, `Quot` and kernel-name policy, and the
+/// staging rule for the inductive blocks checked here. Then the target: if this export
+/// establishes `request.target`, its index in the export and its statement digest; `None` if
+/// the name is absent or not established here.
+fn check_rules(
+    request: &GuestRequest,
+    ef: &ExportFile<'_>,
+    a: &Analysis,
+    class: &[Class],
+) -> Result<Option<(usize, Digest32)>, Error> {
+    // Axioms and Quot come only from the public environment; public axioms must be whitelisted.
+    // An assumed declaration is private: none of the three may be assumed either.
+    if request
+        .axiom_whitelist
+        .iter()
+        .any(|w| w.name == NEVER_ADMITTED)
+    {
+        return Err(Error::Policy("sorryAx in the whitelist".into()));
+    }
+    let never = name_key_of_str(NEVER_ADMITTED);
+    for i in 0..a.keys.len() {
+        let public = class[i] == Class::Public;
+        match a.kinds[i] {
+            Kind::Axiom if !public => return Err(Error::Policy("private axiom".into())),
+            Kind::Axiom => {
+                let ok = a.keys[i] != never
+                    && request
+                        .axiom_whitelist
+                        .iter()
+                        .any(|w| w.digest == a.decl_digests[i]);
+                if !ok {
+                    return Err(Error::Policy("axiom outside the whitelist".into()));
+                }
+            }
+            Kind::Quot if !public => return Err(Error::Policy("private Quot declaration".into())),
+            _ => {}
+        }
+    }
+    // Names the kernel treats specially may only come from the public environment.
+    let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
+    for i in 0..a.keys.len() {
+        if kernel.contains(&a.keys[i]) && class[i] != Class::Public {
+            return Err(Error::Policy(
+                "a kernel-special name is declared privately".into(),
+            ));
+        }
+    }
+
+    // nanoda checks a block's types and constructors with the whole block (constructors and
+    // recursors included) in scope, reduces constructor types first, and accepts shapes Lean's
+    // kernel refuses (nanoda_lib#100, nanoda_lib#95, nanoda_lib#101). Hold the blocks nanoda
+    // checks here to what Lean's kernel requires of a block as written, before nanoda sees them.
+    let unchecked: Vec<bool> = class.iter().map(|c| !c.is_checked()).collect();
+    check_block_staging(ef, a, &unchecked)?;
+
+    // Target: a theorem established here; its digest is computed before anything changes.
+    let Some(t) = a.find_key(&name_key_of_str(&request.target)) else {
+        return Ok(None);
+    };
+    if !class[t].is_checked() {
+        return Ok(None);
+    }
+    if a.kinds[t] != Kind::Theorem {
+        return Err(Error::Policy("target must be a private theorem".into()));
+    }
+    Ok(Some((t, a.statement(&request.target)?.0)))
+}
+
+/// Turn `ef`'s declaration `i` into an axiom of its type if it is a theorem.
+fn theorem_to_axiom(ef: &mut ExportFile<'static>, i: usize) {
+    let (_, d) = ef.declars.get_index_mut(i).unwrap();
+    if let Declar::Theorem { info, .. } = d {
+        *d = Declar::Axiom { info: *info };
+    }
+}
+
+/// Whether the single run turns a theorem into an axiom of its type as soon as it has checked
+/// it. Off, as the default guest's check ([`check_export_binary`]) has it: a later declaration
+/// may unfold the proof of an earlier private theorem, as Lean's kernel lets it. A leaf seals
+/// ([`LEAF_SEALS_CHECKED_THEOREMS`]), so a proof that needs a private theorem's proof unfolded
+/// passes the single run and is refused in every cut; [`passes_without_sealing`] tells the
+/// difference, and [`UNFOLDING_ADVICE`] says what to do about it. [`check_unsplit`] is the
+/// single run in steps and follows this setting.
+///
+/// What an accepted run shows does not depend on the setting, on where a proof is cut, or on
+/// what the prover leaves out of an export: every private declaration it accepted is well
+/// typed in Lean's type theory, given the public environment, the admitted axioms and the
+/// private declarations before it. Which proofs are accepted can depend on what the prover
+/// leaves out: a declaration that is loaded without being checked may name a definition the
+/// export does not hold, which the checker then takes for a constant of unknown value, as it
+/// takes a sealed theorem. What is derived with such a constant holds for any value of it, so
+/// nothing false is accepted, but a check that fails with the value in reach can pass without
+/// it.
+///
+/// The setting is part of the checker's identity ([`checker_id`](crate::checker_id)).
+pub const UNSPLIT_SEALS_CHECKED_THEOREMS: bool = false;
+
+/// What to tell the author of a proof that is refused only because of sealing
+/// ([`passes_without_sealing`]).
+#[cfg(feature = "host")]
+pub const UNFOLDING_ADVICE: &str =
+    "a private theorem counts as an axiom of its type once it is checked, so a later proof \
+     cannot use its proof term, which Lean's kernel would unfold. This proof passes when it \
+     may: state the theorem whose proof it unfolds as a definition (`def`) instead, whose \
+     value stays visible to the proofs after it";
+
+/// Host side, for a proof the check has refused by a type error: whether the same check
+/// accepts it when checked theorems stay theorems. If so, [`UNFOLDING_ADVICE`] says what its
+/// author can do. The check runs on a thread of its own with a deep stack; its refusal is a
+/// panic of nanoda, printed like any other.
+#[cfg(feature = "host")]
+pub fn passes_without_sealing(
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness: &PublicWitness,
+) -> bool {
+    let (request, export_bin, witness) = (request.clone(), export_bin.to_vec(), witness.clone());
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || check_unsplit(&request, &export_bin, &witness, false, |_| {}).is_ok())
+        .expect("a thread for the check")
+        .join()
+        .unwrap_or(false)
+}
+
+/// What an observer is told while a check runs. The guest passes an observer that does
+/// nothing, so none of this is in its code; the host's profile run measures between the events
+/// (see `check_export_binary_observed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckEvent {
+    /// The export is decoded and analysed.
+    Loaded,
+    /// The witness and the rules are checked; type checking starts.
+    Ready,
+    /// The checker is about to run on the declaration at this index of the export. For an
+    /// inductive type this is the check of its whole block; the block's other members follow
+    /// as declarations of their own.
+    Before(usize),
+    /// The checker has returned from the declaration at this index.
+    After(usize),
+}
+
+/// The type checking. First every theorem that is not checked here becomes an axiom of its
+/// type: its digest binds its type and not its proof, and nanoda unfolds theorem values, so the
+/// prover's proof body must never be used. Then nanoda checks every other declaration in export
+/// order (an inductive checks its block), each in the environment of the declarations before
+/// it. With `seal`, a checked theorem becomes an axiom too, for the declarations after it.
+/// Type errors panic inside nanoda. Returns the declarations checked, in order.
+fn check_declarations(
+    ef: &mut ExportFile<'static>,
+    class: &[Class],
+    seal: bool,
+    mut observe: impl FnMut(CheckEvent),
+) -> Vec<usize> {
+    for (i, c) in class.iter().enumerate() {
+        if !c.is_checked() {
+            theorem_to_axiom(ef, i);
+        }
+    }
+    let mut checked = Vec::new();
+    for (i, c) in class.iter().enumerate() {
+        if c.is_checked() {
+            observe(CheckEvent::Before(i));
+            let (_, d) = ef.declars.get_index(i).unwrap();
+            ef.check_declar(d);
+            if seal {
+                theorem_to_axiom(ef, i);
+            }
+            checked.push(i);
+            observe(CheckEvent::After(i));
+        }
+    }
+    checked
+}
+
+/// The single run in steps ([`check_unsplit`]), telling `observe` where the check stands: once
+/// the export is loaded, once type checking starts, and before and after the check of every
+/// private declaration, in checked order. For the host's profile of one run (bytes allocated,
+/// heap and stack per declaration); the verdict is that of [`check_export_binary`].
+#[cfg(feature = "host")]
+pub fn check_export_binary_observed(
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness: &PublicWitness,
+    observe: &mut dyn FnMut(CheckEvent),
+) -> Result<PublicStatement, Error> {
+    check_unsplit(
+        request,
+        export_bin,
+        witness,
+        UNSPLIT_SEALS_CHECKED_THEOREMS,
+        observe,
+    )
+}
+
+/// The single run made of the shared steps. The default guest runs [`check_export_binary`]
+/// instead, which must do the same thing (`legacy.rs` holds the two to each other and to the
+/// check before the steps); this is the host's form of it, for the profile run and for
+/// [`passes_without_sealing`]. With `seal`, a checked theorem becomes an axiom of its type for
+/// the declarations after it.
+#[cfg(feature = "host")]
+pub(crate) fn check_unsplit(
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness: &PublicWitness,
+    seal: bool,
+    mut observe: impl FnMut(CheckEvent),
+) -> Result<PublicStatement, Error> {
+    let (mut ef, a) = load(export_bin)?;
+    observe(CheckEvent::Loaded);
+    let entries = Entries {
+        public: index(
+            witness.public.iter().map(|(k, p)| (k.as_slice(), p)),
+            "public",
+        )?,
+        // The unsplit check assumes nothing: every private declaration is checked here.
+        assumed: DetMap::default(),
+        established: index(
+            witness.private.iter().map(|(k, p)| (k.as_slice(), p)),
+            "private",
+        )?,
+    };
+    let class = classify(&a, &request.public_env_root, witness.leaf_count, entries)?;
+    // The target must be a private theorem of this export.
+    let statement_digest = match check_rules(request, &ef, &a, &class)? {
+        Some((_, digest)) => digest,
+        None if a.find_key(&name_key_of_str(&request.target)).is_none() => {
+            return Err(Error::Policy("target not found".into()))
+        }
+        None => return Err(Error::Policy("target must be a private theorem".into())),
+    };
+    drop(a);
+    observe(CheckEvent::Ready);
+    check_declarations(&mut ef, &class, seal, observe);
+
+    Ok(PublicStatement {
+        format_version: FORMAT_VERSION,
+        checker_id: checker_id(),
+        lean_export_format: LEAN_EXPORT_FORMAT.to_string(),
+        target: request.target.clone(),
+        statement_digest,
+        public_env_root: request.public_env_root,
+        axiom_whitelist_digest: axiom_whitelist_digest(&request.axiom_whitelist),
+    })
+}
+
+/// Whether a leaf turns a theorem into an axiom of its type as soon as it has checked it, so
+/// that the declarations after it in the same leaf see it as the later leaves do. On: for the
+/// exports the host writes, whether a private proof is accepted does not depend on where it
+/// was cut, and a proof that needs a private theorem's proof unfolded is refused in every cut,
+/// which the single run accepts ([`UNSPLIT_SEALS_CHECKED_THEOREMS`], which also says what can
+/// still depend on the export). Off: inside one leaf a later declaration may unfold the proof
+/// of an earlier theorem, and acceptance depends on the cut. The setting is part of the
+/// checker's identity ([`checker_id`](crate::checker_id)).
+pub const LEAF_SEALS_CHECKED_THEOREMS: bool = true;
+
+/// What a leaf program fixes about its check. The default is the leaf guest's: this build's
+/// setting with this build's checker identity, which covers the setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeafOptions {
+    /// The identity of the checker the leaf program runs, which enters the leaf's context. It
+    /// has to name a checker with the setting below, as
+    /// [`checker_id_with`](crate::checker_id_with) does.
+    pub checker_id: Digest32,
+    /// See [`LEAF_SEALS_CHECKED_THEOREMS`].
+    pub seal_checked_theorems: bool,
+}
+
+impl Default for LeafOptions {
+    fn default() -> Self {
+        Self {
+            checker_id: checker_id(),
+            seal_checked_theorems: LEAF_SEALS_CHECKED_THEOREMS,
+        }
+    }
+}
+
+/// What a leaf's check returns: the record to commit, and the two lists the record's digests
+/// are over, which the host hands to the aggregator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeafChecked {
+    pub record: LeafRecord,
+    /// Every declaration the leaf loaded as assumed, in the order of its export.
+    pub assumed: Vec<ListEntry>,
+    /// Every declaration the leaf type-checked, in the order it checked them.
+    pub established: Vec<ListEntry>,
+}
+
+/// Check one leaf: a binary export in which every declaration is public, assumed or
+/// established. On success, the record to commit. This is what the leaf guest runs.
+///
+/// The steps are those of [`check_unsplit`]. A leaf differs in three things. It may
+/// assume declarations. The request's target is not required: the leaf reports the target if
+/// it establishes it, and reports nothing otherwise. And it returns a [`LeafRecord`] in place
+/// of the statement.
+pub fn check_leaf(
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness: &LeafWitness,
+    salt: &[u8; 32],
+) -> Result<LeafChecked, Error> {
+    check_leaf_with(&LeafOptions::default(), request, export_bin, witness, salt)
+}
+
+/// [`check_leaf`] for a leaf program with other [`LeafOptions`].
+pub fn check_leaf_with(
+    options: &LeafOptions,
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness: &LeafWitness,
+    salt: &[u8; 32],
+) -> Result<LeafChecked, Error> {
+    check_leaf_steps(options, request, export_bin, witness, salt, |_| {})
+}
+
+/// [`check_leaf`] on the binary encoding of an NDJSON export.
+#[cfg(feature = "host")]
+pub fn check_leaf_ndjson(
+    request: &GuestRequest,
+    export_ndjson: &[u8],
+    witness: &LeafWitness,
+    salt: &[u8; 32],
+) -> Result<LeafChecked, Error> {
+    check_leaf(request, &encode_export(export_ndjson)?, witness, salt)
+}
+
+/// [`check_leaf`], telling `observe` where the check stands, as
+/// [`check_export_binary_observed`] does.
+#[cfg(feature = "host")]
+pub fn check_leaf_observed(
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness: &LeafWitness,
+    salt: &[u8; 32],
+    observe: &mut dyn FnMut(CheckEvent),
+) -> Result<LeafChecked, Error> {
+    check_leaf_steps(
+        &LeafOptions::default(),
+        request,
+        export_bin,
+        witness,
+        salt,
+        observe,
+    )
+}
+
+fn check_leaf_steps(
+    options: &LeafOptions,
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness: &LeafWitness,
+    salt: &[u8; 32],
+    mut observe: impl FnMut(CheckEvent),
+) -> Result<LeafChecked, Error> {
+    let (mut ef, mut a) = load(export_bin)?;
+    observe(CheckEvent::Loaded);
+    let entries = Entries {
+        public: index(
+            witness.public.iter().map(|(k, p)| (k.as_slice(), p)),
+            "public",
+        )?,
+        assumed: index(
+            witness.assumed.iter().map(|k| (k.as_slice(), ())),
+            "assumed",
+        )?,
+        established: index(
+            witness.established.iter().map(|(k, p)| (k.as_slice(), p)),
+            "established",
+        )?,
+    };
+    let class = classify(&a, &request.public_env_root, witness.leaf_count, entries)?;
+    // The target, if this leaf establishes it.
+    let target = check_rules(request, &ef, &a, &class)?;
+    // A leaf that establishes nothing proves nothing, and the aggregator refuses it.
+    if !class.iter().any(|c| c.is_checked()) {
+        return Err(Error::Policy("the leaf establishes nothing".into()));
+    }
+
+    // What the leaf's lists are made of: for every private declaration, its name and the digest
+    // of its unit, both computed here from the content this leaf loaded.
+    let mut private: Vec<Option<ListEntry>> = Vec::with_capacity(class.len());
+    for (i, c) in class.iter().enumerate() {
+        private.push((*c != Class::Public).then(|| ListEntry {
+            digest: a.unit_digest(i),
+            key: std::mem::take(&mut a.keys[i]),
+        }));
+    }
+    drop(a);
+    let mut entry = |i: usize| {
+        private[i]
+            .take()
+            .expect("a private declaration, listed once")
+    };
+    // Assumed: every declaration of that class, in export order.
+    let assumed: Vec<ListEntry> = (0..class.len())
+        .filter(|&i| class[i] == Class::Assumed)
+        .map(&mut entry)
+        .collect();
+    observe(CheckEvent::Ready);
+    // Established: the declarations the checker has run on, in the order it ran.
+    let checked = check_declarations(&mut ef, &class, options.seal_checked_theorems, observe);
+    // The target is reported by its place among them.
+    let target = match target {
+        None => None,
+        Some((t, statement_digest)) => {
+            let index = checked.iter().position(|&i| i == t);
+            let index = index.and_then(|i| u32::try_from(i).ok());
+            Some(TargetReport {
+                index: index.ok_or_else(|| Error::Policy("the target was not checked".into()))?,
+                statement_digest,
+            })
+        }
+    };
+    let established: Vec<ListEntry> = checked.into_iter().map(&mut entry).collect();
+
+    Ok(LeafChecked {
+        record: LeafRecord {
+            context: split_context(
+                &options.checker_id,
+                &request.public_env_root,
+                &axiom_whitelist_digest(&request.axiom_whitelist),
+            ),
+            assumed_commitment: list_digest(ListKind::Assumed, &assumed),
+            established_commitment: list_digest(ListKind::Established, &established),
+            target,
+            salt: *salt,
+        },
+        assumed,
+        established,
+    })
+}
+
 /// Hold a private inductive block to what Lean's kernel requires of the block as written, before
-/// nanoda sees it.
+/// nanoda sees it. `public[i]` says that declaration `i` is not type-checked here; a block of
+/// such declarations is not held to the rule.
+///
+/// The rule rests on nothing declared before the block naming its types. In a single run that
+/// holds of every declaration before the block: a public one names public declarations only,
+/// and a private one was type-checked when the block did not exist. A leaf alone does not have
+/// it: a declaration the leaf assumes is not checked here, and its body could name a type of a
+/// block this leaf establishes after it. In a leaf the premise comes from the aggregator's walk
+/// ([`split`](crate::split)): an assumed declaration was type-checked by an earlier leaf, so
+/// every name in it was public or established before this leaf's turn, and a block of this leaf
+/// under such a name is refused by the walk's write-once map. The rule is sound for a leaf only
+/// together with that map.
 pub fn check_block_staging(
     ef: &ExportFile<'_>,
     a: &Analysis,

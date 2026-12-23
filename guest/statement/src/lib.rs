@@ -12,6 +12,7 @@ pub mod merkle;
 pub mod priv_env;
 #[cfg(feature = "host")]
 pub mod pubenv;
+pub mod split;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,19 +20,34 @@ use sha2::{Digest, Sha256};
 pub use canon::{axiom_whitelist_digest, name_key_of_str, parse_export_binary};
 #[cfg(feature = "host")]
 pub use canon::{axiom_whitelist_from, encode_export, export_format_version, parse_export};
+#[cfg(feature = "host")]
+pub use checker::{
+    build_leaf_witness, check_export_binary_observed, check_leaf_ndjson, check_leaf_observed,
+    passes_without_sealing, UNFOLDING_ADVICE,
+};
+#[cfg(feature = "host")]
+pub use checker::{
+    build_witness, check_any_parsed_export_raw_witness_profiled, check_export, check_segment_export,
+};
 pub use checker::{
     check_any_parsed_export_raw_witness, check_export_binary, check_export_binary_raw_witness,
     check_parsed_export_raw_witness, check_segment_export_binary,
 };
-#[cfg(feature = "host")]
 pub use checker::{
-    build_witness, check_any_parsed_export_raw_witness_profiled, check_export,
-    check_segment_export,
+    check_leaf, check_leaf_with, CheckEvent, Class, LeafChecked, LeafOptions,
+    LEAF_SEALS_CHECKED_THEOREMS, UNSPLIT_SEALS_CHECKED_THEOREMS,
 };
 pub use merkle::{EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof, PublicEnvTree};
 pub use priv_env::{
     chain_commitment, priv_key, PrivEnvTree, PrivInsertProof, PrivMembershipProof, EMPTY_PRIV_ROOT,
 };
+pub use split::{
+    aggregate, decode_agg_request, decode_leaf_witness, leaf_id_is_canonical, list_digest,
+    split_context, AggLeaf, AggRequest, Aggregated, Claim, LeafProgram, LeafRecord, LeafWitness,
+    ListEntry, ListKind, TargetReport, LEAF_RECORD_LEN,
+};
+#[cfg(feature = "host")]
+pub use split::{encode_leaf_witness, AggWork, LeafWork};
 
 /// Deterministic hash collections (no `RandomState`, which needs an entropy source the guest
 /// does not have). Uses `FxHasher` for fast deterministic hashing in the RISC-V guest.
@@ -48,7 +64,8 @@ pub const FORMAT_VERSION: u32 = 2;
 pub const SEGMENT_FORMAT_VERSION: u32 = 3;
 
 /// The checker the guest runs: nanoda_lib at this commit, with `vendor/PATCHES.md` applied, and
-/// this guest version. Changing either changes `checker_id`.
+/// this guest version, under the two settings of [`checker_id_with`]. Changing any of them
+/// changes `checker_id`.
 pub const NANODA_COMMIT: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
 pub const NANODA_PATCH: &str =
     "pub-inductive-fields-v1+binary-export-v2+block-types-are-not-containers-v1+iterative-compact-dag-v1";
@@ -134,14 +151,31 @@ pub(crate) fn sha256(parts: &[&[u8]]) -> Digest32 {
     h.finalize().into()
 }
 
+/// The identity of the checker the guests of this build run: [`checker_id_with`] the two
+/// settings as this build has them. Every statement carries it, and every leaf's context is
+/// made from it.
 pub fn checker_id() -> Digest32 {
+    checker_id_with(UNSPLIT_SEALS_CHECKED_THEOREMS, LEAF_SEALS_CHECKED_THEOREMS)
+}
+
+/// The identity of a checker: nanoda at [`NANODA_COMMIT`] with [`NANODA_PATCH`], this guest
+/// version, and whether a theorem is treated as an axiom of its type from the moment it is
+/// checked, in the single run (`unsplit_seals`) and in a leaf (`leaf_seals`).
+///
+/// The two settings change which proofs are accepted, so they are part of the identity: what
+/// is committed under one setting is never the bytes of what is committed under another. One
+/// identity names both, because the aggregator of a proof made in several parts commits the
+/// statement of the single run, byte for byte.
+pub fn checker_id_with(unsplit_seals: bool, leaf_seals: bool) -> Digest32 {
     sha256(&[
-        b"pico-lean/checker/v1\0",
+        b"pico-lean/checker/v2\0",
         NANODA_COMMIT.as_bytes(),
         b"\0",
         NANODA_PATCH.as_bytes(),
         b"\0",
         GUEST_VERSION.as_bytes(),
+        b"\0",
+        &[unsplit_seals as u8, leaf_seals as u8],
     ])
 }
 
@@ -395,7 +429,7 @@ impl PublicStatement {
     }
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u32).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
 }
@@ -436,13 +470,42 @@ impl<'a> Reader<'a> {
         let n = self.u32()? as usize;
         self.take(n)
     }
-    fn bytes(&mut self) -> Result<Vec<u8>, Error> {
+    pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, Error> {
         Ok(self.byte_slice()?.to_vec())
     }
-    fn string(&mut self) -> Result<String, Error> {
+    pub(crate) fn string(&mut self) -> Result<String, Error> {
         let n = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
         String::from_utf8(self.take(n)?.to_vec())
             .map_err(|_| Error::Decode("non-utf8 string".into()))
+    }
+    /// The number of entries that follow. Every entry takes at least one byte, so a count past
+    /// the remaining input is refused before anything is allocated for it.
+    pub(crate) fn count(&mut self) -> Result<usize, Error> {
+        let n = self.u32()? as usize;
+        if n > self.b.len() - self.pos {
+            return Err(Error::Decode("count past end".into()));
+        }
+        Ok(n)
+    }
+    pub(crate) fn path(&mut self) -> Result<MembershipProof, Error> {
+        let index = self.u64()?;
+        let n = self.count()?;
+        let siblings = (0..n).map(|_| self.digest()).collect::<Result<_, _>>()?;
+        Ok(MembershipProof { index, siblings })
+    }
+    pub(crate) fn neighbor(&mut self) -> Result<Option<NeighborProof>, Error> {
+        if !self.flag()? {
+            return Ok(None);
+        }
+        let key = self.bytes()?;
+        let digest = self.digest()?;
+        let axioms_ok = self.flag()?;
+        Ok(Some(NeighborProof {
+            key,
+            digest,
+            axioms_ok,
+            proof: self.path()?,
+        }))
     }
 }
 
@@ -461,6 +524,51 @@ pub fn guest_input_elements(
         encode_export(export_ndjson)?,
         encode_witness(witness),
     ])
+}
+
+/// A leaf's input as the four elements the leaf guest reads with `read_vec`, in order: salt,
+/// request, export (binary), witness (see [`encode_leaf_witness`]).
+#[cfg(feature = "host")]
+pub fn leaf_input_elements(
+    salt: &[u8; 32],
+    request: &GuestRequest,
+    export_ndjson: &[u8],
+    witness: &LeafWitness,
+) -> Result<Vec<Vec<u8>>, Error> {
+    Ok(vec![
+        salt.to_vec(),
+        bincode::serialize(request).expect("request serializes"),
+        encode_export(export_ndjson)?,
+        encode_leaf_witness(witness),
+    ])
+}
+
+/// The pieces of the witness encodings, host side: little-endian integers, `u32` counts and
+/// lengths, digests as raw bytes.
+#[cfg(feature = "host")]
+pub(crate) mod wire {
+    use crate::{MembershipProof, NeighborProof};
+
+    pub(crate) fn count(out: &mut Vec<u8>, n: usize) {
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    pub(crate) fn bytes(out: &mut Vec<u8>, b: &[u8]) {
+        count(out, b.len());
+        out.extend_from_slice(b);
+    }
+    pub(crate) fn path(out: &mut Vec<u8>, p: &MembershipProof) {
+        out.extend_from_slice(&p.index.to_le_bytes());
+        count(out, p.siblings.len());
+        p.siblings.iter().for_each(|s| out.extend_from_slice(s));
+    }
+    pub(crate) fn neighbor(out: &mut Vec<u8>, n: &Option<NeighborProof>) {
+        let Some(n) = n else { return out.push(0) };
+        out.push(1);
+        bytes(out, &n.key);
+        out.extend_from_slice(&n.digest);
+        out.push(n.axioms_ok as u8);
+        path(out, &n.proof);
+    }
 }
 
 /// Reads the encoding `bincode::serialize` writes and refuses input with bytes left over, so a
@@ -746,5 +854,7 @@ pub fn decode_segment_witness(b: &[u8]) -> Result<SegmentWitness, Error> {
     })
 }
 
+#[cfg(all(test, feature = "host"))]
+mod legacy;
 #[cfg(test)]
 mod tests;
