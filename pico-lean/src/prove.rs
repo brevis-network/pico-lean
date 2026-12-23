@@ -290,6 +290,15 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         && a.segment_chunks > 0
         && a.faults.is_empty()
         && a.checker == Checker::Nanoda;
+    // What a refusal by the native check is explained from.
+    let refused = Refused {
+        guest_export: &guest_export,
+        export_bin: &guest_bin_path,
+        request_bin: &request_path,
+        witness_bin: &witness_path,
+        out: &out,
+        limit: std::time::Duration::from_secs(a.precheck_timeout.get()),
+    };
     // `Some`: the proof is checked, and later proved, in several parts.
     let mut split_reason = None;
     if a.skip_precheck {
@@ -316,7 +325,8 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             a.checker,
             &out.private("precheck.log"),
             std::time::Duration::from_secs(a.precheck_timeout.get()),
-        )?;
+        )
+        .map_err(|e| explain_refusal(e, &refused, false))?;
         if mode == SplitMode::Never {
             // One run or none: a check over the heap is an error.
             outcome.in_one_run(limit)?;
@@ -356,7 +366,8 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             a.checker,
             &out.private("precheck.log"),
             std::time::Duration::from_secs(a.precheck_timeout.get()),
-        )?
+        )
+        .map_err(|e| explain_refusal(e, &refused, false))?
         .in_one_run(limit)?;
         report_estimate(
             &estimate,
@@ -384,6 +395,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             a.checker,
             &out.private("precheck.log"),
             timeout,
+            None,
         )?;
         let seg_cycles = segment_predicted_cycles(&prof.estimate, elements[2].len() as u64);
         let seg_est_chunks = seg_cycles.div_ceil(cycles_per_chunk(chunk_log2)).max(1);
@@ -466,7 +478,8 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             by_lookups,
             cuts,
             corrupt_leaf,
-        })?;
+        })
+        .map_err(|e| explain_refusal(e, &refused, true))?;
         let parts = checked.leaves.len();
         if !a.execute_only {
             // The proofs of a split: every leaf, then the aggregator over the leaves' roots.
@@ -734,6 +747,58 @@ const CPU_MS_PER_CHUNK: u64 = 20_000;
 /// The Pico wrap phases plus gnark proving with existing keys, on a CPU host.
 const GROTH16_WRAP_MS: u64 = 120_000;
 
+/// The unsplit guest input and where to write, for [`explain_refusal`].
+struct Refused<'a> {
+    guest_export: &'a [u8],
+    export_bin: &'a Path,
+    request_bin: &'a Path,
+    witness_bin: &'a Path,
+    out: &'a Layout,
+    limit: std::time::Duration,
+}
+
+/// What the author of a refused proof can be told beyond "rejected". For an error that is the
+/// native check's refusal, two things are added: where the declaration whose check did not pass
+/// is named (a private file: names never reach the terminal), and, for a check that seals
+/// checked theorems (`sealed`: a leaf; the single run does not seal), when the same proof
+/// passes with checked theorems left as theorems, the statement crate's advice. Any other error
+/// comes back as it is.
+fn explain_refusal(e: anyhow::Error, r: &Refused<'_>, sealed: bool) -> anyhow::Error {
+    let Some(rejected) = e.downcast_ref::<precheck::Rejected>() else {
+        return e;
+    };
+    let mut text = e.to_string();
+    let name = rejected
+        .at
+        .and_then(|index| crate::leaf::declaration_name(r.guest_export, index));
+    if let Some(name) = name {
+        let log = r.out.private("refused-declaration.log");
+        let line = format!("the declaration whose check did not pass: {name}\n");
+        if std::fs::write(&log, line).is_ok() {
+            text += &format!(
+                "\nThe declaration whose check did not pass is named in {} (private).",
+                log.display()
+            );
+        }
+    }
+    let unsealed = sealed
+        && precheck::passes_unsealed(
+            r.export_bin,
+            r.request_bin,
+            r.witness_bin,
+            &r.out.private("unsealed.log"),
+            r.limit,
+        );
+    if unsealed {
+        text += &format!("\nWhy: {}. {DEF_OF_A_PROPOSITION}", stmt::UNFOLDING_ADVICE);
+    }
+    anyhow::anyhow!(text)
+}
+
+/// What Lean says of the remedy the advice names.
+const DEF_OF_A_PROPOSITION: &str = "Lean's linter warns about a `def` whose type is a \
+    proposition; `set_option linter.defProp false` silences the warning.";
+
 /// Under `--split auto`: why the proof is checked in several parts, or `None` when one run of
 /// the guest fits: the check stays within the guest's heap, and even the high end of the
 /// estimate of its global rows is within the limit of one proof.
@@ -848,6 +913,7 @@ fn run_segmented(
                 Checker::Nanoda,
                 &log_path,
                 timeout,
+                None,
             )
             .with_context(|| format!("segment {idx:04}"))?;
             Ok(res.estimate)

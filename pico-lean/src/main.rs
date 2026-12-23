@@ -212,6 +212,14 @@ enum Cmd {
         heap_limit: u64,
         #[arg(value_enum)]
         checker: Checker,
+        /// Where to keep the index of the declaration in check.
+        progress: Option<PathBuf>,
+    },
+    #[command(name = "__unsealed", hide = true)]
+    Unsealed {
+        export: PathBuf,
+        request: PathBuf,
+        witness: PathBuf,
     },
     #[command(name = "__profile", hide = true)]
     Profile {
@@ -391,7 +399,20 @@ fn run(cmd: Cmd) -> ExitCode {
             witness,
             heap_limit,
             checker,
-        } => precheck::check_in_process(&export, &request, &witness, heap_limit, checker),
+            progress,
+        } => precheck::check_in_process(
+            &export,
+            &request,
+            &witness,
+            heap_limit,
+            checker,
+            progress.as_deref(),
+        ),
+        Cmd::Unsealed {
+            export,
+            request,
+            witness,
+        } => precheck::unsealed_in_process(&export, &request, &witness),
         Cmd::Profile {
             export,
             request,

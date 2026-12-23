@@ -7,7 +7,7 @@
 
 use std::{
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::mpsc::{self, RecvTimeoutError},
     time::Duration,
@@ -18,7 +18,7 @@ use anyhow::{bail, ensure, Context, Result};
 use crate::{
     checker::Checker,
     heapsim,
-    stmt::{self, PublicStatement},
+    stmt::{self, CheckEvent, PublicStatement},
 };
 
 /// Precheck estimate together with per-private-unit allocation costs (in topological export order)
@@ -42,10 +42,13 @@ fn parse_unit_bytes(line: &str) -> Option<Vec<u64>> {
 pub struct Estimate {
     /// Guest heap the check takes, under a model of the guest's allocator.
     pub heap_peak: u64,
-    /// Bytes requested during the check.
+    /// Bytes requested during the check, and in how many requests.
     pub bytes: u64,
-    /// Those of `bytes` requested before type checking started; 0 when the child does not say.
+    pub requests: u64,
+    /// Those of them made before type checking started: reading, decoding and hashing the
+    /// export, and checking the witness.
     pub load_bytes: u64,
+    pub load_requests: u64,
 }
 
 impl Estimate {
@@ -57,11 +60,100 @@ impl Estimate {
             match k {
                 "heap_peak" => e.heap_peak = v,
                 "bytes" => e.bytes = v,
+                "requests" => e.requests = v,
                 "load_bytes" => e.load_bytes = v,
+                "load_requests" => e.load_requests = v,
                 _ => {}
             }
         }
         Some(e)
+    }
+
+    /// The line a check child prints for [`Estimate::parse`].
+    pub(crate) fn line(&self) -> String {
+        format!(
+            "heap_peak={} bytes={} requests={} load_bytes={} load_requests={}",
+            self.heap_peak, self.bytes, self.requests, self.load_bytes, self.load_requests
+        )
+    }
+
+    /// What the model counted: `stats` for the whole check, `ready` when type checking started.
+    pub(crate) fn of(stats: heapsim::Stats, ready: heapsim::Mark) -> Self {
+        Estimate {
+            heap_peak: stats.heap_peak,
+            bytes: stats.bytes,
+            requests: stats.requests,
+            load_bytes: ready.bytes,
+            load_requests: ready.requests,
+        }
+    }
+}
+
+/// The native check refused the proof: the child ended without success, and not on the heap.
+#[derive(Debug)]
+pub struct Rejected {
+    pub status: ExitStatus,
+    /// The child's stderr. Private.
+    pub log: PathBuf,
+    /// The index, in the export, of the declaration that was being checked.
+    pub at: Option<u64>,
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "native precheck rejected the proof ({}); details in {}. Nothing was proved: the \
+             in-guest checker would reject it too",
+            self.status,
+            self.log.display()
+        )
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+/// The file in which a check child keeps the index of the declaration it is checking, so that
+/// its parent can name the declaration a refused or interrupted check stopped at. Opened before
+/// the heap model starts; a note is one write and requests no memory.
+pub struct Progress(std::fs::File);
+
+/// No declaration is being checked.
+const IDLE: u64 = u64::MAX;
+
+impl Progress {
+    pub fn create(path: &Path) -> Result<Self> {
+        let progress = Progress(std::fs::File::create(path)?);
+        progress.write(IDLE);
+        Ok(progress)
+    }
+
+    fn write(&self, index: u64) {
+        use std::os::unix::fs::FileExt;
+        let _ = self.0.write_all_at(&index.to_le_bytes(), 0);
+    }
+
+    /// Follow a check: note the declaration each `Before` names, and that none is in check
+    /// after each `After`.
+    pub fn follow(&self, event: CheckEvent) {
+        match event {
+            CheckEvent::Before(index) => self.write(index as u64),
+            CheckEvent::After(_) => self.write(IDLE),
+            CheckEvent::Loaded | CheckEvent::Ready => {}
+        }
+    }
+
+    /// Beside a child's log.
+    pub fn path_for(log: &Path) -> PathBuf {
+        let mut name = log.as_os_str().to_owned();
+        name.push(".progress");
+        PathBuf::from(name)
+    }
+
+    /// The declaration that was in check when the child that wrote `path` ended.
+    pub fn read(path: &Path) -> Option<u64> {
+        let bytes = std::fs::read(path).ok()?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?)).filter(|&i| i != IDLE)
     }
 }
 
@@ -133,7 +225,16 @@ pub fn run(
     log: &Path,
     limit: Duration,
 ) -> Result<Outcome> {
-    match run_bytes(input, &expected.encode(), heap_limit, checker, log, limit) {
+    let progress = Progress::path_for(log);
+    match run_bytes(
+        input,
+        &expected.encode(),
+        heap_limit,
+        checker,
+        log,
+        limit,
+        Some(&progress),
+    ) {
         Ok(profiled) => Ok(Outcome::Passed(profiled.estimate)),
         Err(e) if e.is::<OverHeap>() => Ok(Outcome::OutOfHeap),
         Err(e) => Err(e),
@@ -142,8 +243,10 @@ pub fn run(
 
 /// Run [`check_in_process`] in a child and require its committed bytes to equal
 /// `expected_committed`. Works for both single-proof [`PublicStatement`] and chained
-/// [`stmt::SegmentStatement`] runs, and returns per-private-unit allocation bytes when profiled.
-/// A check over the heap is the error [`OverHeap`].
+/// [`stmt::SegmentStatement`] runs, and returns per-private-unit allocation bytes when profiled
+/// (without `progress`; with it the child follows the single run's check instead, and a
+/// refusal names the declaration it stopped at). A check over the heap is the error
+/// [`OverHeap`].
 pub fn run_bytes(
     input: Input<'_>,
     expected_committed: &[u8],
@@ -151,6 +254,7 @@ pub fn run_bytes(
     checker: Checker,
     log: &Path,
     limit: Duration,
+    progress: Option<&Path>,
 ) -> Result<ProfiledEstimate> {
     let exe = std::env::current_exe()?;
     let mut child = Command::new(exe);
@@ -159,6 +263,7 @@ pub fn run_bytes(
         .args([input.export, input.request, input.witness])
         .arg(heap_limit.to_string())
         .arg(checker.name())
+        .args(progress)
         .stdin(Stdio::null())
         .stderr(std::fs::File::create(log)?);
     // A killed child has no exit code, so a timeout never reads as the heap exit below.
@@ -176,12 +281,11 @@ pub fn run_bytes(
         return Err(OverHeap(heap_limit).into());
     }
     if !status.success() {
-        bail!(
-            "native precheck rejected the proof ({}); details in {}. Nothing was proved: the \
-             in-guest checker would reject it too",
+        return Err(anyhow::Error::new(Rejected {
             status,
-            log.display()
-        );
+            log: log.to_path_buf(),
+            at: progress.and_then(Progress::read),
+        }));
     }
     let stdout = String::from_utf8_lossy(&stdout);
     let mut lines = stdout.lines();
@@ -238,6 +342,7 @@ pub fn check_in_process(
     witness: &Path,
     heap_limit: u64,
     checker: Checker,
+    progress: Option<&Path>,
 ) -> Result<()> {
     // Before the heap model starts, so a large input cannot end the child with the heap exit.
     #[cfg(feature = "test-faults")]
@@ -247,9 +352,29 @@ pub fn check_in_process(
             std::thread::park();
         }
     }
+    let progress = progress.map(Progress::create).transpose()?;
     heapsim::start(heap_limit);
-    let (committed, unit_costs) = match checker {
-        Checker::Nanoda => {
+    // When type checking started: what loading took, for the estimate.
+    let mut ready = heapsim::Mark::default();
+    let (committed, unit_costs) = match (checker, &progress) {
+        // The single run as `prove` prechecks it: the guest's check in steps, told to an
+        // observer that only reads the model's counters and notes which declaration is in
+        // check, so that a refusal can name it.
+        (Checker::Nanoda, Some(progress)) => {
+            let export = std::fs::read(export)?;
+            let request = stmt::decode_request(&std::fs::read(request)?)?;
+            let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
+            let statement =
+                stmt::check_export_binary_observed(&request, &export, &witness, &mut |event| {
+                    if event == CheckEvent::Ready {
+                        ready = heapsim::mark();
+                    }
+                    progress.follow(event);
+                })?;
+            (statement.encode(), Vec::new())
+        }
+        // A single or a segment request, with the per-unit costs the segment planner needs.
+        (Checker::Nanoda, None) => {
             let (ef, format) = {
                 let export = std::fs::read(export)?;
                 stmt::parse_export_binary(&export)?
@@ -268,7 +393,7 @@ pub fn check_in_process(
             )?;
             (out.encode(), costs)
         }
-        Checker::Both => {
+        (Checker::Both, _) => {
             let export = std::fs::read(export)?;
             let request = stmt::decode_request(&std::fs::read(request)?)?;
             let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
@@ -280,7 +405,7 @@ pub fn check_in_process(
     // Stop the model before the output below allocates.
     let stats = heapsim::stop();
     println!("{}", hex::encode(committed));
-    println!("heap_peak={} bytes={}", stats.heap_peak, stats.bytes);
+    println!("{}", Estimate::of(stats, ready).line());
     if !unit_costs.is_empty() {
         let joined = unit_costs
             .iter()
@@ -289,6 +414,40 @@ pub fn check_in_process(
             .join(",");
         println!("unit_bytes={joined}");
     }
+    Ok(())
+}
+
+/// Whether the check accepts the proof when a checked theorem stays a theorem: the statement
+/// crate's `passes_without_sealing`, in a child like every check (the checker's refusal is a
+/// panic, and its message can name private declarations: it goes to `log`).
+pub fn passes_unsealed(
+    export: &Path,
+    request: &Path,
+    witness: &Path,
+    log: &Path,
+    limit: Duration,
+) -> bool {
+    let run = || -> Result<bool> {
+        let mut child = Command::new(std::env::current_exe()?);
+        child
+            .arg("__unsealed")
+            .args([export, request, witness])
+            .stdin(Stdio::null())
+            .stderr(std::fs::File::create(log)?);
+        Ok(output_within(&mut child, limit)?.is_some_and(|(status, _)| status.success()))
+    };
+    run().unwrap_or(false)
+}
+
+/// The child of [`passes_unsealed`]: success exactly when the unsealed check accepts.
+pub fn unsealed_in_process(export: &Path, request: &Path, witness: &Path) -> Result<()> {
+    let export = std::fs::read(export)?;
+    let request = stmt::decode_request(&std::fs::read(request)?)?;
+    let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
+    ensure!(
+        stmt::passes_without_sealing(&request, &export, &witness),
+        "the check refuses the proof without sealing as well"
+    );
     Ok(())
 }
 

@@ -12,6 +12,11 @@
 //! The observer is told an index and nothing else, the rows and the recorder's memory are
 //! reserved before the model starts, and the lookups go straight to a file, so the run requests
 //! what the guest requests.
+//!
+//! The check is the statement crate's, with the settings the guests are built with: whether a
+//! checked theorem counts as an axiom from then on is a constant of that crate, which this run,
+//! the precheck and the leaf checks all take by calling its functions and never set themselves.
+//! So a check looks up here what it looks up in a leaf.
 
 use std::{
     io::Write,
@@ -203,10 +208,9 @@ fn write_lookups(mut file: &std::fs::File, checked: u32, found: &[u32]) -> std::
 /// The lookups of every row, from the file [`write_lookups`] wrote: its records must be those of
 /// `rows`, in order.
 fn decode_lookups(bytes: &[u8], rows: &[Row]) -> Result<Vec<Vec<u32>>> {
-    ensure!(bytes.len() % 4 == 0, "a cut-off word");
-    let mut words = bytes
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let (words, rest) = bytes.as_chunks::<4>();
+    ensure!(rest.is_empty(), "a cut-off word");
+    let mut words = words.iter().map(|w| u32::from_le_bytes(*w));
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let (checked, count) = (words.next(), words.next());
@@ -249,12 +253,13 @@ pub fn run(
             log.display()
         );
     };
-    ensure!(
-        status.success(),
-        "native precheck rejected the proof ({status}); details in {}. Nothing was proved: the \
-         in-guest checker would reject it too",
-        log.display()
-    );
+    if !status.success() {
+        return Err(anyhow::Error::new(precheck::Rejected {
+            status,
+            log: log.to_path_buf(),
+            at: precheck::Progress::read(&precheck::Progress::path_for(out)),
+        }));
+    }
     Profile::read(out)
 }
 
@@ -270,6 +275,7 @@ pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &P
     let mut rows: Vec<Row> = Vec::with_capacity(private);
     let mut lookups = Lookups::new(public + private);
     let lookups_file = std::fs::File::create(lookups_path(out))?;
+    let progress = precheck::Progress::create(&precheck::Progress::path_for(out))?;
     let (export, request, witness) = (export.to_owned(), request.to_owned(), witness.to_owned());
     let check = move || -> Result<Profile> {
         let (mut loaded, mut ready, mut before) =
@@ -282,6 +288,7 @@ pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &P
         let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
         let statement = lookups.record(|| {
             stmt::check_export_binary_observed(&request, &export, &witness, &mut |event| {
+                progress.follow(event);
                 let now = heapsim::mark();
                 match event {
                     CheckEvent::Loaded => loaded = now,

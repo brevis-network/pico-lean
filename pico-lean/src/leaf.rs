@@ -74,10 +74,15 @@ impl LeafInput {
 
     /// The name of the declaration at `index` of the leaf's export. Private.
     pub fn name_at(&self, index: u64) -> Option<String> {
-        let ef = stmt::parse_export(&self.export_ndjson).ok()?;
-        let a = stmt::canon::Analysis::new(&ef).ok()?;
-        a.names.get(index as usize).cloned()
+        declaration_name(&self.export_ndjson, index)
     }
+}
+
+/// The name of the declaration at `index` of an export given as NDJSON. Private.
+pub fn declaration_name(export_ndjson: &[u8], index: u64) -> Option<String> {
+    let ef = stmt::parse_export(export_ndjson).ok()?;
+    let a = stmt::canon::Analysis::new(&ef).ok()?;
+    a.names.get(index as usize).cloned()
 }
 
 /// How the native run of one leaf ended.
@@ -254,10 +259,7 @@ impl Runner for Children {
                 log.display()
             );
         };
-        let at = std::fs::read(dir.join(PROGRESS))
-            .ok()
-            .and_then(|b| Some(u64::from_le_bytes(b.try_into().ok()?)))
-            .filter(|&i| i != u64::MAX);
+        let at = precheck::Progress::read(&dir.join(PROGRESS));
         if status.code() == Some(heapsim::EXIT_OUT_OF_HEAP) {
             return Ok(Outcome::OutOfHeap { at });
         }
@@ -307,13 +309,7 @@ fn read_checked(record: &[u8], lists: &[u8]) -> Result<LeafChecked> {
 /// The child: the leaf's check under the allocator model, over the files of `dir`. Writes the
 /// record and the lists there, and prints what the model counted.
 pub fn check_in_process(dir: &Path, heap_limit: u64) -> Result<()> {
-    use std::os::unix::fs::FileExt;
-    // Opened before the model starts. A write to it requests no memory.
-    let progress = std::fs::File::create(dir.join(PROGRESS))?;
-    let note = |index: u64| {
-        let _ = progress.write_all_at(&index.to_le_bytes(), 0);
-    };
-    note(u64::MAX);
+    let progress = precheck::Progress::create(&dir.join(PROGRESS))?;
     heapsim::start(heap_limit);
     // In the order the leaf guest reads them.
     let salt: [u8; 32] = std::fs::read(dir.join(SALT))?
@@ -322,31 +318,21 @@ pub fn check_in_process(dir: &Path, heap_limit: u64) -> Result<()> {
     let request = stmt::decode_request(&std::fs::read(dir.join(REQUEST))?)?;
     let export = std::fs::read(dir.join(EXPORT))?;
     let witness = stmt::decode_leaf_witness(&std::fs::read(dir.join(WITNESS))?)?;
-    // Bytes requested before type checking starts.
-    let mut load_bytes = 0;
-    let checked =
-        stmt::check_leaf_observed(
-            &request,
-            &export,
-            &witness,
-            &salt,
-            &mut |event| match event {
-                CheckEvent::Ready => load_bytes = heapsim::mark().bytes,
-                CheckEvent::Before(i) => note(i as u64),
-                CheckEvent::After(_) => note(u64::MAX),
-                CheckEvent::Loaded => {}
-            },
-        )?;
+    // The counters when type checking starts: what loading the leaf's export took.
+    let mut ready = heapsim::Mark::default();
+    let checked = stmt::check_leaf_observed(&request, &export, &witness, &salt, &mut |event| {
+        if event == CheckEvent::Ready {
+            ready = heapsim::mark();
+        }
+        progress.follow(event);
+    })?;
     eprintln!("leaf precheck passed");
     // Stop the model before the output below allocates.
     let stats = heapsim::stop();
     let (record, lists) = write_checked(&request, &checked);
     std::fs::write(dir.join(RECORD), record)?;
     std::fs::write(dir.join(LISTS), lists)?;
-    println!(
-        "heap_peak={} bytes={} load_bytes={load_bytes}",
-        stats.heap_peak, stats.bytes
-    );
+    println!("{}", precheck::Estimate::of(stats, ready).line());
     Ok(())
 }
 
