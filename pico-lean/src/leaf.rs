@@ -238,6 +238,19 @@ pub struct Children {
     pub corrupt: Option<usize>,
 }
 
+impl Children {
+    /// The child that checks the leaf in `dir`, told the heap it may take.
+    fn child(&self, dir: &Path) -> Command {
+        let mut child = Command::new(&self.exe);
+        child
+            .arg("__leaf-precheck")
+            .arg(dir)
+            .arg(self.heap_limit.to_string())
+            .stdin(Stdio::null());
+        child
+    }
+}
+
 impl Runner for Children {
     fn run(&self, units: &Range<usize>, input: &LeafInput) -> Result<Outcome> {
         let dir = leaf_dir(&self.root, units);
@@ -261,13 +274,8 @@ impl Runner for Children {
             }
         }
         let log = dir.join(LOG);
-        let mut child = Command::new(&self.exe);
-        child
-            .arg("__leaf-precheck")
-            .arg(&dir)
-            .arg(self.heap_limit.to_string())
-            .stdin(Stdio::null())
-            .stderr(std::fs::File::create(&log)?);
+        let mut child = self.child(&dir);
+        child.stderr(std::fs::File::create(&log)?);
         let Some((status, stdout)) = precheck::output_within(&mut child, self.limit)
             .context("cannot run a leaf precheck")?
         else {
@@ -654,6 +662,49 @@ mod tests {
         };
         assert!(children.run(&(0..2), &input).is_err());
         assert_eq!(mode(&leaf_dir(&split, &(0..2))), 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_leaf_is_checked_on_its_own_files_and_nothing_of_an_earlier_check_is_left() {
+        let root = std::env::temp_dir().join(format!("pico-lean-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = leaf_dir(&root, &(4..6));
+        std::fs::create_dir_all(&dir).unwrap();
+        // What an earlier check and emulation of other units under this name left.
+        for stale in [RECORD, LISTS, PROGRESS, COUNT, EXPORT] {
+            std::fs::write(dir.join(stale), b"stale").unwrap();
+        }
+        let children = Children {
+            exe: root.join("no-such-program"),
+            root: root.clone(),
+            heap_limit: 123_456,
+            limit: Duration::from_secs(1),
+            corrupt: None,
+        };
+        let input = LeafInput {
+            salt: [9; 32],
+            request: vec![1],
+            export: vec![2, 2],
+            witness: vec![3, 3, 3],
+            export_ndjson: Vec::new(),
+        };
+        // The child cannot be started. By then the leaf's input is written, and no result or
+        // count of an earlier run is there to be taken for this one's.
+        assert!(children.run(&(4..6), &input).is_err());
+        for gone in [RECORD, LISTS, COUNT] {
+            assert!(!dir.join(gone).exists(), "{gone}");
+        }
+        let read = read_input(&dir).unwrap();
+        assert_eq!(read, [vec![9; 32], vec![1], vec![2, 2], vec![3, 3, 3]]);
+        // The child is told the leaf guest's heap.
+        let args: Vec<String> = children
+            .child(&dir)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let dir_name = dir.to_string_lossy().into_owned();
+        assert_eq!(args, ["__leaf-precheck", dir_name.as_str(), "123456"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
