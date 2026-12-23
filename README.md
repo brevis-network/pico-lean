@@ -526,7 +526,8 @@ independent privacy audit.
 by **nanoda_lib at commit 7aa17cf** (plus the patch in `guest/vendor/PATCHES.md`), proves a theorem
 whose statement equals your Challenge's, using only whitelisted axioms, over the public environment
 whose root you computed." It does **not** mean the official Lean kernel accepted it. nanoda is an
-independent implementation with open soundness issues upstream (e.g. #95, #100; the guest rejects
+independent implementation with open soundness issues upstream (e.g. [nanoda_lib#95](https://github.com/ammkrn/nanoda_lib/issues/95),
+[nanoda_lib#100](https://github.com/ammkrn/nanoda_lib/issues/100); the guest rejects
 the inductive shapes behind those two) and about eight accept-`False` bugs fixed in Oct–Nov 2026.
 Any nanoda soundness bug is a bug of this tool, and its input is adversarial: a prover can
 hand-write an export.
@@ -565,8 +566,10 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   public theorem (for example `decide`/`rfl` through well-founded recursion that must reduce an
   `Acc` proof) fails to check.
 - Some honest proofs are rejected because of open nanoda bugs that make it panic on valid input:
-  upstream #102 (projection `t.1` out of a single-constructor inductive family with indices), #87
-  and #88. Such a proof gets no COMPRESS proof; it is never wrongly accepted.
+  [nanoda_lib#102](https://github.com/ammkrn/nanoda_lib/issues/102) (projection `t.1` out of a
+  single-constructor inductive family with indices),
+  [nanoda_lib#87](https://github.com/ammkrn/nanoda_lib/issues/87) and
+  [nanoda_lib#88](https://github.com/ammkrn/nanoda_lib/issues/88). Such a proof gets no COMPRESS proof; it is never wrongly accepted.
 - A private inductive type whose type or constructor types contain a `let` value or a β-redex
   argument that mentions the type's own block is rejected (Lean's libraries have none).
 - Prover and verifier must use the same toolchain, dependency revisions and `--public-module` list;
