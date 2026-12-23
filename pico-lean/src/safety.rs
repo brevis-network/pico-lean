@@ -118,6 +118,29 @@ pub fn raise_open_file_limit() {
     }
 }
 
+/// Refuses a directory whose contents pico-lean trusts or runs (its cache, the Pico source it
+/// builds pico-gnark from) when another user could have put them there: one owned by someone other
+/// than you or root, or one writable by everyone.
+pub fn check_trusted_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(dir).with_context(|| format!("cannot read `{}`", dir.display()))?;
+    anyhow::ensure!(m.is_dir(), "`{}` is not a directory", dir.display());
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        m.uid() == me || m.uid() == 0,
+        "`{}` belongs to another user (uid {}); pico-lean trusts its contents",
+        dir.display(),
+        m.uid()
+    );
+    anyhow::ensure!(
+        m.mode() & 0o002 == 0,
+        "`{}` is writable by every user; pico-lean trusts its contents (chmod o-w)",
+        dir.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +175,18 @@ mod tests {
         let e = refuse_debug_env(vars(&["LOG_SYSCALLS", "DEBUG_MEMORY_EVENTS"])).unwrap_err();
         let e = e.to_string();
         assert!(e.contains("DEBUG_MEMORY_EVENTS, LOG_SYSCALLS"), "{e}");
+    }
+
+    #[test]
+    fn shared_directories_are_not_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        check_trusted_dir(d.path()).unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = check_trusted_dir(d.path()).unwrap_err().to_string();
+        assert!(e.contains("writable by every user"), "{e}");
+        assert!(check_trusted_dir(&d.path().join("missing")).is_err());
+        // Root's own directories are trusted (the toolchain, a system-wide install).
+        check_trusted_dir(Path::new("/usr")).unwrap();
     }
 }

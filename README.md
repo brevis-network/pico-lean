@@ -308,7 +308,8 @@ revision, the same revision as the linked prover). A `pico-gnark` on `PATH` is t
 as is, whatever revision it was built from. The first `--groth16` run takes about a minute longer
 and may download Go modules and crates. The build is cached under the pico-lean cache dir
 (`$PICO_LEAN_CACHE`, else `$XDG_CACHE_HOME/pico-lean` or `~/.cache/pico-lean`) in `gnark/`, one
-directory per source hash, with its log. A Pico bump builds again.
+directory per source hash, with its log. A Pico bump builds again. pico-lean refuses to build from
+a source directory owned by another user or writable by everyone.
 
 To choose the backend yourself, set exactly one of these. Docker is never chosen otherwise.
 
@@ -538,7 +539,8 @@ and shipped whitelist; `pico-lean verify`; your own Lean v4.36.0 toolchain, its 
 dependency revisions you build. Your project's `lakefile` and `lake-manifest.json` belong here too
 (lake runs the lakefile on your machine, and the manifest picks the dependencies you trust), as does
 the public-environment cache (`$PICO_LEAN_CACHE`, else `$XDG_CACHE_HOME/pico-lean` or
-`~/.cache/pico-lean`, which must be writable by you alone): never copy either from the prover.
+`~/.cache/pico-lean`, which must be writable by you alone; pico-lean refuses one owned by another
+user or writable by everyone): never copy either from the prover.
 `--refresh-env` rebuilds the cache entry.
 
 **The public environment is trusted, not checked.** Its declarations are loaded without kernel

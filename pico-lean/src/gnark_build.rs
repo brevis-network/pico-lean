@@ -102,6 +102,12 @@ pub fn find_or_build(root: &Path, cache: &Path) -> Result<PathBuf> {
     if is_executable(&bin) {
         return Ok(bin);
     }
+    // Building runs the source's build scripts, and the result runs with the witness.
+    for d in [root.to_path_buf(), root.join("gnark")] {
+        crate::safety::check_trusted_dir(&d).context(
+            "not building pico-gnark from this source; set PICO_GNARK_BIN or PICO_GNARK_IMAGE",
+        )?;
+    }
     check_tools()?;
     let dir = cache.join("gnark");
     // Private: what lands here runs with the witness.
@@ -110,6 +116,7 @@ pub fn find_or_build(root: &Path, cache: &Path) -> Result<PathBuf> {
         .mode(0o700)
         .create(&dir)
         .with_context(|| format!("cannot create `{}`", dir.display()))?;
+    crate::safety::check_trusted_dir(&dir)?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -379,6 +386,17 @@ mod tests {
         fs::remove_file(root.join("gnark/new.go")).unwrap();
         fs::write(root.join("rust-toolchain"), "x").unwrap();
         assert_ne!(source_key(root).unwrap(), base);
+    }
+
+    #[test]
+    fn never_builds_from_a_source_anyone_can_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("pico");
+        fake_source(&root);
+        fs::set_permissions(root.join("gnark"), fs::Permissions::from_mode(0o777)).unwrap();
+        let e = find_or_build(&root, &tmp.path().join("cache")).unwrap_err();
+        assert!(format!("{e:#}").contains("writable by every user"), "{e:#}");
+        assert!(!tmp.path().join("cache/gnark").exists());
     }
 
     #[test]

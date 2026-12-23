@@ -69,7 +69,7 @@ pub fn strip_0x(h: &str) -> &str {
         .unwrap_or(h)
 }
 
-pub fn cache_dir() -> Result<PathBuf> {
+fn cache_path() -> Result<PathBuf> {
     if let Some(d) = std::env::var_os("PICO_LEAN_CACHE") {
         return Ok(PathBuf::from(d));
     }
@@ -80,12 +80,25 @@ pub fn cache_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".cache/pico-lean"))
 }
 
+/// The cache dir, created owner-only if missing. Its environment roots and pico-gnark build are
+/// trusted, so a directory another user can write to is refused.
+pub fn cache_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = cache_path()?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| format!("cannot create `{}`", dir.display()))?;
+    crate::safety::check_trusted_dir(&dir)
+        .context("not using this cache dir; set PICO_LEAN_CACHE to a directory you own")?;
+    Ok(dir)
+}
+
 /// Where the verifier side keeps the log of building the Challenge (public sources only), so the
 /// path an error names still exists afterwards. One per run, since runs share the cache dir.
 fn challenge_log() -> Result<PathBuf> {
-    let dir = cache_dir()?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create `{}`", dir.display()))?;
-    Ok(dir.join(format!("lake-challenge-{}.log", std::process::id())))
+    Ok(cache_dir()?.join(format!("lake-challenge-{}.log", std::process::id())))
 }
 
 /// Identifies the leaf encoding this binary computes: the hash of the running executable, so a
@@ -282,7 +295,6 @@ pub fn public_env(
 ) -> Result<PublicEnv> {
     let refresh = args.refresh_env;
     let dir = cache_dir()?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create `{}`", dir.display()))?;
     let mut targets = vec![lean::module_name(project, challenge)?];
     // Toolchain modules are prebuilt and are not lake targets; they stay in `modules` below.
     targets.extend(
