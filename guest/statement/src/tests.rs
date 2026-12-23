@@ -1,12 +1,17 @@
-//! Native tests on the T1/T2 exports. Set `PICO_LEAN_EXPORTS` to the directory holding
-//! `T1-solution.ndjson` etc. (`tests/scripts/gen_exports.sh` writes them); tests that need them
-//! skip when it is unset.
+//! Native tests on the T1/T2 exports. The tests that need them are ignored by default: set
+//! `PICO_LEAN_EXPORTS` to the directory holding `T1-solution.ndjson` etc.
+//! (`tests/scripts/gen_exports.sh` writes them) and run the tests with `-- --include-ignored`.
+//! Run without the directory, they fail.
 
 use super::*;
 use crate::{
     canon::{encode_export, name_key_of_str, parse_export, parse_export_binary, Analysis, Kind},
     merkle::{verify_non_membership, EnvLeaf, PublicEnvTree},
 };
+
+/// What a test that needs the exports says when it is run without them.
+const NEEDS_EXPORTS: &str =
+    "set PICO_LEAN_EXPORTS to the directory tests/scripts/gen_exports.sh wrote";
 
 fn exports_dir() -> Option<std::path::PathBuf> {
     let p = std::path::PathBuf::from(std::env::var_os("PICO_LEAN_EXPORTS")?);
@@ -97,9 +102,10 @@ fn run(f: &Fixture, export: Vec<u8>) -> Result<PublicStatement, Error> {
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn statement_digest_matches_between_challenge_and_solution() {
     for t in ["T1", "T2"] {
-        let Some(f) = fixture(t) else { return };
+        let f = fixture(t).expect(NEEDS_EXPORTS);
         let sol = statement_digest(&load(&format!("{t}-solution")).unwrap(), f.target).unwrap();
         let chal = statement_digest(&f.challenge, f.target).unwrap();
         let wrong = statement_digest(&load(&format!("{t}-wrongstmt")).unwrap(), f.target).unwrap();
@@ -114,9 +120,10 @@ fn statement_digest_matches_between_challenge_and_solution() {
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn solutions_check_and_commit_the_expected_bytes() {
     for t in ["T1", "T2"] {
-        let Some(f) = fixture(t) else { return };
+        let f = fixture(t).expect(NEEDS_EXPORTS);
         let got = run(&f, load(&format!("{t}-solution")).unwrap()).unwrap();
         let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w).unwrap();
         assert_eq!(got.encode(), want.encode(), "{t}");
@@ -125,17 +132,19 @@ fn solutions_check_and_commit_the_expected_bytes() {
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn wrong_statement_checks_but_commits_other_bytes() {
-    let Some(f) = fixture("T1") else { return };
+    let f = fixture("T1").expect(NEEDS_EXPORTS);
     let got = run(&f, load("T1-wrongstmt").unwrap()).unwrap();
     let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w).unwrap();
     assert_ne!(got.encode(), want.encode());
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn negative_variants_are_rejected() {
     for t in ["T1", "T2"] {
-        let Some(f) = fixture(t) else { return };
+        let f = fixture(t).expect(NEEDS_EXPORTS);
         for v in ["sorryhelper", "axiom", "nativedecide"] {
             let r = run(&f, load(&format!("{t}-{v}")).unwrap());
             assert!(
@@ -149,8 +158,9 @@ fn negative_variants_are_rejected() {
 /// A public unit whose proof uses a non-whitelisted axiom cannot be loaded. Quot.sound is
 /// left out of the whitelist, so units depending on it get axioms_ok = false.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn unclean_public_unit_is_not_loadable() {
-    let Some(mut f) = fixture("T1") else { return };
+    let mut f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     let w = axiom_whitelist_from(&solution, &["propext"]).unwrap();
     f.tree = tree_from(&solution, &w, &[]);
@@ -160,8 +170,9 @@ fn unclean_public_unit_is_not_loadable() {
 
 /// The target may not be taken from the public environment.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn public_target_is_rejected() {
-    let Some(f) = fixture("T1") else { return };
+    let f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     let ef = parse_export(&solution).unwrap();
     let a = Analysis::new(&ef).unwrap();
@@ -187,8 +198,9 @@ fn public_target_is_rejected() {
 
 /// A kernel-special name (Nat.gcd's whole Nat block here: `Nat`) may not be private.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn private_kernel_name_is_rejected() {
-    let Some(mut f) = fixture("T1") else { return };
+    let mut f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     f.tree = tree_from(&solution, &f.w, &["Nat"]);
     let r = run(&f, solution);
@@ -197,8 +209,9 @@ fn private_kernel_name_is_rejected() {
 
 /// Claiming a private unit public, a partly public block, or dropping entries fails.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn witness_tampering_is_rejected() {
-    let Some(f) = fixture("T1") else { return };
+    let f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     let good = build_witness(&f.tree, &solution).unwrap();
     let req = request(&f);
@@ -650,9 +663,13 @@ fn binary_decoder_refuses_malformed_input() {
 #[test]
 #[ignore]
 fn stack_probe() {
-    let size: usize = std::env::var("PROBE_STACK").unwrap().parse().unwrap();
+    // A probe for a person to run, not a test: nothing to do unless it is asked for.
+    let Ok(size) = std::env::var("PROBE_STACK") else {
+        return;
+    };
+    let size: usize = size.parse().unwrap();
     for t in ["T1", "T2"] {
-        let Some(f) = fixture(t) else { return };
+        let f = fixture(t).expect(NEEDS_EXPORTS);
         let export = load(&format!("{t}-solution")).unwrap();
         let w = build_witness(&f.tree, &export).unwrap();
         let req = request(&f);
@@ -784,8 +801,18 @@ fn empty_non_membership_is_bound_to_the_root() {
         &name_key_of_str("b"),
         &forged
     ));
-    // The same forgery through the whole check: a witness claiming an empty tree.
-    let Some(f) = fixture("T1") else { return };
+}
+
+/// The same forgery through the whole check: a witness claiming an empty tree.
+#[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
+fn an_empty_tree_claimed_by_the_witness_is_refused_by_the_check() {
+    use crate::merkle::NonMembershipProof;
+    let forged = NonMembershipProof {
+        left: None,
+        right: None,
+    };
+    let f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     let ef = parse_export(&solution).unwrap();
     let a = Analysis::new(&ef).unwrap();
@@ -836,9 +863,10 @@ fn name_keys_follow_lean_escapes() {
 
 /// Every printed name reads back to its own key.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn display_names_read_back_to_their_keys() {
     for t in ["T1-solution", "T2-solution"] {
-        let Some(e) = load(t) else { return };
+        let e = load(t).expect(NEEDS_EXPORTS);
         let ef = parse_export(&e).unwrap();
         let a = Analysis::new(&ef).unwrap();
         for (n, k) in a.names.iter().zip(&a.keys) {

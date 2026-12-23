@@ -16,9 +16,10 @@ pico-lean-out*/
 bench-out/
 /tests/matrix-work/
 
-# Lean exports are generated (tests/scripts/gen_exports.sh); only the upstream regression inputs and
-# the second checker's fixtures are tracked
+# Lean exports are generated (tests/scripts/gen_exports.sh); only the upstream regression inputs,
+# the second checker's fixtures and the fixtures of the split tests are tracked
 *.ndjson
 !/guest/statement/tests/upstream/*.ndjson
 !/guest/conron/tests/fixtures/*.ndjson
+!/guest/statement/tests/split/*.ndjson
 SHA256SUMS

@@ -1,12 +1,14 @@
-//! The unsplit check as it was written before it was divided into the shared steps of
-//! `checker.rs`, kept as a reference. On every fixture export, under several public
-//! environments, targets, whitelists and witnesses (honest and tampered), the reference and
-//! [`check_export_binary`](crate::check_export_binary) must do the same thing: return the same
-//! statement, return the same error, or panic with the same message.
+//! The single check as it was written before the shared steps of `checker.rs`, kept as a
+//! reference. On every fixture export, under several public environments, targets, whitelists
+//! and witnesses (honest and tampered), the reference, the default guest's check
+//! ([`check_export_binary`](crate::check_export_binary)) and the check in steps
+//! (`check_unsplit`) must do the same thing: return the same statement, return the same error,
+//! or panic with the same message.
 //!
 //! The same cases are given to the leaf check and the aggregator as a split into one leaf that
-//! assumes nothing: it must commit the same bytes where the unsplit check commits, and refuse
-//! everything the unsplit check refuses.
+//! assumes nothing: it must commit the same bytes where the single check commits, and refuse
+//! everything the single check refuses, except where sealing a checked theorem changes the
+//! verdict, on the fixtures made to show it.
 //!
 //! The exports are the ones committed under `tests/`, and, when the variables are set, every
 //! export in `PICO_LEAN_EXPORTS` (written by `tests/scripts/gen_exports.sh`) and
@@ -485,23 +487,24 @@ fn decoding_ends_the_process(path: &std::path::Path) -> bool {
     !status.success()
 }
 
-/// What sealing a checked theorem does to a proof the old check accepted or refused by a type
-/// error.
+/// What sealing a checked theorem does to a proof the single check accepted or refused by a
+/// type error.
 #[derive(Clone, Copy)]
 enum Sealing {
-    /// The old check accepted it by unfolding a private theorem's proof; now it is refused.
+    /// The single check accepted it by unfolding a private theorem's proof; a leaf refuses it.
     Refuses,
-    /// The old check refused it with that proof unfolded; with the theorem an axiom it passes.
+    /// The single check refused it with that proof unfolded; with the theorem an axiom a leaf
+    /// passes it.
     Accepts,
 }
 
-/// The exports on which the guest's check, which seals, ends otherwise than the old check.
+/// The exports on which a leaf, which seals, ends otherwise than the single check.
 const SEALING_CHANGES: [(&str, Sealing); 2] = [
     ("Unfold.ndjson", Sealing::Refuses),
     ("W.ndjson", Sealing::Accepts),
 ];
 
-/// Both checks on one export; returns (cases, committed, refused, panicked, ended the process).
+/// Every check on one export; returns (cases, committed, refused, panicked, ended the process).
 fn compare_on(path: &std::path::Path) -> [usize; 5] {
     if decoding_ends_the_process(path) {
         return [1, 0, 0, 0, 1];
@@ -519,27 +522,26 @@ fn compare_on(path: &std::path::Path) -> [usize; 5] {
         let (r4, b4, w4) = (req.clone(), bin.clone(), w.clone());
         // The check in steps, with a checked theorem left a theorem, is the old check.
         let old = run_check(move || check_export_binary_reference(&req, &bin, &w));
-        let unsealed =
-            run_check(move || crate::checker::check_unsplit(&r2, &b2, &w2, false, |_| {}));
-        assert_eq!(old, unsealed, "{name}");
-        // The check the guest runs seals a checked theorem. That changes the verdict on a
-        // proof that unfolds a private theorem's proof, in the two known ways, and on nothing
-        // else: every other case ends as the old check did.
-        let new = run_check(move || crate::check_export_binary(&r3, &b3, &w3));
-        match (&old, &new, by_design) {
+        let steps = run_check(move || crate::checker::check_unsplit(&r2, &b2, &w2, false, |_| {}));
+        assert_eq!(old, steps, "{name}");
+        // So is the default guest's check, which does not seal.
+        let guest = run_check(move || crate::check_export_binary(&r3, &b3, &w3));
+        assert_eq!(old, guest, "{name}");
+        // One leaf seals a checked theorem. That changes the verdict on a proof that unfolds
+        // a private theorem's proof, in the two known ways, and on nothing else: every other
+        // case ends as the single check did.
+        let leaf = run_check(move || one_leaf(&r4, &b4, &w4));
+        match (&old, &leaf, by_design) {
             (Outcome::Committed(_), Outcome::Panicked(_), Some(Sealing::Refuses))
             | (Outcome::Panicked(_), Outcome::Committed(_), Some(Sealing::Accepts)) => {
                 changed.set(changed.get() + 1)
             }
-            _ => assert_eq!(old, new, "{name}"),
+            _ => assert!(
+                as_one_leaf(&old, &leaf),
+                "{name}: single {old:?}, one leaf {leaf:?}"
+            ),
         }
-        // One leaf, which seals too, does what the single run does.
-        let leaf = run_check(move || one_leaf(&r4, &b4, &w4));
-        assert!(
-            as_one_leaf(&new, &leaf),
-            "{name}: unsplit {new:?}, one leaf {leaf:?}"
-        );
-        new
+        old
     };
     // An export the host's encoder refuses never reaches a guest.
     let Ok(bin) = encode_export(&text) else {
@@ -578,8 +580,9 @@ fn compare_on(path: &std::path::Path) -> [usize; 5] {
     counts
 }
 
-/// The division into steps changed nothing the check does, and sealing changes the verdict
-/// only on the fixtures made to show it ([`SEALING_CHANGES`]).
+/// The division into steps changed nothing the check does, the default guest's check does the
+/// same, and sealing in a leaf changes the verdict only on the fixtures made to show it
+/// ([`SEALING_CHANGES`]).
 #[test]
 fn the_check_in_steps_does_what_the_check_did() {
     let files = fixture_exports();
@@ -603,7 +606,7 @@ fn the_check_in_steps_does_what_the_check_did() {
     let t = total.into_inner().unwrap();
     eprintln!(
         "{} exports, {} cases: {} committed, {} refused, {} panicked, {} ended the process \
-         while decoding; the two checks agree on all",
+         while decoding; the checks agree on all",
         files.len(),
         t[0],
         t[1],
