@@ -143,11 +143,14 @@ selects (see [Two checkers](#two-checkers)). `pico-lean vkey --checker both` pri
 
 ### Do I need to install Pico?
 
-No, not to prove or verify: the Pico SDK is linked into `pico-lean`, and the guest ELF is embedded.
+No, not to prove or verify: the Pico SDK is linked into `pico-lean`, and the guest ELFs are embedded.
 
-You need Pico's CLI and guest toolchain only to rebuild the guest ELF from source, for example to
-confirm that the committed ELF and its program id match the source. The guest needs the CLI from
-the pinned Pico revision and its guest toolchain `pico-4e34c34`.
+You need Pico's CLI and guest toolchain only to rebuild the guest ELFs from source, for example to
+confirm that the committed ELFs and their program ids match the source. There are four, in
+`guest/elf/`: `pico-lean-guest.elf`, which checks a proof in one run, `pico-lean-guest-both.elf`,
+the guest of `--checker both`, and the two programs of a proof made in several parts,
+`pico-lean-leaf.elf` and `pico-lean-agg.elf`. They need the CLI from the pinned Pico revision and
+its guest toolchain `pico-4e34c34`.
 
 `cargo pico install` deletes every other Pico guest toolchain under `~/.pico/toolchains`,
 whatever `RUSTUP_HOME` is. If you use other Pico versions, back that directory up first.
@@ -156,26 +159,24 @@ whatever `RUSTUP_HOME` is. If you use other Pico versions, back that directory u
 cargo install --locked --git https://github.com/brevis-network/pico --rev 88ae199c9d32494f54891139645dc21a36092590 pico-cli
 cargo pico install
 
-cd guest
-cargo pico build
-pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf
-
-cd both
-cargo pico build
-pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf
+guest/build-elfs.sh --check        # rebuilds the four ELFs; fails if one differs from the committed file
+pico-lean vkey                     # the id of the default guest
+pico-lean vkey --checker both      # of the second guest
+pico-lean vkey --program leaf      # and of the other two (`--program agg`)
 ```
 
-`cargo pico build` writes `elf/riscv64im-pico-zkvm-elf`, and `pico-lean vkey --elf` must print the
-id above (Linux x86_64). The last three lines do the same for the second guest, in `guest/both`:
-the build writes `elf/riscv64im-pico-zkvm-elf` there, and `vkey --elf` must print the second id
-above. With `--elf`, `vkey` also says on stderr which of the two embedded guests the file is, if
-either.
+The script builds the leaf first, writes its program id into the aggregator's source
+(`guest/agg/src/leaf_id.rs`; the aggregator accepts proofs of that program only), then builds the
+aggregator, the single-run guest and the second guest. It asks `pico-lean vkey --elf` for the id,
+so install `pico-lean` first. With `--check` it also fails if that id or `guest/Cargo.lock`
+changes. With `--elf`, `vkey` says on stderr which of the two embedded single-run guests the file
+is, if either.
 
-The guest depends on `pico-sdk` by git revision, so the ELF does not depend on where the checkout
-lives. The second guest takes `con-ron-core` by git revision in the same way. The committed ELF
-reproduces byte for byte on Linux x86_64; a build on macOS currently gives
-a different ELF and program id, so check reproducibility on Linux. To use a rebuilt ELF, copy it over `elf/pico-lean-guest.elf` and reinstall `pico-lean`.
-The same holds for the second guest and `elf/pico-lean-guest-both.elf`.
+The guests depend on `pico-sdk` by git revision, so the ELFs do not depend on where the checkout
+lives or on the Cargo home; the second guest takes `con-ron-core` by git revision in the same way.
+The committed ELFs reproduce byte for byte on Linux x86_64; a build on macOS currently gives
+different ELFs and program ids, so check reproducibility on Linux. To use rebuilt ELFs, run the
+script without `--check` and reinstall `pico-lean`.
 
 ## Quick start
 
@@ -690,9 +691,15 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 **Other limits.**
 
 - Lean v4.36.0 only (export format exactly 3.1.0); other toolchains are refused.
-- Public theorems are loaded **without their proofs**. A private proof that depends on unfolding a
-  public theorem (for example `decide`/`rfl` through well-founded recursion that must reduce an
-  `Acc` proof) fails to check.
+- Public theorems are used **without their proofs**: a public theorem is loaded as an axiom of
+  its type. A private proof that depends on unfolding the proof of a public theorem (for example
+  `decide`/`rfl` through well-founded recursion that must reduce an `Acc` proof) fails to check,
+  although Lean's kernel accepts it. In a proof made in several parts (`--split`) a private
+  theorem counts as an axiom of its type too, from the moment it is checked, so such a proof
+  fails there even when the theorem is private; in one run it passes. If the theorem is one of
+  yours, state it as a definition (`def`): a definition's value stays visible to the proofs
+  after it. Lean's linter then suggests `theorem`; `set_option linter.defProp false` silences
+  it.
 - Some honest proofs are rejected because of open nanoda bugs that make it panic on valid input:
   [nanoda_lib#102](https://github.com/ammkrn/nanoda_lib/issues/102) (projection `t.1` out of a
   single-constructor inductive family with indices),
