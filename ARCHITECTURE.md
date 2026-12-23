@@ -300,8 +300,8 @@ machine computed ([the cache](#the-cache-and---refresh-env)). No option accepts 
 The root is a function of the declarations `leanexport` writes for the root modules, and of the
 leaf encoding ([Digests](#digests)). `leanexport` writes every constant in scope whose name is not
 internal, plus everything those refer to, and skips unsafe ones. So the tree holds the libraries'
-programs as well as their mathematics: of the 309,366 leaves of `ethlib-ecdsa`, 52,439 are in the
-`Lean` namespace (mostly Lean's own elaborator and compiler) and 1,594 in `EthLib`.
+programs as well as their mathematics: of the 305,326 leaves of `ethlib-nonce-reuse`, 52,439 are in
+the `Lean` namespace (mostly Lean's own elaborator and compiler) and 1,362 in `EthLib`.
 
 | Input | Fixed by |
 |---|---|
@@ -370,12 +370,13 @@ own project from source, start without `.lake`, do not run `lake exe cache get`,
 `pico-lean` never runs `leanchecker`. To run it yourself, in the Challenge's project:
 
 ```sh
-lake env leanchecker --fresh Ecdsa.Challenge   # the Challenge's module name
+lake env leanchecker --fresh NonceReuseCost.Challenge   # the Challenge's module name
 ```
 
 This replays every constant the Challenge's module imports or declares, Lean core included, into
 an empty kernel environment; unsafe and partial constants are skipped. Run it again for each
-`--public-module`. For `ethlib-ecdsa` it takes about 5 minutes on one core and 3 GB of memory.
+`--public-module`. For an environment of about 309,000 leaves (Lean core, Mathlib and EthLib) it
+takes about 5 minutes on one core and 3 GB of memory.
 
 ### Recorded roots
 
@@ -426,7 +427,8 @@ recorded one.
   the three.
 - The guest program is not an input. The roots stayed the same across two changes of the guest,
   each with a new program id.
-- `leanchecker --fresh` accepts the `ethlib-ecdsa` environment as Mathlib's cache serves it.
+- `leanchecker --fresh` accepts the environment of EthLib's `Proofs.Secp256k1.Curve` as Mathlib's
+  cache serves it.
 
 ## Module map
 

@@ -49,15 +49,17 @@ declarations are trusted because the verifier's own Lean build kernel-checked th
 prebuilt Mathlib `.olean` files with `lake exe cache get`, you trust that cache instead. For the
 strictest check, build the dependencies locally from source.
 
-Example: the `ethlib-ecdsa` Challenge imports `EthLib.Cryptography.Proofs.Secp256k1.Curve`, and the
-proof rewrites with `Point.mulNat_eq_jacobian` from that same module, so the lemma is public and no
+Example: the `ethlib-nonce-reuse` Challenge imports `EthLib.Cryptography.Proofs.Secp256k1.Inverse`,
+and the proof rewrites with `Fn.toZMod_inv` from that same module, so the lemma is public and no
 flag is needed. Had the proof used a lemma from a module the Challenge does not import, both sides
 would name that module:
 
 ```sh
-pico-lean prove Ecdsa/MyProof.lean --theorem mul_owns --challenge Ecdsa/Challenge.lean \
+pico-lean prove NonceReuseCost/MyProof.lean --theorem nonceReuse_gives_key_cost \
+  --challenge NonceReuseCost/Challenge.lean \
   --public-module EthLib.Some.Other.Module --verifier-challenge 0x<hex from the verifier> --out out
-pico-lean verify out/public --challenge Ecdsa/Challenge.lean --theorem mul_owns \
+pico-lean verify out/public --theorem nonceReuse_gives_key_cost \
+  --challenge NonceReuseCost/Challenge.lean \
   --public-module EthLib.Some.Other.Module --vkey 0x… --verifier-challenge 0x<same hex>
 ```
 
@@ -166,7 +168,6 @@ All under `examples/`. Each is a lake project with `Challenge.lean` and `MyProof
 |---|---|---|---|
 | `quick` | `Quick.eq_chain` | Lean core | Smallest end-to-end run: a private helper, a public theorem loaded by Merkle proof |
 | `sum-list-reverse` | `Bar.sumList_reverse` | Lean core | A public definition shared through `Defs.lean`, private lemmas, `decide` |
-| `ethlib-ecdsa` | `mul_owns` | EthLib, Mathlib | Knowledge of the secp256k1 secret key of a public key `Q`, recovered from two ECDSA signatures that reuse a nonce. **Test key only.** |
 | `ethlib-smart-mov` | `secp256k1_resists_smart_and_mov` | EthLib, Mathlib | secp256k1 is not anomalous, and its embedding degree exceeds 100 |
 | `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost` | EthLib, Mathlib | One procedure of at most 7 scalar-field operations returns the private key from any two valid ECDSA signatures that share a nonce and sign different message hashes. The procedure model `Prog`, with its value and cost, is public in `Defs.lean`, so the verifier needs that file too |
 
@@ -178,12 +179,12 @@ available (os error 24)". Their sources live in a subdirectory, so from the root
 the commands are, for example:
 
 ```sh
-cd examples/ethlib-ecdsa
+cd examples/ethlib-nonce-reuse
 VC=0x$(openssl rand -hex 32)
 ulimit -n 65536
 lake exe cache get
-pico-lean prove Ecdsa/MyProof.lean --theorem mul_owns \
-  --challenge Ecdsa/Challenge.lean --verifier-challenge $VC --out out --execute-only
+pico-lean prove NonceReuseCost/MyProof.lean --theorem nonceReuse_gives_key_cost \
+  --challenge NonceReuseCost/Challenge.lean --verifier-challenge $VC --out out --execute-only
 ```
 
 In `ethlib-smart-mov` the group order comes from EthLib's public theorem `card_point`, which is
@@ -198,15 +199,14 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 |---|---|---|---|---|
 | `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
 | `sum-list-reverse` | 133M (16) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
-| `ethlib-ecdsa` | 2.64B (323) | - | ~9.5 min, 43 GB / 29 GB | ~8 s, 2.6 GB |
 | `ethlib-smart-mov` | 580M (71) | - | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
 | `ethlib-nonce-reuse` | 510M (62) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
 see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
-guest build with 6% (`ethlib-ecdsa`) to 42% (`quick`) more cycles, so they are upper bounds. GPU
-memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about 85 GiB
-at concurrency 1. The EthLib GPU times include about 2.5 minutes of first public-environment
+guest build with 48% (`sum-list-reverse`) to 73% (`quick`) more cycles, so they are upper bounds.
+GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about
+85 GiB at concurrency 1. The EthLib GPU times include about 2.5 minutes of first public-environment
 export and precheck.
 
 Verify times assume the public environment is cached. The first run for a project also builds that
@@ -409,7 +409,7 @@ export LD_LIBRARY_PATH=$(dirname $(ls $CARGO_HOME/git/checkouts/pico-*/88ae199/l
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
-A 32 GB card fits every example above (29 GB used, `ethlib-ecdsa` included). Other cards are untested.
+A 32 GB card fits every example above (29 GB used). Other cards are untested.
 
 ### Memory
 
@@ -603,7 +603,8 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   or a β-redex argument that mentions the type's own block, or if a type of the block occurs
   inside an index of a type of the block. Lean's kernel accepts some such types (in the index
   case, when reduction removes the occurrence); we found none among 3,407 inductive types of
-  Lean's core, Mathlib and EthLib that the `ethlib-ecdsa` example imports. It is also rejected,
+  Lean's core, Mathlib and EthLib in the import closure of
+  `EthLib.Cryptography.Proofs.Secp256k1.Curve`. It is also rejected,
   as Lean's own kernel rejects it, if a constructor's type is not written out as its parameters
   and fields followed by the type itself (a definition, or a `let` in head position, standing
   for part of it), or if a type of the block occurs in a constructor's type without the block's
