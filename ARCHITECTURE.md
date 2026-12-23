@@ -192,12 +192,34 @@ limit of one proof), step 6's precheck is replaced by these, all native and all 
   which stands natively for Pico checking each claim against a leaf proof, and its statement
   with the expected one.
 
-The leaf and aggregator guests and their proofs are not in this build: `split::run` ends with
-the checked split (`Checked`: every leaf's input is rebuilt by `LeafInput::build`, the
-aggregator's input is `Checked::request`). Files, all under `private/split/`: `profile.txt`,
-`plan.json` (the cut, estimates and measurements), `agg-request.bin`, and per leaf a directory
-`leaf-<first>-<end>/` with its four input vectors (`salt.bin`, `request.bin`, `export.bin`,
-`witness.bin`), `record.bin`, `lists.bin` and `precheck.log`.
+`split::run` ends with the checked split (`Checked`: every leaf's input is rebuilt by
+`LeafInput::build`, the aggregator's input is `Checked::request`). Files, all under
+`private/split/`: `profile.txt`, `plan.json` (the cut, estimates and measurements),
+`agg-request.bin`, `statement.bin` (the statement the aggregator must commit, held to the
+Challenge's when the split was checked), and per leaf a directory `leaf-<first>-<end>/` with
+its four input vectors (`salt.bin`, `request.bin`, `export.bin`, `witness.bin`), `record.bin`,
+`lists.bin` and `precheck.log`.
+
+**The proofs of a split** (`splitprove.rs`). `split::load` reads a stored split back, so the two
+steps also run as commands of their own (`prove-leaf`, `aggregate`).
+
+- *Leaves* (`prove_leaves`, `prove_leaf`). The leaf program, whitelist mode, on the four stored
+  vectors, with Pico's SDK to its complete combine root; the committed bytes must be the record
+  of the native check. The root is kept as `leaf-<first>-<end>/root.v3` (the SDK's v3 envelope).
+  A leaf whose directory holds a root that verifies with its record is not proved again.
+- *Aggregator* (`aggregate`, `prove_aggregator`). The roots are read back from their files.
+  Before anything is proved, the claims the aggregator's function returns natively are held
+  against each root: the leaf program's id (from the embedded leaf ELF), the SHA-256 of the
+  record, completeness, no claim of its own, the shipped whitelist root, and verification under
+  the leaf program's identity. Then the aggregator guest is proved with one deferred node per
+  leaf root at the head of its tree, combined and compressed (`aggtree.rs`, from `pico-vm`'s
+  machines, because the pinned SDK has no entry point for a guest that claims other proofs).
+  The digest of the claims the guest commits must be the one the roots rebuild, before and
+  after proving; the committed bytes must be the native statement; the bundle must name the
+  embedded aggregator; and `pico_verifier::verify_compress` must accept the three files before
+  they are written to `public/`.
+
+`private/split/stages.tsv` records the seconds and the peak resident memory of every stage.
 
 Output that can quote private source never reaches the terminal: the private `lake build` log, the
 export and pruning errors (`prove::private_error`), the precheck child's stderr, the guest's
@@ -665,7 +687,9 @@ recorded one.
 | `pico-lean/src/table.rs` | the cutter's table from the guest export and a profile |
 | `pico-lean/src/cutter.rs` | cutting the private units into leaves under budgets (pure), the plan as printed |
 | `pico-lean/src/leaf.rs` | a leaf's input, and the native run of its check (child or in-process) |
-| `pico-lean/src/split.rs` | the split check: leaves, re-cuts, the aggregator's walk; `--split` on the command line |
+| `pico-lean/src/split.rs` | the split check: leaves, re-cuts, the aggregator's walk; `--split` on the command line; a stored split read back |
+| `pico-lean/src/splitprove.rs` | the proofs of a split: a leaf to its root, the checks of stored leaf proofs against the aggregator's claims, the aggregator; `prove-leaf`, `aggregate` |
+| `pico-lean/src/aggtree.rs` | the proof of a guest that claims other proofs, from `pico-vm`'s machines: deferred nodes, combine, compress |
 | `pico-lean/src/rows.rs` | Pico's limit on global rows and an estimate of a run's count |
 | `pico-lean/src/heapsim.rs` | global allocator that models the guest heap in the precheck child |
 | `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 verify |
@@ -863,6 +887,9 @@ the feature, `--fault` is hidden and refused. The kinds (`witness.rs`):
 | `precheck-hang:` | make the precheck child echo its input to its log and never return, to exercise `--precheck-timeout` |
 | `split-at:<p>,<q>,...` | check the proof in several parts with a new leaf at each of these positions of the private units, whatever the budgets say |
 | `leaf-witness-flip:<p>` | flip a byte of the witness of the leaf that starts at position `p`, after the host built it |
+| `leaf-root:<n>=<file>`, `leaf-roots-swap:<n>,<m>`, `leaf-root-drop:<n>` | give the aggregator this file as the proof of leaf `n`, two leaf proofs exchanged, or one left out |
+| `split-unchecked:own`, `split-unchecked:pico` | leave out pico-lean's comparison of the aggregator's claims with the leaf proofs, so that a wrong leaf proof reaches Pico; with `pico`, Pico's host-side checks too, so that it reaches the circuits |
+| `split-chain:guest` | give the aggregator's own leaves the digest the guest committed, not the one the deferred nodes end on |
 
 Combined with `--export <ndjson> --skip-precheck --execute-only`, these drive the "B" and "G" cases
 of the matrix.

@@ -449,9 +449,27 @@ parts: **leaves**, each a run that checks a consecutive segment of the private d
 takes the earlier private declarations it uses as assumed, and one **aggregator** run that ties
 the leaves together and commits the statement an unsplit proof commits, byte for byte.
 
-> **This build checks a split and cannot prove it yet.** With `--execute-only` a split run does
-> every check below and prints the statement. Without it, `prove` stops after the native checks
-> with an error.
+`prove` checks all parts first (below), then proves them: every leaf to a proof of its
+own, kept in the leaf's directory under `out/private/split/`, and the aggregator over those
+proofs, to COMPRESS. `public/` then holds the same files as for an unsplit proof. **The program
+id of such a proof is the aggregator's** (`pico-lean vkey --program agg`), not the single-run
+guest's: `prove` prints it, and the verifier passes that id to `verify --vkey`. A leaf's proof
+is private, like its input: it is a proof about a part of your Lean proof.
+
+The two steps can also be run on their own, from what `prove --split ... --execute-only` (which
+stops after the native checks) or an interrupted `prove` stored in `out/`:
+
+```sh
+pico-lean prove-leaf out     # every leaf that has no proof yet; --leaf N for one leaf
+pico-lean aggregate out      # the aggregator over the stored leaf proofs; writes out/public
+```
+
+A leaf that already has its proof is skipped, so `prove-leaf` goes on where a run stopped, and
+leaves can be proved one at a time and in any order. Before the aggregator is proved, each
+stored leaf proof is held to what the aggregator will claim: a missing, stale or foreign file
+is refused in seconds, by leaf. Not in this version: `--groth16` for a proof made in several
+parts. A build with `cuda` proves the leaves (`prove-leaf --gpu`) and not the aggregator, which
+a build without `cuda` proves from the same files.
 
 - `--split auto` (the default): one run when the precheck passes within the guest's heap and
   even the high end of its estimate of the global rows is within the limit of one proof;
@@ -839,8 +857,8 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 - A proof is not bound to a verifier, a prover or a time: whoever holds `public/` can show it to
   anyone.
 - The guest has about 1.9 GiB of memory, and one proof has a bound on its global rows: a
-  proof over either is chained in segments, or with `--split` checked in several parts, which
-  this build cannot prove yet. A single declaration over either cannot be checked at all.
+  proof over either is chained in segments, or with `--split` proved in several parts (see
+  "Proofs too large for one run"). A single declaration over either cannot be checked at all.
 - The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
   with either checker.
 - Heavy computation must go through public lemmas. A direct kernel evaluation of a curve
