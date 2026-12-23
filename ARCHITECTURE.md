@@ -606,6 +606,9 @@ The second guest links all of the above, so every such change gives it a new id 
 it from `guest/both`, copy the ELF over `guest/elf/pico-lean-guest-both.elf` and update its id in
 the README. A change to `guest/conron` or to the pinned con-ron revision changes only the second
 guest; one that changes what it accepts should bump `BINDING_VERSION` (or `CONRON_COMMIT`).
+The second ELF also depends on the repository URL in `guest/conron/Cargo.toml`: Cargo writes
+the crate's source paths into the ELF with a hash of that URL, so the same commit taken from
+another URL gives another program id for the second guest.
 
 To move to another con-ron commit: set `rev` in `guest/conron/Cargo.toml` and `CONRON_COMMIT` in
 `guest/conron/src/lib.rs` (a test holds them equal); run `cargo update -p con-ron-core` at the
