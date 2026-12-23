@@ -87,7 +87,6 @@ fn request(f: &Fixture) -> GuestRequest {
         target: f.target.into(),
         axiom_whitelist: f.w.clone(),
         public_env_root: f.tree.root(),
-        verifier_challenge: [7; 32],
     }
 }
 
@@ -119,8 +118,7 @@ fn solutions_check_and_commit_the_expected_bytes() {
     for t in ["T1", "T2"] {
         let Some(f) = fixture(t) else { return };
         let got = run(&f, load(&format!("{t}-solution")).unwrap()).unwrap();
-        let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32])
-            .unwrap();
+        let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w).unwrap();
         assert_eq!(got.encode(), want.encode(), "{t}");
         assert_eq!(PublicStatement::decode(&got.encode()).unwrap(), got);
     }
@@ -130,8 +128,7 @@ fn solutions_check_and_commit_the_expected_bytes() {
 fn wrong_statement_checks_but_commits_other_bytes() {
     let Some(f) = fixture("T1") else { return };
     let got = run(&f, load("T1-wrongstmt").unwrap()).unwrap();
-    let want =
-        PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32]).unwrap();
+    let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w).unwrap();
     assert_ne!(got.encode(), want.encode());
 }
 
@@ -183,7 +180,6 @@ fn public_target_is_rejected() {
         target: f.target.into(),
         axiom_whitelist: f.w.clone(),
         public_env_root: tree.root(),
-        verifier_challenge: [7; 32],
     };
     let r = big_stack(move || check_export(&req, &solution, &w));
     assert!(matches!(r, Err(Error::Policy(_))), "{r:?}");
@@ -285,12 +281,125 @@ fn public_statement_round_trips_and_rejects_trailing_bytes() {
         statement_digest: [1; 32],
         public_env_root: [2; 32],
         axiom_whitelist_digest: [3; 32],
-        verifier_challenge: [4; 32],
     };
     let mut b = s.encode();
     assert_eq!(PublicStatement::decode(&b).unwrap(), s);
     b.push(0);
     assert!(PublicStatement::decode(&b).is_err());
+}
+
+/// The statement as version 1 wrote it: the old encoder, kept to hold the new layout to it.
+fn encode_statement_v1(s: &PublicStatement, verifier_challenge: &Digest32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&s.checker_id);
+    put_str(&mut out, &s.lean_export_format);
+    put_str(&mut out, &s.target);
+    out.extend_from_slice(&s.statement_digest);
+    out.extend_from_slice(&s.public_env_root);
+    out.extend_from_slice(&s.axiom_whitelist_digest);
+    out.extend_from_slice(verifier_challenge);
+    out
+}
+
+/// Version 2 of the statement is version 1 with the version number changed and the verifier
+/// challenge, its last field, removed. Every other field keeps its place and its encoding.
+#[test]
+fn statement_layout_is_version_1_without_the_challenge() {
+    assert_eq!(FORMAT_VERSION, 2);
+    let long = "x".repeat(300);
+    for target in ["", "Foo.bar", "«a.b».c", long.as_str()] {
+        let s = PublicStatement {
+            format_version: FORMAT_VERSION,
+            checker_id: [0xa1; 32],
+            lean_export_format: LEAN_EXPORT_FORMAT.into(),
+            target: target.into(),
+            statement_digest: [0xb2; 32],
+            public_env_root: [0xc3; 32],
+            axiom_whitelist_digest: [0xd4; 32],
+        };
+        let challenge = [0xe5; 32];
+        let (new, old) = (s.encode(), encode_statement_v1(&s, &challenge));
+        let t = target.len();
+        assert_eq!((new.len(), old.len()), (145 + t, 177 + t));
+
+        // The only differences: the version, and the field at the end of the old layout.
+        assert_eq!(new[..4], 2u32.to_le_bytes());
+        assert_eq!(old[..4], 1u32.to_le_bytes());
+        assert_eq!(new[4..], old[4..old.len() - 32]);
+        assert_eq!(old[old.len() - 32..], challenge);
+
+        // Field by field, at the offsets both versions share.
+        assert_eq!(new[4..36], s.checker_id);
+        assert_eq!(new[36..40], 5u32.to_le_bytes());
+        assert_eq!(&new[40..45], b"3.1.0");
+        assert_eq!(new[45..49], (t as u32).to_le_bytes());
+        assert_eq!(&new[49..49 + t], target.as_bytes());
+        assert_eq!(new[49 + t..81 + t], s.statement_digest);
+        assert_eq!(new[81 + t..113 + t], s.public_env_root);
+        assert_eq!(new[113 + t..145 + t], s.axiom_whitelist_digest);
+
+        // Neither layout reads as the other.
+        assert_eq!(PublicStatement::decode(&new).unwrap(), s);
+        assert_eq!(
+            PublicStatement::decode(&old),
+            Err(Error::Decode("unknown format_version 1".into()))
+        );
+        let mut old_as_new = old.clone();
+        old_as_new[..4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            PublicStatement::decode(&old_as_new),
+            Err(Error::Decode("trailing bytes".into()))
+        );
+        let mut new_as_old = new.clone();
+        new_as_old[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(PublicStatement::decode(&new_as_old).is_err());
+    }
+}
+
+/// The request lost its last field, the verifier challenge, and nothing else: the new encoding
+/// is the old one without its last 32 bytes, and the decoder refuses the old one.
+#[test]
+fn request_layout_is_the_old_one_without_the_challenge() {
+    #[derive(serde::Serialize)]
+    struct OldRequest {
+        target: String,
+        axiom_whitelist: Vec<AxiomSpec>,
+        public_env_root: Digest32,
+        verifier_challenge: Digest32,
+    }
+    let req = GuestRequest {
+        target: "Foo.bar".into(),
+        axiom_whitelist: vec![AxiomSpec {
+            name: "propext".into(),
+            digest: [3; 32],
+        }],
+        public_env_root: [9; 32],
+    };
+    let old = bincode::serialize(&OldRequest {
+        target: req.target.clone(),
+        axiom_whitelist: req.axiom_whitelist.clone(),
+        public_env_root: req.public_env_root,
+        verifier_challenge: [8; 32],
+    })
+    .unwrap();
+    let new = bincode::serialize(&req).unwrap();
+    assert_eq!(old.len(), new.len() + 32);
+    assert_eq!(old[..new.len()], new[..]);
+    assert_eq!(old[new.len()..], [8; 32]);
+    assert_eq!(decode_request(&new).unwrap(), req);
+    assert!(matches!(decode_request(&old), Err(Error::Decode(_))));
+
+    // The layout itself: lengths and counts as u64, digests as raw bytes.
+    let mut want = Vec::new();
+    want.extend_from_slice(&7u64.to_le_bytes());
+    want.extend_from_slice(b"Foo.bar");
+    want.extend_from_slice(&1u64.to_le_bytes());
+    want.extend_from_slice(&7u64.to_le_bytes());
+    want.extend_from_slice(b"propext");
+    want.extend_from_slice(&[3; 32]);
+    want.extend_from_slice(&[9; 32]);
+    assert_eq!(new, want);
 }
 
 #[test]
@@ -299,7 +408,6 @@ fn guest_input_round_trips() {
         target: "A.b".into(),
         axiom_whitelist: vec![],
         public_env_root: [9; 32],
-        verifier_challenge: [8; 32],
     };
     let w = PublicWitness::default();
     let els = guest_input_elements(&[7; 32], &req, META, &w).unwrap();
@@ -320,7 +428,6 @@ fn a_request_with_trailing_bytes_is_refused() {
             digest: [3; 32],
         }],
         public_env_root: [9; 32],
-        verifier_challenge: [8; 32],
     };
     let b = bincode::serialize(&req).unwrap();
     assert_eq!(decode_request(&b).unwrap(), req);
@@ -579,7 +686,6 @@ fn unsafe_marker_is_rejected() {
         target: "A.b".into(),
         axiom_whitelist: vec![],
         public_env_root: [0; 32],
-        verifier_challenge: [0; 32],
     };
     let export = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
 {"def":{"name":1,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"unsafe"}}
@@ -796,7 +902,7 @@ fn expected_refuses_sorry_ax_by_key() {
         name: "notSorry".into(),
         digest: a.decl_digests[i],
     }];
-    let r = PublicStatement::expected(e, "t", [0; 32], &w, [0; 32]);
+    let r = PublicStatement::expected(e, "t", [0; 32], &w);
     assert!(
         matches!(&r, Err(Error::Policy(m)) if m.contains("sorryAx")),
         "{r:?}"
@@ -952,7 +1058,6 @@ fn deep_expressions_check_on_1mib_stack() {
         target: "target".into(),
         axiom_whitelist: whitelist,
         public_env_root: pub_tree.root(),
-        verifier_challenge: [0x42; 32],
     };
 
     // Execute full guest streaming check (`parse_export_binary` -> drop -> `check_parsed_export_raw_witness`)
@@ -968,7 +1073,7 @@ fn deep_expressions_check_on_1mib_stack() {
         .unwrap()
         .join()
         .unwrap();
-    assert_eq!(stmt.verifier_challenge, [0x42; 32]);
+    assert_eq!(stmt.target, "target");
 }
 
 /// Zero-copy raw-witness verification must match `decode_witness` + `check_export_binary` on valid
@@ -1013,7 +1118,6 @@ fn streaming_raw_witness_matches_decoded_witness_checks() {
         target: "t".into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [0x99; 32],
     };
 
     // Valid run commits identical PublicStatement bytes.
@@ -1150,7 +1254,6 @@ fn segmented_private_env_chaining_end_to_end_and_security() {
         target: "target".into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [0xAB; 32],
     };
 
     // Baseline single-segment execution for exact statement comparison.
@@ -1367,7 +1470,6 @@ fn segmented_private_inductive_after_private_def() {
         target: "target".into(),
         axiom_whitelist: vec![],
         public_env_root: tree.root(),
-        verifier_challenge: [0x5A; 32],
     };
 
     // Baseline single-segment execution + profiled per-unit costs.

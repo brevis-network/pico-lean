@@ -57,7 +57,7 @@ proofs are the default guest's: these cases verify them without `--checker`, wha
 
 | ID | Check | Expected |
 |---|---|---|
-| EP:\<example\> | `verify` the shipped proof against the example's own Challenge, with the listed verifier challenge and the program id the README states | ACCEPT (V3: the guest and its id changed and the proofs were not regenerated) |
+| EP:\<example\> | `verify` the shipped proof against the example's own Challenge, with the program id the README states | ACCEPT (V3: the guest and its id changed and the proofs were not regenerated) |
 
 An example with lake dependencies that are not fetched is reported SKIP. `cargo test` covers every
 listed proof without Lean (`shipped_example_proofs_verify_under_the_readme_program_id`): the proof
@@ -129,9 +129,6 @@ where this case is skipped.
 | N21a | replay: T1 proof vs T2 Challenge | S-P1 + T2/Challenge.lean | — | **L4** (target) |
 | N21b | replay: same target name, other statement | S-P1 + T1/ChallengeAlt.lean (`a * b = b * a`) | — | **L4** |
 | N22 | witness-dumping env var set | each var in `safety.rs` + any `*DUMP*` | refused before any work | — |
-| V1 | committed verifier challenge ≠ the verifier's (fast: execute with nonce A, statement with nonce B) | T1/MyProof.lean | — | **L4** |
-| V2 | verify S-P1 with another `--challenge` | S-P1 | — | **L4** (exit 5) |
-| V3 | `prove --no-verifier-challenge` | T1/MyProof.lean, slow | — | warning mentions replay; committed `verifier_challenge` = 32 zero bytes; verifies only against zeros (nonzero → exit 5) |
 | N24 | a run whose check fails (`--skip-precheck`, full prove) | T1/NegSorryHelper.lean | — | no `proof.bin` |
 | N25 | precheck that never returns (fast) | T1/MyProof.lean + `--precheck-timeout 3 --fault precheck-hang:` (the child copies its input to stderr, then hangs) | L1: `prove` exits non-zero within 5 s of the limit and names the timeout and the flag; no `__precheck` process left; the child's output is in `private/precheck.log` only | — (time only: L2 is unaffected) |
 

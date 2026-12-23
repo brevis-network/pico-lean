@@ -2,10 +2,8 @@
 # Benchmark one pico-lean sample, phase by phase. Run it on the machine that proves.
 #
 #   run.sh --bin <pico-lean> --file F.lean --challenge C.lean --theorem T [--project P] \
-#          [--verifier-challenge HEX32] [--checker nanoda|both] [--elf ELF] [--vkey ID] \
-#          [--public-module M]... [--gpu N] [--skip-prove] [--out DIR] [--interval 30]
-#
-# Without --verifier-challenge a random one is drawn and passed to prove and verify alike.
+#          [--checker nanoda|both] [--elf ELF] [--vkey ID] [--public-module M]... \
+#          [--gpu N] [--skip-prove] [--out DIR] [--interval 30]
 #
 # Two runs of `pico-lean prove`: (1) --execute-only for precheck + guest execute, (2) the full
 # prove to COMPRESS; then `pico-lean verify`. Phase times come from timestamps on the CLI's own
@@ -13,14 +11,14 @@
 # Timing taken while the host is loaded is "contended"; summary.md prints the load beside every number.
 set -uo pipefail
 
-BIN=pico-lean FILE= CHALLENGE= THEOREM= PROJECT= GPU= SKIP_PROVE=0 OUT= INTERVAL=30 VC= ELF= VKEY= CHECKER=
+BIN=pico-lean FILE= CHALLENGE= THEOREM= PROJECT= GPU= SKIP_PROVE=0 OUT= INTERVAL=30 ELF= VKEY= CHECKER=
 PUBMODS=()
 while [ $# -gt 0 ]; do
   case $1 in
     --bin) BIN=$2; shift 2;; --file) FILE=$2; shift 2;; --challenge) CHALLENGE=$2; shift 2;;
     --theorem) THEOREM=$2; shift 2;; --project) PROJECT=$2; shift 2;; --gpu) GPU=$2; shift 2;;
     --skip-prove) SKIP_PROVE=1; shift;; --out) OUT=$2; shift 2;; --interval) INTERVAL=$2; shift 2;;
-    --verifier-challenge) VC=$2; shift 2;; --elf) ELF=$2; shift 2;; --vkey) VKEY=$2; shift 2;;
+    --elf) ELF=$2; shift 2;; --vkey) VKEY=$2; shift 2;;
     --public-module) PUBMODS+=(--public-module "$2"); shift 2;;
     --checker) CHECKER=$2; shift 2;;
     *) echo "unknown arg $1" >&2; exit 2;;
@@ -30,14 +28,12 @@ done
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${OUT:-bench-out/$(basename "$FILE" .lean)-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
-VC=${VC:-0x$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')}
-# arguments shared by prove and verify: project, public modules, verifier challenge
+# arguments shared by prove and verify: project, public modules
 PARGS=(); [ -n "$PROJECT" ] && PARGS=(--project "$PROJECT")
-PARGS+=("${PUBMODS[@]}" --verifier-challenge "$VC")
+PARGS+=("${PUBMODS[@]}")
 # the guest: --checker goes to prove and verify alike
 [ -n "$CHECKER" ] && PARGS+=(--checker "$CHECKER")
 ELFARG=(); [ -n "$ELF" ] && ELFARG=(--elf "$ELF")
-echo "$VC" > "$OUT/verifier-challenge.txt"
 GPUARG=(); CUDA_ENV=()
 if [ -n "$GPU" ]; then GPUARG=(--gpu); CUDA_ENV=(env "CUDA_VISIBLE_DEVICES=$GPU"); fi
 R=$OUT/result.env; : > "$R"

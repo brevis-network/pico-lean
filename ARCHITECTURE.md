@@ -11,10 +11,10 @@ A prover wants to convince a verifier that a Lean 4 theorem, whose statement the
 proof, without handing over the proof. The prover runs a Lean kernel checker
 ([nanoda_lib](https://github.com/ammkrn/nanoda_lib)) on the proof inside a Pico RISC-V guest
 program. The guest succeeds only if the proof checks, and then commits a short `PublicStatement`
-(theorem name, digest of its statement, root of the public environment, axiom whitelist, the
-verifier's challenge). Pico turns that run into a succinct proof. The verifier checks the proof,
-recomputes the `PublicStatement` it expects from **its own** copy of the challenge, and accepts only
-if the committed bytes are exactly those.
+(theorem name, digest of its statement, root of the public environment, axiom whitelist). Pico
+turns that run into a succinct proof. The verifier checks the proof, recomputes the
+`PublicStatement` it expects from **its own** copy of the challenge, and accepts only if the
+committed bytes are exactly those.
 
 There are two guest programs. The default one is described first. The second
 (`--checker both`) also runs [con-ron](https://github.com/leanprover/con-ron) and commits only if
@@ -39,7 +39,7 @@ flowchart LR
     V2["own Challenge.lean export<br/>+ own public env root<br/>→ PublicStatement::expected"] --> V3["committed bytes ==<br/>expected.encode() ?"]
   end
   P6 -- "public/: proof + committed.bin" --> V1
-  C(["agreed: Challenge.lean, theorem name,<br/>--public-module list, verifier challenge,<br/>guest program id"]) -.-> Prover
+  C(["agreed: Challenge.lean, theorem name,<br/>--public-module list,<br/>guest program id"]) -.-> Prover
   C -.-> Verifier
 ```
 
@@ -302,7 +302,7 @@ Four byte vectors, read in order with `read_vec` (`lib.rs`, `guest_input_element
 | # | Content | Encoding |
 |---|---|---|
 | 1 | salt | 32 random bytes |
-| 2 | `GuestRequest { target, axiom_whitelist, public_env_root, verifier_challenge }` | bincode |
+| 2 | `GuestRequest { target, axiom_whitelist, public_env_root }` | bincode |
 | 3 | the pruned Lean export, format 3.1.0 | nanoda's binary form (`NDBX` `01`): the NDJSON records in order, without keys, decimal numbers or explicit table indices (`parser/binary.rs`) |
 | 4 | `PublicWitness { leaf_count, public: [(key, MembershipProof)], private: [(key, NonMembershipProof)] }` | `PLW\x01`, then little-endian integers, `u32` counts and lengths, raw 32-byte digests; trailing bytes refused (`encode_witness`) |
 
@@ -316,14 +316,13 @@ trailing bytes. Integers are little-endian, strings are a `u32` length followed 
 
 | Field | Bytes | Meaning |
 |---|---|---|
-| `format_version` | u32 | `FORMAT_VERSION`, currently 1 |
+| `format_version` | u32 | `FORMAT_VERSION`, currently 2 |
 | `checker_id` | 32 | SHA-256 of `"pico-lean/checker/v1\0"`, the nanoda commit, the patch name and `GUEST_VERSION` (`checker_id()`); for the second guest, `checker_id_both()` |
 | `lean_export_format` | string | always `"3.1.0"`, a constant, not the prover's claim |
 | `target` | string | the theorem's full name |
 | `statement_digest` | 32 | digest of the theorem's type and of every unit that type reaches (`Analysis::statement`) |
 | `public_env_root` | 32 | root of the public-environment Merkle tree |
 | `axiom_whitelist_digest` | 32 | digest of the admitted axioms, each by name and declaration digest |
-| `verifier_challenge` | 32 | the verifier's nonce, or zeros with `--no-verifier-challenge` |
 
 ### Segmented private-environment chaining (`SegmentStatement`, `priv_env.rs`)
 
@@ -344,11 +343,11 @@ fresh 32-byte OS-random `chain_salt` (kept in `private/`, committed publicly onl
   private theorems' proof bodies and pruning their proof-only helpers), verifies `NewPrivate`
   declarations absent from both `public_env_root` and the running private SMT while advancing the
   SMT root to `priv_root_out`, kernel-checks all `NewPrivate` declarations, and commits a
-  `SegmentStatement` (`format_version = 2`).
+  `SegmentStatement` (`format_version = 3`).
 - Only the final segment (`is_final = true`) commits the target theorem name and
   `statement_digest`. `pico-lean verify` checks every segment's COMPRESS proof against `bundle.bin`
   (`--vkey`), enforces uniform `(checker_id, public_env_root, axiom_whitelist_digest,
-  verifier_challenge, chain_commitment)`, verifies `priv_root_0 == [0; 32]` and
+  chain_commitment)`, verifies `priv_root_0 == [0; 32]` and
   `seg[i].priv_root_out == seg[i+1].priv_root_in`, and matches the final segment against the
   verifier's expected `PublicStatement`.
 
@@ -390,9 +389,9 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 |---|---|
 | `Challenge.lean` and any project-local module it imports | `MyProof.lean` and the proof terms |
 | theorem name, `--public-module` list, toolchain and dependency revisions | private helper lemmas and definitions |
-| the verifier challenge | the exports in `private/`, the guest input |
-| the guest program id | the salt (never written to disk) |
-| the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | logs, which can quote private source |
+| the guest program id | the exports in `private/`, the guest input |
+| the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | the salt (never written to disk) |
+| | logs, which can quote private source |
 
 COMPRESS is not zero-knowledge: its public values reveal the chunk count and other size
 information. See the README's "Security and limitations" for what leaks.
@@ -456,10 +455,10 @@ the `Lean` namespace (mostly Lean's own elaborator and compiler) and 1,362 in `E
 | The tree builder: which records enter, and the axiom whitelist behind `axioms_ok` | host-only code of the same crate (`pubenv.rs`, `strip_unsafe` in `canon.rs`, the axiom list in `lib.rs`). A change there can move the root without a new guest program id |
 
 The root does not depend on the rest of `Challenge.lean` (the theorem and its local definitions
-are in the statement digest instead), on `MyProof.lean`, on the verifier challenge or on the
-guest program. Nor does it depend on where the project and its packages sit on disk or on how
-many cores build them. Mathlib's cache and a source build give the same root as long as the cache
-serves what the sources build ([Determinism](#determinism)).
+are in the statement digest instead), on `MyProof.lean` or on the guest program. Nor does it
+depend on where the project and its packages sit on disk or on how many cores build them.
+Mathlib's cache and a source build give the same root as long as the cache serves what the
+sources build ([Determinism](#determinism)).
 
 The root changes without any change to the mathematics when:
 

@@ -35,8 +35,6 @@ pub struct ProveArgs {
     pub precheck_timeout: std::num::NonZeroU64,
     pub ignore_heap_estimate: bool,
     pub faults: Vec<String>,
-    /// The verifier's 32-byte challenge; `None` commits zeros (replayable).
-    pub verifier_challenge: Option<[u8; 32]>,
     /// Chunk/recursion proofs in flight at once (memory knob); `None` = Pico's default.
     pub concurrency: Option<std::num::NonZeroUsize>,
     /// Prover threads (global rayon pool); `None` = RAYON_NUM_THREADS or all cores.
@@ -186,15 +184,8 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         })
         .transpose()?;
     let env = public::public_env(&project, &tc, &a.challenge, &a.env_args)?;
-    let verifier_challenge = a.verifier_challenge.unwrap_or_else(|| {
-        eprintln!(
-            "WARNING: no --verifier-challenge: the proof commits a zero challenge and can be replayed \
-             by anyone who holds it"
-        );
-        [0; 32]
-    });
     let expected = challenge
-        .map(|c| public::expected_statement(&c, &a.theorem, &env, verifier_challenge))
+        .map(|c| public::expected_statement(&c, &a.theorem, &env))
         .transpose()?
         .map(|s| a.checker.stamp(s));
 
@@ -234,7 +225,6 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         target: a.theorem.clone(),
         axiom_whitelist: env.axiom_whitelist.clone(),
         public_env_root,
-        verifier_challenge,
     };
     #[cfg(feature = "test-faults")]
     for f in &a.faults {

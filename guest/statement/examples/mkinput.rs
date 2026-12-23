@@ -38,8 +38,7 @@ fn main() {
     );
     std::fs::write(out.join("export.ndjson"), &export).unwrap();
     drop(full);
-    let vc = [0xc5u8; 32];
-    let expected = PublicStatement::expected(&challenge, target, tree.root(), &w, vc).unwrap();
+    let expected = PublicStatement::expected(&challenge, target, tree.root(), &w).unwrap();
     std::fs::write(out.join("expected.bin"), expected.encode()).unwrap();
     let witness = match pruned_witness
         .ok_or(())
@@ -62,7 +61,6 @@ fn main() {
         target: target.clone(),
         axiom_whitelist: w,
         public_env_root: tree.root(),
-        verifier_challenge: vc,
     };
     let els = guest_input_elements(&[0x5a; 32], &req, &export, &witness).unwrap();
     std::fs::write(out.join("salt.bin"), &els[0]).unwrap();

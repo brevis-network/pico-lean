@@ -45,10 +45,7 @@ To verify a proof, starting with the example proofs shipped in this repository, 
 
 ## How it works
 
-1. The prover and the verifier agree on `Challenge.lean` (the theorem statement with proof `sorry`)
-   and the verifier picks a random 32-byte **verifier challenge** (`openssl rand -hex 32`). The
-   proof commits that value, so it was made after the verifier chose it and is not an older proof
-   replayed. It does not name who made it.
+1. The prover and the verifier agree on `Challenge.lean` (the theorem statement with proof `sorry`).
 2. The prover runs `pico-lean prove`. It builds the project with `lake`, exports the theorem and its
    dependency closure with Lean's built-in `leanexport`, and splits that closure. Declarations of
    the **public environment** (see below) keep only what the guest needs (types, definition
@@ -86,10 +83,10 @@ would name that module:
 ```sh
 pico-lean prove NonceReuseCost/MyProof.lean --theorem nonceReuse_gives_key_cost \
   --challenge NonceReuseCost/Challenge.lean \
-  --public-module EthLib.Some.Other.Module --verifier-challenge 0x<hex from the verifier> --out out
+  --public-module EthLib.Some.Other.Module --out out
 pico-lean verify out/public --theorem nonceReuse_gives_key_cost \
   --challenge NonceReuseCost/Challenge.lean \
-  --public-module EthLib.Some.Other.Module --vkey 0x… --verifier-challenge 0x<same hex>
+  --public-module EthLib.Some.Other.Module --vkey 0x…
 ```
 
 ## Prerequisites
@@ -188,17 +185,14 @@ so proving costs only the fixed overhead of a COMPRESS proof.
 
 ```sh
 cd examples/quick
-VC=0x$(openssl rand -hex 32)
 ```
-
-`VC` is the verifier's challenge; here you play both sides.
 
 1. Dry run: build, export, native check, guest execution. No proof. Under a minute the first
    time (the public environment is exported and cached), a few seconds afterwards.
 
    ```sh
    pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-     --verifier-challenge $VC --out out --execute-only
+     --out out --execute-only
    ```
 
    Expect "executed: 1000174 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
@@ -207,15 +201,14 @@ VC=0x$(openssl rand -hex 32)
 2. Full proof to COMPRESS (see Expected cost).
 
    ```sh
-   pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-     --verifier-challenge $VC --out out
+   pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean --out out
    ```
 
 3. Verify, as the verifier would, from Challenge.lean and out/public only.
 
    ```sh
    pico-lean verify out/public --theorem Quick.eq_chain --challenge Challenge.lean \
-     --verifier-challenge $VC --vkey "$(pico-lean vkey)"
+     --vkey "$(pico-lean vkey)"
    ```
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
@@ -229,11 +222,11 @@ program id:
 
 ```sh
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --out out-both --checker both --execute-only
+  --out out-both --checker both --execute-only
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --out out-both --checker both
+  --out out-both --checker both
 pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --checker both --vkey "$(pico-lean vkey --checker both)"
+  --checker both --vkey "$(pico-lean vkey --checker both)"
 ```
 
 The first command is the dry run. Expect "executed: 3556526 cycle(s) in 1 chunk(s)" and "matches
@@ -263,11 +256,10 @@ the commands are, for example:
 
 ```sh
 cd examples/ethlib-nonce-reuse
-VC=0x$(openssl rand -hex 32)
 ulimit -n 65536
 lake exe cache get
 pico-lean prove NonceReuseCost/MyProof.lean --theorem nonceReuse_gives_key_cost \
-  --challenge NonceReuseCost/Challenge.lean --verifier-challenge $VC --out out --execute-only
+  --challenge NonceReuseCost/Challenge.lean --out out --execute-only
 ```
 
 In `ethlib-smart-mov` the group order comes from EthLib's public theorem `card_point`, which is
@@ -383,8 +375,7 @@ MyProject/
 
 ```sh
 cd MyProject
-pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean \
-  --verifier-challenge 0x<32 bytes from the verifier> --out out
+pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean --out out
 ```
 
 Building the Challenge runs its code on your machine: Lean executes `#eval`, `initialize`, custom
@@ -428,9 +419,7 @@ Steps, in order:
 `--execute-only` stops after running the guest once, without proving. It writes
 `out/public/committed.bin` and `statement.json` even when the statement does not match the
 challenge's (it prints `matches the challenge's: false`), and no `proof.bin`, so its `out/public/`
-cannot be verified. `--no-verifier-challenge`
-commits an all-zero challenge instead and prints a warning: such a proof can be replayed by anyone
-who holds it.
+cannot be verified.
 
 **Default output**
 
@@ -502,13 +491,12 @@ proving. gnark also checks the circuit digest. A matching guest id alone is insu
 when moving between Pico revisions.
 
 ```sh
-VC=$(openssl rand -hex 32)
 VK=$(pico-lean vkey)
 KEYS="$PWD/out-test-keys"
 pico-lean prove MyProof.lean --challenge Challenge.lean --theorem Quick.eq_chain \
-  --verifier-challenge "$VC" --out out --groth16 --keys "$KEYS" --setup
+  --out out --groth16 --keys "$KEYS" --setup
 pico-lean verify out/public --challenge Challenge.lean --theorem Quick.eq_chain \
-  --verifier-challenge "$VC" --vkey "$VK" --groth16 --groth16-vk "$KEYS/vk"
+  --vkey "$VK" --groth16 --groth16-vk "$KEYS/vk"
 ```
 
 **Local setup is for tests only.** A party that controls setup can forge proofs. For a real
@@ -520,7 +508,7 @@ Send only `public/`, containing `proof.data`, `committed.bin` and the informatio
 `statement.json`. The wrap files live in a temporary directory under `private/` and gnark's
 proving log stays there. The verifier constructs its own gnark inputs from the pinned guest
 id and committed bytes, verifies the proof, then checks those bytes against its own Lean
-statement and verifier challenge. Neither mode falls back to the other.
+statement. Neither mode falls back to the other.
 
 The slow test uses separate prover and verifier projects. It creates disposable keys by
 default or reuses the key directory passed as its first argument. To test Docker from the
@@ -628,13 +616,10 @@ Other commands:
 
 | Command | Prints |
 |---|---|
-| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--verifier-challenge 0x…] [--public-module M]... [--checker both]` | expected PublicStatement |
+| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--public-module M]... [--checker both]` | expected PublicStatement |
 | `pico-lean env-root Challenge.lean [--public-module M]...` | the public-environment root |
 | `pico-lean vkey [--elf path \| --checker both]` | the guest program id |
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
-
-Without `--verifier-challenge`, `statement` uses an all-zero challenge (as `--no-verifier-challenge`
-does).
 
 ## Security and limitations
 
@@ -738,9 +723,8 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   must elaborate identically on both sides. Put anything non-trivial in a module both sides import
   (as `sum-list-reverse` does with `Defs.lean`): a recursive definition written in two files gets different
   auxiliary names, and an honest proof is rejected.
-- A proof is bound to one verifier challenge, not to a prover identity: whoever holds `public/` can
-  show it to the verifier who chose that challenge, and a proof made with `--no-verifier-challenge`
-  can be shown to anyone.
+- A proof is not bound to a verifier, a prover or a time: whoever holds `public/` can show it to
+  anyone.
 - The guest has about 1.9 GiB of memory: very large proof closures cannot be checked.
 - The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
   with either checker.

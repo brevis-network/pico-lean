@@ -68,7 +68,6 @@ pub fn statement_json(s: &PublicStatement, vkey: Option<&str>) -> serde_json::Va
         "statement_digest": stmt::hex32(&s.statement_digest),
         "public_env_root": stmt::hex32(&s.public_env_root),
         "axiom_whitelist_digest": stmt::hex32(&s.axiom_whitelist_digest),
-        "verifier_challenge": stmt::hex32(&s.verifier_challenge),
         "committed_hex": hex::encode(s.encode()),
     });
     if let Some(k) = vkey {
@@ -91,7 +90,6 @@ pub fn segment_statement_json(s: &stmt::SegmentStatement) -> serde_json::Value {
         "statement_digest": stmt::hex32(&s.statement_digest),
         "public_env_root": stmt::hex32(&s.public_env_root),
         "axiom_whitelist_digest": stmt::hex32(&s.axiom_whitelist_digest),
-        "verifier_challenge": stmt::hex32(&s.verifier_challenge),
         "chain_commitment": stmt::hex32(&s.chain_commitment),
         "priv_root_in": stmt::hex32(&s.priv_root_in),
         "priv_root_out": stmt::hex32(&s.priv_root_out),
@@ -102,6 +100,37 @@ pub fn segment_statement_json(s: &stmt::SegmentStatement) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statement_json_has_the_fields_of_the_statement() {
+        let s = PublicStatement {
+            format_version: stmt::FORMAT_VERSION,
+            checker_id: [1; 32],
+            lean_export_format: "3.1.0".into(),
+            target: "Foo.t".into(),
+            statement_digest: [2; 32],
+            public_env_root: [3; 32],
+            axiom_whitelist_digest: [4; 32],
+        };
+        let v = statement_json(&s, None);
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "axiom_whitelist_digest",
+                "checker_id",
+                "committed_hex",
+                "format_version",
+                "lean_export_format",
+                "public_env_root",
+                "statement_digest",
+                "target",
+            ]
+        );
+        assert_eq!(v["committed_hex"], hex::encode(s.encode()));
+        assert_eq!(v["format_version"], 2);
+    }
 
     #[test]
     fn vkey_spellings() {

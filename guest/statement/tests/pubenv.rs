@@ -178,7 +178,6 @@ fn prune_and_check(sample: &str, ns: &str, target: &str) {
         target: target.into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [7; 32],
     };
     let st = check_export(&req, &pruned.export, &pruned.witness).unwrap();
     assert_eq!(st.public_env_root, tree.root());
@@ -216,7 +215,6 @@ fn prune_refuses_unclean_public_dependencies() {
         target: "Foo.my_add_comm".into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [7; 32],
     };
     assert!(check_export(&req, &pruned.export, &pruned.witness).is_err());
 }
@@ -236,7 +234,6 @@ fn library_from_another_export_still_matches() {
         target: "Foo.my_add_comm".into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [7; 32],
     };
     check_export(&req, &pruned.export, &pruned.witness).unwrap();
 }

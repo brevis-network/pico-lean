@@ -40,8 +40,12 @@ pub type DetMap<K, V> =
 pub type DetSet<K> =
     std::collections::HashSet<K, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 
-pub const FORMAT_VERSION: u32 = 1;
-pub const SEGMENT_FORMAT_VERSION: u32 = 2;
+/// The version of the [`PublicStatement`] layout. Version 1 ended in a 32-byte
+/// `verifier_challenge`, which is gone; nothing else differs.
+pub const FORMAT_VERSION: u32 = 2;
+/// The version of the [`SegmentStatement`] layout. Version 2 carried the same 32-byte
+/// `verifier_challenge` after `axiom_whitelist_digest`; nothing else differs.
+pub const SEGMENT_FORMAT_VERSION: u32 = 3;
 
 /// The checker the guest runs: nanoda_lib at this commit, with `vendor/PATCHES.md` applied, and
 /// this guest version. Changing either changes `checker_id`.
@@ -155,10 +159,6 @@ pub struct GuestRequest {
     pub target: String,
     pub axiom_whitelist: Vec<AxiomSpec>,
     pub public_env_root: Digest32,
-    /// Chosen by the verifier and committed unchanged: a verifier who draws a fresh value and
-    /// accepts no other will not accept a proof made for another value. It names no verifier and
-    /// no prover, and does not keep the proof from being shown or passed on.
-    pub verifier_challenge: Digest32,
 }
 
 /// Guest request for one step of a chained multi-segment proof (`priv_root_in -> priv_root_out`).
@@ -169,7 +169,6 @@ pub struct SegmentRequest {
     pub target: String,
     pub axiom_whitelist: Vec<AxiomSpec>,
     pub public_env_root: Digest32,
-    pub verifier_challenge: Digest32,
     pub chain_salt: Digest32,
     pub priv_root_in: Digest32,
     pub priv_root_out: Digest32,
@@ -214,7 +213,6 @@ pub struct SegmentStatement {
     pub statement_digest: Digest32,
     pub public_env_root: Digest32,
     pub axiom_whitelist_digest: Digest32,
-    pub verifier_challenge: Digest32,
     pub chain_commitment: Digest32,
     pub priv_root_in: Digest32,
     pub priv_root_out: Digest32,
@@ -231,7 +229,6 @@ impl SegmentStatement {
         out.extend_from_slice(&self.statement_digest);
         out.extend_from_slice(&self.public_env_root);
         out.extend_from_slice(&self.axiom_whitelist_digest);
-        out.extend_from_slice(&self.verifier_challenge);
         out.extend_from_slice(&self.chain_commitment);
         out.extend_from_slice(&self.priv_root_in);
         out.extend_from_slice(&self.priv_root_out);
@@ -253,7 +250,6 @@ impl SegmentStatement {
         let statement_digest = r.digest()?;
         let public_env_root = r.digest()?;
         let axiom_whitelist_digest = r.digest()?;
-        let verifier_challenge = r.digest()?;
         let chain_commitment = r.digest()?;
         let priv_root_in = r.digest()?;
         let priv_root_out = r.digest()?;
@@ -274,7 +270,6 @@ impl SegmentStatement {
             statement_digest,
             public_env_root,
             axiom_whitelist_digest,
-            verifier_challenge,
             chain_commitment,
             priv_root_in,
             priv_root_out,
@@ -309,7 +304,6 @@ pub struct PublicStatement {
     pub statement_digest: Digest32,
     pub public_env_root: Digest32,
     pub axiom_whitelist_digest: Digest32,
-    pub verifier_challenge: Digest32,
 }
 
 impl PublicStatement {
@@ -322,7 +316,6 @@ impl PublicStatement {
         target: &str,
         public_env_root: Digest32,
         whitelist: &[AxiomSpec],
-        verifier_challenge: Digest32,
     ) -> Result<Self, Error> {
         let format = export_format_version(challenge_export)?;
         if format != LEAN_EXPORT_FORMAT {
@@ -356,10 +349,11 @@ impl PublicStatement {
             statement_digest,
             public_env_root,
             axiom_whitelist_digest: axiom_whitelist_digest(whitelist),
-            verifier_challenge,
         })
     }
 
+    /// The committed bytes, and the only place their layout is written down: the fields in
+    /// order, integers little-endian, strings as a `u32` length and UTF-8, no padding.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.format_version.to_le_bytes());
@@ -369,7 +363,6 @@ impl PublicStatement {
         out.extend_from_slice(&self.statement_digest);
         out.extend_from_slice(&self.public_env_root);
         out.extend_from_slice(&self.axiom_whitelist_digest);
-        out.extend_from_slice(&self.verifier_challenge);
         out
     }
 
@@ -387,7 +380,6 @@ impl PublicStatement {
         let statement_digest = r.digest()?;
         let public_env_root = r.digest()?;
         let axiom_whitelist_digest = r.digest()?;
-        let verifier_challenge = r.digest()?;
         if r.pos != b.len() {
             return Err(Error::Decode("trailing bytes".into()));
         }
@@ -399,7 +391,6 @@ impl PublicStatement {
             statement_digest,
             public_env_root,
             axiom_whitelist_digest,
-            verifier_challenge,
         })
     }
 }

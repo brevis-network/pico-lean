@@ -40,28 +40,6 @@ struct Cli {
     cmd: Cmd,
 }
 
-/// The verifier's challenge, committed in the proof so it cannot be presented to anyone else.
-/// Required by `prove` and `verify`; `statement` defaults to zeros.
-#[derive(clap::Args, Debug)]
-#[group(id = "verifier-challenge", multiple = false)]
-struct ChallengeArg {
-    /// 32 bytes of hex chosen by the verifier (e.g. `openssl rand -hex 32`).
-    #[arg(long, value_name = "HEX32")]
-    verifier_challenge: Option<String>,
-    /// Use an all-zero challenge: the proof can then be replayed by anyone who holds it.
-    #[arg(long)]
-    no_verifier_challenge: bool,
-}
-
-impl ChallengeArg {
-    fn resolve(&self) -> Result<Option<[u8; 32]>> {
-        self.verifier_challenge
-            .as_deref()
-            .map(public::decode32)
-            .transpose()
-    }
-}
-
 /// Which checker the guest runs; prover and verifier must choose the same one.
 #[derive(clap::Args, Debug)]
 struct CheckerArg {
@@ -75,7 +53,6 @@ struct CheckerArg {
 enum Cmd {
     /// Check natively, then prove to COMPRESS (default, not zero-knowledge) or Groth16. Writes
     /// <out>/public (hand to the verifier) and <out>/private (never share).
-    #[command(mut_group("verifier-challenge", |g| g.required(true)))]
     Prove {
         /// The Lean file holding the proof (inside a lake project).
         #[arg(required_unless_present = "export")]
@@ -128,8 +105,6 @@ enum Cmd {
         /// Testing (`test-faults` builds only): corrupt the guest input, `<kind>:<arg>`.
         #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
         faults: Vec<String>,
-        #[command(flatten)]
-        challenge_arg: ChallengeArg,
         /// Chunk proofs in flight at once; lower means less peak memory
         /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM; see the README].
         #[arg(long, value_name = "N")]
@@ -150,7 +125,6 @@ enum Cmd {
         segment_chunks: u64,
     },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
-    #[command(mut_group("verifier-challenge", |g| g.required(true)))]
     Verify {
         public_dir: PathBuf,
         #[arg(long)]
@@ -173,11 +147,8 @@ enum Cmd {
         checker_arg: CheckerArg,
         #[command(flatten)]
         env_args: public::EnvArgs,
-        #[command(flatten)]
-        challenge_arg: ChallengeArg,
     },
-    /// Print the PublicStatement a correct proof of the theorem commits (with an all-zero
-    /// verifier challenge unless --verifier-challenge is given).
+    /// Print the PublicStatement a correct proof of the theorem commits.
     Statement {
         challenge: PathBuf,
         #[arg(long)]
@@ -188,8 +159,6 @@ enum Cmd {
         checker_arg: CheckerArg,
         #[command(flatten)]
         env_args: public::EnvArgs,
-        #[command(flatten)]
-        challenge_arg: ChallengeArg,
     },
     /// Print the public environment root: the closure of the Challenge's imports (plus any
     /// --public-module).
@@ -242,12 +211,7 @@ fn run(cmd: Cmd) -> ExitCode {
             groth16_vk,
             checker_arg,
             env_args,
-            challenge_arg,
         } => {
-            let verifier_challenge = match challenge_arg.resolve() {
-                Ok(c) => c,
-                Err(e) => return failure(e),
-            };
             return verify_cmd(verify::VerifyArgs {
                 public_dir,
                 challenge,
@@ -257,7 +221,6 @@ fn run(cmd: Cmd) -> ExitCode {
                 theorem,
                 checker: checker_arg.checker,
                 env_args,
-                verifier_challenge,
             });
         }
         Cmd::Prove {
@@ -279,37 +242,33 @@ fn run(cmd: Cmd) -> ExitCode {
             precheck_timeout,
             ignore_heap_estimate,
             faults,
-            challenge_arg,
             concurrency,
             threads,
             emulation_workers,
             chunk_size_log2,
             segment_chunks,
-        } => challenge_arg.resolve().and_then(|verifier_challenge| {
-            prove::run(prove::ProveArgs {
-                verifier_challenge,
-                concurrency,
-                threads,
-                emulation_workers,
-                chunk_size_log2,
-                segment_chunks,
-                file,
-                theorem,
-                challenge,
-                project,
-                out,
-                gpu,
-                elf,
-                checker: checker_arg.checker,
-                env_args,
-                execute_only,
-                groth16: keys.map(|keys| groth16::Options { keys, setup }),
-                export,
-                skip_precheck,
-                precheck_timeout,
-                ignore_heap_estimate,
-                faults,
-            })
+        } => prove::run(prove::ProveArgs {
+            concurrency,
+            threads,
+            emulation_workers,
+            chunk_size_log2,
+            segment_chunks,
+            file,
+            theorem,
+            challenge,
+            project,
+            out,
+            gpu,
+            elf,
+            checker: checker_arg.checker,
+            env_args,
+            execute_only,
+            groth16: keys.map(|keys| groth16::Options { keys, setup }),
+            export,
+            skip_precheck,
+            precheck_timeout,
+            ignore_heap_estimate,
+            faults,
         }),
         Cmd::Statement {
             challenge,
@@ -317,15 +276,12 @@ fn run(cmd: Cmd) -> ExitCode {
             project,
             checker_arg,
             env_args,
-            challenge_arg,
         } => (|| {
-            let verifier_challenge = challenge_arg.resolve()?.unwrap_or_default();
             let e = public::expectation(
                 &challenge,
                 project.as_deref(),
                 &theorem,
                 &env_args,
-                verifier_challenge,
                 checker_arg.checker,
             )?;
             print_statement(&e.statement)
@@ -407,9 +363,6 @@ fn print_statement(s: &stmt::PublicStatement) -> Result<()> {
 }
 
 fn verify_cmd(args: verify::VerifyArgs) -> ExitCode {
-    if args.verifier_challenge.is_none() {
-        eprintln!("warning: expecting a zero verifier challenge: this proof may be a replay");
-    }
     let checker = args.checker;
     match verify::run(args) {
         Ok(v) => {
@@ -437,7 +390,7 @@ mod tests {
         Cli::try_parse_from(std::iter::once("pico-lean").chain(args.iter().copied()))
     }
 
-    const CH: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";
+    const ID: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";
 
     #[test]
     fn prove_args() {
@@ -449,81 +402,36 @@ mod tests {
             "--challenge",
             "Challenge.lean",
         ];
-        let c = parse(&[&base[..], &["--verifier-challenge", CH]].concat()).unwrap();
+        let c = parse(&base).unwrap();
         match c.cmd {
             Cmd::Prove {
                 file,
                 out,
                 gpu,
                 execute_only,
-                challenge_arg,
+                precheck_timeout,
                 ..
             } => {
                 assert_eq!(file.unwrap(), PathBuf::from("MyProof.lean"));
                 assert_eq!(out, PathBuf::from("pico-lean-out"));
                 assert!(!gpu && !execute_only);
-                assert_eq!(challenge_arg.resolve().unwrap(), Some([1; 32]));
+                assert_eq!(precheck_timeout.get(), 1800);
             }
             other => panic!("{other:?}"),
         }
-        let c = parse(
-            &[
-                &base[..],
-                &["--no-verifier-challenge", "--concurrency", "1"],
-            ]
-            .concat(),
-        )
-        .unwrap();
-        let Cmd::Prove {
-            concurrency,
-            precheck_timeout,
-            ..
-        } = &c.cmd
-        else {
+        let c = parse(&[&base[..], &["--concurrency", "1"]].concat()).unwrap();
+        let Cmd::Prove { concurrency, .. } = &c.cmd else {
             panic!()
         };
         assert_eq!(concurrency.map(|n| n.get()), Some(1));
-        assert_eq!(precheck_timeout.get(), 1800);
-        assert!(parse(
-            &[
-                &base[..],
-                &["--no-verifier-challenge", "--concurrency", "0"]
-            ]
-            .concat()
-        )
-        .is_err());
+        assert!(parse(&[&base[..], &["--concurrency", "0"]].concat()).is_err());
         // Only the two chunk sizes the whitelist ladder fits.
         for (k, ok) in [("21", false), ("22", true), ("23", true), ("24", false)] {
-            let args = [
-                &base[..],
-                &["--no-verifier-challenge", "--chunk-size-log2", k],
-            ]
-            .concat();
+            let args = [&base[..], &["--chunk-size-log2", k]].concat();
             assert_eq!(parse(&args).is_ok(), ok, "--chunk-size-log2 {k}");
         }
-        let Cmd::Prove { challenge_arg, .. } = c.cmd else {
-            panic!()
-        };
-        assert_eq!(challenge_arg.resolve().unwrap(), None);
-        // Exactly one of the two challenge flags.
-        assert!(parse(&base).is_err());
-        assert!(parse(
-            &[
-                &base[..],
-                &["--verifier-challenge", CH, "--no-verifier-challenge"]
-            ]
-            .concat()
-        )
-        .is_err());
-        // A malformed challenge parses but does not resolve.
-        let c = parse(&[&base[..], &["--verifier-challenge", "0x12"]].concat()).unwrap();
-        let Cmd::Prove { challenge_arg, .. } = c.cmd else {
-            panic!()
-        };
-        assert!(challenge_arg.resolve().is_err());
         // The file may be replaced by --export, but one of them is required.
-        let nc = "--no-verifier-challenge";
-        assert!(parse(&["prove", "--theorem", "T", "--challenge", "C.lean", nc]).is_err());
+        assert!(parse(&["prove", "--theorem", "T", "--challenge", "C.lean"]).is_err());
         parse(&[
             "prove",
             "--theorem",
@@ -532,27 +440,40 @@ mod tests {
             "C.lean",
             "--export",
             "e.ndjson",
-            nc,
         ])
         .unwrap();
         // --theorem and --challenge are required.
-        assert!(parse(&["prove", "MyProof.lean", "--challenge", "C.lean", nc]).is_err());
-        assert!(parse(&["prove", "MyProof.lean", "--theorem", "T", nc]).is_err());
+        assert!(parse(&["prove", "MyProof.lean", "--challenge", "C.lean"]).is_err());
+        assert!(parse(&["prove", "MyProof.lean", "--theorem", "T"]).is_err());
+    }
+
+    #[test]
+    fn no_command_takes_a_verifier_challenge() {
+        let commands: [&[&str]; 3] = [
+            &["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"],
+            &[
+                "verify",
+                "public",
+                "--theorem",
+                "T",
+                "--challenge",
+                "C.lean",
+                "--vkey",
+                ID,
+            ],
+            &["statement", "C.lean", "--theorem", "T"],
+        ];
+        for base in commands {
+            parse(base).unwrap();
+            assert!(parse(&[base, &["--verifier-challenge", ID]].concat()).is_err());
+            assert!(parse(&[base, &["--no-verifier-challenge"]].concat()).is_err());
+        }
     }
 
     /// `--checker` defaults to the default guest everywhere, and takes only the two names.
     #[test]
     fn the_checker_is_nanoda_unless_asked() {
-        let nc = "--no-verifier-challenge";
-        let prove = [
-            "prove",
-            "P.lean",
-            "--theorem",
-            "T",
-            "--challenge",
-            "C.lean",
-            nc,
-        ];
+        let prove = ["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"];
         let checker_of = |extra: &[&str]| match parse(&[&prove[..], extra].concat()).unwrap().cmd {
             Cmd::Prove { checker_arg, .. } => checker_arg.checker,
             other => panic!("{other:?}"),
@@ -571,7 +492,6 @@ mod tests {
             "C.lean",
             "--vkey",
             "00",
-            nc,
         ];
         for (args, expected) in [
             (vec![], Checker::Nanoda),
@@ -604,15 +524,7 @@ mod tests {
         let prove = |opts: &[&str]| {
             parse(
                 &[
-                    &[
-                        "prove",
-                        "P.lean",
-                        "--theorem",
-                        "T",
-                        "--challenge",
-                        "C.lean",
-                        "--no-verifier-challenge",
-                    ][..],
+                    &["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"][..],
                     opts,
                 ]
                 .concat(),
@@ -635,8 +547,7 @@ mod tests {
                         "--challenge",
                         "C.lean",
                         "--vkey",
-                        CH,
-                        "--no-verifier-challenge",
+                        ID,
                     ][..],
                     opts,
                 ]
@@ -649,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_needs_vkey_challenge_file_and_verifier_challenge() {
+    fn verify_needs_vkey_challenge_file_and_theorem() {
         let ok = [
             "verify",
             "out/public",
@@ -660,68 +571,19 @@ mod tests {
             "--vkey",
             "0x00",
         ];
-        // --theorem is required.
-        assert!(parse(&[
-            "verify",
-            "out/public",
-            "--challenge",
-            "C.lean",
-            "--vkey",
-            "0x00",
-            "--no-verifier-challenge"
-        ])
-        .is_err());
-        parse(&[&ok[..], &["--verifier-challenge", CH]].concat()).unwrap();
-        parse(&[&ok[..], &["--no-verifier-challenge"]].concat()).unwrap();
-        assert!(parse(&ok).is_err());
-        assert!(parse(&[
-            "verify",
-            "out/public",
-            "--challenge",
-            "C.lean",
-            "--no-verifier-challenge"
-        ])
-        .is_err());
-        assert!(parse(&[
-            "verify",
-            "out/public",
-            "--vkey",
-            "0x00",
-            "--no-verifier-challenge"
-        ])
-        .is_err());
+        parse(&ok).unwrap();
+        // Each of --theorem, --vkey and --challenge is required.
+        for missing in ["--theorem", "--vkey", "--challenge"] {
+            let at = ok.iter().position(|a| *a == missing).unwrap();
+            let mut args = ok.to_vec();
+            args.drain(at..at + 2);
+            assert!(parse(&args).is_err(), "verify without {missing}");
+        }
     }
 
     #[test]
     fn other_subcommands() {
         parse(&["statement", "C.lean", "--theorem", "T"]).unwrap();
-        parse(&[
-            "statement",
-            "C.lean",
-            "--theorem",
-            "T",
-            "--no-verifier-challenge",
-        ])
-        .unwrap();
-        assert!(parse(&[
-            "statement",
-            "C.lean",
-            "--theorem",
-            "T",
-            "--verifier-challenge",
-            CH,
-            "--no-verifier-challenge"
-        ])
-        .is_err());
-        parse(&[
-            "statement",
-            "C.lean",
-            "--theorem",
-            "T",
-            "--verifier-challenge",
-            CH,
-        ])
-        .unwrap();
         assert!(parse(&["env-root"]).is_err());
         parse(&["env-root", "C.lean", "--project", "p"]).unwrap();
         let c = parse(&[

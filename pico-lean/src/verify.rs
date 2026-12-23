@@ -26,8 +26,6 @@ pub struct VerifyArgs {
     /// The checker this verifier expects the guest to have run.
     pub checker: Checker,
     pub env_args: crate::public::EnvArgs,
-    /// The 32-byte challenge this verifier gave the prover; `None` expects zeros (replayable).
-    pub verifier_challenge: Option<[u8; 32]>,
 }
 
 /// A verified proof: what it commits, and the target's type as pretty-printed from the
@@ -192,11 +190,6 @@ fn diff(expected: &PublicStatement, found: &PublicStatement) -> Vec<FieldDiff> {
         stmt::hex32(&found.public_env_root),
     );
     cmp(
-        "verifier_challenge",
-        stmt::hex32(&expected.verifier_challenge),
-        stmt::hex32(&found.verifier_challenge),
-    );
-    cmp(
         "axiom_whitelist_digest",
         stmt::hex32(&expected.axiom_whitelist_digest),
         stmt::hex32(&found.axiom_whitelist_digest),
@@ -325,11 +318,6 @@ pub fn judge_segment_chain(
             "axiom_whitelist_digest",
             stmt::hex32(&expected.axiom_whitelist_digest),
             stmt::hex32(&s.axiom_whitelist_digest),
-        );
-        cmp(
-            "verifier_challenge",
-            stmt::hex32(&expected.verifier_challenge),
-            stmt::hex32(&s.verifier_challenge),
         );
         cmp(
             "chain_commitment",
@@ -600,7 +588,6 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
         a.project.as_deref(),
         &target,
         &a.env_args,
-        a.verifier_challenge.unwrap_or_default(),
         a.checker,
     )?;
     let target_type = crate::pretty::target_type(&e.challenge_export, &target)?;
@@ -628,7 +615,6 @@ mod tests {
             statement_digest: [2; 32],
             public_env_root: [3; 32],
             axiom_whitelist_digest: [4; 32],
-            verifier_challenge: [5; 32],
         }
     }
 
@@ -652,10 +638,6 @@ mod tests {
                 Box::new(|s| s.statement_digest[31] ^= 1),
             ),
             ("public_env_root", Box::new(|s| s.public_env_root[0] ^= 1)),
-            (
-                "verifier_challenge",
-                Box::new(|s| s.verifier_challenge[2] ^= 1),
-            ),
             (
                 "axiom_whitelist_digest",
                 Box::new(|s| s.axiom_whitelist_digest[5] ^= 1),
@@ -781,10 +763,10 @@ mod tests {
     }
 
     /// Every proof listed in `examples/proofs.tsv` is current. It passes the proof check under the
-    /// program id the README states, commits the listed theorem and verifier challenge and this
-    /// source's checker id, and was made from the example's files as they are now. The guide's
-    /// command for it names that theorem and passes that challenge value. The comparison with
-    /// the Challenge's statement needs Lean: `tests/run_matrix.sh`, cases EP.
+    /// program id the README states, commits the listed theorem and this source's checker id,
+    /// and was made from the example's files as they are now. The guide has a command for it
+    /// that names that theorem. The comparison with the Challenge's statement needs Lean:
+    /// `tests/run_matrix.sh`, cases EP.
     #[test]
     fn shipped_example_proofs_verify_under_the_readme_program_id() {
         const REGENERATE: &str = "regenerate the proofs with examples/regen-proofs.sh";
@@ -798,17 +780,16 @@ mod tests {
         let guide = std::fs::read_to_string(root.join("VERIFYING.md")).unwrap();
         // The guide word by word: a command's flag is followed by its value.
         let words: Vec<&str> = guide.split_whitespace().collect();
-        let mut listed = Vec::new();
         let manifest = std::fs::read_to_string(root.join("examples/proofs.tsv")).unwrap();
         let rows = manifest
             .lines()
             .filter(|l| !l.is_empty() && !l.starts_with('#'));
         let mut checked = 0;
         for row in rows {
-            let [example, theorem, _challenge, proof, vc, inputs] =
+            let [example, theorem, _challenge, proof, inputs] =
                 row.split('\t').collect::<Vec<_>>()[..]
             else {
-                panic!("examples/proofs.tsv: expected 6 tab-separated fields in `{row}`")
+                panic!("examples/proofs.tsv: expected 5 tab-separated fields in `{row}`")
             };
             let example_dir = root.join("examples").join(example);
             let dir = example_dir.join("proof/public");
@@ -818,11 +799,6 @@ mod tests {
             }
             let committed = PublicStatement::decode(&committed).unwrap();
             assert_eq!(committed.target, theorem, "{example}");
-            assert_eq!(
-                committed.verifier_challenge,
-                public::decode32(vc).unwrap(),
-                "{example}"
-            );
             assert_eq!(
                 committed.checker_id,
                 stmt::checker_id(),
@@ -836,41 +812,16 @@ mod tests {
                  {REGENERATE} {example} (with PL_RECHECK=1 if the statement and the public \
                  environment are unchanged)"
             );
-            // The guide's command for this example: `--theorem <theorem>`, then, within the same
-            // command, `--verifier-challenge <the listed value>`.
-            let command = words
-                .windows(2)
-                .position(|w| w[0] == "--theorem" && w[1] == theorem)
-                .unwrap_or_else(|| {
-                    panic!("VERIFYING.md has no command with `--theorem {theorem}`")
-                });
-            let passed = words[command..]
-                .windows(2)
-                .take(8)
-                .find(|w| w[0] == "--verifier-challenge")
-                .map(|w| w[1]);
-            assert_eq!(
-                passed,
-                Some(vc),
-                "VERIFYING.md: the command for `{theorem}` passes another verifier challenge \
-                 than examples/proofs.tsv lists"
+            // The guide has a command for this example: `--theorem <theorem>`.
+            assert!(
+                words
+                    .windows(2)
+                    .any(|w| w[0] == "--theorem" && w[1] == theorem),
+                "VERIFYING.md has no command with `--theorem {theorem}`"
             );
-            listed.push(vc);
             checked += 1;
         }
         assert!(checked > 0, "examples/proofs.tsv lists no proof");
-        // No command of the guide passes a 32-byte challenge value that the list does not have.
-        for w in words.windows(2) {
-            if w[0] == "--verifier-challenge" && w[1].len() == 66 && public::decode32(w[1]).is_ok()
-            {
-                assert!(
-                    listed.contains(&w[1]),
-                    "VERIFYING.md passes the verifier challenge {}, which examples/proofs.tsv \
-                     does not list",
-                    w[1]
-                );
-            }
-        }
     }
 
     #[test]
@@ -885,7 +836,6 @@ mod tests {
             theorem: "Foo.t".into(),
             checker: Default::default(),
             env_args: Default::default(),
-            verifier_challenge: None,
         });
         assert!(matches!(r, Err(Failure::Input(_))));
     }
@@ -901,7 +851,6 @@ mod tests {
             statement_digest: [0; 32],
             public_env_root: exp.public_env_root,
             axiom_whitelist_digest: exp.axiom_whitelist_digest,
-            verifier_challenge: exp.verifier_challenge,
             chain_commitment: [9; 32],
             priv_root_in: EMPTY_PRIV_ROOT,
             priv_root_out: [7; 32],
@@ -915,7 +864,6 @@ mod tests {
             statement_digest: exp.statement_digest,
             public_env_root: exp.public_env_root,
             axiom_whitelist_digest: exp.axiom_whitelist_digest,
-            verifier_challenge: exp.verifier_challenge,
             chain_commitment: [9; 32],
             priv_root_in: [7; 32],
             priv_root_out: [8; 32],

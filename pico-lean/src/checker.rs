@@ -177,7 +177,6 @@ mod tests {
             statement_digest: [2; 32],
             public_env_root: [3; 32],
             axiom_whitelist_digest: [4; 32],
-            verifier_challenge: [5; 32],
         }
     }
 

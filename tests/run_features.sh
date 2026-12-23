@@ -66,7 +66,6 @@ reason_pattern() {
   esac
 }
 
-VC=0x$(printf '42%.0s' {1..32})
 fails=0; rows=0
 cd "$W/Features" || exit 1
 while read -r thm want_nanoda want_both; do
@@ -76,7 +75,7 @@ while read -r thm want_nanoda want_both; do
     out=$W/$thm-$checker
     rm -rf "$out"
     "$PL" prove MyProof.lean --theorem "Features.$thm" --challenge Challenge.lean \
-      --verifier-challenge "$VC" --out "$out" --execute-only --checker "$checker" \
+      --out "$out" --execute-only --checker "$checker" \
       --precheck-timeout 300 >"$out.log" 2>&1
     if grep -q "matches the challenge's: true" "$out.log"; then
       got=accept

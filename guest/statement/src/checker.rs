@@ -343,7 +343,6 @@ where
             statement_digest,
             public_env_root: request.public_env_root,
             axiom_whitelist_digest: axiom_whitelist_digest(&request.axiom_whitelist),
-            verifier_challenge: request.verifier_challenge,
         },
         unit_costs,
     ))
@@ -470,7 +469,6 @@ fn check_parsed_segment_raw_witness(
         statement_digest,
         public_env_root: request.public_env_root,
         axiom_whitelist_digest: axiom_whitelist_digest(&request.axiom_whitelist),
-        verifier_challenge: request.verifier_challenge,
         chain_commitment: chain_commitment(&request.chain_salt),
         priv_root_in: request.priv_root_in,
         priv_root_out: request.priv_root_out,
