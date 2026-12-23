@@ -1,0 +1,12 @@
+# The shipped example proofs: one line per proof kept in examples/<example>/proof/public.
+# regen-proofs.sh makes them, tests/run_matrix.sh (cases EP) and `cargo test` check them, and
+# VERIFYING.md shows how to verify them. Fields are separated by tabs. The verifier challenge is
+# fixed and published here, so these proofs show the procedure and nothing about freshness.
+# The last field is a digest of the files the proof was made from (the Challenge and the other
+# inputs regen-proofs.sh names). The script writes it, and `cargo test` fails when they changed.
+#
+# example	theorem	challenge file	proof file	verifier challenge	inputs
+quick	Quick.eq_chain	Challenge.lean	MyProof.lean	0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef	6e55236112073903a45d64c11dbd68bf3d489b41d5bbc6528d32544f4264756d
+sum-list-reverse	Bar.sumList_reverse	Challenge.lean	MyProof.lean	0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef	8b5ae482603eee2b1312350f1d054afdee6025fbf281847035204df77165bc42
+ethlib-nonce-reuse	nonceReuse_gives_key_cost	NonceReuseCost/Challenge.lean	NonceReuseCost/MyProof.lean	0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef	5915e094b61f3aba32372c07dca42c9f018a0d4c83fcfdaeecf7c1ce0a56f7be
+ethlib-smart-mov	secp256k1_resists_smart_and_mov	SmartMov/Challenge.lean	SmartMov/MyProof.lean	0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef	559fcb6cb92b8c7e4636f4e9f60665d42e9942a13bbcccadb74f0a32a9a99128

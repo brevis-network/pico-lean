@@ -52,7 +52,7 @@ prover.
 | `guest/src/main.rs` | The guest program: about 20 lines that read the input, call `check_export`, and commit or panic. |
 | `guest/vendor/nanoda_lib/` | Vendored nanoda_lib at `7aa17cf`, with the one patch in [`guest/vendor/PATCHES.md`](guest/vendor/PATCHES.md). |
 | `guest/elf/pico-lean-guest.elf` | The prebuilt guest; `pico-lean/build.rs` embeds it into the CLI. |
-| `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. |
+| `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. Those listed in `proofs.tsv` also ship a proof in `proof/public/`, made by `regen-proofs.sh`. |
 | `env-roots/` | The recorded public-environment roots of the examples (`roots.json`) and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
 | `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 test, Lean fixtures and export generators. |
 | `bench/` | Phase-by-phase measurement of one sample ([`bench/README.md`](bench/README.md)). |
@@ -470,6 +470,15 @@ change), which changes `checker_id` and so the committed statement. After rebuil
 over `guest/elf/pico-lean-guest.elf` and update the id in the README; see the README's "Do I need to
 install Pico?" for the build and reproducibility notes.
 
+A new program id also invalidates the example proofs shipped in `examples/*/proof/public`, each of
+which is bound to the id it was made under. Regenerate them in the same change, with a `pico-lean`
+that embeds the new guest: `examples/regen-proofs.sh` proves every example listed in
+`examples/proofs.tsv` and replaces its proof. With a CUDA build, `PL_PROVE_ARGS=--gpu` makes the
+four proofs in about 10 minutes on one card. A shipped proof also goes stale when its example's
+Challenge, another `.lean` file beside it except the proof file, its lakefile, `lean-toolchain` or
+`lake-manifest.json` changes: `proofs.tsv` records a digest of those files for each proof, and the
+script writes it.
+
 ## Tests
 
 - **Unit tests:** `cargo test` at the repository root runs the CLI's tests and the statement crate's
@@ -522,3 +531,5 @@ of the matrix.
    Challenge imports and of their lakefile. `python3 env-roots/check.py --entry <name>` prints
    the entry completed (root modules, package revisions, hashes, leaf count, root, command).
    Paste it, then run `python3 env-roots/check.py <name>`.
+5. To ship a proof of it, add a line to `examples/proofs.tsv` and run
+   `examples/regen-proofs.sh <example>`.
