@@ -1931,7 +1931,6 @@ fn a_leaf_is_not_proved_without_its_own_count_within_the_limit() {
             concurrency: one,
             emulation_workers: Some(one),
             uncounted,
-            shard_gpus: false,
             unchecked: Default::default(),
         };
         let term = Terminal::stderr().unwrap();
@@ -1958,7 +1957,6 @@ fn a_leaf_is_not_proved_without_its_own_count_within_the_limit() {
         concurrency: one,
         emulation_workers: None,
         uncounted: false,
-        shard_gpus: false,
         unchecked: Default::default(),
     };
     let term = Terminal::stderr().unwrap();

@@ -218,7 +218,6 @@ impl How {
             concurrency: self.concurrency,
             emulation_workers: self.workers,
             uncounted: false,
-            shard_gpus: false,
             unchecked,
         }
     }
@@ -1507,7 +1506,6 @@ pub fn prove_leaves_cmd(
     let term = safety::Terminal::stderr()?;
     let settings = splitprove::Settings {
         uncounted,
-        shard_gpus: true,
         ..how.split(unchecked)
     };
     if execute_only {
