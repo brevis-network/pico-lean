@@ -61,8 +61,8 @@ use pico_vm::{
     },
 };
 
-/// The stacked height whitelist mode proves at.
-const LOG_STACKED_HEIGHT: usize = 23;
+/// SDK: the stacked height whitelist mode proves at, Pico's own constant.
+const LOG_STACKED_HEIGHT: usize = riscv::DEFAULT_LOG_STACKED_HEIGHT;
 
 /// What a sub-proof's public values say of the run it proves: what a deferred node reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
