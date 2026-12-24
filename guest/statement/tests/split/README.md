@@ -13,6 +13,7 @@ public environment, the namespace `Priv` for the prover's private proof.
 | `Forged` | `Priv.target Priv.harmless` | the declarations of `Unfold` with another proof body for `reach_zero`, which a theorem's digest does not cover, and a proof of the false `Same one two` that checks only if that body is unfolded |
 | `W` | `Priv.w` | a true statement whose proof the checker accepts only while `reach_zero` is an axiom |
 | `WDefs` | `Priv.t` | `W` with `reach_zero` a definition in two steps (`reach_in`), and a target that uses `w`: refused while both values are in reach, accepted by a leaf whose export leaves out the record of `reach_in` |
+| `Eval` | `Priv.target` | a proof that is nearly all reduction, compared by the kernel: with `Str`, which is nearly all loading, what `pico-lean` holds its estimate of a run's cycles to |
 
 | `Str` | `Priv.target` | proofs by the kernel's reading of the string literal `""`, which the checker makes from names of the export without looking them up; a leaf has to hold those names |
 
@@ -30,11 +31,12 @@ write it again, copy `examples/quick` without its Lean files, put `Str.lean` the
 To write the others again, with the toolchain's `lean` and `leanexport` on `PATH`:
 
 ```sh
-for m in Chain Unfold UnfoldDef Forged W WDefs; do lean -o $m.olean $m.lean; done
+for m in Chain Unfold UnfoldDef Forged W WDefs Eval; do lean -o $m.olean $m.lean; done
 LEAN_PATH=. leanexport Chain -- Priv.target > Chain.ndjson
 LEAN_PATH=. leanexport Unfold -- Priv.target > Unfold.ndjson
 LEAN_PATH=. leanexport UnfoldDef -- Priv.target > UnfoldDef.ndjson
 LEAN_PATH=. leanexport Forged -- Priv.target Priv.harmless > Forged.ndjson
 LEAN_PATH=. leanexport W -- Priv.w > W.ndjson
 LEAN_PATH=. leanexport WDefs -- Priv.t > WDefs.ndjson
+LEAN_PATH=. leanexport Eval -- Priv.target > Eval.ndjson
 ```

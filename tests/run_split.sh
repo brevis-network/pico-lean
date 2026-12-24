@@ -58,9 +58,9 @@ ok=0; [[ $RC == 0 && $(leaves_of "$D") == 1 ]] && same_statement "$D" "$Q" $QT s
 record SP1 $ok "quick, default budgets: rc=$RC leaves=$(leaves_of "$D")"
 
 # SP2: a budget below one declaration: every declaration a leaf of its own.
-split SP2 "$Q" $QT --split always --split-cycles 1000000
+split SP2 "$Q" $QT --split always --split-cycles 100000
 ok=0; [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT split && ok=1
-record SP2 $ok "quick, 1M cycles a leaf: rc=$RC leaves=$(leaves_of "$D")"
+record SP2 $ok "quick, 0.1M cycles a leaf: rc=$RC leaves=$(leaves_of "$D")"
 
 # SP3: sum-list-reverse under a small budget.
 split SP3 "$S" $ST --split always --split-cycles 20000000
@@ -449,7 +449,7 @@ fi
 
 # SP31: a plan on an output directory that holds an earlier one leaves nothing of it, and is
 # not made over a leaf proof: that run is refused and removes nothing.
-split SP31 "$Q" $QT --split always --split-cycles 1000000; r1=$RC
+split SP31 "$Q" $QT --split always --split-cycles 100000; r1=$RC
 # The leaf directories of the plan that is there, and how many they are.
 plan() { (cd "$D/out/private/split" 2>/dev/null && ls -d leaf-* 2>/dev/null | tr '\n' ' '); }
 leaves() { set -- $(plan); echo $#; }
@@ -463,7 +463,7 @@ again 2 --split always; r2=$?
 second=$(plan); n2=$(leaves)
 proved=$D/out/private/split/${second%% *}/root.v3
 echo "a leaf proof" >"$proved"
-again 3 --split always --split-cycles 1000000; r3=$?
+again 3 --split always --split-cycles 100000; r3=$?
 ok=0
 [[ $r1 == 0 && $r2 == 0 && $n1 == 2 && $n2 == 1 && $first != *"$second"* && $r3 == 1 &&
    $(plan) == "$second" && -s $proved ]] &&
@@ -490,7 +490,7 @@ record SP32 $ok "rc=$RC $(grep -E '^choice' "$D/stderr" | cut -c1-90)"
 # the low end of the small example's estimate is over it: leaves, the split's statement, the
 # choice and its case, and no count of the single run.
 D=$W/SP33; rm -rf "$D"; mkdir -p "$D"
-auto --execute-only --fault one-run-rows:1 --split-cycles 1000000
+auto --execute-only --fault one-run-rows:1 --split-cycles 100000
 ok=0
 [[ $RC == 0 && $(leaves_of "$D") == 2 && ! -e $D/out/private/emulated.txt ]] &&
   same_statement "$D" "$Q" $QT split &&
@@ -556,7 +556,7 @@ record SP36 $ok "rc=$RC rows=$(counted_rows "$D") at a limit of $N"
 
 # SP37: one unit under the count, the default makes several parts, by count.
 D=$W/SP37; rm -rf "$D"; mkdir -p "$D"
-auto --execute-only "${BAND[@]}" --fault "one-run-rows:$((N - 1))" --split-cycles 1000000
+auto --execute-only "${BAND[@]}" --fault "one-run-rows:$((N - 1))" --split-cycles 100000
 ok=0
 [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT split &&
   grep -q "^choice: several parts, by count: .* its count in the emulator is $N units" "$D/stderr" && ok=1

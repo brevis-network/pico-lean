@@ -52,8 +52,10 @@ Steps, in order:
    settled before anything is proved: on the estimate where it decides, and where it does not,
    by running the guest once in the emulator, which counts them exactly (the three cases are
    in [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)). The
-   cycle estimate is a guide and decides nothing by itself. It was fitted to the default guest
-   on an earlier version of the checker and is to be fitted again. `--execute-only`
+   cycle estimate is a guide and decides nothing by itself. It is made from what the native
+   check asks of the allocator, with constants fitted on runs of the guest: they took from
+   26% fewer to 62% more cycles than it gives, and fewer still where the kernel computes with
+   numerals of a thousand bytes and more. `--execute-only`
    prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
    proved.

@@ -212,9 +212,11 @@ them is trusted. All are native, except that every leaf's guest is also run in P
   own units whole and the interface of every public and assumed unit it is given. Cycles are
   predicted from the bytes of the leaf's export and from the bytes and requests its checks
   made of the allocator in the profile run (`CostModel`), and the rows from the cycles
-  (`rows.rs`). A unit over a budget alone gets a leaf of its own, and so does one estimated
-  over the guest's whole heap or over the row limit: no estimate refuses anything, and the
-  cutter refuses only an export without a private declaration.
+  (`rows.rs`). The constants are fitted on runs of the guests, so a change of the checker can
+  put them off (see [Changing the guest](#changing-the-guest)). A unit over a budget alone gets
+  a leaf of its own, and so does one estimated over the guest's whole heap or over the row
+  limit: no estimate refuses anything, and the cutter refuses only an export without a private
+  declaration.
 - *Leaves* (`leaf.rs`). For each leaf, `pubenv::prune_for_leaf_keeping` writes its export and
   `LeafWitness`: the leaf's own units whole, and of the other units only those its checks
   looked up in the profile run, the kernel-special units the unsplit export holds
@@ -900,6 +902,11 @@ bump `GUEST_VERSION`, or `NANODA_PATCH` for a nanoda change. The leaf and the ag
 and of the sealing setting (`LEAF_SEALS_CHECKED_THEOREMS`), so a change to the leaf's check
 bumps `SPLIT_VERSION`. The aggregator commits the statement the single-run guest commits for
 the same theorem, under that identity. The second guest has `checker_id_both`.
+
+A change to the checker can also move the estimate `prove` chooses by: it is made from what the
+native check asks of the allocator, which can change while the guest's cycles do not. The test
+`the_estimate_follows_the_guest` (`cargo test --release -p pico-lean`) then fails, and the
+constants it names are to be fitted again on runs of the new guests.
 
 Rebuild with `guest/build-elfs.sh` (see the README's "Do I need to install Pico?"). It keeps the
 order the programs need: the leaf; its program id, written into `guest/agg/src/leaf_id.rs`; the

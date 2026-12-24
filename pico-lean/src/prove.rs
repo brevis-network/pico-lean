@@ -610,7 +610,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                     !a.execute_only,
                     wrap.as_ref().map(wrap::Plan::system),
                 );
-                let band = band_of(a.checker, &estimate, export_bytes, chunk_log2);
+                let band = band_of(&estimate, export_bytes, chunk_log2);
                 #[cfg(feature = "test-faults")]
                 let band = crate::witness::faults::one_run_band(&a.faults)?.unwrap_or(band);
                 // Counted for the chunk size and the memory tier the run would be proved with.
@@ -1563,32 +1563,16 @@ impl OneRunRows {
     }
 }
 
-/// How many times the default guest's global rows the guest of `--checker both` is allowed, on
-/// both ends of the band. A placeholder until that guest's runs are measured: it runs con-ron
-/// and then the whole check of the default guest, about twice the work, and no band is fitted
-/// for it yet. Safely high, so that a run of it anywhere near the limit is counted. To be
-/// replaced by a fitted figure with the next fit of the default guest's band.
-const SECOND_GUEST_ROWS_FACTOR: u64 = 3;
-
-/// The band of the estimate of the global rows of one run of the guest of `checker`.
-fn band_of(
-    checker: Checker,
-    estimate: &precheck::Estimate,
-    export_bytes: u64,
-    chunk_log2: u8,
-) -> rows::Estimate {
-    let band = rows::NANODA_GUEST.estimate(
+/// The band of the estimate of the global rows of one run, from the native check of the guest that
+/// would run. For the guest of `--checker both` that check makes the requests of both checkers,
+/// so its band is made as the default guest's is, and its runs stay under the same high end
+/// (`rows::NANODA_GUEST`). The low end decides nothing for it: it has no way to several parts.
+fn band_of(estimate: &precheck::Estimate, export_bytes: u64, chunk_log2: u8) -> rows::Estimate {
+    rows::NANODA_GUEST.estimate(
         predicted_cycles(estimate, export_bytes),
         estimate.heap_peak,
         chunk_log2,
-    );
-    match checker {
-        Checker::Nanoda => band,
-        Checker::Both => rows::Estimate {
-            low: band.low * SECOND_GUEST_ROWS_FACTOR,
-            high: band.high * SECOND_GUEST_ROWS_FACTOR,
-        },
-    }
+    )
 }
 
 /// The line that states what the tool chose, which of the three cases decided, and the figures
@@ -2001,35 +1985,6 @@ mod tests {
         );
     }
 
-    /// The guest of `--checker both` does about twice the work of the default guest, and has no
-    /// band of its own yet: its band is the default guest's times a factor that is safely over
-    /// that, on both ends, so that a run of it near the limit is counted and not passed on an
-    /// estimate that is not its own.
-    #[test]
-    fn the_second_guest_is_allowed_a_multiple_of_the_default_guests_rows() {
-        use crate::{checker::Checker, precheck::Estimate};
-        let estimate = Estimate {
-            heap_peak: 5 << 20,
-            bytes: 1_000_000_000,
-            ..Estimate::default()
-        };
-        let band = |checker| super::band_of(checker, &estimate, 1 << 20, 23);
-        let (one, both) = (band(Checker::Nanoda), band(Checker::Both));
-        assert!(one.low > 0 && one.low < one.high);
-        let factor = super::SECOND_GUEST_ROWS_FACTOR;
-        assert!(
-            factor > 2,
-            "twice the work is what the guest is known to do"
-        );
-        assert_eq!((both.low, both.high), (one.low * factor, one.high * factor));
-        // The default guest's band is the row module's, unchanged.
-        let cycles = super::predicted_cycles(&estimate, 1 << 20);
-        assert_eq!(
-            one,
-            crate::rows::NANODA_GUEST.estimate(cycles, estimate.heap_peak, 23)
-        );
-    }
-
     /// A dry run in one run gives the exact rows when it counted them, and otherwise says that
     /// it did not, and why.
     #[test]
@@ -2384,22 +2339,125 @@ mod tests {
         assert!(!how(None, None).line.contains("plan"));
     }
 
+    /// Where [`the_native_check_of_a_fixture`] finds its input.
+    const FIXTURE_INPUT: &str = "PICO_LEAN_FIXTURE_INPUT";
+
+    /// The child of the test below: the native check of `prove` over the input in that directory,
+    /// in a process of its own, because the heap model counts for the whole process.
+    #[test]
+    #[ignore = "the child of the_estimate_follows_the_guest, which starts it"]
+    fn the_native_check_of_a_fixture() {
+        let Some(dir) = std::env::var_os(FIXTURE_INPUT).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let checker = crate::checker::Checker::Nanoda;
+        let [export, request, witness] =
+            ["export", "request", "witness"].map(|name| dir.join(name));
+        crate::precheck::check_in_process(&export, &request, &witness, 0, checker, None).unwrap();
+    }
+
+    /// Exports of this repository and their target, with the cycles the estimate gave for the run
+    /// when its constants were fitted, in percent of the cycles the guest ran. In `Eval` nearly
+    /// all of the check is reduction, in `Str` it is loading the export.
+    const FIXTURES: [(&str, &str, f64); 2] =
+        [("Eval", "Priv.target", 72.0), ("Str", "Priv.target", 115.0)];
+
+    /// The estimate is made from what the native check asks of the allocator, and the guest's
+    /// cost is what it stands for. A change of the checker can move the one and leave the
+    /// other: then the estimate is off for every proof, and nothing but this test notices. It
+    /// holds the two together, on the guest this program embeds.
+    #[test]
+    #[cfg_attr(
+        not(pico_lean_embedded_elf),
+        ignore = "needs the guest ELFs (guest/elf), which this build does not embed"
+    )]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "emulates the guest: run it with cargo test --release"
+    )]
+    fn the_estimate_follows_the_guest() {
+        use crate::{
+            checker::Checker,
+            rows,
+            stmt::{self, GuestRequest, PublicEnvTree},
+        };
+        /// How far a fixture may move from its percentage, in percent of it.
+        const TOLERANCE: f64 = 15.0;
+        let fixtures = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../guest/statement/tests/split"
+        );
+        let elf = Checker::Nanoda.load_elf(None).unwrap();
+        let mut report = String::new();
+        let mut off = false;
+        for (name, target, fitted) in FIXTURES {
+            // Private: what is declared under `Priv`. Everything else is the public environment.
+            let export = std::fs::read(format!("{fixtures}/{name}.ndjson")).unwrap();
+            let env = stmt::pubenv::build_public_env_with(&export, None, false).unwrap();
+            let leaves = env.tree.leaves().iter();
+            let public = leaves.filter(|l| !l.name.split('.').any(|part| part == "Priv"));
+            let tree = PublicEnvTree::new(public.cloned().collect()).unwrap();
+            let guest = stmt::pubenv::prune_for_guest(&export, &tree).unwrap();
+            let request = GuestRequest {
+                target: target.into(),
+                axiom_whitelist: env.whitelist,
+                public_env_root: tree.root(),
+            };
+            let input =
+                stmt::guest_input_elements(&[7; 32], &request, &guest.export, &guest.witness)
+                    .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            for (file, bytes) in ["request", "export", "witness"].iter().zip(&input[1..]) {
+                std::fs::write(dir.path().join(file), bytes).unwrap();
+            }
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture"])
+                .arg("prove::tests::the_native_check_of_a_fixture")
+                .env(FIXTURE_INPUT, dir.path())
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&child.stdout);
+            let figures = printed.lines().find(|line| line.starts_with("heap_peak="));
+            let estimate = figures
+                .and_then(crate::precheck::Estimate::parse)
+                .unwrap_or_else(|| panic!("{name}: {}", String::from_utf8_lossy(&child.stderr)));
+            let export_bytes = input[2].len() as u64;
+            let predicted = super::predicted_cycles(&estimate, export_bytes);
+            let band = super::band_of(&estimate, export_bytes, 23);
+            let counters = std::num::NonZeroUsize::new(2).unwrap();
+            let run = rows::execute(&elf, &input, 1 << 23, counters, None).unwrap();
+            let rows = run.rows.unwrap();
+            let percent = predicted as f64 * 100.0 / run.cycles as f64;
+            let moved = (percent / fitted - 1.0) * 100.0;
+            off |= moved.abs() > TOLERANCE || rows > band.high;
+            report += &format!(
+                "\n{name}: {predicted} cycles predicted and {} run, {percent:.0}% where the fit had \
+                 {fitted:.0}% ({moved:+.0}%, allowed {TOLERANCE}%); {rows} units of global rows, \
+                 estimated at most {}",
+                run.cycles, band.high
+            );
+        }
+        println!("{report}");
+        assert!(
+            !off,
+            "the estimate no longer follows the guest: the checker's use of the allocator has \
+             changed, or its cost in the guest. The estimate has to be fitted again on runs of \
+             the present guests: CYCLES_PER_CHECK_BYTE, CYCLES_PER_CHECK_REQUEST and \
+             CYCLES_PER_EXPORT_BYTE (cutter.rs), the ranges of rows::NANODA_GUEST, and then the \
+             percentages of FIXTURES. Until then a proof over the limit of one proof can be \
+             proved in one run without a count, and fails at its end.{report}"
+        );
+    }
+
     #[test]
     fn estimate_matches_measured_guest_runs() {
         // What the precheck child reports (bytes and requests in all, and of them before type
         // checking started), the binary export's bytes, and the guest's cycles: the T1 test
-        // fixture, a proof by `omega`, and a kernel evaluation.
+        // fixture, proofs by `simp`, and a kernel evaluation.
         for (bytes, requests, load_bytes, load_requests, export, cycles) in [
-            (
-                7_242_557u64,
-                67_512u64,
-                5_458_145u64,
-                57_284u64,
-                59_799u64,
-                92_197_583u64,
-            ),
-            (64_914_837, 436_222, 8_647_298, 72_328, 102_616, 823_596_546),
-            (52_016_636, 164_382, 615_773, 7_345, 6_612, 385_407_794),
+            (3_849_638, 25_391, 3_213_122, 24_740, 59_799, 55_184_656),
+            (8_876_366, 11_091, 1_303_311, 9_810, 22_316, 182_065_319),
+            (44_302_628, 9_226, 755_545, 5_575, 9_378, 905_592_759),
         ] {
             let e = crate::precheck::Estimate {
                 heap_peak: 0,
@@ -2409,7 +2467,7 @@ mod tests {
                 load_requests,
             };
             let p = super::predicted_cycles(&e, export) as f64 / cycles as f64;
-            assert!((0.92..1.08).contains(&p), "{bytes} bytes: {p}");
+            assert!((0.80..1.20).contains(&p), "{bytes} bytes: {p}");
         }
         assert_eq!(super::millions(2_442_315), "2.4M");
         assert_eq!(super::millions(196_797_808), "196.8M");

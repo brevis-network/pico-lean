@@ -75,18 +75,17 @@ pub struct Model {
     pub fixed: u64,
 }
 
-/// The default guest (nanoda), from the precheck's figures and the exact counts of its runs.
-/// These runs were of the checker before its rewrite (`iterative-compact-dag-v1`), and the
-/// constants are to be fitted again on the present one. Until then a band can stand too high
-/// or too low for a run: where it decides alone, that sends a proof to a count or to several
-/// parts that did not need either, and a single run on the estimate keeps the margin below
-/// the limit.
-/// At 2^23, thirteen runs of 49M to 16.8G cycles took 100 to 238 units per million predicted
-/// cycles. At 2^22, six runs of 9M to 824M cycles took 17% to 37% more units than at 2^23, and
-/// the band is that of 2^23 with its low end raised by 17% and its high end by 37%.
+/// The default guest and the leaf guest (nanoda), from the native check's figures and the exact
+/// counts of their runs. At 2^23, 64 runs of 49M to 18.8G cycles took 97 to 269 units per
+/// million predicted cycles. At 2^22, 16 runs of 49M to 1.0G cycles took 148 to 355. Only the
+/// high end holds a run that computes with numerals of 1,000 bytes and more: its cycles are
+/// predicted too high (`cutter::PREDICTION_SPREAD_PERCENT`), and such runs took as few as 10 and
+/// 18 units. The guest of `--checker both` keeps to the same band by its own native check, which
+/// makes the requests of both checkers: 13 runs of 95M to 0.9G cycles took 100 to 156 units at
+/// 2^23 and 106 to 214 at 2^22.
 pub const NANODA_GUEST: Model = Model {
-    per_million_cycles: (90.0, 262.0),
-    per_million_cycles_small_chunks: (105.0, 360.0),
+    per_million_cycles: (87.0, 296.0),
+    per_million_cycles_small_chunks: (133.0, 391.0),
     fixed: 3000,
 };
 
@@ -428,56 +427,117 @@ mod tests {
         );
     }
 
-    /// Runs of the embedded guest: (cycles the precheck predicted, guest heap in MiB, global row
-    /// count) at chunks of 2^23, then the same inputs at 2^22. The first four are the runs of one
-    /// or two chunks; the last two were built to pass the limit, one out of kernel evaluations and
-    /// one out of `omega` proofs.
-    const MEASURED: [&[(u64, u64, u64)]; 2] = [
+    /// Runs: (cycles the native check predicts, guest heap in MiB, global row count).
+    type Runs = &'static [(u64, u64, u64)];
+
+    /// Leaves and single runs in the emulator at chunks of 2^23, then at 2^22.
+    const MEASURED: [Runs; 2] = [
         &[
-            (1_500_000, 1, 786),
-            (3_900_000, 1, 1_284),
-            (4_300_000, 1, 1_416),
-            (9_300_000, 1, 3_856),
-            (56_300_000, 2, 12_856),
-            (62_200_000, 2, 13_696),
-            (73_600_000, 3, 8_336),
-            (93_100_000, 3, 20_952),
-            (130_400_000, 4, 25_824),
-            (131_000_000, 4, 26_084),
-            (241_000_000, 7, 46_201),
-            (264_100_000, 4, 53_664),
-            (477_300_000, 0, 113_768),
-            (537_800_000, 22, 60_560),
-            (700_400_000, 8, 118_130),
-            (23_400_000_000, 31, 2_342_201),
-            (13_700_000_000, 26, 2_202_276),
+            (56_100_000, 1, 15_080),
+            (1_000_000, 0, 786),
+            (2_500_000, 0, 1_416),
+            (5_500_000, 0, 2_056),
+            (25_900_000, 0, 5_984),
+            (37_100_000, 1, 10_488),
+            (39_900_000, 1, 9_976),
+            (79_000_000, 2, 16_145),
+            (115_100_000, 4, 27_224),
+            (163_800_000, 1, 24_592),
+            (131_900_000, 3, 33_666),
+            (578_500_000, 12, 59_224),
+            (1_166_600_000, 1, 130_848),
+            (16_081_600_000, 13, 1_563_840),
+            (2_416_200_000, 13, 447_184),
+            (3_589_800_000, 57, 701_724),
+            (10_060_000_000, 73, 1_958_253),
+            (12_287_200_000, 11, 1_975_040),
         ],
         &[
-            (1_500_000, 1, 786),
-            (9_300_000, 1, 4_880),
-            (93_100_000, 3, 24_444),
-            (130_400_000, 4, 32_656),
-            (264_100_000, 4, 71_332),
-            (537_800_000, 22, 79_280),
-            (700_400_000, 8, 161_298),
+            (56_100_000, 1, 19_928),
+            (1_000_000, 0, 786),
+            (12_300_000, 0, 5_152),
+            (37_100_000, 1, 14_008),
+            (79_000_000, 2, 20_949),
+            (115_100_000, 4, 35_944),
+            (199_500_000, 8, 54_112),
+            (131_900_000, 3, 46_434),
+            (578_500_000, 12, 85_688),
+            (1_166_600_000, 1, 183_584),
+        ],
+    ];
+    /// Runs over the limit, at 2^23.
+    const OVER_THE_LIMIT: Runs = &[
+        (11_175_100_000, 128, 2_175_092),
+        (15_369_900_000, 12, 2_465_496),
+    ];
+    /// Leaves that compute with numerals of 1,000 to 100,000 bytes, at 2^23 and at 2^22.
+    const LARGE_NUMERALS: [Runs; 2] = [
+        &[
+            (371_000_000, 4, 32_336),
+            (1_889_400_000, 8, 49_193),
+            (378_700_000, 5, 20_497),
+            (1_042_500_000, 8, 22_818),
+            (555_200_000, 1, 5_732),
+        ],
+        &[
+            (371_000_000, 4, 48_688),
+            (1_889_400_000, 8, 74_048),
+            (378_700_000, 5, 22_288),
+            (1_042_500_000, 8, 18_656),
+            (555_200_000, 1, 14_000),
+        ],
+    ];
+    /// Runs of the guest of `--checker both`, with the cycles its own native check predicts.
+    const SECOND_GUEST: [Runs; 2] = [
+        &[
+            (8_400_000, 0, 1_378),
+            (195_900_000, 2, 20_568),
+            (263_800_000, 3, 28_896),
+            (310_800_000, 6, 36_320),
+            (500_200_000, 13, 66_004),
+            (434_200_000, 6, 60_400),
+            (972_800_000, 11, 120_144),
+            (1_026_100_000, 20, 104_416),
+        ],
+        &[
+            (8_400_000, 0, 1_378),
+            (195_900_000, 2, 26_616),
+            (263_800_000, 3, 38_176),
+            (310_800_000, 6, 49_044),
+            (500_200_000, 13, 75_016),
+            (434_200_000, 6, 82_620),
+            (972_900_000, 11, 142_820),
+            (1_026_200_000, 20, 113_204),
         ],
     ];
 
     #[test]
     fn the_measured_runs_are_inside_the_band() {
-        for (runs, chunk_log2) in MEASURED.iter().zip([23, 22]) {
-            for &(predicted_cycles, heap_mib, count) in runs.iter() {
-                let band = NANODA_GUEST.estimate(predicted_cycles, heap_mib << 20, chunk_log2);
+        let band = |run: &(u64, u64, u64), chunk_log2| {
+            NANODA_GUEST.estimate(run.0, run.1 << 20, chunk_log2)
+        };
+        for (i, chunk_log2) in [23, 22].into_iter().enumerate() {
+            for run in MEASURED[i] {
+                let band = band(run, chunk_log2);
                 assert!(
-                    band.low <= count && count <= band.high,
-                    "2^{chunk_log2}, {predicted_cycles} cycles: {count} is not in {band:?}"
+                    band.low <= run.2 && run.2 <= band.high,
+                    "2^{chunk_log2}: {run:?} is not in {band:?}"
                 );
             }
+            // The high end holds these too. The low end does not hold the numerals, and for the
+            // second guest it decides nothing.
+            for run in LARGE_NUMERALS[i].iter().chain(SECOND_GUEST[i]) {
+                let band = band(run, chunk_log2);
+                assert!(run.2 <= band.high, "2^{chunk_log2}: {run:?}, {band:?}");
+            }
+            let under = |run: &(u64, u64, u64)| run.2 < band(run, chunk_log2).low;
+            assert!(LARGE_NUMERALS[i].iter().any(under));
         }
-        // The two runs over the limit: a proof of them is refused or warned about, never passed.
-        for run in &MEASURED[0][15..] {
-            let band = NANODA_GUEST.estimate(run.0, run.1 << 20, 23);
-            assert!(run.2 > LIMIT && band.outlook(LIMIT) != Outlook::Fits);
+        // Runs over the limit are in the band as well, and the estimate alone passes none.
+        for run in OVER_THE_LIMIT {
+            let band = band(run, 23);
+            assert!(run.2 > LIMIT && band.low <= run.2 && run.2 <= band.high);
+            assert_ne!(band.outlook(LIMIT), Outlook::Fits);
         }
     }
 

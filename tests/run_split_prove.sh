@@ -41,7 +41,7 @@ say() { echo "---- $* ($(date -u +%H:%M:%S))"; }
 
 rm -rf "$W/quick"; cp -r "$HERE/../examples/quick" "$W/quick"
 Q=$W/quick; QT=Quick.eq_chain
-SPLIT=(--split always --split-cycles 1000000)
+SPLIT=(--split always --split-cycles 100000)
 AGG=$("$PL" vkey --program agg 2>/dev/null)
 SINGLE=$("$PL" vkey --program single 2>/dev/null)
 LEAF=$("$PL" vkey --program leaf 2>/dev/null)
