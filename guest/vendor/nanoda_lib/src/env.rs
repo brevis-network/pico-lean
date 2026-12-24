@@ -1,17 +1,25 @@
-use crate::util::{ExprPtr, FxHashMap, FxIndexMap, LevelsPtr, NamePtr};
+use crate::util::{ExprPtr, FxHashMap, FxHashSet, FxIndexMap, LevelsPtr, NamePtr};
 use std::sync::Arc;
 use serde::Deserialize;
 
-/// Allocation-free set equality for small `NamePtr` slices (used in inductive `aux_data_ck`).
-#[inline]
-fn same_name_set<T: PartialEq>(a: &[T], b: &[T]) -> bool {
-    a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+// Avoid allocating for short constructor and mutual-inductive lists.
+const MAX_NAME_COMPARISONS: usize = 1024;
+
+fn same_name_set(a: &[NamePtr<'_>], b: &[NamePtr<'_>]) -> bool {
+    if a.len().saturating_mul(b.len()) <= MAX_NAME_COMPARISONS {
+        a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+    } else {
+        a.iter().collect::<FxHashSet<_>>() == b.iter().collect::<FxHashSet<_>>()
+    }
 }
 
-/// Allocation-free subset check for small `NamePtr` slices.
-#[inline]
-fn is_name_subset<T: PartialEq>(a: &[T], b: &[T]) -> bool {
-    a.iter().all(|x| b.contains(x))
+fn is_name_subset(a: &[NamePtr<'_>], b: &[NamePtr<'_>]) -> bool {
+    if a.len().saturating_mul(b.len()) <= MAX_NAME_COMPARISONS {
+        a.iter().all(|x| b.contains(x))
+    } else {
+        let b: FxHashSet<_> = b.iter().collect();
+        a.iter().all(|x| b.contains(x))
+    }
 }
 
 /// Reducibility hints accompany definitions; used to determine how

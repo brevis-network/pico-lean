@@ -31,6 +31,20 @@ thread_local! {
     static ACTIVE: Cell<*mut Lookups> = const { Cell::new(std::ptr::null_mut()) };
 }
 
+/// Replace the thread-local recorder for the duration of a call, including on unwind.
+fn with_recorder<R>(next: *mut Lookups, f: impl FnOnce(*mut Lookups) -> R) -> R {
+    struct Restore<'a>(&'a Cell<*mut Lookups>, *mut Lookups);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    ACTIVE.with(|slot| {
+        let restore = Restore(slot, slot.replace(next));
+        f(restore.1)
+    })
+}
+
 impl Lookups {
     /// For an export of at most `declarations` declarations. All memory is taken here, so that
     /// recording never reaches the allocator.
@@ -45,15 +59,7 @@ impl Lookups {
 
     /// Run `f` with every environment lookup it makes on this thread recorded.
     pub fn record<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        struct Stop;
-        impl Drop for Stop {
-            fn drop(&mut self) {
-                ACTIVE.with(|a| a.set(std::ptr::null_mut()));
-            }
-        }
-        ACTIVE.with(|a| a.set(self));
-        let _stop = Stop;
-        f()
+        with_recorder(self, |_| f())
     }
 
     /// The declarations looked up since the last [`Lookups::take`], each once: what a check that
@@ -71,33 +77,23 @@ impl Lookups {
     /// batch. For the code being recorded (an observer of the check): outside [`Lookups::record`]
     /// `each` is not called.
     pub fn take(each: impl FnOnce(&[u32])) {
-        ACTIVE.with(|a| {
-            let active = a.get();
-            if !active.is_null() {
-                // SAFETY: `record` set the pointer for the duration of the call it wraps, on this
-                // thread, and holds the only other reference without using it meanwhile.
-                let lookups = unsafe { &mut *active };
-                each(&lookups.found);
-                lookups.found.clear();
-                lookups.eval_steps = 0;
-                lookups.batch += 1;
-            }
-        })
+        Self::take_with_steps(|found, _| each(found));
     }
 
     /// Like [`Lookups::take`], also passing the number of `TypeChecker::eval` steps in the batch.
     pub fn take_with_steps(each: impl FnOnce(&[u32], u64)) {
-        ACTIVE.with(|a| {
-            let active = a.get();
+        with_recorder(std::ptr::null_mut(), |active| {
             if !active.is_null() {
-                // SAFETY: as in `take`.
+                // SAFETY: `record` holds the only other reference without using it. The slot
+                // is clear while `each` has a borrow, so lookups during the callback cannot
+                // access this recorder, including from a nested `record`.
                 let lookups = unsafe { &mut *active };
                 each(&lookups.found, lookups.eval_steps);
                 lookups.found.clear();
                 lookups.eval_steps = 0;
                 lookups.batch += 1;
             }
-        })
+        });
     }
 }
 
@@ -107,7 +103,7 @@ pub(crate) fn note_step() {
     ACTIVE.with(|a| {
         let active = a.get();
         if !active.is_null() {
-            // SAFETY: as in `take`.
+            // SAFETY: `record` owns the active recorder throughout this call.
             let lookups = unsafe { &mut *active };
             lookups.eval_steps = lookups.eval_steps.saturating_add(1);
         }
@@ -120,7 +116,7 @@ pub(crate) fn note(index: usize) {
     ACTIVE.with(|a| {
         let active = a.get();
         if !active.is_null() {
-            // SAFETY: as in `take`.
+            // SAFETY: `record` owns the active recorder throughout this call.
             let lookups = unsafe { &mut *active };
             if let (Some(seen), Ok(index)) = (lookups.seen.get_mut(index), u32::try_from(index)) {
                 if *seen != lookups.batch {
@@ -131,4 +127,30 @@ pub(crate) fn note(index: usize) {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_callback_can_record_separately() {
+        let mut outer = Lookups::new(3);
+        let mut inner = Lookups::new(3);
+        outer.record(|| {
+            note(0);
+            note_step();
+            Lookups::take_with_steps(|found, steps| {
+                assert_eq!(found, &[0]);
+                assert_eq!(steps, 1);
+                note(1);
+                Lookups::take(|_| panic!("the outer recorder is suspended"));
+                inner.record(|| note(2));
+            });
+            note(1);
+        });
+        assert_eq!(inner.pending(), &[2]);
+        assert_eq!(outer.pending(), &[1]);
+        assert_eq!(outer.pending_steps(), 0);
+    }
 }

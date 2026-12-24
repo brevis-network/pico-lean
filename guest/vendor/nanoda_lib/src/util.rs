@@ -414,13 +414,17 @@ pub(crate) fn new_unique_hash_set<K>() -> UniqueHashSet<K> { UniqueHashSet::with
 /// Pack `(ExprPtr, u16)` into a single `u64` key for `UniqueHashMap` lookup.
 #[inline]
 pub(crate) fn pack_expr_u16<T>(e: Ptr<T>, off: u16) -> u64 {
-    ((e.raw() as u64) << 16) | (off as u64)
+    // Hashbrown uses the low bits for the initial bucket. Include the expression
+    // index there even when many cache entries have the same binder offset.
+    (u64::from(off) << 32) | u64::from(e.raw() ^ u32::from(off))
 }
 
 /// Pack an ordered `(ExprPtr, ExprPtr)` pair into a single `u64` key for `UniqueHashSet` lookup.
 #[inline]
 pub(crate) fn pack_expr_pair<T>(x: Ptr<T>, y: Ptr<T>) -> u64 {
-    ((x.raw() as u64) << 32) | (y.raw() as u64)
+    let x = x.raw();
+    let low = x.wrapping_mul(0x9e37_79b9) ^ y.raw();
+    (u64::from(x) << 32) | u64::from(low)
 }
 
 /// Convenience macro for creating a 64 bit hash.
@@ -566,7 +570,7 @@ pub struct CheckerWorkspace {
 }
 
 impl CheckerWorkspace {
-    pub fn new(config: &Config) -> Self {
+    fn new(config: &Config) -> Self {
         Self {
             dag: LeanDag::new(config),
             expr_cache: ExprCache::new(),
@@ -610,7 +614,7 @@ impl<'p> ExportFile<'p> {
 
     /// Run `f` with a `TypeChecker` backed by reusable workspace `ws`. Always resets `ws` on
     /// exit (including unwind on panic), leaving every table empty / at its base sentinel.
-    pub fn with_workspace<F, A>(
+    pub(crate) fn with_workspace<F, A>(
         &self,
         ws: &mut CheckerWorkspace,
         env_limit: EnvLimit<'p>,
@@ -628,6 +632,12 @@ impl<'p> ExportFile<'p> {
             }
         }
         let guard = ResetOnDrop(ws);
+        // A caller can reuse a workspace from an export with a different configuration.
+        match (self.config.nat_extension, &mut guard.0.dag.bignums) {
+            (true, slot @ None) => *slot = Some(FxIndexSet::with_hasher()),
+            (false, slot @ Some(_)) => *slot = None,
+            _ => {}
+        }
 
         // SAFETY: `LeanDag`, `ExprCache`, `TcCache`, and `TcPool` hold no borrowed references
         // (strings are owned by `StringInternSet`, and every `Ptr<'a>` is a `u32` +
@@ -1411,11 +1421,10 @@ pub struct SortedPair<'t>(u64, PhantomData<&'t ()>);
 impl<'t> SortedPair<'t> {
     #[inline]
     pub fn new(a: ExprPtr<'t>, b: ExprPtr<'t>) -> Self {
-        let (ar, br) = (a.raw() as u64, b.raw() as u64);
-        let packed = if ar <= br {
-            (ar << 32) | br
+        let packed = if a.raw() <= b.raw() {
+            pack_expr_pair(a, b)
         } else {
-            (br << 32) | ar
+            pack_expr_pair(b, a)
         };
         Self(packed, PhantomData)
     }

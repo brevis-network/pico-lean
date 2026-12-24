@@ -108,7 +108,7 @@ theorem Quick.eq_chain : forall {α : Sort u} (a b c : α), Eq a b → Eq c b �
   "target": "Quick.eq_chain",
   …
 }
-program id of the proof: 0x6b83f4871a2d2f7a4834548b292f3a965d0337082b3d22ce0f9d220673f4e61e
+program id of the proof: 0x24fc336e33654cbf17c518ac6618b9d215d26b3522bd1dd56ffc425061affc04
 VERIFIED: `Quick.eq_chain` has a proof accepted by the pinned checker
 ```
 

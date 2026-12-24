@@ -25,9 +25,8 @@ A second change adds a binary front end to the parser, so the guest does not par
   record; the post-processing at the end of `parse_export_file` moves into `Parser::finish`. Three
   error messages name the record number instead of printing the JSON line.
 - `src/parser/binary.rs` (new): `ndjson_to_binary` (host-side encoder, untrusted) and
-  `parse_export_binary`, which decodes each record into the same `ExportJsonVal` and hands it to
-  the same `apply` and `finish`, so every check of the JSON path runs. It also refuses unsafe or
-  partial records before `apply` (which would exit the process) and returns the format version
+  `parse_export_binary`. Both front ends use the same insertion routines and `finish`. The binary
+  front end refuses unsafe or partial records before insertion and returns the format version
   of the leading metadata record. `apply` refuses a metadata record anywhere but first, for both
   front ends. `same_export` compares two parsed exports field by field for
   tests.
@@ -130,8 +129,9 @@ across declarations (checking each declaration by `EnvLimit::ByIndex` via `check
 and packs `SortedPair`, `inst_cache`/`abstr_cache` keys, and split `defeq_fail_cache` /
 `defeq_fail_eager_cache` entries into 64-bit integers hashed with `UniqueHasher`. `src/env.rs`
 replaces `ExportFile::declars`'s `FxIndexMap` with `DeclarTable` (flat `Vec` + `NamePtr` array
-index for `O(1)` `Env::get_old_declar` lookups) and removes temporary `HashSet` allocations from
-`aux_data_ck`. `src/parser.rs` and `src/parser/binary.rs` cache `level_has_param` per level
+index for `O(1)` `Env::get_old_declar` lookups) and compares small name sets in `aux_data_ck`
+without allocation. Larger sets use hash tables. `src/parser.rs` and `src/parser/binary.rs` cache
+`level_has_param` per level
 index in `O(1)`, pre-count `string_bytes` in `prescan_counts`, and decode binary `u32` lists
 into a reusable scratch buffer. `src/lookup.rs` (host-only `lookups` feature) also counts
 `TypeChecker::eval` steps. No result changes.
