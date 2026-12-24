@@ -194,5 +194,20 @@ ok=0
   cmp -s "$B/public/committed.bin" "$A/public/committed.bin" && ok=1
 record SV5 $ok "prove-leaf rc=$r1 (leaf 1 found, leaf 2 proved), aggregate rc=$r2, verify rc=$RC"
 
+# SU: the unit tests that need real leaf proofs, on run A's: every refusal of the comparison of
+# the aggregator's claims with the leaf proofs, one at a time. Nothing is proved. This builds
+# the test binary of this checkout, which has to be the source $PL was built from: other guests
+# make other leaf proofs.
+say "SU: unit tests on run A's leaf proofs"
+if command -v cargo >/dev/null; then
+  (cd "$HERE/.." && PICO_LEAN_PROVED_SPLIT=$A cargo test --release -p pico-lean -- \
+    --ignored real_leaf_proofs) >"$W/su.out" 2>&1; RC=$?
+  ok=0
+  [[ $RC == 0 ]] && grep -qE '^test result: ok\. [1-9][0-9]* passed' "$W/su.out" && ok=1
+  record SU $ok "rc=$RC $(grep -E '^test result: ok\. [1-9]' "$W/su.out" | head -1 | cut -c1-60)"
+else
+  printf '%-12s %-5s %s\n' SU SKIP "no cargo on PATH: the unit tests on real leaf proofs were not run"
+fi
+
 echo "---- $FAILS failed"
 [[ $FAILS == 0 ]]

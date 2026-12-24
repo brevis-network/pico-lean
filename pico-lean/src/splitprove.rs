@@ -869,8 +869,100 @@ mod tests {
         assert!(none.apply(&mut roots()).is_err());
     }
 
+    /// The `--out` directory of a finished `prove --split` of two or more leaves, made with the
+    /// embedded guests, for the tests that need real leaf proofs: `tests/run_split_prove.sh`
+    /// makes one and runs them on it. They take seconds, and nothing is proved. `None`, with a
+    /// line that says what is missing, when no directory is named: those tests are ignored
+    /// unless asked for, and asked for without one they end here.
+    fn proved_split() -> Option<(PathBuf, Checked, Vec<Vec<u8>>)> {
+        let Some(out) = std::env::var_os("PICO_LEAN_PROVED_SPLIT") else {
+            eprintln!(
+                "not run: PICO_LEAN_PROVED_SPLIT has to name the --out directory of a finished \
+                 `prove --split` of two or more leaves"
+            );
+            return None;
+        };
+        let dir = PathBuf::from(out).join("private/split");
+        let checked = crate::split::load(&dir, 23).unwrap();
+        let files = checked
+            .leaves
+            .iter()
+            .map(|l| std::fs::read(leaf::leaf_dir(&dir, &l.units).join(ROOT)).unwrap())
+            .collect();
+        Some((dir, checked, files))
+    }
+
+    /// Every refusal of [`check_leaf_roots`], one at a time and each for its own reason, and
+    /// what a leaf's directory may hold as its proof: this leaf's, and not another leaf's.
     #[test]
-    fn a_stored_leaf_proof_must_verify_as_this_leafs() {
+    #[ignore = "needs PICO_LEAN_PROVED_SPLIT"]
+    fn real_leaf_proofs_each_wrong_one_is_refused_for_its_own_reason() {
+        use pico_mle_core::p3_field::PrimeCharacteristicRing;
+        use pico_vm::{
+            emulator::recursion::public_values::RECURSION_PUBLIC_VALUES_COL_MAP as COL,
+            mle::machine::recursion::Kb,
+        };
+        let Some((dir, checked, files)) = proved_split() else {
+            return;
+        };
+        let claims = native_claims(&checked.request.encode()).unwrap().claims;
+        let roots = || decode_roots(&files).unwrap();
+        check_leaf_roots(&claims, &roots()).unwrap();
+
+        let refuse = |roots: &[ProofWithVk], leaf: Option<usize>, why: &str| {
+            let e = check_leaf_roots(&claims, roots).unwrap_err();
+            assert_eq!(e.leaf, leaf, "{}", e.why);
+            assert!(e.why.contains(why), "`{why}` not in `{}`", e.why);
+        };
+        let mut r = roots();
+        r.swap(0, 1);
+        refuse(&r, Some(0), "it is the proof of leaf 2");
+        let mut r = roots();
+        r.pop();
+        refuse(&r, None, "are given");
+
+        // One public value of leaf 2's proof changed: the reason is that value's, and where no
+        // comparison names it, the proof no longer verifies.
+        let is_recursion = |set: &[Kb]| {
+            pico_verifier::public_values::recursion_public_values(&[set.to_vec()]).is_ok()
+        };
+        let changed = |at: usize| {
+            let mut r = roots();
+            let values = r[1]
+                .0
+                .public_values
+                .iter_mut()
+                .find(|set| is_recursion(set))
+                .expect("a root has the recursion's public values");
+            values[at] += Kb::ONE;
+            r
+        };
+        let program = changed(COL.riscv_vk_digest[0]);
+        refuse(&program, Some(1), "a proof of another program");
+        let record = changed(COL.committed_value_digest[0].0[0]);
+        refuse(&record, Some(1), "committed another record");
+        let incomplete = changed(COL.flag_complete);
+        refuse(&incomplete, Some(1), "not the proof of a complete run");
+        let claiming = changed(COL.deferred_proofs_digest[0]);
+        refuse(&claiming, Some(1), "claimed other proofs itself");
+        refuse(&changed(COL.vk_root[0]), Some(1), "another whitelist");
+        refuse(&changed(COL.global_row_count), Some(1), "does not verify");
+
+        // What is kept in a leaf's directory: this leaf's proof, and not another leaf's.
+        let bundle = leaf_bundle().unwrap();
+        let path = |i: usize| leaf::leaf_dir(&dir, &checked.leaves[i].units).join(ROOT);
+        let record = |i: usize| checked.leaves[i].checked.record.encode();
+        assert!(stored_root(&path(0), &bundle, &record(0))
+            .unwrap()
+            .is_some());
+        assert!(stored_root(&path(1), &bundle, &record(0)).is_err());
+    }
+
+    /// With no bundle nothing verifies, so this holds only the two ends: no file is no proof,
+    /// and a file that is none is refused. That a real proof of another leaf is refused takes
+    /// real proofs: the test above.
+    #[test]
+    fn a_file_that_is_no_proof_is_not_a_stored_leaf_proof() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(ROOT);
         // No file: nothing to use again. A file that is no proof: refused, with a reason.
