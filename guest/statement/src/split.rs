@@ -165,7 +165,7 @@ impl<'r> Walk<'r> {
         &mut self,
         r: &mut Reader<'r>,
         target_key: &[u8],
-    ) -> Result<(Digest32, Digest32, Option<TargetReport>, Digest32, Option<Digest32>), Error> {
+    ) -> Result<StreamedLeafParts, Error> {
         self.leaves += 1;
 
         let n_assumed = r.count()?;
@@ -222,9 +222,8 @@ impl<'r> Walk<'r> {
         let established_digest = h.finish();
         let target = target_report(r)?;
         let salt = r.digest()?;
-        let statement_digest = target.and_then(|t| {
-            (target_index_found == Some(t.index)).then_some(t.statement_digest)
-        });
+        let statement_digest = target
+            .and_then(|t| (target_index_found == Some(t.index)).then_some(t.statement_digest));
         Ok((
             assumed_digest,
             established_digest,
@@ -234,6 +233,17 @@ impl<'r> Walk<'r> {
         ))
     }
 }
+
+/// What `Walk::leaf_raw` returns: the digests of the leaf's assumed and established lists, its
+/// target report if it has one, its salt, and the statement digest where the target was among
+/// what the leaf established.
+type StreamedLeafParts = (
+    Digest32,
+    Digest32,
+    Option<TargetReport>,
+    Digest32,
+    Option<Digest32>,
+);
 
 // ---------------------------------------------------------------------------------------------
 // The leaf.
