@@ -367,7 +367,10 @@ fn statement_layout_is_version_1_without_the_challenge() {
         );
         let mut new_as_old = new.clone();
         new_as_old[..4].copy_from_slice(&1u32.to_le_bytes());
-        assert!(PublicStatement::decode(&new_as_old).is_err());
+        assert_eq!(
+            PublicStatement::decode(&new_as_old),
+            Err(Error::Decode("unknown format_version 1".into()))
+        );
     }
 }
 
