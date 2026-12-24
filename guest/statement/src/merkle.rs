@@ -4,10 +4,12 @@
 //! last), which is what non-membership needs.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{sha256, Digest32, Error};
 
 const ZERO: Digest32 = [0u8; 32];
+const DOMAIN_ROOT: &[u8; 22] = b"pico-lean/env-root/v1\0";
 
 /// One name in the public-environment tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +25,16 @@ pub struct EnvLeaf {
 }
 
 fn leaf_node(key: &[u8], digest: &Digest32, axioms_ok: bool) -> Digest32 {
+    if key.len() <= 86 {
+        let mut buf = [0u8; 128];
+        buf[0] = 0;
+        buf[1..9].copy_from_slice(&(key.len() as u64).to_le_bytes());
+        let key_end = 9 + key.len();
+        buf[9..key_end].copy_from_slice(key);
+        buf[key_end..key_end + 32].copy_from_slice(digest);
+        buf[key_end + 32] = axioms_ok as u8;
+        return Sha256::digest(&buf[..key_end + 33]).into();
+    }
     sha256(&[
         &[0u8],
         &(key.len() as u64).to_le_bytes(),
@@ -32,12 +44,22 @@ fn leaf_node(key: &[u8], digest: &Digest32, axioms_ok: bool) -> Digest32 {
     ])
 }
 
+#[inline]
 fn inner(l: &Digest32, r: &Digest32) -> Digest32 {
-    sha256(&[&[1u8], l, r])
+    let mut buf = [0u8; 65];
+    buf[0] = 1;
+    buf[1..33].copy_from_slice(l);
+    buf[33..65].copy_from_slice(r);
+    Sha256::digest(buf).into()
 }
 
+#[inline]
 fn root_of(n: u64, top: &Digest32) -> Digest32 {
-    sha256(&[b"pico-lean/env-root/v1\0", &n.to_le_bytes(), top])
+    let mut buf = [0u8; 62];
+    buf[..22].copy_from_slice(DOMAIN_ROOT);
+    buf[22..30].copy_from_slice(&n.to_le_bytes());
+    buf[30..62].copy_from_slice(top);
+    Sha256::digest(buf).into()
 }
 
 /// Largest leaf count a proof may claim; far above any Lean environment, and keeps `depth` small.
@@ -138,15 +160,50 @@ pub(crate) struct RawNeighbor<'a> {
     pub siblings_bytes: &'a [u8],
 }
 
-pub(crate) fn verify_non_membership_raw(
+/// Small fixed-slot cache of raw witness neighbor byte slices already verified against a single
+/// `(root, leaf_count)` pair. Because the raw slice uniquely determines every input to
+/// [`verify_membership_raw`], consecutive private declarations in the same namespace reuse the
+/// proven Merkle path in O(1) without re-running SHA-256 precompiles.
+pub(crate) struct NeighborCache<'a> {
+    slots: [&'a [u8]; 4],
+    next: usize,
+}
+
+impl<'a> NeighborCache<'a> {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: [&[]; 4],
+            next: 0,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, raw: &[u8]) -> bool {
+        !raw.is_empty() && self.slots.iter().any(|&s| s == raw)
+    }
+
+    #[inline]
+    fn insert(&mut self, raw: &'a [u8]) {
+        if !raw.is_empty() {
+            self.slots[self.next] = raw;
+            self.next = (self.next + 1) & 3;
+        }
+    }
+}
+
+pub(crate) fn verify_non_membership_raw_cached<'a>(
     root: &Digest32,
     leaf_count: u64,
     key: &[u8],
-    left: Option<RawNeighbor<'_>>,
-    right: Option<RawNeighbor<'_>>,
+    left: Option<(RawNeighbor<'a>, &'a [u8])>,
+    right: Option<(RawNeighbor<'a>, &'a [u8])>,
+    cache: &mut NeighborCache<'a>,
 ) -> bool {
-    let ok = |n: &RawNeighbor<'_>| {
-        verify_membership_raw(
+    let verify_one = |n: &RawNeighbor<'a>, raw: &'a [u8], cache: &mut NeighborCache<'a>| -> bool {
+        if cache.contains(raw) {
+            return true;
+        }
+        let ok = verify_membership_raw(
             root,
             leaf_count,
             n.key,
@@ -155,14 +212,24 @@ pub(crate) fn verify_non_membership_raw(
             n.index,
             n.siblings_count,
             n.siblings_bytes,
-        )
+        );
+        if ok {
+            cache.insert(raw);
+        }
+        ok
     };
-    match (&left, &right) {
+    match (left, right) {
         (None, None) => leaf_count == 0 && root_of(0, &ZERO) == *root,
-        (Some(l), None) => ok(l) && l.index + 1 == leaf_count && l.key < key,
-        (None, Some(r)) => ok(r) && r.index == 0 && key < r.key,
-        (Some(l), Some(r)) => {
-            ok(l) && ok(r) && l.index + 1 == r.index && l.key < key && key < r.key
+        (Some((l, lr)), None) => {
+            l.index + 1 == leaf_count && l.key < key && verify_one(&l, lr, cache)
+        }
+        (None, Some((r, rr))) => r.index == 0 && key < r.key && verify_one(&r, rr, cache),
+        (Some((l, lr)), Some((r, rr))) => {
+            l.index + 1 == r.index
+                && l.key < key
+                && key < r.key
+                && verify_one(&l, lr, cache)
+                && verify_one(&r, rr, cache)
         }
     }
 }

@@ -280,7 +280,7 @@ impl Analysis {
             key_index: DetMap::default(),
         };
         ef.with_ctx(|ctx| -> Result<(), Error> {
-            let mut c = Canon::new(ctx);
+            let mut c = Canon::new(ctx, ef.expr_count());
             let idx = |n: NamePtr| ef.declars.get_index_of(&n);
             for d in ef.declars.values() {
                 let (key, digest) = c.decl(d)?;
@@ -538,23 +538,87 @@ fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
     buf.extend_from_slice(b);
 }
 
+const EXPR_PAGE_SHIFT: usize = 10;
+const EXPR_PAGE_SIZE: usize = 1 << EXPR_PAGE_SHIFT;
+const EXPR_PAGE_MASK: usize = EXPR_PAGE_SIZE - 1;
+
+/// Lazy two-level paged digest table indexed by `ExportFile` `ExprPtr::idx()`.
+/// Allocates 1024-entry pages only when touched (keeping sparse leaf runs compact) while giving
+/// `O(1)` array lookup with no hashing or rehashing.
+struct PagedDigests<'t> {
+    pages: Vec<Option<Box<[(bool, Digest32); EXPR_PAGE_SIZE]>>>,
+    fallback: DetMap<ExprPtr<'t>, Digest32>,
+}
+
+impl<'t> PagedDigests<'t> {
+    fn new(export_expr_count: usize) -> Self {
+        let num_pages = export_expr_count.div_ceil(EXPR_PAGE_SIZE);
+        Self {
+            pages: vec![None; num_pages],
+            fallback: DetMap::default(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, p: ExprPtr<'t>) -> Option<Digest32> {
+        if !p.is_tc() {
+            let idx = p.idx();
+            let page = idx >> EXPR_PAGE_SHIFT;
+            if let Some(Some(chunk)) = self.pages.get(page) {
+                let (present, d) = chunk[idx & EXPR_PAGE_MASK];
+                return present.then_some(d);
+            }
+            return None;
+        }
+        self.fallback.get(&p).copied()
+    }
+
+    #[inline]
+    fn contains(&self, p: ExprPtr<'t>) -> bool {
+        self.get(p).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, p: ExprPtr<'t>, d: Digest32) {
+        if !p.is_tc() {
+            let idx = p.idx();
+            let page = idx >> EXPR_PAGE_SHIFT;
+            if page < self.pages.len() {
+                let chunk = self.pages[page]
+                    .get_or_insert_with(|| Box::new([(false, [0u8; 32]); EXPR_PAGE_SIZE]));
+                chunk[idx & EXPR_PAGE_MASK] = (true, d);
+                return;
+            }
+        }
+        self.fallback.insert(p, d);
+    }
+}
+
 /// Encoder over one parsed export, memoising names and expressions.
 pub(crate) struct Canon<'c, 't, 'p> {
     ctx: &'c TcCtx<'t, 'p>,
     names: DetMap<NamePtr<'t>, Vec<u8>>,
-    exprs: DetMap<ExprPtr<'t>, Digest32>,
+    exprs: PagedDigests<'t>,
     name_chain: Vec<NamePtr<'t>>,
     level_stack: Vec<LevelPtr<'t>>,
+    expr_stack: Vec<(ExprPtr<'t>, bool)>,
+    expr_buf: Vec<u8>,
+    decl_buf: Vec<u8>,
 }
 
 impl<'c, 't, 'p> Canon<'c, 't, 'p> {
-    fn new(ctx: &'c TcCtx<'t, 'p>) -> Self {
+    fn new(ctx: &'c TcCtx<'t, 'p>, export_expr_count: usize) -> Self {
+        let mut expr_buf = Vec::with_capacity(128);
+        expr_buf.extend_from_slice(DOMAIN_EXPR);
         Self {
             ctx,
             names: DetMap::default(),
-            exprs: DetMap::default(),
+            exprs: PagedDigests::new(export_expr_count),
             name_chain: Vec::with_capacity(16),
             level_stack: Vec::with_capacity(8),
+            expr_stack: Vec::with_capacity(64),
+            expr_buf,
+            decl_buf: Vec::with_capacity(256),
         }
     }
 
@@ -644,21 +708,22 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
 
     /// Digest of an expression, computed iteratively (exports nest deeply).
     fn expr(&mut self, root: ExprPtr<'t>) -> Result<Digest32, Error> {
-        if let Some(&h) = self.exprs.get(&root) {
+        if let Some(h) = self.exprs.get(root) {
             return Ok(h);
         }
-        let mut stack = vec![(root, false)];
-        let mut buf = Vec::with_capacity(128);
-        buf.extend_from_slice(DOMAIN_EXPR);
+        let mut stack = std::mem::take(&mut self.expr_stack);
+        stack.clear();
+        stack.push((root, false));
+        let mut buf = std::mem::take(&mut self.expr_buf);
         while let Some((e, ready)) = stack.pop() {
-            if self.exprs.contains_key(&e) {
+            if self.exprs.contains(e) {
                 continue;
             }
             let node = self.ctx.read_expr(e);
             if !ready {
                 stack.push((e, true));
                 let push_child = |ch: ExprPtr<'t>, stack: &mut Vec<(ExprPtr<'t>, bool)>| {
-                    if !self.exprs.contains_key(&ch) {
+                    if !self.exprs.contains(ch) {
                         stack.push((ch, false));
                     }
                 };
@@ -693,7 +758,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 }
                 continue;
             }
-            let d = |s: &Self, p: ExprPtr<'t>| s.exprs[&p];
+            let d = |s: &Self, p: ExprPtr<'t>| s.exprs.get(p).unwrap();
             buf.truncate(DOMAIN_EXPR.len());
             match node {
                 Expr::Var { dbj_idx, .. } => {
@@ -765,13 +830,17 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                     put_bytes(&mut buf, self.ctx.read_string(ptr).as_bytes());
                 }
                 Expr::Local { .. } | Expr::LetLocal { .. } => {
-                    return Err(Error::Encoding("free variable in export".into()))
+                    self.expr_stack = stack;
+                    self.expr_buf = buf;
+                    return Err(Error::Encoding("free variable in export".into()));
                 }
             }
             let h: Digest32 = Sha256::digest(&buf).into();
             self.exprs.insert(e, h);
         }
-        Ok(self.exprs[&root])
+        self.expr_stack = stack;
+        self.expr_buf = buf;
+        Ok(self.exprs.get(root).unwrap())
     }
 
     fn names_list(&mut self, ns: &[NamePtr<'t>], out: &mut Vec<u8>) {
@@ -791,7 +860,9 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
 
     fn decl_digest_with_key(&mut self, d: &Declar<'t>, key: &[u8]) -> Result<Digest32, Error> {
         let info = d.info();
-        let mut buf = Vec::new();
+        let mut buf = std::mem::take(&mut self.decl_buf);
+        buf.clear();
+        buf.extend_from_slice(DOMAIN_DECL);
         buf.push(match d {
             Declar::Axiom { .. } => 0,
             Declar::Definition { .. } => 1,
@@ -804,12 +875,24 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
         });
         put_bytes(&mut buf, key);
         self.levels(info.uparams, &mut buf);
-        let ty = self.expr(info.ty)?;
+        let ty = match self.expr(info.ty) {
+            Ok(v) => v,
+            Err(e) => {
+                self.decl_buf = buf;
+                return Err(e);
+            }
+        };
         buf.extend_from_slice(&ty);
         match d {
             Declar::Axiom { .. } | Declar::Theorem { .. } | Declar::Quot { .. } => {}
             Declar::Definition { val, hint, .. } => {
-                let v = self.expr(*val)?;
+                let v = match self.expr(*val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.decl_buf = buf;
+                        return Err(e);
+                    }
+                };
                 buf.extend_from_slice(&v);
                 match hint {
                     ReducibilityHint::Opaque => buf.push(0),
@@ -821,7 +904,13 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 }
             }
             Declar::Opaque { val, .. } => {
-                let v = self.expr(*val)?;
+                let v = match self.expr(*val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.decl_buf = buf;
+                        return Err(e);
+                    }
+                };
                 buf.extend_from_slice(&v);
             }
             Declar::Inductive(i) => {
@@ -848,12 +937,20 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 for rule in r.rec_rules.iter() {
                     self.put_name_key(rule.ctor_name, &mut buf);
                     buf.extend_from_slice(&rule.ctor_telescope_size_wo_params.to_le_bytes());
-                    let v = self.expr(rule.val)?;
+                    let v = match self.expr(rule.val) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.decl_buf = buf;
+                            return Err(e);
+                        }
+                    };
                     buf.extend_from_slice(&v);
                 }
             }
         }
-        Ok(sha256(&[DOMAIN_DECL, &buf]))
+        let digest: Digest32 = Sha256::digest(&buf).into();
+        self.decl_buf = buf;
+        Ok(digest)
     }
 
     /// Every constant `e` mentions, projection structure names included (deduplicated per call).
@@ -1117,7 +1214,7 @@ impl<'c, 't, 'p: 't> GuestDigests<'c, 't, 'p> {
         Self {
             ef,
             index,
-            canon: Canon::new(ctx),
+            canon: Canon::new(ctx, ef.expr_count()),
             decl_digests: vec![None; index.len()],
             unit_digests: vec![None; index.units.len()],
         }

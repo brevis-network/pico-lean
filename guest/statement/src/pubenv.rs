@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
+pub mod cache;
+
 pub use crate::merkle::{
     verify_membership, verify_non_membership, EnvLeaf, MembershipProof, NeighborProof,
     NonMembershipProof, PublicEnvTree,
@@ -440,7 +442,7 @@ pub struct LeafSlicedBinary {
 }
 
 mod bin_slicer {
-    use super::{Error, Tab};
+    use super::Tab;
     use serde::Deserialize;
 
     pub const MAGIC: &[u8; 5] = b"NDBX\x01";
@@ -852,29 +854,6 @@ mod bin_slicer {
             kind: QuotKind,
         },
         Inductive(Box<(Vec<IndInfo>, Vec<CtorInfo>, Vec<RecInfo>)>),
-    }
-
-    pub fn decimal_to_le_bytes(s: &str) -> Result<Vec<u8>, Error> {
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::Parse(format!("invalid nat literal `{s}`")));
-        }
-        let mut bytes: Vec<u8> = Vec::new();
-        for b in s.bytes() {
-            let mut carry = u32::from(b - b'0');
-            for byte in &mut bytes {
-                let v = u32::from(*byte) * 10 + carry;
-                *byte = (v & 0xff) as u8;
-                carry = v >> 8;
-            }
-            while carry > 0 {
-                bytes.push((carry & 0xff) as u8);
-                carry >>= 8;
-            }
-        }
-        if bytes.is_empty() {
-            bytes.push(0);
-        }
-        Ok(bytes)
     }
 
     #[inline]
@@ -1488,7 +1467,11 @@ impl<'a> LeafSlicer<'a> {
                 RawVal::NatLit(s) => (
                     false,
                     false,
-                    BinRec::NatLit(bin_slicer::decimal_to_le_bytes(&s)?.into_boxed_slice()),
+                    BinRec::NatLit(
+                        nanoda_lib::parser::parse_nat_literal_bytes(&s)
+                            .map_err(Error::Parse)?
+                            .into_boxed_slice(),
+                    ),
                 ),
                 RawVal::StrLit(s) => (false, false, BinRec::StrLit(s.into_boxed_str())),
                 RawVal::MData { expr, .. } => (false, false, BinRec::MData(expr)),
@@ -2269,6 +2252,7 @@ fn refs_of(v: &Value, out: &mut Vec<(Tab, u64)>) {
                     pushr(out, Tab::Level, Some(x));
                 }
             }
+            "mdata" => pushr(out, Tab::Expr, b.get("expr")),
             "app" => {
                 pushr(out, Tab::Expr, b.get("fn"));
                 pushr(out, Tab::Expr, b.get("arg"));
@@ -2347,6 +2331,11 @@ fn remap_refs(v: &mut Value, map: &dyn Fn(Tab, u64) -> u64) {
                 }
                 if let Some(us) = b.get_mut("us").and_then(Value::as_array_mut) {
                     us.iter_mut().for_each(|x| set(x, Tab::Level));
+                }
+            }
+            "mdata" => {
+                if let Some(expr) = b.get_mut("expr") {
+                    set(expr, Tab::Expr);
                 }
             }
             "app" => {

@@ -1509,7 +1509,7 @@ fn a_leaf_whose_guest_disagrees_with_its_native_check_ends_the_run() {
 /// - `PICO_LEAN_PLAN_CUTS`: a file of lines `<first> <end>` in declaration indices of the
 ///   export; the leaves are those and not the cutter's.
 /// - `PICO_LEAN_PLAN_RUN`: leaves to build and check natively, as indices or `first`, `middle`,
-///   `last`, separated by commas, or `all`. Needs `env.json` in the directory (the public
+///   `last`, separated by commas, or `all`. Needs `env.bin` in the directory (the public
 ///   environment, as `prove` caches it) and `PICO_LEAN_BIN`, a `pico-lean` of this checkout to
 ///   run as the child. Each leaf is also followed in this process: its check of every
 ///   declaration must return having looked up what the profile run's check looked up. With
@@ -1668,12 +1668,34 @@ fn plan_of_a_profiled_input() {
     let Some(run) = var("PICO_LEAN_PLAN_RUN") else {
         return;
     };
-    let env: crate::public::PublicEnv = serde_json::from_slice(&read("env.json")).unwrap();
-    let tree = env.tree().unwrap();
+    let tree = if dir.join("env.bin").is_file() {
+        crate::public::PublicEnv::decode_bin(&read("env.bin"))
+            .unwrap()
+            .tree()
+            .unwrap()
+    } else {
+        #[derive(serde::Deserialize)]
+        struct LegacyCache {
+            leaves: Vec<(String, String, String, bool)>,
+        }
+        let env: LegacyCache = serde_json::from_slice(&read("env.json")).unwrap();
+        PublicEnvTree::new(
+            env.leaves
+                .into_iter()
+                .map(|(name, key, digest, axioms_ok)| EnvLeaf {
+                    name,
+                    key: hex::decode(key).unwrap(),
+                    digest: crate::public::decode32(&digest).unwrap(),
+                    axioms_ok,
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
     assert_eq!(
         tree.root(),
         request.public_env_root,
-        "env.json is another environment"
+        "cache has another environment"
     );
     let job = Job {
         guest_export: &guest_export,

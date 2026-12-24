@@ -1,9 +1,10 @@
 use crate::env::ReducibilityHint;
-use crate::env::{ConstructorData, Declar, DeclarInfo, Env, InductiveData, RecRule};
+use crate::env::{ConstructorData, Declar, DeclarInfo, Env, EnvLimit, InductiveData, RecRule};
 use crate::expr::{AppArgs, BinderStyle, Expr, InlineLevels};
 use crate::util::{
-    nat_div, nat_gcd, nat_land, nat_lor, nat_mod, nat_shl, nat_shr, nat_sub, nat_xor, ExportFile,
-    ExprPtr, LevelPtr, LevelsPtr, NamePtr, SortedPair, TcCache, TcCtx,
+    nat_div, nat_gcd, nat_land, nat_lor, nat_mod, nat_shl, nat_shr, nat_sub, nat_xor,
+    pack_expr_pair, reset_scratch_vec, CheckerWorkspace, ExportFile, ExprPtr, LevelPtr, LevelsPtr,
+    NamePtr, SortedPair, TcCache, TcCtx,
 };
 use num_traits::pow::Pow;
 use std::error::Error;
@@ -52,6 +53,42 @@ pub(crate) enum NatBinOp {
 pub(crate) enum InferFlag {
     InferOnly,
     Check,
+}
+
+/// Reusable trampoline stack and state-frame pools for `TypeChecker`, held in `CheckerWorkspace`.
+pub(crate) struct TcPool<'t> {
+    eval_stack: Vec<TcFrame<'t>>,
+    free_app: Vec<Box<InferAppState<'t>>>,
+    free_lam: Vec<Box<InferLambdaState<'t>>>,
+    free_pi: Vec<Box<InferPiState<'t>>>,
+    free_binder: Vec<Box<DefEqBinderState<'t>>>,
+    free_lazy_delta: Vec<Box<LazyDeltaState<'t>>>,
+    free_defeq_body: Vec<Box<DefEqBodyState<'t>>>,
+}
+
+impl<'t> TcPool<'t> {
+    pub(crate) fn new() -> Self {
+        Self {
+            eval_stack: Vec::new(),
+            free_app: Vec::new(),
+            free_lam: Vec::new(),
+            free_pi: Vec::new(),
+            free_binder: Vec::new(),
+            free_lazy_delta: Vec::new(),
+            free_defeq_body: Vec::new(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        reset_scratch_vec(&mut self.eval_stack);
+        // Keep a small hot pool of state boxes across declarations, dropping any deep burst.
+        self.free_app.truncate(16);
+        self.free_lam.truncate(16);
+        self.free_pi.truncate(16);
+        self.free_binder.truncate(16);
+        self.free_lazy_delta.truncate(16);
+        self.free_defeq_body.truncate(16);
+    }
 }
 
 pub struct TypeChecker<'x, 't, 'p> {
@@ -193,6 +230,8 @@ enum DefEqBodyPhase<'t> {
     ProofIrrelInferY { l_type: ExprPtr<'t> },
     LazyDelta,
     AfterLocalEq,
+    ProjCheapWhnfL { ty_name: NamePtr<'t>, idx: usize, sl: ExprPtr<'t>, sr: ExprPtr<'t> },
+    ProjCheapWhnfR { ty_name: NamePtr<'t>, idx: usize, sl: ExprPtr<'t>, sr: ExprPtr<'t>, sl_n: ExprPtr<'t> },
     ProjLazyDelta { ty_name: NamePtr<'t>, idx: usize },
     ProjCoreLhs { ty_name: NamePtr<'t>, idx: usize, sx: ExprPtr<'t>, sy: ExprPtr<'t> },
     ProjCoreRhs { sx: ExprPtr<'t>, sy: ExprPtr<'t>, opt_xi: Option<ExprPtr<'t>> },
@@ -448,10 +487,84 @@ impl<'p> ExportFile<'p> {
         }
     }
 
+    /// Check the declaration at export index `idx`, reusing `ws` across declarations and setting
+    /// `EnvLimit::ByIndex(idx)` directly.
+    pub fn check_declar_at(&self, idx: usize, ws: &mut CheckerWorkspace) {
+        use Declar::*;
+        let (_, d) = self.declars.get_index(idx).unwrap();
+        let limit = EnvLimit::ByIndex(idx);
+        match d {
+            Axiom { .. } => self.with_workspace(ws, limit, Some(*d.info()), |tc| tc.check_declar_info(d).unwrap()),
+            Inductive(..) => self.check_inductive_declar(d),
+            Quot { .. } => self.with_ctx(|ctx| crate::quot::check_quot(ctx, d)),
+            Definition { val, .. } | Theorem { val, .. } | Opaque { val, .. } => {
+                self.with_workspace(ws, limit, Some(*d.info()), |tc| {
+                    tc.check_declar_info(d).unwrap();
+                    let inferred_type = tc.infer(*val, crate::tc::InferFlag::Check);
+                    tc.assert_def_eq(inferred_type, d.info().ty);
+                })
+            }
+            Constructor(ctor_data) => {
+                self.with_workspace(ws, limit, Some(*d.info()), |tc| tc.check_declar_info(d).unwrap());
+                assert!(self.declars.get(&ctor_data.inductive_name).is_some());
+            }
+            Recursor(recursor_data) => {
+                self.with_workspace(ws, limit, Some(*d.info()), |tc| tc.check_declar_info(d).unwrap());
+                match recursor_data.all_inductives.get(0) {
+                    None => self.with_ctx(|ctx| {
+                        panic!(
+                            "Recursors must be derived from an associated inductive type, but recursor {:?} had none",
+                            ctx.debug_print(recursor_data.info.name)
+                        )
+                    }),
+                    Some(ind_name) => match self.declars.get(ind_name) {
+                        None => self.with_ctx(|ctx| {
+                            panic!(
+                                "Recursors must be derived from an associated inductive declaration. Inductive declaration {:?} does not exist",
+                                ctx.debug_print(*ind_name)
+                            )
+                        }),
+                        Some(Inductive { .. }) => (),
+                        Some(_) => self.with_ctx(|ctx| {
+                            panic!(
+                                "Recursors must be derived from an associated inductive type. Declaration {:?} is not an inductive type",
+                                ctx.debug_print(*ind_name)
+                            )
+                        }),
+                    },
+                }
+                for ind_name in recursor_data.all_inductives.iter() {
+                    match self.declars.get_index_of(ind_name) {
+                        None => self.with_ctx(|ctx| {
+                            panic!(
+                                "Recursor {:?} references inductive declaration {:?} which does not exist.",
+                                ctx.debug_print(recursor_data.info.name),
+                                ctx.debug_print(*ind_name)
+                            )
+                        }),
+                        Some(ind_idx) =>
+                            if idx <= ind_idx {
+                                self.with_ctx(|ctx| {
+                                    panic!(
+                                        "Inductive declarations must be exported prior to any derived recursors. ({:?}, {}), ({:?}, {})",
+                                        ctx.debug_print(recursor_data.info.name),
+                                        idx,
+                                        ctx.debug_print(*ind_name),
+                                        ind_idx
+                                    )
+                                })
+                            },
+                    }
+                }
+            }
+        }
+    }
+
     /// Check all declarations in this export file using a single thread.
     pub fn check_all_declars_serial(&self) {
-        for declar in self.declars.values() {
-            self.check_declar(declar);
+        let mut ws = self.new_workspace();
+        for idx in 0..self.declars.len() {
+            self.check_declar_at(idx, &mut ws);
         }
     }
 
@@ -502,20 +615,45 @@ impl<'p> ExportFile<'p> {
 
 impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     pub fn new(dag: &'x mut TcCtx<'t, 'p>, env: &'x Env<'x, 't>, declar_info: Option<DeclarInfo<'t>>) -> Self {
+        Self::new_with_workspace(dag, env, declar_info, TcCache::new(), TcPool::new())
+    }
+
+    pub(crate) fn new_with_workspace(
+        dag: &'x mut TcCtx<'t, 'p>,
+        env: &'x Env<'x, 't>,
+        declar_info: Option<DeclarInfo<'t>>,
+        tc_cache: TcCache<'t>,
+        pool: TcPool<'t>,
+    ) -> Self {
         assert_eq!(dag.dbj_level_counter, 0);
         Self {
             ctx: dag,
             env,
-            tc_cache: TcCache::new(),
+            tc_cache,
             declar_info,
-            eval_stack: Vec::new(),
-            free_app: Vec::new(),
-            free_lam: Vec::new(),
-            free_pi: Vec::new(),
-            free_binder: Vec::new(),
-            free_lazy_delta: Vec::new(),
-            free_defeq_body: Vec::new(),
+            eval_stack: pool.eval_stack,
+            free_app: pool.free_app,
+            free_lam: pool.free_lam,
+            free_pi: pool.free_pi,
+            free_binder: pool.free_binder,
+            free_lazy_delta: pool.free_lazy_delta,
+            free_defeq_body: pool.free_defeq_body,
         }
+    }
+
+    pub(crate) fn into_workspace(self) -> (TcCache<'t>, TcPool<'t>) {
+        (
+            self.tc_cache,
+            TcPool {
+                eval_stack: self.eval_stack,
+                free_app: self.free_app,
+                free_lam: self.free_lam,
+                free_pi: self.free_pi,
+                free_binder: self.free_binder,
+                free_lazy_delta: self.free_lazy_delta,
+                free_defeq_body: self.free_defeq_body,
+            },
+        )
     }
 
     #[inline]
@@ -1076,6 +1214,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let mut ret: Option<TcRet<'t>> = None;
 
         while let Some(frame) = stack.pop() {
+            #[cfg(feature = "lookups")]
+            crate::lookup::note_step();
             if let Some(val) = ret.take() {
                 match frame {
                     TcFrame::ContWhnfAfterInfer => {
@@ -1342,7 +1482,12 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         if result {
                             self.tc_cache.eq_cache.insert(SortedPair::new(x, y));
                         } else {
-                            self.tc_cache.defeq_fail_cache.insert((x, y, eager));
+                            let key = pack_expr_pair(x, y);
+                            if eager {
+                                self.tc_cache.defeq_fail_eager_cache.insert(key);
+                            } else {
+                                self.tc_cache.defeq_fail_cache.insert(key);
+                            }
                         }
                         ret = Some(TcRet::Bool(result));
                     }
@@ -1444,7 +1589,13 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                             stack.push(TcFrame::CallDefEqBinder(x, y));
                         } else {
                             let eager = self.ctx.eager_mode;
-                            if self.tc_cache.defeq_fail_cache.contains(&(x, y, eager)) {
+                            let fail_key = pack_expr_pair(x, y);
+                            let failed = if eager {
+                                self.tc_cache.defeq_fail_eager_cache.contains(&fail_key)
+                            } else {
+                                self.tc_cache.defeq_fail_cache.contains(&fail_key)
+                            };
+                            if failed {
                                 ret = Some(TcRet::Bool(false));
                             } else {
                                 stack.push(TcFrame::ContDefEqCheapWhnfX { orig_x: x, orig_y: y, eager });
@@ -2440,12 +2591,20 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         ) = self.ctx.read_expr_pair(state.x_n, state.y_n)
         {
             if ty_name_l == ty_name_r && idx_l == idx_r {
-                state.phase = DefEqBodyPhase::ProjLazyDelta {
+                // `a.i =?= b.i` is settled by lazily delta-unfolding `a` and `b`. The structures
+                // arrive un-reduced (`whnf_core` keeps a projection whose structure is not a
+                // constructor application as written), so when one side is a beta/zeta redex of
+                // the other the lazy loop unfolds definitions instead of noticing they agree.
+                // Compare their `whnf_core` forms first: identical forms settle the projections
+                // immediately; anything else continues on the original structures.
+                state.phase = DefEqBodyPhase::ProjCheapWhnfL {
                     ty_name: ty_name_l,
                     idx: idx_l as usize,
+                    sl: structure_l,
+                    sr: structure_r,
                 };
                 stack.push(TcFrame::ContDefEqBody(state));
-                stack.push(TcFrame::CallLazyDeltaStep(structure_l, structure_r));
+                stack.push(TcFrame::CallWhnfNoUnfold { e: structure_l, cheap_proj: true });
                 return;
             }
         }
@@ -2655,6 +2814,23 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     *ret = Some(TcRet::Bool(true));
                 } else {
                     self.try_def_eq_proj_or_whnf(stack, state);
+                }
+            }
+            DefEqBodyPhase::ProjCheapWhnfL { ty_name, idx, sl, sr } => {
+                let TcRet::Expr(sl_n) = val else { unreachable!() };
+                state.phase = DefEqBodyPhase::ProjCheapWhnfR { ty_name, idx, sl, sr, sl_n };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallWhnfNoUnfold { e: sr, cheap_proj: true });
+            }
+            DefEqBodyPhase::ProjCheapWhnfR { ty_name, idx, sl, sr, sl_n } => {
+                let TcRet::Expr(sr_n) = val else { unreachable!() };
+                if self.def_eq_quick_check_sync(sl_n, sr_n) == Some(true) {
+                    self.free_defeq_body.push(state);
+                    *ret = Some(TcRet::Bool(true));
+                } else {
+                    state.phase = DefEqBodyPhase::ProjLazyDelta { ty_name, idx };
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallLazyDeltaStep(sl, sr));
                 }
             }
             DefEqBodyPhase::ProjLazyDelta { ty_name, idx } => {

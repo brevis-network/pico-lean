@@ -158,6 +158,81 @@ impl<'r> Walk<'r> {
         }
         Ok((assumed_digest, h.finish()))
     }
+
+    /// Stream one leaf directly from a raw `PLA\x01` request cursor without allocating any
+    /// `ListEntry` or key `Vec<u8>`. Also checks the leaf's target report against `target_key`.
+    fn leaf_raw(
+        &mut self,
+        r: &mut Reader<'r>,
+        target_key: &[u8],
+    ) -> Result<(Digest32, Digest32, Option<TargetReport>, Digest32, Option<Digest32>), Error> {
+        self.leaves += 1;
+
+        let n_assumed = r.count()?;
+        let mut h = ListHasher::new(ListKind::Assumed, n_assumed);
+        for _ in 0..n_assumed {
+            let key = r.byte_slice()?;
+            let digest = r.digest_ref()?;
+            h.entry_parts(key, digest);
+            match self.established.get_mut(key) {
+                None => {
+                    return Err(Error::Witness(
+                        "a leaf assumes a declaration that no earlier leaf established".into(),
+                    ))
+                }
+                Some((prev, _)) if **prev != *digest => {
+                    return Err(Error::Witness(
+                        "a leaf assumes a declaration that was established with another digest"
+                            .into(),
+                    ))
+                }
+                Some((_, assumed_by)) if *assumed_by == self.leaves => {
+                    return Err(Error::Witness(
+                        "a name is twice in a leaf's assumed list".into(),
+                    ))
+                }
+                Some((_, assumed_by)) => *assumed_by = self.leaves,
+            }
+        }
+        let assumed_digest = h.finish();
+
+        let n_established = r.count()?;
+        if n_established == 0 {
+            return Err(Error::Witness("a leaf establishes nothing".into()));
+        }
+        let est_start = r.pos;
+        let mut h = ListHasher::new(ListKind::Established, n_established);
+        let mut target_index_found: Option<u32> = None;
+        for idx in 0..n_established {
+            let key = r.byte_slice()?;
+            let digest = r.digest_ref()?;
+            h.entry_parts(key, digest);
+            if key == target_key {
+                target_index_found = u32::try_from(idx).ok();
+            }
+            use std::collections::hash_map::Entry;
+            match self.established.entry(key) {
+                Entry::Occupied(_) => {
+                    return Err(Error::Witness("a name is established twice".into()))
+                }
+                Entry::Vacant(slot) => slot.insert((digest, 0)),
+            };
+        }
+        let _ = est_start;
+        let established_digest = h.finish();
+        let target = target_report(r)?;
+        let salt = r.digest()?;
+        let statement_digest = target.and_then(|t| {
+            (target_index_found == Some(t.index)).then_some(t.statement_digest)
+        });
+        Ok((
+            assumed_digest,
+            established_digest,
+            target,
+            salt,
+            statement_digest,
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -654,6 +729,103 @@ pub fn aggregate(programs: &[LeafProgram], request: &AggRequest) -> Result<Aggre
             statement_digest,
             public_env_root: request.public_env_root,
             axiom_whitelist_digest: request.axiom_whitelist_digest,
+        },
+    })
+}
+
+/// Zero-copy streaming counterpart of `decode_agg_request` + [`aggregate`].
+///
+/// Pass 1 validates all framing and trailing bytes (preserving exact `Error::Decode` precedence
+/// before any `Error::Policy` / `Error::Witness` error) and counts total established entries so
+/// the walk map allocates once at final capacity. Pass 2 borrows `&[u8]` keys and `&Digest32`
+/// directly from `b` with zero per-entry heap allocations.
+pub fn aggregate_raw(programs: &[LeafProgram], b: &[u8]) -> Result<Aggregated, Error> {
+    fn skip_list(r: &mut Reader<'_>) -> Result<usize, Error> {
+        let n = r.count()?;
+        for _ in 0..n {
+            let _ = r.byte_slice()?;
+            let _ = r.digest_ref()?;
+        }
+        Ok(n)
+    }
+
+    // Pass 1: validate framing & trailing bytes, count total established entries.
+    let mut r = Reader { b, pos: 0 };
+    if r.take(4)? != AGG_REQUEST_MAGIC {
+        return Err(Error::Decode("aggregator request: bad magic".into()));
+    }
+    let checker = r.take(1)?[0];
+    let target = r.string()?;
+    let public_env_root = r.digest()?;
+    let axiom_whitelist_digest = r.digest()?;
+    let n_leaves = r.count()?;
+    let leaves_start = r.pos;
+    let mut total_established = 0usize;
+    for _ in 0..n_leaves {
+        let _ = skip_list(&mut r)?;
+        total_established = total_established.saturating_add(skip_list(&mut r)?);
+        let _ = target_report(&mut r)?;
+        let _ = r.digest_ref()?;
+    }
+    if r.pos != b.len() {
+        return Err(Error::Decode("aggregator request: trailing bytes".into()));
+    }
+
+    // Policy checks identical to `aggregate`.
+    let program = programs
+        .get(checker as usize)
+        .ok_or_else(|| Error::Policy("no leaf program for this checker".into()))?;
+    if !leaf_id_is_canonical(&program.leaf_id) {
+        return Err(Error::Policy("the leaf program id is not canonical".into()));
+    }
+    let context = split_context(
+        &program.checker_id,
+        &public_env_root,
+        &axiom_whitelist_digest,
+    );
+    let target_key = crate::name_key_of_str(&target);
+
+    // Pass 2: zero-copy walk directly over `b`.
+    let mut walk = Walk {
+        established: DetMap::with_capacity_and_hasher(total_established, Default::default()),
+        leaves: 0,
+    };
+    let mut claims = Vec::with_capacity(n_leaves);
+    let mut statement_digest = None;
+    let mut r = Reader {
+        b,
+        pos: leaves_start,
+    };
+    for _ in 0..n_leaves {
+        let (assumed_commitment, established_commitment, leaf_target, salt, stmt) =
+            walk.leaf_raw(&mut r, &target_key)?;
+        let record = LeafRecord {
+            context,
+            assumed_commitment,
+            established_commitment,
+            target: leaf_target,
+            salt,
+        };
+        claims.push(Claim {
+            leaf_id: program.leaf_id,
+            record_digest: record.digest(),
+        });
+        if let Some(d) = stmt {
+            statement_digest = Some(d);
+        }
+    }
+    let statement_digest = statement_digest
+        .ok_or_else(|| Error::Policy("no leaf reports the target as one it established".into()))?;
+    Ok(Aggregated {
+        claims,
+        statement: PublicStatement {
+            format_version: FORMAT_VERSION,
+            checker_id: program.checker_id,
+            lean_export_format: LEAN_EXPORT_FORMAT.to_string(),
+            target,
+            statement_digest,
+            public_env_root,
+            axiom_whitelist_digest,
         },
     })
 }

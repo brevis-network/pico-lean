@@ -7,11 +7,12 @@ copied without `.git`, `.github/`, `.gitignore`, `Cargo.lock`, `target/` and `te
 (the one directory under `test_resources/` is a fixture of this repository, see the eighth
 change).
 
-The copy differs from upstream in eight ways. `NANODA_PATCH` in the statement crate, which enters
-the checker ids, names five of them, in this order: `pub-inductive-fields-v1` (the first below),
+The copy differs from upstream in ten ways. `NANODA_PATCH` in the statement crate, which enters
+the checker ids, names six of them, in this order: `pub-inductive-fields-v1` (the first below),
 `binary-export-v2` (the second), `block-types-are-not-containers-v1` (the third),
-`iterative-compact-dag-v1` (the fourth) and `let-fvar-infer-v1` (the eighth). The fifth is not
-in a guest, and the sixth and seventh change no result; none of the three has a name there.
+`iterative-compact-dag-v1` (the fourth), `let-fvar-infer-v1` (the eighth) and `proj-cheap-whnf-v1`
+(the tenth). The fifth is not in a guest, and the sixth, seventh and ninth change no result; none
+of the four has a name there.
 
 One change, in `src/env.rs`: the fields of `InductiveData` are `pub` instead of `pub(crate)`
 (`info`, `is_recursive`, `is_nested`, `num_params`, `num_indices`, `all_ind_names`,
@@ -24,9 +25,8 @@ A second change adds a binary front end to the parser, so the guest does not par
   record; the post-processing at the end of `parse_export_file` moves into `Parser::finish`. Three
   error messages name the record number instead of printing the JSON line.
 - `src/parser/binary.rs` (new): `ndjson_to_binary` (host-side encoder, untrusted) and
-  `parse_export_binary`, which decodes each record into the same `ExportJsonVal` and hands it to
-  the same `apply` and `finish`, so every check of the JSON path runs. It also refuses unsafe or
-  partial records before `apply` (which would exit the process) and returns the format version
+  `parse_export_binary`. Both front ends use the same insertion routines and `finish`. The binary
+  front end refuses unsafe or partial records before insertion and returns the format version
   of the leading metadata record. `apply` refuses a metadata record anywhere but first, for both
   front ends. `same_export` compares two parsed exports field by field for
   tests.
@@ -120,10 +120,35 @@ guest heap in the native precheck before and 3.5 MB after; some let-heavy declar
 more (up to 5.5×), 0.5–0.7% of a large export's total. `test_resources/InferLet` (new) holds a
 fixture for the shapes, with `src/tests/infer_let.rs` (listed in `src/tests.rs`).
 
+A ninth change is to cost only. `src/util.rs` skips probing `export_file.dag` in
+`TcCtx::alloc_*` whenever a node contains free variables or references a `TcCtx`-allocated child
+pointer (which cannot exist in the parsed export), introduces `StringInternSet` (a single
+contiguous UTF-8 arena in place of per-string `Cow<str>` allocations), adds `CheckerWorkspace`
+to reuse the temporary `LeanDag`, `ExprCache`, `TcCache`, evaluation stack, and frame box pools
+across declarations (checking each declaration by `EnvLimit::ByIndex` via `check_declar_at`),
+and packs `SortedPair`, `inst_cache`/`abstr_cache` keys, and split `defeq_fail_cache` /
+`defeq_fail_eager_cache` entries into 64-bit integers hashed with `UniqueHasher`. `src/env.rs`
+replaces `ExportFile::declars`'s `FxIndexMap` with `DeclarTable` (flat `Vec` + `NamePtr` array
+index for `O(1)` `Env::get_old_declar` lookups) and compares small name sets in `aux_data_ck`
+without allocation. Larger sets use hash tables. `src/parser.rs` and `src/parser/binary.rs` cache
+`level_has_param` per level
+index in `O(1)`, pre-count `string_bytes` in `prescan_counts`, and decode binary `u32` lists
+into a reusable scratch buffer. `src/lookup.rs` (host-only `lookups` feature) also counts
+`TypeChecker::eval` steps. No result changes.
+
+A tenth change is in `src/tc.rs` (`proj-cheap-whnf-v1`), where definitional equality meets two
+projections of the same field, `a.i =?= b.i`. Because `whnf_core` leaves a projection whose
+structure is not a constructor application un-reduced, comparing a beta/zeta redex such as
+`(fun i => c i) t` against `c t` inside matching projections previously entered lazy delta
+reduction directly and unfolded the definition chain under `c` instead of noticing that both
+structures reduce to the same term. `try_def_eq_proj_or_whnf` now compares the `whnf_core`
+(`cheap_proj = true`) forms of both structures first: if `def_eq_quick_check_sync` returns
+`Some(true)` the projections are equal immediately; otherwise checking continues unchanged via
+`CallLazyDeltaStep` on the original structures. Although it changes no mathematical verdict, a
+check that previously exhausted guest heap on the unfolding path can now succeed within budget, so
+`NANODA_PATCH` carries `proj-cheap-whnf-v1`.
+
 ## Not changed
 
 - `check_all_declars` spawns a thread even with `num_threads = 1`. The guest never calls it; it
-  calls `ExportFile::check_declar` per declaration on the calling thread.
-- `src/env.rs` uses `std::collections::HashSet` (RandomState) in a few places. Iteration order
-  there does not reach any output, and the guest ran the T1 and T2 exports of
-  `tests/scripts/gen_exports.sh` correctly on the pico target.
+  calls `ExportFile::check_declar_at` per declaration on the calling thread.

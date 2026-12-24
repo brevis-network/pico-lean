@@ -569,7 +569,7 @@ impl<'x, 't, 'p> PrettyPrinter<'x, 't, 'p> {
                 if !out.is_empty() {
                     out.push('.');
                 }
-                out.push_str(self.ctx.read_string(sfx).as_ref());
+                out.push_str(self.ctx.read_string(sfx));
                 out
             }
             Name::Num(pfx, sfx, _) => {
@@ -762,7 +762,7 @@ impl<'x, 't, 'p> PrettyPrinter<'x, 't, 'p> {
                 NatLit { ptr, .. } => DocPtr::from(self.ctx.read_bignum(ptr).unwrap().to_string()).as_unparenable(),
                 StringLit { ptr, .. } => {
                     DocPtr::from("\"")
-                    .concat(DocPtr::from(self.ctx.read_string(ptr).as_ref()))
+                    .concat(DocPtr::from(self.ctx.read_string(ptr)))
                     .concat(DocPtr::from("\""))
                     .as_unparenable()
                 },

@@ -1503,3 +1503,130 @@ fn units_follow_declaration_order_with_mixed_inductives_and_defs() {
         assert_eq!(s_out.witness, ref_out.witness);
     }
 }
+
+#[test]
+fn aggregate_raw_matches_decode_and_aggregate_on_valid_and_invalid_inputs() {
+    use crate::split::{
+        aggregate, aggregate_raw, decode_agg_request, AggLeaf, AggRequest, LeafProgram, ListEntry,
+        TargetReport,
+    };
+
+    let programs = [LeafProgram {
+        leaf_id: [1, 2, 3, 4, 5, 6, 7, 8],
+        checker_id: [0x11; 32],
+    }];
+    let k1 = name_key_of_str("Priv.a");
+    let k2 = name_key_of_str("Priv.b");
+    let k3 = name_key_of_str("Priv.goal");
+    let valid = AggRequest {
+        checker: 0,
+        target: "Priv.goal".into(),
+        public_env_root: [0x22; 32],
+        axiom_whitelist_digest: [0x33; 32],
+        leaves: vec![
+            AggLeaf {
+                assumed: vec![],
+                established: vec![
+                    ListEntry {
+                        key: k1.clone(),
+                        digest: [0xa1; 32],
+                    },
+                    ListEntry {
+                        key: k2.clone(),
+                        digest: [0xa2; 32],
+                    },
+                ],
+                target: None,
+                salt: [0x41; 32],
+            },
+            AggLeaf {
+                assumed: vec![ListEntry {
+                    key: k1.clone(),
+                    digest: [0xa1; 32],
+                }],
+                established: vec![ListEntry {
+                    key: k3.clone(),
+                    digest: [0xa3; 32],
+                }],
+                target: Some(TargetReport {
+                    index: 0,
+                    statement_digest: [0x55; 32],
+                }),
+                salt: [0x42; 32],
+            },
+        ],
+    };
+
+    let check_parity = |progs: &[LeafProgram], raw: &[u8]| {
+        let expected = decode_agg_request(raw).and_then(|req| aggregate(progs, &req));
+        let got = aggregate_raw(progs, raw);
+        assert_eq!(got, expected);
+    };
+
+    let valid_bytes = valid.encode();
+    check_parity(&programs, &valid_bytes);
+    assert!(aggregate_raw(&programs, &valid_bytes).is_ok());
+
+    // Framing / decode errors (including bad magic, truncated, trailing bytes, invalid checker + trailing)
+    let mut bad_magic = valid_bytes.clone();
+    bad_magic[0] ^= 1;
+    check_parity(&programs, &bad_magic);
+    check_parity(&programs, &valid_bytes[..valid_bytes.len() - 1]);
+    let mut trailing = valid_bytes.clone();
+    trailing.push(0);
+    check_parity(&programs, &trailing);
+    // Decode error must still take precedence over Policy error when checker is invalid + trailing bytes.
+    let mut bad_checker_and_trailing = valid.clone();
+    bad_checker_and_trailing.checker = 9;
+    let mut bct = bad_checker_and_trailing.encode();
+    bct.push(0);
+    check_parity(&programs, &bct);
+
+    // Policy & witness errors
+    let mut bad_checker = valid.clone();
+    bad_checker.checker = 1;
+    check_parity(&programs, &bad_checker.encode());
+
+    let non_canon_progs = [LeafProgram {
+        leaf_id: [0x7f00_0001, 0, 0, 0, 0, 0, 0, 0],
+        checker_id: [0x11; 32],
+    }];
+    check_parity(&non_canon_progs, &valid_bytes);
+
+    let mut dup_est = valid.clone();
+    dup_est.leaves[1].established.push(ListEntry {
+        key: k1.clone(),
+        digest: [0xa1; 32],
+    });
+    check_parity(&programs, &dup_est.encode());
+
+    let mut bad_digest = valid.clone();
+    bad_digest.leaves[1].assumed[0].digest[0] ^= 1;
+    check_parity(&programs, &bad_digest.encode());
+
+    let mut dup_assumed = valid.clone();
+    dup_assumed.leaves[1].assumed.push(ListEntry {
+        key: k1.clone(),
+        digest: [0xa1; 32],
+    });
+    check_parity(&programs, &dup_assumed.encode());
+
+    let mut missing_assumed = valid.clone();
+    missing_assumed.leaves[1].assumed[0].key = name_key_of_str("Priv.unknown");
+    check_parity(&programs, &missing_assumed.encode());
+
+    let mut no_target = valid.clone();
+    no_target.leaves[1].target = None;
+    check_parity(&programs, &no_target.encode());
+
+    let mut wrong_target_idx = valid.clone();
+    wrong_target_idx.leaves[1].target = Some(TargetReport {
+        index: 1,
+        statement_digest: [0x55; 32],
+    });
+    check_parity(&programs, &wrong_target_idx.encode());
+
+    let mut empty_est = valid.clone();
+    empty_est.leaves[0].established.clear();
+    check_parity(&programs, &empty_est.encode());
+}

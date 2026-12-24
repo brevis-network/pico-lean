@@ -321,27 +321,23 @@ def recompute(env, record, args, work, fetched, diffs, compare=True):
             run(["lake", "exe", "cache", "get"], dst, log, env=child_env)
         fetched.add(shared)
 
-    argv = [args.pico_lean, "env-root", "--refresh-env", env["challenge"]]
+    argv = [args.pico_lean, "env-root", "--json", "--refresh-env", env["challenge"]]
     for m in env["public_modules"]:
         argv += ["--public-module", m]
-    out, err = run(argv, dst, log, env=child_env)
-    root = out.strip()
-    if not re.fullmatch(r"0x[0-9a-f]{64}", root):
-        raise Unusable("`pico-lean env-root` printed no root (log: %s)" % log)
-    counts = re.search(r"(\d+) root module\(s\), (\d+) leaves", err)
-    if counts is None:
-        raise Unusable("`pico-lean env-root` printed no leaf count (log: %s)" % log)
-    # The module list is not printed; it is in the cache file env-root has just written.
-    modules = None
-    for f in os.listdir(cache):
-        if f.startswith("env-") and f.endswith(".json"):
-            with open(os.path.join(cache, f)) as fh:
-                modules = json.load(fh).get("modules")
-    if modules is None:
-        raise Unusable("`pico-lean env-root` left no cache file with the module list in %s"
-                       % cache)
+    out, _ = run(argv, dst, log, env=child_env)
+    try:
+        result = json.loads(out)
+        root, modules, leaves = result["root"], result["modules"], result["leaves"]
+        if not re.fullmatch(r"0x[0-9a-f]{64}", root):
+            raise ValueError("invalid root")
+        if not isinstance(modules, list) or not all(isinstance(m, str) for m in modules):
+            raise ValueError("invalid module list")
+        if type(leaves) is not int or leaves < 0:
+            raise ValueError("invalid leaf count")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Unusable("invalid `pico-lean env-root --json` output (log: %s): %s" % (log, exc)) from exc
     result = dict(env, modules=modules, packages=packages, local_sources=found["local_sources"],
-                  leaves=int(counts.group(2)), root=root, command=found["command"])
+                  leaves=leaves, root=root, command=found["command"])
     if compare:
         for field in ("root", "leaves", "modules"):
             if env[field] != result[field]:

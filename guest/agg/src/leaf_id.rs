@@ -3,5 +3,5 @@
 /// writes this file from the leaf ELF before it builds the aggregator, and a test holds it to
 /// the committed leaf ELF.
 pub const LEAF_ID: [u32; 8] = [
-    0x47b07fa0, 0x53c37039, 0x0099867c, 0x6e55c08e, 0x0796a384, 0x786459f1, 0x5821235c, 0x235c2b81,
+    0x708733ed, 0x2e9320d5, 0x1d6ed4e8, 0x116cf22a, 0x085ac1c3, 0x69af16d0, 0x608497b2, 0x44cee2ef,
 ];

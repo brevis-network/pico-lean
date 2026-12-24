@@ -21,21 +21,12 @@ pub const ROW_MARGIN_PERCENT: u64 = 5;
 /// The default budget of guest heap per leaf, as a share of the leaf guest's heap: the allocator
 /// model is an estimate.
 pub const DEFAULT_LEAF_HEAP_PERCENT: u64 = 85;
-/// Guest cycles of a run, from what its native check does: per byte and per request the checks
-/// make of the allocator once type checking has started, and per byte of the binary export the
-/// run loads (reading, decoding and hashing it, and checking its witness). Fitted for the least
-/// mean error on 113 runs of the default guest and the leaf guest in the emulator (5 M to
-/// 18.8 G cycles each); see [`PREDICTION_SPREAD_PERCENT`].
-/// The runs are of the checker as it was before it typed `let` as Lean's kernel does: 33 of the
-/// inputs, run again since, took from 3% fewer to 9% more cycles, and no count
-/// passed the high end of `rows::NANODA_GUEST`.
-///
-/// The checker's use of the allocator stands here for its work. A change of the checker can move
-/// the one and not the other, and then these are to be fitted again:
-/// `prove::tests::the_estimate_follows_the_guest` holds the two together.
-pub const CYCLES_PER_CHECK_BYTE: f64 = 20.5;
+/// Guest cycles estimated from the binary export size and the allocator requests after loading.
+/// The coefficients were recalibrated after the checker began reusing its workspace across
+/// declarations. Reduction-heavy `Eval` and loading-heavy `Str` cover different ends of the fit.
+pub const CYCLES_PER_CHECK_BYTE: f64 = 40.0;
 pub const CYCLES_PER_CHECK_REQUEST: f64 = 0.0;
-pub const CYCLES_PER_EXPORT_BYTE: f64 = 720.0;
+pub const CYCLES_PER_EXPORT_BYTE: f64 = 640.0;
 /// Guest heap a check takes for every byte it holds live at its peak: block sizes are rounded
 /// up and freed blocks of other sizes are not reused.
 pub const CHECK_HEAP_FACTOR: f64 = 1.10;
@@ -43,13 +34,9 @@ pub const CHECK_HEAP_FACTOR: f64 = 1.10;
 /// Fitted on 58 measured leaves of one large proof.
 pub const LOAD_HEAP_PER_EXPORT_BYTE: f64 = 15.0;
 pub const LOAD_HEAP_PER_DECLARATION: f64 = 8_500.0;
-/// How far the guest's true cycles have been from the predicted ones, in percent, over the
-/// runs of the fit: examples and fixtures, `omega` and `simp` proofs, kernel evaluations, and
-/// a theorem over Mathlib. The 9 runs above 1 G cycles that are no kernel evaluation took
-/// 22% to 48% more. Where the kernel computes with large numerals the prediction is too high,
-/// the more so the larger they are: 5.7 to 14.8 times the true cycles at numerals of 100,000
-/// bytes.
-pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-26, 62);
+/// Rounded range of actual cycles relative to the estimate, over the current calibration runs.
+/// Earlier runs on very large numerals fell farther below their estimates.
+pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-55, 50);
 /// The aggregator's run, measured on the aggregator guest: a fixed part, per leaf (one claim,
 /// which the SDK folds into the chain digest in software), and per entry of the lists it walks
 /// (at keys of about 35 bytes; longer keys cost up to twice that).
@@ -961,44 +948,24 @@ pub(crate) mod tests {
         assert_eq!(two[1].estimate.cycles, 200 + 3000 + 500);
     }
 
-    /// Guest runs in the emulator: the bytes of the binary export, the bytes and the requests
-    /// the native check makes of the allocator once type checking has started, and the guest's
-    /// cycles. The first three took a few million cycles. Then fixtures and examples, `Nat.gcd`,
-    /// `omega` and `simp`, structural recursion, lists, and the largest runs of recursion, of
-    /// `simp`, of `omega` and of a theorem over Mathlib (as one leaf and as a single run).
-    const MEASURED: [(u64, u64, u64, u64); 27] = [
-        (901, 17_971, 147, 966_984),
-        (2_361, 16_927, 146, 2_457_763),
-        (3_256, 9_272, 76, 2_776_204),
-        (6_333, 77_792, 569, 5_664_995),
-        (9_654, 524_804, 2_322, 15_313_480),
-        (37_797, 769_528, 3_547, 38_005_610),
-        (37_302, 473_689, 418, 31_795_477),
-        (37_718, 484_970, 211, 39_146_717),
-        (59_799, 636_516, 651, 55_184_656),
-        (66_034, 2_285_896, 1_739, 92_399_448),
-        (60_589, 3_507_747, 225, 141_768_374),
-        (69_375, 3_128_212, 1_716, 129_032_807),
-        (22_316, 7_573_055, 1_281, 182_065_319),
-        (81_265, 4_608_051, 1_567, 227_630_765),
-        (102_616, 24_929_663, 5_991, 787_884_208),
-        (79_821, 25_343_287, 16_976, 822_806_324),
-        (6_612, 28_006_987, 465, 433_343_110),
-        (9_378, 43_547_083, 3_651, 905_592_759),
-        (9_031, 9_486_571, 562, 271_647_987),
-        (10_723, 28_226_739, 1_084, 540_923_162),
-        (9_833, 117_518_396, 2_159, 3_411_173_337),
-        (14_312, 783_963_700, 10_906, 12_021_013_456),
-        (176_999, 168_893_863, 112_602, 5_307_602_381),
-        (755_466, 572_842_655, 118_039, 15_006_394_828),
-        (927_990, 717_160_431, 147_521, 18_765_218_490),
-        (3_827_515, 356_301_104, 412_282, 13_346_960_390),
-        (5_386_572, 355_939_649, 412_210, 14_010_170_482),
+    /// Current default-guest runs in the emulator at 2^23: binary export bytes, allocator bytes
+    /// and requests after loading, and actual cycles.
+    const MEASURED: [(u64, u64, u64, u64); 13] = [
+        (901, 12_975, 105, 843_893),             // quick
+        (66_034, 1_799_844, 1_184, 81_637_227),  // sum-list-reverse
+        (1_368, 705_008, 1_468, 42_161_379),     // Eval
+        (28_950, 5_552, 49, 15_558_472),         // Str
+        (3_163, 186_388, 1_652, 5_036_762),      // Chain
+        (1_241, 19_736, 224, 990_914),           // Unfold
+        (1_247, 19_736, 224, 990_933),           // UnfoldDef
+        (17_161, 10_101, 71, 10_631_338),        // nat_gcd
+        (2_009, 26_565, 268, 1_863_069),         // proj_family
+        (9_031, 9_450_067, 346, 254_376_893),    // long_list
+        (5_296, 14_691_743, 285, 274_392_867),   // deep_term
+        (4_279, 38_187, 278, 3_575_743),         // private_structure
+        (69_375, 2_029_660, 1_112, 113_860_894), // wf_private
     ];
-    /// The most a run of a few million cycles has taken over its prediction, in percent.
-    const SMALL_RUNS_PERCENT: f64 = 28.0;
-    /// Runs whose work is arithmetic on numerals of 512 to 100,000 bytes: modular squarings,
-    /// halvings, xors, additions and `Nat.land`.
+    /// Historical runs of Lean's natural-number arithmetic on large literals.
     const LARGE_NUMERALS: [(u64, u64, u64, u64); 7] = [
         (12_217, 3_815_916, 3_114, 82_208_375),
         (10_903, 17_713_996, 4_248, 246_651_047),
@@ -1017,14 +984,9 @@ pub(crate) mod tests {
         };
         for run in MEASURED {
             let percent = over(run);
-            // Runs of a few million cycles have a part the model does not see.
-            let more = if run.3 < 5_000_000 {
-                SMALL_RUNS_PERCENT
-            } else {
-                PREDICTION_SPREAD_PERCENT.1 as f64
-            };
             assert!(
-                PREDICTION_SPREAD_PERCENT.0 as f64 <= percent && percent <= more,
+                PREDICTION_SPREAD_PERCENT.0 as f64 <= percent
+                    && percent <= PREDICTION_SPREAD_PERCENT.1 as f64,
                 "{} cycles: {percent:.1}% over the prediction",
                 run.3
             );

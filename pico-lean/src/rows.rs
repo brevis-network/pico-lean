@@ -66,7 +66,7 @@ pub fn percent(count: u64, limit: u64) -> String {
 #[derive(Clone, Copy, Debug)]
 pub struct Model {
     /// Units per million predicted cycles at chunks of 2^23 instructions: the lowest and the
-    /// highest over the measured runs, each moved a tenth outwards.
+    /// highest over the measured runs, with margin.
     pub per_million_cycles: (f64, f64),
     /// The same at chunks of 2^22 instructions, which end sooner and take other shapes.
     pub per_million_cycles_small_chunks: (f64, f64),
@@ -75,17 +75,13 @@ pub struct Model {
     pub fixed: u64,
 }
 
-/// The default guest and the leaf guest (nanoda), from the native check's figures and the exact
-/// counts of their runs. At 2^23, 64 runs of 49M to 18.8G cycles took 97 to 269 units per
-/// million predicted cycles. At 2^22, 16 runs of 49M to 1.0G cycles took 148 to 355. Only the
-/// high end holds a run that computes with numerals of 1,000 bytes and more: its cycles are
-/// predicted too high (`cutter::PREDICTION_SPREAD_PERCENT`), and such runs took as few as 10 and
-/// 18 units. The guest of `--checker both` keeps to the same band by its own native check, which
-/// makes the requests of both checkers: 13 runs of 95M to 0.9G cycles took 100 to 156 units at
-/// 2^23 and 106 to 214 at 2^22.
+/// The conservative range for nanoda and leaf runs in the emulator. The upper bounds retain
+/// the earlier calibration's margin and are checked against current default-guest runs at both
+/// chunk sizes. The lower bounds allow for the recalibrated cycle estimate of reduction-heavy
+/// runs. Very large numeral arithmetic can take fewer rows than the lower estimate.
 pub const NANODA_GUEST: Model = Model {
-    per_million_cycles: (87.0, 296.0),
-    per_million_cycles_small_chunks: (133.0, 391.0),
+    per_million_cycles: (60.0, 296.0),
+    per_million_cycles_small_chunks: (85.0, 391.0),
     fixed: 3000,
 };
 
@@ -190,10 +186,9 @@ pub(crate) fn emulator_opts(chunk_size: u32) -> EmulatorOpts {
 /// of the global row count.
 ///
 /// Pico's SDK hands back no records, so this drives the VM itself, on one interpreter: it makes
-/// the records the prover's emulation makes, and it waits while `counters` threads shape the
-/// records it has handed on, so the run never holds more than `counters` of them and the one
-/// it waits to hand on. Shaping a record costs about as much as emulating it, which makes this
-/// run several times slower than `execute_chunked`.
+/// the records the prover's emulation makes, buffers up to `counters` records, and hands records
+/// to `counters` shaping threads. The run can hold those two sets of records and the one waiting
+/// to enter the buffer. Shaping a record costs about as much as emulating it.
 ///
 /// `stop_over`: a limit after which nothing more is wanted of the run. Once the records
 /// counted so far add up to more, the emulation is stopped and the result is not `complete`.
@@ -449,6 +444,7 @@ mod tests {
             (163_800_000, 1, 24_592),
             (131_900_000, 3, 33_666),
             (578_500_000, 12, 59_224),
+            (591_059_160, 13, 38_536), // Current guest, deep_term.
             (1_166_600_000, 1, 130_848),
             (16_081_600_000, 13, 1_563_840),
             (2_416_200_000, 13, 447_184),
@@ -466,6 +462,7 @@ mod tests {
             (199_500_000, 8, 54_112),
             (131_900_000, 3, 46_434),
             (578_500_000, 12, 85_688),
+            (591_059_160, 13, 54_616), // Current guest, deep_term.
             (1_166_600_000, 1, 183_584),
         ],
     ];

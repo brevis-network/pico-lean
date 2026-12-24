@@ -41,9 +41,10 @@ pub mod faults {
         let forged: std::collections::HashSet<Vec<u8>> =
             leaves.iter().map(|l| l.key.clone()).collect();
         leaves.extend(
-            env.leaves()?
-                .into_iter()
-                .filter(|l| !forged.contains(&l.key)),
+            env.leaves
+                .iter()
+                .filter(|leaf| !forged.contains(&leaf.key))
+                .cloned(),
         );
         Ok(Some(
             PublicEnvTree::new(leaves).map_err(|e| anyhow::anyhow!("forge-env: {e}"))?,

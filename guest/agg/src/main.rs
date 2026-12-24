@@ -18,7 +18,7 @@ mod leaf_id;
 
 use leaf_id::LEAF_ID;
 use pico_lean_statement::{
-    aggregate, checker_id_split, decode_agg_request, leaf_id_is_canonical, LeafProgram,
+    aggregate_raw, checker_id_split, leaf_id_is_canonical, LeafProgram,
 };
 use pico_sdk::{
     io::{commit_bytes, read_vec},
@@ -39,9 +39,9 @@ pub fn main() {
         checker_id: checker_id_split(),
     }];
 
-    let request = decode_agg_request(&read_vec()).unwrap_or_else(|e| panic!("{e}"));
+    let raw = read_vec();
 
-    match aggregate(&programs, &request) {
+    match aggregate_raw(&programs, &raw) {
         Ok(aggregated) => {
             for claim in &aggregated.claims {
                 verify_pico_proof(&claim.leaf_id, &claim.record_digest);
