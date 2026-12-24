@@ -479,14 +479,10 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                 wrap.is_some(),
             );
         }
-        match (mode, too_large) {
-            (SplitMode::Auto, reason) => split_reason = reason,
-            // Not refused: the estimate of the rows is a band, and only its high end is over.
-            (SplitMode::Never, Some(reason)) => eprintln!(
-                "WARNING: {reason}, and --split never proves in one run or not at all: such a \
-                 proof fails only at its end. Pass --split auto to prove it in several parts"
-            ),
-            _ => {}
+        let (reason, warning) = split_decision(mode, too_large);
+        split_reason = reason;
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
         }
     } else {
         eprintln!(
@@ -1104,6 +1100,27 @@ fn explain_refusal(e: anyhow::Error, r: &Refused<'_>, sealed: bool) -> anyhow::E
 const DEF_OF_A_PROPOSITION: &str = "Lean's linter warns about a `def` whose type is a \
     proposition; `set_option linter.defProp false` silences the warning.";
 
+/// What `--split` makes of the precheck's answer on one run: the reason the proof is made in
+/// several parts, or the warning for a proof that may not fit one run and is not allowed
+/// several.
+fn split_decision(
+    mode: SplitMode,
+    too_large: Option<&'static str>,
+) -> (Option<&'static str>, Option<String>) {
+    match (mode, too_large) {
+        (SplitMode::Auto, reason) => (reason, None),
+        // Not refused: the estimate of the rows is a band, and only its high end is over.
+        (SplitMode::Never, Some(reason)) => (
+            None,
+            Some(format!(
+                "WARNING: {reason}, and --split never proves in one run or not at all: such a \
+                 proof fails only at its end. Pass --split auto to prove it in several parts"
+            )),
+        ),
+        _ => (None, None),
+    }
+}
+
 /// Under `--split auto`: why the proof is checked in several parts, or `None` when one run of
 /// the guest fits: the check stays within the guest's heap, and even the high end of the
 /// estimate of its global rows is within the limit of one proof.
@@ -1329,6 +1346,64 @@ mod tests {
         assert!(super::one_run_does_not_fit(&Outcome::OutOfHeap, 0, 23)
             .unwrap()
             .contains("heap"));
+    }
+
+    /// `auto` splits a proof that one run may not hold; `never` proves it in one run and says
+    /// what that risks; a proof that fits is neither split nor warned about.
+    #[test]
+    fn split_never_warns_where_auto_would_split() {
+        use super::{split_decision, SplitMode};
+        let reason = "the global rows of one run may not fit one proof";
+        assert_eq!(
+            split_decision(SplitMode::Auto, Some(reason)),
+            (Some(reason), None)
+        );
+        let (split, warning) = split_decision(SplitMode::Never, Some(reason));
+        assert_eq!(split, None);
+        let warning = warning.expect("a warning");
+        assert!(warning.starts_with("WARNING: "), "{warning}");
+        assert!(
+            warning.contains(reason) && warning.contains("--split never"),
+            "{warning}"
+        );
+        for mode in [SplitMode::Auto, SplitMode::Never, SplitMode::Always] {
+            assert_eq!(split_decision(mode, None), (None, None));
+        }
+    }
+
+    /// A proof in several parts whose committed bytes are not the expected statement writes
+    /// nothing to `public/`, and is refused for that before the proof is looked at.
+    #[test]
+    fn a_split_that_commits_another_statement_writes_no_public_file() {
+        use crate::{
+            layout::Layout,
+            splitprove::AggregatorProof,
+            stmt::{self, PublicStatement},
+        };
+        let statement = |target: &str| PublicStatement {
+            format_version: stmt::FORMAT_VERSION,
+            checker_id: [1; 32],
+            lean_export_format: "3.1.0".into(),
+            target: target.into(),
+            statement_digest: [2; 32],
+            public_env_root: [3; 32],
+            axiom_whitelist_digest: [4; 32],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let out = Layout::new(tmp.path());
+        out.create().unwrap();
+        let proof = AggregatorProof {
+            envelope: vec![],
+            vk_bundle: vec![],
+            committed: statement("Foo.other").encode(),
+        };
+        let e = super::finish_split(&out, &proof, &statement("Foo.t"), 2).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("a statement other than the challenge's"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_dir(&out.public).unwrap().count(), 0);
     }
 
     #[test]
