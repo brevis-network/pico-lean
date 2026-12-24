@@ -229,12 +229,14 @@ All under `examples/`. Each is a lake project with `Challenge.lean` and `MyProof
 | `sum-list-reverse` | `Bar.sumList_reverse` | Lean core | A public definition shared through `Defs.lean`, private lemmas, `decide` |
 | `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost` | EthLib, Mathlib | One procedure of at most 7 scalar-field operations returns the private key from any two valid ECDSA signatures that share a nonce and sign different message hashes. The procedure model `Prog`, with its value and cost, is public in `Defs.lean`, so the verifier needs that file too |
 | `elliptic-logarithm-search` | `elliptic_logarithm_search` | an 880-module development, Mathlib | The privacy axis at scale: one agreed statement from a public module, proved by the development's 879 other modules (13,951 private declarations), which take no part in the verification. Proved in several leaves on 8 GPUs; no proof ships |
+| `ecdlp-sqrt12-search` | `ecdlp_sqrt12_search` | a 547-module development, Mathlib | The privacy axis at scale: one agreed statement, proved by a development of which 50 modules reach the verifier and 497, with the 19,821 private declarations the proof used at `d50aa7a`, stay with the prover. Planned in several parts (163 leaves, by the earlier estimate); no proof ships yet |
 
 `quick` and `sum-list-reverse` ship a proof of their theorem in `proof/public/`, which
 [VERIFYING.md](VERIFYING.md) verifies without proving anything. Only the examples that depend on
 Lean core alone ship a proof: every change of the guest program makes them again, and those two are
 cheap to remake. An example with external dependencies, such as `ethlib-nonce-reuse`, comes as
-source only, with a README that says how to prove and verify it.
+source only, with a README that says how to prove and verify it. `ecdlp-sqrt12-search` ships none
+yet; its README says how it is run.
 
 `ethlib-nonce-reuse` downloads Mathlib's prebuilt files: run `lake exe cache get` in the example
 first (about 9 GB of disk). Only the ~40 EthLib modules it imports are then built from source, in
@@ -260,6 +262,7 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | `sum-list-reverse` | 81.6M (10) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 | `elliptic-logarithm-search` | 208.5G (24,938), in 20 leaves (its README) | - | 8 GPUs: ~3 h 44 min end to end, 75 GiB host (its README) | 16 s, 2.9 GB |
+| `ecdlp-sqrt12-search` | 939G (117,419) predicted, as 163 leaves, by the estimate before it was fitted to this checker (its README) | - | - | - |
 
 Machines: CPU on a 124-core x86 server, except where a 192-core one is named, at concurrency 4
 (the default only from 284 GiB of RAM; see [Memory](docs/gpu-and-memory.md#memory)); GPU on an RTX
