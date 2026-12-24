@@ -17,7 +17,7 @@ W=${W:-$PWD/split-work}
 mkdir -p "$W"
 FAILS=0
 SKIPS=0
-PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero|harmless'
+PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero|harmless|spin_many'
 
 record() { # id ok note
   local verdict=PASS
@@ -623,6 +623,43 @@ ok=0
   grep -q "^error: one run does not hold this proof: .* its count in the emulator is $NB units" "$D/stderr" &&
   grep -q 'there is no leaf program for the second checker' "$D/stderr" && ok=1
 record SP40 $ok "counted rc=$r1 rows=$NB (default guest $N); one unit under: rc=$RC"
+
+# SP43 and SP44: a declaration whose own check needs more than the guest's whole heap
+# (`spin_many` of fixtures/lean/Big: the kernel evaluates 600000 steps of a recursion). No cut
+# helps there, so it is refused as that: by the default at once, without a check in several
+# parts, and by `--split always` in the profile, which stops at the declaration and does not
+# run to the precheck's timeout. The refusal does not name the declaration (SP8): a private
+# file does, and so does the prompt for a coding agent, which has this command's dry run.
+B=$W/Big; rm -rf "$B"; cp -r "$HERE/fixtures/lean/Big" "$B"
+alone() { # <id> <prove args...>: `prove --execute-only` of that theorem; sets RC and SECS
+  D=$W/$1; rm -rf "$D"; mkdir -p "$D"; shift
+  local t0=$SECONDS
+  (cd "$B" && "$PL" prove MyProof.lean --theorem Big.main --challenge Challenge.lean \
+      --out "$D/out" --execute-only --precheck-timeout 600 "$@") >"$D/stdout" 2>"$D/stderr"; RC=$?
+  SECS=$((SECONDS - t0))
+}
+ALONE='^error: the guest would run out of heap on one declaration alone: its check needs at least [0-9]+ MiB of guest heap by itself, and the guest has [0-9]+ MiB\. Making the proof in several parts does not help'
+prompted() { # <the command's --split, if any>: the lines after the error, and the prompt
+  grep -q '^what to do: rewrite the proof of that declaration only' "$D/stderr" &&
+    grep -q "^prompt: $D/out/private/agent-prompt.txt holds a prompt" "$D/stderr" &&
+    "$PL" prompt "$D/out" >"$D/prompt" 2>/dev/null &&
+    grep -q 'stopped at: `Big.spin_many' "$D/prompt" &&
+    grep -q -- "--out $D/out --precheck-timeout 600$1 --execute-only" "$D/prompt"
+}
+alone SP43
+ok=0
+[[ $RC == 1 && ! -e $D/out/private/split && ! -e $D/out/public/committed.bin ]] &&
+  grep -qE "$ALONE" "$D/stderr" && ! grep -q '^choice: ' "$D/stderr" &&
+  grep -q 'spin_many' "$D/out/private/refused-declaration.log" && prompted "" && ok=1
+record SP43 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
+alone SP44 --split always
+ok=0
+[[ $RC == 1 && $SECS -lt 600 && ! -e $D/out/public/committed.bin ]] &&
+  grep -qE "$ALONE" "$D/stderr" &&
+  grep -q 'the declaration is named in .*failure.log (private)' "$D/stderr" &&
+  grep -q 'spin_many' "$D/out/private/split/failure.log" && prompted " --split always" &&
+  ! grep -q 'timed out' "$D/stderr" && ok=1
+record SP44 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
 
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""

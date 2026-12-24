@@ -316,11 +316,8 @@ it with `NO_SKIP=1`, which makes such a case fail.
 | SP40 | `--checker both` with the band given, then with the limit one unit under its count | examples/quick | counted with its own guest (another program digest and another count than SP35's); one unit under, refused with the figure |
 | SP41 | `--split never` with the limit at 1, so that even the low end of the estimate is over it | examples/sum-list-reverse | not refused on the estimate: counted, the count stopped after a few of the run's chunks (`stopped_over=1` in the kept count), refused with what was counted |
 | SP42 | `--checker both` with no fault | examples/quick | one run on the estimate, no count |
-
-The refusal of one declaration alone, whose own check needs more than the guest's whole heap
-(no cut helps, so the default refuses at once and `--split always` stops in the profile), has
-no case: the declaration it had, `Features.have_rfl_big`, is accepted since nanoda types `let`
-as Lean's kernel does, and no proof Lean accepts is known to need that much heap in the guest.
+| SP43 | `prove --execute-only` on a theorem with one declaration whose own check needs more than the guest's whole heap | fixtures/lean/Big (`spin_many`: the kernel evaluates 600000 steps of a recursion) | refused at once as "one declaration alone", with the two figures; no check in several parts; the declaration named in `private/refused-declaration.log` and in the prompt `pico-lean prompt` prints, which has the command's dry run; the `what to do:` and `prompt:` lines after the error |
+| SP44 | the same with `--split always` | fixtures/lean/Big (`spin_many`) | the profile stops at that declaration and does not run to the precheck's timeout; the same message and lines; the declaration named in `private/split/failure.log` and in the prompt, whose dry run has `--split always` |
 
 ## Split proofs (proved)
 
