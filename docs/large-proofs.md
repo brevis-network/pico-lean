@@ -48,6 +48,12 @@ a machine without the project. Each says first what the stored split is for (`th
 stored here is for ..., statement digest 0x...`); `pico-lean statement Challenge.lean
 --theorem NAME` prints the digest of the Challenge as it is now.
 
+The aggregator's proof is kept under `out/private/release/` from the moment it is made until
+it is in `public/` (see [Prover](prover-reference.md#prover)). If its release fails, in `prove`
+or in `aggregate`, `aggregate` run again releases the kept proof without proving: it holds it
+to the statement of the stored split, as it holds a proof it makes itself. `prove` is not the
+command for that: it is refused while the leaf proofs are stored.
+
 One `pico-lean` at a time works on an output directory. `prove` and `aggregate` hold it alone;
 several `prove-leaf` share it, each proving other leaves: a leaf that another run is proving
 is skipped, with a line. A run that cannot have the directory is refused at once and changes

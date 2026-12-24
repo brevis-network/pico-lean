@@ -10,6 +10,7 @@ mod exclusive;
 mod gnark_build;
 mod groth16;
 mod heapsim;
+mod kept;
 mod layout;
 mod leaf;
 mod lean;

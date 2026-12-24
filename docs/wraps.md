@@ -71,8 +71,14 @@ the agreed circuit and whitelist from a reviewed multi-party setup. This project
 no production keys. Keep `--vkey` (the guest program id) pinned independently as well.
 
 Send only `public/`, containing `proof.data`, `committed.bin` and the informational
-`statement.json`. The wrap files live in a temporary directory under `private/` and gnark's
-proving log stays there. The verifier constructs its own gnark inputs from the pinned guest
+`statement.json`. Pico writes the wrap's input, the wrap circuit and its witness, into
+`private/release/`; gnark runs on a copy of it in a temporary directory under `private/`, and
+its proving log stays there. The witness is the proof the wrap hides. It is kept until the
+wrapped proof is in `public/` and removed then. If the gnark step fails it stays, and the same
+command, run again, wraps it without proving again (a `--setup` that failed before it wrote a
+key leaves no key directory behind, so the command can be repeated as it is). The kept input
+serves either wrap: a run whose PLONK prover was killed for want of memory can be run again
+with `--groth16` and Groth16 keys. The verifier constructs its own gnark inputs from the pinned guest
 id and committed bytes, verifies the proof, then checks those bytes against its own Lean
 statement. No mode falls back to another.
 

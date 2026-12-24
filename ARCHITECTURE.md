@@ -174,14 +174,25 @@ expected statement.
    PLONK wrap the backend is asked whether its prover makes zero-knowledge proofs
    (`plonk::require_plonk`), when the run is prepared and again just before gnark is given the
    witness.
-8. **Check what is handed over** (`prove::release`, `Layout::require_exactly`): one last step
-   for a proof made in one run and for the aggregator's.
+8. **Keep, check and hand over** (`kept::save`, `prove::release`, `Layout::publish`): one last
+   step for a proof made in one run and for the aggregator's. The fresh proof is first put on
+   disk, under `private/release/` (for a wrap: gnark's input), and released from there. The
+   checks that are a verdict on the proof itself come first (`prove::verdict`: the committed
+   statement, the aggregator's program id, `verify_compress`); a proof that fails one is not
+   kept. Then the gnark step of a wrap and the public files. A failure there leaves the proof
+   kept, and the error says where it is and what releases it.
    `public/` was empty when the run began, after the files of an earlier run were removed
-   (`Layout::require_empty_public`), each file was created
-   there, never written into an existing one (`Layout::write_public`), and it must now hold
-   exactly those files, with the bytes the run wrote. Building the Challenge runs its code on
-   the prover's machine in between, and that code can write files; whatever is in `public/` is
+   (`Layout::require_empty_public`). The run's files are
+   written into a new directory under `private/` (`Layout::write_public`), which is moved into
+   place as `public/` (`Layout::publish`); what stood there is moved under `private/` first,
+   and named in a warning if it was not an empty directory. `public/` must then hold exactly
+   the run's files, with the bytes the run wrote. Building the Challenge runs its code on the
+   prover's machine in between, and that code can write files; whatever is in `public/` is
    what the prover sends. The check runs once: a program left running can still write after it.
+   A later run of the same command finds a kept proof where it would start proving
+   (`prove::release_kept`) and releases it instead, if it is a proof of exactly what is asked
+   then: the kind of proof asked for, the expected statement, the program asked for, and for a
+   COMPRESS proof `verify_compress`. Anything else that is kept is removed there, with a line.
    `aggregate` starts on `public/` as `prove` does, in a directory that holds a stored split
    (`prove::start_on_public`): it removes the files an earlier run of this tool left, whichever
    they are, and the staging of a killed wrap, and then requires `public/` to be empty. What
@@ -588,7 +599,9 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | `public/statement.json` | all | informational JSON; never read by `verify` |
 | `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700; `prove-leaf` and `aggregate` set the mode again, and `private/split/` and each leaf's directory are made with it) |
 | `private/agent-prompt.txt` | all | after a refused `prove` whose kind has one: the prompt for a coding agent, filled in for the command; it names the declaration the check stopped at, where the tool knows it |
-| `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
+| `private/release/` | all | a finished proof from the moment it is made until it is in `public/`: the COMPRESS proof, or gnark's input for a wrap, with the bundle and the committed bytes. Removed when the proof is released; what a failed release leaves is released or removed by the next run of the command |
+| `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with a copy of the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
+| `private/public-new-*`, `private/public-replaced-*` | all | the directory a run's public files are written into before it is moved into place as `public/`; and what stood in the place of `public/` at that moment, if it was not an empty directory. Both removed by the next run |
 
 ## What is public, what is private
 

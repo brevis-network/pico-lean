@@ -86,6 +86,8 @@ kinds! {
     Locked,
     /// The guest refused its input, or Pico did not make the proof.
     GuestOrProver,
+    /// The proof was made, and what came after it failed: the proof is kept.
+    ProofKept,
     /// The command line, the environment or the build of this binary rules the run out.
     Usage,
     /// Any other error.
@@ -152,6 +154,7 @@ impl Kind {
             | Kind::Timeout
             | Kind::LeafProofsKept
             | Kind::Locked
+            | Kind::ProofKept
             | Kind::Usage
             | Kind::Other => return None,
         })
@@ -192,6 +195,7 @@ impl Kind {
             Kind::LeafProofsKept => "holds the proof of … leaf(s) from an earlier run `` |",
             Kind::Locked => "| `another pico-lean is working on this output directory` |",
             Kind::GuestOrProver => "| `the guest rejected the input or proving failed: …",
+            Kind::ProofKept => "then `The proof itself was made, and is kept in",
             Kind::Other => "**Any other refusal**",
             Kind::Usage => return None,
         })
@@ -675,7 +679,8 @@ mod tests {
                 Kind::OneRunOnly,
                 Kind::Timeout,
                 Kind::LeafProofsKept,
-                Kind::Locked
+                Kind::Locked,
+                Kind::ProofKept
             ]
         );
     }

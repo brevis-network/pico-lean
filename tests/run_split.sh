@@ -681,7 +681,14 @@ if with SP45 forget; then
     python3 -I -c 'import json,sys; print(json.load(sys.stdin)["statement_digest"])' 2>/dev/null; }
   again "" --split always; r1=$?
   d1=$(stored)
-  "$PL" prove-leaf "$D/out" --execute-only >"$D/stdout-leaf1" 2>"$D/stderr-leaf1"; l1=$?
+  # `prove-leaf` removes nothing of what a `prove` removes or `aggregate` releases, also when
+  # another `pico-lean` started it as the worker of one card: here a kept proof and a prompt.
+  mkdir "$D/out/private/release"; echo kept >"$D/out/private/release/state.json"
+  echo prompt >"$D/out/private/agent-prompt.txt"
+  PICO_LEAN_LEAF_WORKER=1 "$PL" prove-leaf "$D/out" --execute-only >"$D/stdout-leaf1" 2>"$D/stderr-leaf1"; l1=$?
+  left1=0
+  [[ $(stored) == "$d1" && $(cat "$D/out/private/release/state.json") == kept &&
+     $(cat "$D/out/private/agent-prompt.txt") == prompt ]] && left1=1
   (cd "$D" && "$PL" prove nowhere/MyProof.lean --theorem $QT --challenge nowhere/Challenge.lean \
       --out "$D/out" --execute-only) >"$D/stdout-lost" 2>"$D/stderr-lost"; r0=$?
   kept0=0; [[ $(stored) == "$d1" ]] && kept0=1
@@ -709,13 +716,13 @@ PY
   again 4 --split always; r4=$?
   gone4=0; [[ ! -e $D/out/private/split ]] && gone4=1
   ok=0
-  [[ $r1 == 0 && $l1 == 0 && -n $d1 && $r0 == 1 && $kept0 == 1 && $r2 == 0 && $gone2 == 1 && $l2 == 1 && $a2 == 1 &&
+  [[ $r1 == 0 && $l1 == 0 && $left1 == 1 && -n $d1 && $r0 == 1 && $kept0 == 1 && $r2 == 0 && $gone2 == 1 && $l2 == 1 && $a2 == 1 &&
      $r3 == 0 && -n $d3 && $d3 != "$d1" && $r4 == 1 && $gone4 == 1 ]] &&
     grep -qF "the split stored here is for \`$QT\`, statement digest $d1" "$D/stderr-leaf1" &&
     grep -q "matches the challenge's: true" "$D/stdout2" &&
     grep -q 'no checked split here' "$D/stderr-leaf2" && grep -q 'no checked split here' "$D/stderr-agg2" &&
     grep -q 'lake build' "$D/stderr4" && ok=1
-  record SP45 $ok "stored rc=$r1, prove-leaf rc=$l1; after a prove without its project (rc=$r0): split kept=$kept0; after a prove of the changed statement (rc=$r2): split gone=$gone2, prove-leaf rc=$l2, aggregate rc=$a2; after a refused prove (rc=$r4): gone=$gone4"
+  record SP45 $ok "stored rc=$r1, prove-leaf rc=$l1 (as a card's worker; split, kept proof and prompt left=$left1); after a prove without its project (rc=$r0): split kept=$kept0; after a prove of the changed statement (rc=$r2): split gone=$gone2, prove-leaf rc=$l2, aggregate rc=$a2; after a refused prove (rc=$r4): gone=$gone4"
 fi
 
 # SP8: no private name on the terminal in any of the runs above.

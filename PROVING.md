@@ -198,6 +198,12 @@ forward them either. A proof made in several parts ends with
 ``proved `Foo.my_add_comm` in N leaf proof(s) and an aggregator proof`` instead, and its `vkey:`
 line is the aggregator program's id (section 5).
 
+A run that fails after the proof was made, because the output directory could not be written
+or the gnark step of a wrap failed, has not lost the proof. The error says that it is kept
+under `out/private/release`, and the same command, run again, releases it in seconds instead
+of proving again; for a proof made in several parts that command is `pico-lean aggregate out`
+(section 5; [Prover](docs/prover-reference.md#prover)).
+
 ## 4. Hand it over
 
 Send `out/public`. The verifier runs, in their own project with their own `Challenge.lean`:
@@ -244,7 +250,9 @@ on with the two steps `prove` is made of (repeating `prove` on a directory that 
 proofs is refused, because it would remove them). A run that stopped before that has stored no
 plan: run `prove` again. A plan is the plan of the last `prove` on the directory: every `prove`
 removes the one an earlier run stored, as soon as it has found its project, and the two
-commands say which theorem and statement the plan they work on is for.
+commands say which theorem and statement the plan they work on is for. An aggregator proof
+that was made and could not be released is kept like the proof of one run (section 3), and
+`pico-lean aggregate out` releases it.
 
 ```sh
 pico-lean prove-leaf out     # every leaf that has no proof yet
@@ -270,8 +278,8 @@ machine counts it again ([Proofs too large for one run](docs/large-proofs.md#pro
 
 ## 6. When `prove` stops
 
-Each of these ends `prove` with `error: …` and without a proof, and none is decided on an
-estimate. A refusal does not name a declaration on the terminal: where the tool knows which
+Each of these ends `prove` with `error: …` and with no proof in `out/public`, and none is
+decided on an estimate. A refusal does not name a declaration on the terminal: where the tool knows which
 one is at fault, the message names a file under `out/private` that holds its name.
 
 After the error, `prove` says what to do next, in up to three lines: `what to do: …`, one
@@ -296,11 +304,12 @@ section; and `prompt: …`, where it has written a prompt for a coding agent (be
 | `` `…/private/split` holds the proof of … leaf(s) from an earlier run `` | `prove` was repeated on a directory with leaf proofs | `pico-lean prove-leaf`, then `aggregate` (section 5) |
 | `another pico-lean is working on this output directory` | one `prove` or `aggregate` at a time works on a directory | wait for it, or give another `--out` |
 | `the guest rejected the input or proving failed: … (guest output in out/private/prove.log, private)` | the guest's own run, or Pico's prover, stopped on something the native check does not see; the log has the reason | read the log |
+| an error, then `The proof itself was made, and is kept in out/private/release (private)` | the proof was made, and what came after it failed: the gnark step of a wrap, or the writing of `out/public` | remove the cause the first line names, then run the same command again: it releases the kept proof in seconds, without proving again (after a `prove` in several parts: `pico-lean aggregate out`) |
 
 **Any other refusal** ends with the `guide:` line alone. Most are about the command, the
 machine or the output directory rather than the proof: a missing toolchain, files in
 `out/public` that are not a proof's, a stored split that `prove-leaf` or `aggregate` cannot go
-on with (section 5). Where there is something to do, the error's own words say it. An option
+on with, or none because a later `prove` removed it (section 5). Where there is something to do, the error's own words say it. An option
 that does not go with the run or with this build of `pico-lean` is refused in its own words,
 with no line after them.
 
