@@ -1481,7 +1481,8 @@ impl OneRunRows {
 /// How many times the default guest's global rows the guest of `--checker both` is allowed, on
 /// both ends of the band. A placeholder until that guest's runs are measured: it runs con-ron
 /// and then the whole check of the default guest, about twice the work, and no band is fitted
-/// for it yet. Safely high, so that a run of it anywhere near the limit is counted.
+/// for it yet. Safely high, so that a run of it anywhere near the limit is counted. To be
+/// replaced by a fitted figure with the next fit of the default guest's band.
 const SECOND_GUEST_ROWS_FACTOR: u64 = 3;
 
 /// The band of the estimate of the global rows of one run of the guest of `checker`.

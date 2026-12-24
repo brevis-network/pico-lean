@@ -76,6 +76,11 @@ pub struct Model {
 }
 
 /// The default guest (nanoda), from the precheck's figures and the exact counts of its runs.
+/// These runs were of the checker before its rewrite (`iterative-compact-dag-v1`), and the
+/// constants are to be fitted again on the present one. Until then a band can stand too high
+/// or too low for a run: where it decides alone, that sends a proof to a count or to several
+/// parts that did not need either, and a single run on the estimate keeps the margin below
+/// the limit.
 /// At 2^23, thirteen runs of 49M to 16.8G cycles took 100 to 238 units per million predicted
 /// cycles. At 2^22, six runs of 9M to 824M cycles took 17% to 37% more units than at 2^23, and
 /// the band is that of 2^23 with its low end raised by 17% and its high end by 37%.

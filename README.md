@@ -427,12 +427,9 @@ Steps, in order:
    settled before anything is proved: on the estimate where it decides, and where it does not,
    by running the guest once in the emulator, which counts them exactly (the three cases are
    in [Proofs too large for one run](#proofs-too-large-for-one-run)). The
-   cycle estimate is a guide, fitted to the default guest: guest runs above five million
-   cycles have taken from 10% fewer to 13% more than predicted, smaller ones up to 19% more,
-   and where the kernel computes with large numerals from less than half to a third more. With
-   `--checker both` it is within 12% from 35M cycles up and up to 65% too high below that, on
-   `quick`, `sum-list-reverse` and the feature proofs, and a proof of several billion cycles
-   costs about 25% more than it shows. `--execute-only`
+   cycle estimate is a guide and decides nothing by itself. It was fitted to the default guest
+   on an earlier version of the checker and is to be fitted again; for `--checker both` it is
+   the default guest's, and that guest does about twice the work. `--execute-only`
    prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
    proved.
@@ -633,8 +630,8 @@ checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced
 ```
 
 **The estimate plans, the emulator decides.** The global rows of a run follow from the shapes
-of its chunks, and no figure the native check gives bounds them: per million cycles they have
-been measured from about 100 to over 300 units, and the cycle prediction has an error of its
+of its chunks, and no figure the native check gives bounds them: per million cycles they
+differ severalfold from one proof to another, and the cycle prediction has an error of its
 own. So the plan's figures are estimates, and nothing is refused on them: not on the rows, and
 not on the heap, which the leaf's own check under the heap model settles (step 4). The count
 of step 5 is Pico's own. It is exact for the leaf program, the input, the chunk size
