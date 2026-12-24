@@ -146,9 +146,9 @@ split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the hig
 5 of 5 leaf input(s) reduced to what their checks look up; 0 refused when reduced
 leaf guests run in the emulator (no proof): 5 of 5
   leaf 1: 9.7M cycles in 2 chunk(s), global rows 3856 of 2076672 (0.2%)
-  leaf 2: 44.7M cycles in 6 chunk(s), global rows 10744 of 2076672 (0.5%)
+  leaf 2: 45.0M cycles in 6 chunk(s), global rows 10744 of 2076672 (0.5%)
   ...
-  the most global rows of a leaf: 0.5% of the limit; cycles from -33.6% to -8.5% against the prediction
+  the most global rows of a leaf: 0.5% of the limit; cycles from -33.4% to -7.9% against the prediction
 ...
 checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced; 5 leaf guest(s) run in the emulator): they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
 ```
