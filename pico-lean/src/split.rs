@@ -789,7 +789,9 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         &a.dir.join("profile.txt"),
         &a.dir.join("profile.log"),
         a.limit,
-    )?;
+        if a.enforce_heap { a.guest_heap } else { 0 },
+    )
+    .map_err(|e| one_declaration_over_heap(e, a))?;
     let children = crate::leaf::Children {
         exe: std::env::current_exe()?,
         root: a.dir.to_path_buf(),
@@ -798,6 +800,29 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         corrupt: a.corrupt_leaf,
     };
     run_profiled(a, &profile, &children)
+}
+
+/// The profile's stop at a declaration whose own check needs more than a leaf's whole heap, as
+/// the split check reports a failure: the message without a name, and the declaration named in
+/// `failure.log` (private). Any other error comes back as it is.
+fn one_declaration_over_heap(e: anyhow::Error, a: &RunArgs<'_>) -> anyhow::Error {
+    let Some(alone) = e.downcast_ref::<crate::precheck::OneDeclarationOverHeap>() else {
+        return e;
+    };
+    let name = alone
+        .at
+        .and_then(|index| crate::leaf::declaration_name(a.guest_export, index));
+    let Some(name) = name else {
+        return e;
+    };
+    let log = a.dir.join("failure.log");
+    match std::fs::write(&log, format!("the declaration: {name}\n")) {
+        Ok(()) => anyhow::anyhow!(
+            "{e}; the declaration is named in {} (private)",
+            log.display()
+        ),
+        Err(_) => e,
+    }
 }
 
 /// [`run`] from the profile of the unsplit check on, with `runner` to check a leaf. The

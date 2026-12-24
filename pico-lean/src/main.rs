@@ -276,6 +276,8 @@ enum Cmd {
         request: PathBuf,
         witness: PathBuf,
         out: PathBuf,
+        /// The heap of the guest that checks a leaf, in bytes; 0 for none.
+        heap: u64,
     },
     #[command(name = "__leaf-precheck", hide = true)]
     LeafPrecheck {
@@ -633,7 +635,8 @@ fn run(cmd: Cmd) -> ExitCode {
             request,
             witness,
             out,
-        } => profile::profile_in_process(&export, &request, &witness, &out),
+            heap,
+        } => profile::profile_in_process(&export, &request, &witness, &out, heap),
         Cmd::LeafPrecheck { dir, heap_limit } => leaf::check_in_process(&dir, heap_limit),
         Cmd::LeafEmulate {
             dir,
