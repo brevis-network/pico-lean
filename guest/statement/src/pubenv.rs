@@ -404,6 +404,9 @@ enum SlicerLine {
     },
 }
 
+/// The references one line of the export makes, each a table and an id in it.
+type Refs = Vec<(Tab, u64)>;
+
 /// Pre-indexed guest export for cutting many leaves of one `--split` proof without re-parsing
 /// `guest_export`, re-running [`Analysis::new`], or re-parsing each rewritten leaf in
 /// [`build_leaf_witness`] on every leaf.
@@ -418,8 +421,8 @@ pub struct LeafSlicer<'a> {
     deps_with_proof: Vec<(Vec<usize>, bool)>,
     meta_line: Vec<u8>,
     lines: Vec<SlicerLine>,
-    dense_refs: Option<[Vec<Vec<(Tab, u64)>>; 3]>,
-    sparse_refs: [HashMap<u64, Vec<(Tab, u64)>>; 3],
+    dense_refs: Option<[Vec<Refs>; 3]>,
+    sparse_refs: [HashMap<u64, Refs>; 3],
 }
 
 impl<'a> LeafSlicer<'a> {

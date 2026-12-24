@@ -99,6 +99,8 @@ pub fn verify_membership(
 }
 
 /// Zero-copy membership verification over a packed 32-byte-aligned `siblings_bytes` slice.
+// The public-unit path passes a proof's fields straight from the witness reader.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_membership_raw(
     root: &Digest32,
     leaf_count: u64,
@@ -115,8 +117,7 @@ pub(crate) fn verify_membership_raw(
     }
     let mut h = leaf_node(key, digest, axioms_ok);
     let mut idx = index;
-    for chunk in siblings_bytes.chunks_exact(32) {
-        let s: &Digest32 = chunk.try_into().unwrap();
+    for s in siblings_bytes.as_chunks::<32>().0 {
         h = if idx & 1 == 0 {
             inner(&h, s)
         } else {

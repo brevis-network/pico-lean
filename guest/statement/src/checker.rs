@@ -222,8 +222,8 @@ where
             }
             // Names the kernel treats specially may only come from the public environment.
             let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
-            for i in 0..index.len() {
-                if !public[i] && kernel.contains(index.key(i)) {
+            for (i, &is_public) in public.iter().enumerate() {
+                if !is_public && kernel.contains(index.key(i)) {
                     return Err(Error::Policy(
                         "a kernel-special name is declared privately".into(),
                     ));
@@ -307,7 +307,7 @@ fn verify_decoded_witness(
         } else {
             None
         };
-        for i in s..e {
+        for (i, is_public) in (s..e).zip(&mut public[s..e]) {
             let k = index.key(i);
             if let Some(ref digest) = digest {
                 let p = pub_proofs
@@ -318,7 +318,7 @@ fn verify_decoded_witness(
                         "a unit claimed public is not a loadable public unit".into(),
                     ));
                 }
-                public[i] = true;
+                *is_public = true;
             } else {
                 let p = priv_proofs
                     .remove(k)
@@ -717,8 +717,8 @@ fn check_leaf_rules_indexed(
         }
     }
     let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
-    for i in 0..index.len() {
-        if class[i] != Class::Public && kernel.contains(index.key(i)) {
+    for (i, c) in class.iter().enumerate().take(index.len()) {
+        if *c != Class::Public && kernel.contains(index.key(i)) {
             return Err(Error::Policy(
                 "a kernel-special name is declared privately".into(),
             ));
@@ -1340,7 +1340,7 @@ fn classify_indexed(
         } else {
             None
         };
-        for i in s..e {
+        for (i, slot) in (s..e).zip(&mut class[s..e]) {
             let k = index.key(i);
             match unit {
                 Class::Public => {
@@ -1371,7 +1371,7 @@ fn classify_indexed(
                     }
                 }
             }
-            class[i] = unit;
+            *slot = unit;
         }
     }
     if !w.public.is_empty() || !w.assumed.is_empty() || !w.established.is_empty() {
@@ -1379,6 +1379,15 @@ fn classify_indexed(
     }
     Ok(class)
 }
+
+/// What the first pass over a leaf's export settles: the class of every declaration, the
+/// target's index and digest, the assumed list, and the private list.
+type LeafClassified = (
+    Vec<Class>,
+    Option<(usize, Digest32)>,
+    Vec<ListEntry>,
+    Vec<Option<ListEntry>>,
+);
 
 fn check_leaf_steps(
     options: &LeafOptions,
@@ -1392,16 +1401,8 @@ fn check_leaf_steps(
     if format != LEAN_EXPORT_FORMAT {
         return Err(Error::Policy("unsupported export format".into()));
     }
-    let (class, target, assumed, mut private) = ef.with_ctx(
-        |ctx| -> Result<
-            (
-                Vec<Class>,
-                Option<(usize, Digest32)>,
-                Vec<ListEntry>,
-                Vec<Option<ListEntry>>,
-            ),
-            Error,
-        > {
+    let (class, target, assumed, mut private) =
+        ef.with_ctx(|ctx| -> Result<LeafClassified, Error> {
             let g_index = GuestIndex::new(&ef, ctx)?;
             let mut digests = GuestDigests::new(&ef, &g_index, ctx);
             observe(CheckEvent::Loaded);
@@ -1452,8 +1453,7 @@ fn check_leaf_steps(
                 })
                 .collect();
             Ok((class, target, assumed, private))
-        },
-    )?;
+        })?;
 
     observe(CheckEvent::Ready);
     // Established: the declarations the checker has run on, in the order it ran.
