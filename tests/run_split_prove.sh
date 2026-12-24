@@ -2,7 +2,7 @@
 # Proofs made in several parts, through the CLI, with real proofs (tests/MATRIX.md, "Split proofs
 # (proved)"): a split proof of examples/quick and its verification, the two steps as commands of
 # their own, and the refusal of leaf proofs the aggregator does not claim. Slow: every case that
-# proves takes minutes on a CPU host, about 45 minutes in all on 64 threads.
+# proves takes minutes on a CPU host, about an hour in all on 64 threads.
 # Prints one line per case: <id> <PASS|FAIL> <note>. Exit status 1 if any case fails.
 #
 # Each wrong leaf proof is given to `aggregate` twice: with pico-lean's own comparison of the
@@ -83,16 +83,69 @@ ok=0
   ! grep -q 'proving' "$W/sv3.stderr" && ok=1
 record SV3 $ok "prove-leaf on a finished run: rc=$RC, $(grep -c 'not proved again' "$W/sv3.stderr") leaf proof(s) found"
 
-# SV4: the unsplit proof of the same theorem commits the same bytes, and is not accepted under
-# the aggregator's id.
+# SV4: the unsplit proof of the same theorem commits the same bytes but for the checker id
+# (bytes 4..36), and is not accepted under the aggregator's id.
 say "SV4: the unsplit proof"
 U=$W/u/out
 prove_quick "$U" --split never "${PROVE[@]}"; rp=$RC
 verify_quick "$U/public" --vkey "$SINGLE"; r1=$RC
 verify_quick "$U/public" --vkey "$AGG"; r2=$RC
+same_but_checker_id() { # <committed A> <committed B>
+  python3 -I - "$1" "$2" <<'PY'
+import sys
+a, b = (open(p, 'rb').read() for p in sys.argv[1:3])
+sys.exit(0 if a[:4] == b[:4] and a[36:] == b[36:] and a[4:36] != b[4:36] else 1)
+PY
+}
 ok=0
-[[ $rp == 0 && $r1 == 0 && $r2 == 3 ]] && cmp -s "$U/public/committed.bin" "$A/public/committed.bin" && ok=1
-record SV4 $ok "unsplit: prove rc=$rp, verify with its own id rc=$r1, with the aggregator's rc=$r2; same committed bytes"
+[[ $rp == 0 && $r1 == 0 && $r2 == 3 ]] &&
+  same_but_checker_id "$U/public/committed.bin" "$A/public/committed.bin" && ok=1
+record SV4 $ok "unsplit: prove rc=$rp, verify with its own id rc=$r1, with the aggregator's rc=$r2; same committed bytes but for the checker id"
+
+# SX1: the files of the split proof laid out as a chain of segments are refused, as are the
+# files of the unsplit proof: neither commits a segment statement. A chain is verified under one
+# program id: under the proof's own id its committed bytes are refused, under the other the proof.
+say "SX1: a proof in one piece in the chain's layout"
+chain_of_one() { # src own-id other-id
+  local X=$W/x1/$(basename "$(dirname "$1")"); rm -rf "$X"; mkdir -p "$X/public/segments/0000"
+  cp "$1/public/bundle.bin" "$X/public/"
+  cp "$1/public/proof.bin" "$1/public/committed.bin" "$X/public/segments/0000/"
+  verify_quick "$X/public" --vkey "$2"; r_own=$RC
+  [[ $r_own == 5 ]] && grep -q 'committed bytes' "$W/verify.out" || return 1
+  verify_quick "$X/public" --vkey "$3"; r_other=$RC
+  [[ $r_other != 0 ]]
+}
+ok=1
+chain_of_one "$A" "$AGG" "$SINGLE" || ok=0; note="split: own id rc=$r_own, other rc=$r_other"
+chain_of_one "$U" "$SINGLE" "$AGG" || ok=0; note="$note; unsplit: own id rc=$r_own, other rc=$r_other"
+record SX1 $ok "a one-segment chain of a proof in one piece is refused ($note)"
+
+# SX2: a chained proof (no --split) verifies under the single-run id only, and a segment of it in
+# the place of a proof in one piece is refused: its committed bytes are no statement of one run or
+# of a split. examples/quick takes one chunk and is never chained, so this is sum-list-reverse
+# (17 chunks) in segments of at most 9.
+say "SX2: a chained proof"
+rm -rf "$W/sum-list-reverse"; cp -r "$HERE/../examples/sum-list-reverse" "$W/sum-list-reverse"
+SL=$W/sum-list-reverse; SLT=Bar.sumList_reverse
+verify_sl() { # <public dir> <vkey args...>: sets RC
+  local pub=$1; shift
+  (cd "$SL" && "$PL" verify "$pub" --challenge Challenge.lean --theorem $SLT "$@") >"$W/verify.out" 2>&1
+  RC=$?
+}
+N=$W/n/out; mkdir -p "$W/n"
+(cd "$SL" && "$PL" prove MyProof.lean --theorem $SLT --challenge Challenge.lean --out "$N" \
+  --segment-chunks 9 "${PROVE[@]}") >"$N.stdout" 2>"$N.stderr"
+rp=$?
+segments=$(ls -d "$N"/public/segments/*/ 2>/dev/null | wc -l)
+verify_sl "$N/public" --vkey "$SINGLE"; r1=$RC
+verify_sl "$N/public" --vkey "$AGG"; r2=$RC
+X=$W/x2/out; rm -rf "$X"; mkdir -p "$X/public"
+cp "$N/public/bundle.bin" "$X/public/"
+cp "$N/public/segments/0000/proof.bin" "$N/public/segments/0000/committed.bin" "$X/public/"
+verify_sl "$X/public" --vkey "$SINGLE" --vkey "$AGG"; r3=$RC
+ok=0
+[[ $rp == 0 && $segments -ge 2 && $r1 == 0 && $r2 == 3 && $r3 == 5 ]] && ok=1
+record SX2 $ok "chain of $segments segment(s): prove rc=$rp, verify with the single-run id rc=$r1, with the aggregator's rc=$r2; one segment as a proof in one piece rc=$r3"
 
 # Leaf proofs the aggregator of run A does not claim.
 # B: the same split planned again (other salts), leaf 1 proved.

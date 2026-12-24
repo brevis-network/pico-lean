@@ -1015,6 +1015,75 @@ mod tests {
         refuse_contradictory_arguments(Checker::Both, b"junk").unwrap();
     }
 
+    /// A proof made in several parts commits the single run's statement under the split
+    /// checker's identity: against the single run's expectation it fails on `checker_id`
+    /// alone, and the single run's bytes fail against the split expectation the same way.
+    #[test]
+    fn a_split_statement_and_a_single_runs_differ_in_the_checker_id_alone() {
+        let split = st().with_split_checker();
+        assert!(commits_split_checker(&split.encode()));
+        assert!(!commits_split_checker(&st().encode()));
+        judge(&split, &split.encode()).unwrap();
+        for (expected, committed) in [(st(), split.encode()), (split.clone(), st().encode())] {
+            match judge(&expected, &committed).unwrap_err() {
+                Failure::StatementMismatch(d) => {
+                    assert_eq!(d.len(), 1);
+                    assert_eq!(d[0].field, "checker_id");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // The split checker's id is no `--checker`'s: left to the comparison.
+        refuse_contradictory_arguments(Checker::Nanoda, &split.encode()).unwrap();
+        refuse_contradictory_arguments(Checker::Both, &split.encode()).unwrap();
+    }
+
+    /// The committed bytes of one layout are refused in the other's place: the statement of a
+    /// proof made in several parts, or of one run, is no segment statement, and a segment's
+    /// statement is neither, under either expectation.
+    #[test]
+    fn the_bytes_of_one_layout_are_refused_as_the_other() {
+        let (exp, segs) = valid_two_seg_chain();
+        let split = exp.clone().with_split_checker();
+        for committed in [split.encode(), exp.encode()] {
+            let f = judge_segment_chain(&exp, &[committed]).unwrap_err();
+            assert!(
+                matches!(&f, Failure::StatementMismatch(d) if d[0].field == "committed bytes"),
+                "{f:?}"
+            );
+        }
+        for s in &segs {
+            let raw = s.encode();
+            assert!(!commits_split_checker(&raw));
+            for expected in [&exp, &split] {
+                let f = judge(expected, &raw).unwrap_err();
+                assert_eq!(f.exit_code(), 5, "{f:?}");
+            }
+        }
+    }
+
+    /// A single proof's files laid out as a chain (`segments/0000/`) are refused: the proof
+    /// verifies under its program id, and its committed bytes are no segment statement.
+    #[test]
+    fn a_single_proofs_files_in_the_chain_layout_are_refused() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/quick/proof/public");
+        let d = tempfile::tempdir().unwrap();
+        let segments = d.path().join(layout::SEGMENTS_DIR);
+        let seg = segments.join("0000");
+        std::fs::create_dir_all(&seg).unwrap();
+        std::fs::copy(src.join(layout::BUNDLE), d.path().join(layout::BUNDLE)).unwrap();
+        for f in [layout::PROOF, layout::COMMITTED] {
+            std::fs::copy(src.join(f), seg.join(f)).unwrap();
+        }
+        let vkey = vkey_of_bundle(&read(d.path(), layout::BUNDLE).unwrap()).unwrap();
+        let committeds = read_and_verify_segments(d.path(), &segments, vkey).unwrap();
+        let f = judge_segment_chain(&st(), &committeds).unwrap_err();
+        assert!(
+            matches!(&f, Failure::StatementMismatch(d) if d[0].field == "committed bytes"),
+            "{f:?}"
+        );
+    }
+
     /// A proof for the other embedded guest is refused with exit 3, and the message says which
     /// guest each id is.
     #[test]

@@ -114,11 +114,17 @@ enum Cmd {
         /// Run the guest even when the precheck estimates it would run out of heap.
         #[arg(long)]
         ignore_heap_estimate: bool,
-        /// Check, and prove, in several parts: `auto` when one run would not fit, `never` (one
-        /// run or nothing), or `always` (testing). Without it a proof that does not fit one run
-        /// is chained in segments (`--segment-chunks`). With --execute-only the parts are
-        /// checked natively and stored, for `prove-leaf` and `aggregate`.
-        #[arg(long, value_enum, value_name = "WHEN", conflicts_with = "checker")]
+        /// Check, and prove, in several parts, to one proof: `auto` when one run would not fit,
+        /// `never` (one run or nothing), or `always` (testing). Without it a proof that does not
+        /// fit one run is chained in segments (`--segment-chunks`; the two exclude each other).
+        /// With --execute-only the parts are checked natively and stored, for `prove-leaf` and
+        /// `aggregate`.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "WHEN",
+            conflicts_with_all = ["checker", "segment_chunks"]
+        )]
         split: Option<prove::SplitMode>,
         /// A cap on the predicted guest cycles of one part [default: none: a part is filled
         /// toward Pico's limit of global rows].
@@ -646,6 +652,8 @@ mod tests {
         assert_eq!(split(&["--split", "auto"]).unwrap().0, Some(Auto));
         assert!(split(&["--split", "sometimes"]).is_err());
         assert!(split(&["--split", "auto", "--checker", "both"]).is_err());
+        assert!(split(&["--split", "auto", "--segment-chunks", "3"]).is_err());
+        assert!(split(&["--split", "never", "--segment-chunks", "0"]).is_err());
         assert_eq!(
             split(&["--split-cycles", "20000000", "--split-heap-mib", "512"]).unwrap(),
             (None, Some(20_000_000), Some(512))

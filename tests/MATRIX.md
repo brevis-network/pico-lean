@@ -295,7 +295,7 @@ emulator only.
 ## Split proofs (proved)
 
 `run_split_prove.sh` makes real proofs of examples/quick in two leaves (`PL` built with
-`test-faults`, without `cuda`; about 45 minutes on a 64-thread CPU host). Each wrong leaf proof is
+`test-faults`, without `cuda`; about an hour on a 64-thread CPU host). Each wrong leaf proof is
 given to `aggregate` twice: with pico-lean's own comparison of the aggregator's claims with the
 leaf proofs, and with it off (`--fault split-unchecked:own`), where the proof system has to refuse.
 
@@ -305,6 +305,8 @@ leaf proofs, and with it off (`--fault split-unchecked:own`), where the proof sy
 | SV2 | `verify` of that proof with the single-run guest's id, with the leaf's id, with the single-run and the aggregator's ids together | exit 3, exit 3, exit 0 |
 | SV3 | `prove-leaf` on the finished run | both leaf proofs found and verified, nothing proved |
 | SV4 | the unsplit proof of the same theorem (`--split never`) | the same `committed.bin` but for `checker_id`; `verify` with the aggregator's id exits 3 |
+| SX1 | the split proof's files, and the unsplit proof's, laid out as a chain of one segment (`public/segments/0000/`) | refused: under the proof's own id exit 5, "committed bytes"; under the other id exit 3 |
+| SX2 | a chained proof (sum-list-reverse without `--split`, `--segment-chunks 9`: 2 segments); one segment's files in the place of a proof in one piece | the chain verifies under the single-run id (exit 0), not the aggregator's (exit 3); the segment alone exits 5 |
 | SR1 | leaf 1's proof replaced by a proof of another program that committed leaf 1's record (needs `OTHER_PROGRAM`) | refused at once, "leaf 1 of 2 … a proof of another program" |
 | SR2 | leaf 1's proof replaced by leaf 1's proof of a second run of the same split (other salts) | refused at once, "leaf 1 of 2 … committed another record" |
 | SR3 | the two leaf proofs exchanged | refused at once, "leaf 1 of 2 … is the proof of leaf 2" |
