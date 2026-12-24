@@ -105,9 +105,13 @@ if [[ $checker == nanoda ]]; then
     [[ -n $one_id && -n $split_id && $one_id != "$split_id" ]]
     split="$tmp/split"
     spub="$split/public"
+    # In two leaves, so that the wrapped proof is of an aggregator that claims several.
     "$PL" prove "$tmp/prover/MyProof.lean" --theorem Quick.eq_chain \
         --challenge "$tmp/prover/Challenge.lean" --out "$split" --split always \
-        --plonk --keys "$keys"
+        --split-cycles 1000000 --plonk --keys "$keys" 2> "$tmp/split.log" \
+        || { cat "$tmp/split.log" >&2; exit 1; }
+    grep -q 'proving 2 leaf proof(s), then the aggregator.s over them, which gnark wraps' \
+        "$tmp/split.log" || { cat "$tmp/split.log" >&2; exit 1; }
     [[ $(LC_ALL=C ls -A1 "$spub") == $'committed.bin\nproof.plonk\nstatement.json' ]]
     grep -Fq "\"vkey\": \"$agg_vk\"" "$spub/statement.json"
     verify_split=("$PL" verify "$spub" --theorem Quick.eq_chain
