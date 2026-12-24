@@ -65,11 +65,13 @@ pub struct Settings {
     /// Chunk and recursion proofs in flight at once.
     pub concurrency: NonZeroUsize,
     pub emulation_workers: Option<NonZeroUsize>,
-    /// Prove a leaf whose global rows were not counted (or were counted on another input or
-    /// at another chunk size). Off: such a leaf is not proved. A count over the limit of one
-    /// proof stops the leaf whatever this says.
+    /// Prove a leaf whose global rows were never counted: its directory holds no count. Off:
+    /// such a leaf is not proved. A count that is there decides whatever this says: one taken
+    /// on another input or at another chunk size, or one over the limit of one proof, stops
+    /// the leaf.
     pub uncounted: bool,
-    /// Testing: host-side checks left out. All off in a release build.
+    /// Testing: host-side checks left out. All off in a build without the `test-faults`
+    /// feature.
     pub unchecked: Unchecked,
 }
 
@@ -522,6 +524,37 @@ pub fn count_leaves(
     Ok(())
 }
 
+/// Why a leaf's count does not admit it to proving, as far as the way on differs.
+#[derive(Clone, Copy, Debug)]
+enum NoCount {
+    /// The leaf was never run in the emulator.
+    Missing,
+    /// The count was taken on another input or at another chunk size.
+    Stale,
+    /// The count is good, and over the limit of one proof.
+    OverLimit,
+}
+
+impl NoCount {
+    /// What to do about it, after "leaf N is not proved". `--uncounted` is named only where
+    /// it does something, and a count over the limit has no way on but another plan, which
+    /// the refusal itself says.
+    fn advice(self, n: usize) -> String {
+        let command = format!("`pico-lean prove-leaf <OUT> --leaf {n} --execute-only`");
+        match self {
+            NoCount::Missing => format!(
+                ". {command} runs it in the emulator and counts its global rows; --uncounted \
+                 proves a leaf that has no count"
+            ),
+            NoCount::Stale => format!(
+                ". {command} counts its global rows again, on the input in its directory and \
+                 at the chunk size of that command"
+            ),
+            NoCount::OverLimit => String::new(),
+        }
+    }
+}
+
 /// Prove leaves of a checked split, each from the input its native check was given, held to
 /// the record that check returned, and keep each root in the leaf's directory. `dir` is
 /// `private/split/`.
@@ -587,13 +620,18 @@ pub fn prove_leaves(
                 ))
             }
             Err(e) => {
+                let why = if !leaf_dir.join(leaf::COUNT).is_file() {
+                    NoCount::Missing
+                } else if leaf::count_before_proving(&leaf_dir, settings.chunk_log2, u64::MAX)
+                    .is_ok()
+                {
+                    NoCount::OverLimit
+                } else {
+                    NoCount::Stale
+                };
                 return Err(e).with_context(|| {
-                    format!(
-                        "leaf {n} of {parts} is not proved. `pico-lean prove-leaf <OUT> --leaf \
-                         {n} --execute-only` runs it in the emulator and counts its global \
-                         rows; --uncounted proves a leaf that has no count"
-                    )
-                })
+                    format!("leaf {n} of {parts} is not proved{}", why.advice(n))
+                });
             }
         }
         if prover.is_none() {
@@ -849,6 +887,20 @@ mod tests {
         );
         let e = decode_roots(&[vec![0u8; 8]]).unwrap_err();
         assert_eq!(e.leaf, Some(0));
+    }
+
+    #[test]
+    fn uncounted_is_offered_only_to_a_leaf_without_a_count() {
+        let missing = NoCount::Missing.advice(3);
+        assert!(missing.contains("--leaf 3 --execute-only"), "{missing}");
+        assert!(missing.contains("--uncounted"), "{missing}");
+        // A count on another input or at another chunk size: counting again helps, and
+        // `--uncounted` would not be taken.
+        let stale = NoCount::Stale.advice(3);
+        assert!(stale.contains("--leaf 3 --execute-only"), "{stale}");
+        assert!(!stale.contains("--uncounted"), "{stale}");
+        // Over the limit: neither helps.
+        assert_eq!(NoCount::OverLimit.advice(3), "");
     }
 
     #[test]
