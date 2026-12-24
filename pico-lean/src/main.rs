@@ -3,6 +3,7 @@
 //! without the Lean proof leaving the prover's machine. The default COMPRESS proof is not
 //! zero-knowledge. See README.md.
 
+mod advice;
 mod checker;
 mod cutter;
 mod exclusive;
@@ -19,7 +20,6 @@ mod pretty;
 mod profile;
 mod prove;
 mod public;
-mod refused;
 mod rows;
 mod safety;
 mod split;
@@ -36,7 +36,10 @@ use std::{path::PathBuf, process::ExitCode};
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 
-use crate::checker::Checker;
+use crate::{
+    advice::{Kind::Usage, RefusedAs},
+    checker::Checker,
+};
 
 #[global_allocator]
 static ALLOC: heapsim::GuestHeapModel = heapsim::GuestHeapModel;
@@ -102,7 +105,7 @@ enum Cmd {
         #[arg(long)]
         skip_precheck: bool,
         /// Stop the native precheck after this many seconds and fail, proving nothing.
-        #[arg(long, value_name = "SECONDS", default_value = "1800")]
+        #[arg(long, value_name = "SECONDS", default_value_t = PRECHECK_TIMEOUT)]
         precheck_timeout: std::num::NonZeroU64,
         /// Run the guest even when the precheck estimates it would run out of heap.
         #[arg(long)]
@@ -167,6 +170,13 @@ enum Cmd {
         how: HowToAggregate,
         #[command(flatten)]
         wrap: WrapFlags,
+    },
+    /// Print the prompt for a coding agent that the last refused `prove` on <OUT> wrote: what to
+    /// change in the Lean code, with the project's files and its dry run filled in. The output
+    /// is private: it can name a declaration of the proof, and is for your own agent only.
+    Prompt {
+        /// The --out directory of the refused `prove`.
+        out: PathBuf,
     },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
     Verify {
@@ -310,6 +320,10 @@ enum Cmd {
     },
 }
 
+/// The default of `--precheck-timeout`.
+const PRECHECK_TIMEOUT: std::num::NonZeroU64 =
+    std::num::NonZeroU64::new(advice::DEFAULT_PRECHECK_TIMEOUT).unwrap();
+
 /// How `prove-leaf` and `aggregate` prove: the settings of `prove`.
 #[derive(clap::Args, Debug)]
 struct HowToProve {
@@ -379,7 +393,8 @@ struct WrapFlags {
 }
 
 impl WrapFlags {
-    /// The wrap these flags ask for, if any. `execute_only`: the command makes no proof.
+    /// The wrap these flags ask for, if any. `execute_only`: the command makes no proof. A
+    /// combination that is refused is refused from the command line alone.
     fn options(self, execute_only: bool) -> Result<Option<wrap::Options>> {
         wrap_options(
             self.groth16,
@@ -389,6 +404,7 @@ impl WrapFlags {
             self.srs,
             execute_only,
         )
+        .refused_as(Usage)
     }
 }
 
@@ -446,9 +462,14 @@ fn run(cmd: Cmd) -> ExitCode {
         Cmd::ProveLeaf { out, .. } => exclusive::for_command(out, true, false),
         _ => Ok(None),
     };
+    // The three commands that make a proof end a refused run with what to do next.
+    let advised = matches!(
+        cmd,
+        Cmd::Prove { .. } | Cmd::ProveLeaf { .. } | Cmd::Aggregate { .. }
+    );
     let _lock = match lock {
         Ok(lock) => lock,
-        Err(e) => return failure(e),
+        Err(e) => return refusal(e),
     };
     let r = match cmd {
         Cmd::Verify {
@@ -541,6 +562,7 @@ fn run(cmd: Cmd) -> ExitCode {
         Cmd::Aggregate { out, how, wrap } => wrap
             .options(false)
             .and_then(|wrap| prove::aggregate_cmd(how.stored(out), wrap)),
+        Cmd::Prompt { out } => advice::print_prompt(&out),
         Cmd::Statement {
             challenge,
             theorem,
@@ -664,6 +686,7 @@ fn run(cmd: Cmd) -> ExitCode {
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if advised => refusal(e),
         Err(e) => failure(e),
     }
 }
@@ -731,6 +754,16 @@ fn wrap_trust(
 
 fn failure(e: anyhow::Error) -> ExitCode {
     eprintln!("error: {e:#}");
+    ExitCode::FAILURE
+}
+
+/// The failure of `prove`, `prove-leaf` or `aggregate`: the error, then what its kind tells the
+/// user to do next (`advice`).
+fn refusal(e: anyhow::Error) -> ExitCode {
+    eprintln!("error: {e:#}");
+    for line in advice::lines(&e) {
+        eprintln!("{line}");
+    }
     ExitCode::FAILURE
 }
 

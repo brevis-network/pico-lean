@@ -8,8 +8,10 @@ use std::{
     process::{Command, Stdio},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Deserialize;
+
+use crate::advice::{Kind, RefusedAs};
 
 /// The one toolchain this tool accepts: its built-in exporter writes format 3.1.0, which the
 /// pinned nanoda parses.
@@ -155,7 +157,7 @@ impl Toolchain {
     pub fn locate(project: &Path) -> Result<Self> {
         let pin = std::fs::read_to_string(project.join("lean-toolchain"))
             .with_context(|| format!("no lean-toolchain in `{}`", project.display()))?;
-        check_toolchain_pin(&pin)?;
+        check_toolchain_pin(&pin).refused_as(Kind::Toolchain)?;
         let out = Command::new("elan")
             .args(["which", "lean"])
             .current_dir(project)
@@ -201,7 +203,9 @@ impl Toolchain {
     }
 
     /// `lake build <targets>`, output into `log`. The error quotes the log's tail only if
-    /// `show_tail`: the log of a private build can contain private source.
+    /// `show_tail`: the log of a private build can contain private source. With the tail the
+    /// build is the Challenge's or a public module's, without it the proof's: the kind of the
+    /// error when Lean refuses the build.
     pub fn lake_build(
         &self,
         project: &Path,
@@ -220,21 +224,22 @@ impl Toolchain {
             .status()
             .context("cannot run lake")?;
         if !status.success() {
-            ensure!(
-                show_tail,
-                "`lake build {}` failed; details in {} (private: it can quote your source)",
-                targets.join(" "),
-                log.display()
-            );
+            if !show_tail {
+                return Err(Kind::ProofBuild.of(anyhow!(
+                    "`lake build {}` failed; details in {} (private: it can quote your source)",
+                    targets.join(" "),
+                    log.display()
+                )));
+            }
             let text = std::fs::read_to_string(log).unwrap_or_default();
             let tail: Vec<&str> = text.lines().rev().take(20).collect();
             let tail: Vec<&str> = tail.into_iter().rev().collect();
-            bail!(
+            return Err(Kind::PublicBuild.of(anyhow!(
                 "`lake build {}` failed (full log: {}):\n{}",
                 targets.join(" "),
                 log.display(),
                 tail.join("\n")
-            );
+            )));
         }
         Ok(())
     }

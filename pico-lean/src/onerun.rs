@@ -224,12 +224,16 @@ impl Emulator<'_> {
         stdin.write_all(&run.input[0])?;
         drop(stdin);
         let output = child.wait_with_output()?;
-        ensure!(
-            output.status.success(),
-            "the guest's run in the emulator failed ({}); details in {} (private)",
-            output.status,
-            log.display()
-        );
+        if !output.status.success() {
+            return Err(crate::advice::Kind::GuestOrProver.naming(
+                anyhow!(
+                    "the guest's run in the emulator failed ({}); details in {} (private)",
+                    output.status,
+                    log.display()
+                ),
+                &log,
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let line = stdout.lines().next().unwrap_or("");
         let counted = Counted::parse(line).context("the guest's emulation printed no count")?;

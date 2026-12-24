@@ -13,9 +13,10 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
 use crate::{
+    advice::Kind,
     checker::Checker,
     heapsim,
     stmt::{self, CheckEvent, PublicStatement},
@@ -312,12 +313,12 @@ fn run_bytes(
     let Some((status, stdout)) =
         output_within(&mut child, limit).context("cannot run the precheck")?
     else {
-        bail!(
+        return Err(Kind::Timeout.of(anyhow!(
             "native precheck timed out after {} s and was stopped; details in {} (private). \
              Nothing was proved. If the proof needs longer, raise --precheck-timeout <SECONDS>",
             limit.as_secs(),
             log.display()
-        );
+        )));
     };
     if status.code() == Some(heapsim::EXIT_OUT_OF_HEAP) {
         return Err(OverHeap(heap_limit).into());
@@ -341,13 +342,14 @@ fn run_bytes(
         .next()
         .and_then(Estimate::parse)
         .context("precheck printed no estimate")?;
-    ensure!(
-        committed == expected_committed,
-        "native precheck accepted the proof, but for a different statement than the challenge's \
-         (details in {}): the theorem's statement, the axiom whitelist or the public environment \
-         does not match",
-        log.display()
-    );
+    if committed != expected_committed {
+        return Err(Kind::OtherStatement.of(anyhow!(
+            "native precheck accepted the proof, but for a different statement than the \
+             challenge's (details in {}): the theorem's statement, the axiom whitelist or the \
+             public environment does not match",
+            log.display()
+        )));
+    }
     Ok(estimate)
 }
 

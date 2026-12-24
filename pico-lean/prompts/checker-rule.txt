@@ -1,0 +1,25 @@
+This Lean 4 project (toolchain v4.36.0) is proved with pico-lean, whose checker accepts less
+than Lean does in the part of a proof that is not in the Challenge's imports. Make that part
+conform without changing what is proved. The rules:
+- Axioms: only `propext`, `Classical.choice` and `Quot.sound`. No `sorry`, no `native_decide`
+  (use `decide`, or a proof), no `axiom` of your own.
+- A theorem of a library the Challenge imports is available through its statement only, never
+  its proof term.
+- An inductive type may not have a `let` or an applied lambda in its type or constructor types
+  that mentions the type itself, and may not occur inside an index of itself.
+- A definition both the Challenge and the proof need lives in one module that both import.
+Work in the directory <Dir>: the paths below start there. What pico-lean printed:
+<Refusal>
+<Declaration>
+1. Read <LogFile> for what was refused, and the check's own log where the lines above name
+   one: it has the checker's words. Where no declaration is named, here or there, only the
+   rule is known: find in <ProofFile> and the modules it imports from this project what
+   breaks that rule. A name such as `foo._proof_1` or `foo.match_1` is a part that Lean made
+   of `foo`: the declaration in your source is `foo`.
+2. Fix that by the rules, with the smallest change.
+3. Do not change <Challenge> or the statement of the target theorem.
+4. After each change run `lake build`, then
+   `pico-lean prove <ProofFile> --theorem <Name> --challenge <Challenge> --out <OUT> <Options> --execute-only`.
+   Repeat until it prints `matches the challenge's: true`. If it stops with another error, read
+   that error: `pico-lean prompt <OUT>` prints the prompt for it, when it has one.
+Report each declaration you changed, the rule it broke, and what you did.
