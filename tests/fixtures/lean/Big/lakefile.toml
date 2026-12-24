@@ -1,0 +1,6 @@
+name = "Big"
+defaultTargets = ["Big"]
+
+[[lean_lib]]
+name = "Big"
+roots = ["Defs", "Challenge", "MyProof"]

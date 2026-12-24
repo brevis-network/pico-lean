@@ -18,6 +18,9 @@ cd MyProject
 pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean --out out
 ```
 
+The lake project is the nearest ancestor of the file with a lakefile; `--project` names another
+(`verify`, `statement` and `env-root` take it too).
+
 Building the Challenge runs its code on your machine: Lean executes `#eval`, `initialize`, custom
 `elab`/macros and the lakefile, which can read `MyProof.lean` or `out/private/`. Read a challenge
 you did not write (and the local modules it imports) as code before building it. Never pass a
@@ -46,14 +49,17 @@ Steps, in order:
    `--checker both` nothing is proved, and `--ignore-heap-estimate` runs the guest anyway).
    One case is refused at once in every mode: a single declaration whose own check needs
    more than the whole heap, which no cut can help (see
-   [Security and limitations](security-and-limitations.md#security-and-limitations)).
+   [Security and limitations](security-and-limitations.md#security-and-limitations); what to
+   change is under [When `prove` stops](../PROVING.md#6-when-prove-stops)).
    Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving time.
    The heap limit gates one run, and so do the run's global rows. Whether one run holds them is
    settled before anything is proved: on the estimate where it decides, and where it does not,
    by running the guest once in the emulator, which counts them exactly (the three cases are
    in [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)). The
-   cycle estimate is a guide and decides nothing by itself. It was fitted to the default guest
-   on an earlier version of the checker and is to be fitted again. `--execute-only`
+   cycle estimate is a guide and decides nothing by itself. It is made from what the native
+   check asks of the allocator, with constants fitted on runs of the guest: they took from
+   26% fewer to 62% more cycles than it gives, and fewer still where the kernel computes with
+   numerals of a thousand bytes and more. `--execute-only`
    prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
    proved.
@@ -62,10 +68,12 @@ Steps, in order:
    continue through wrap and check the final gnark proof. Every mode checks the committed
    statement against the challenge before writing public files.
 
-`--execute-only` stops after running the guest once, without proving. It writes
-`out/public/committed.bin` and `statement.json` even when the statement does not match the
-challenge's (it prints `matches the challenge's: false`), and no `proof.bin`, so its `out/public/`
-cannot be verified. Where the run was counted in the emulator, that run is the dry run: the
+`--execute-only` stops after running the guest once, without proving; for a proof in several
+parts, after every leaf's guest has run in the emulator. It writes
+`out/public/committed.bin` and `statement.json`, and no `proof.bin`, so its `out/public/` cannot
+be verified. With `--skip-precheck` it writes them even when the statement does not match the
+challenge's (it prints `matches the challenge's: false`); otherwise a mismatch ends the run at
+the precheck. Where the run was counted in the emulator, that run is the dry run: the
 guest is not run a second time, and the line `global rows of this run: ...` gives the exact
 count. A dry run that did not count says so, and why.
 

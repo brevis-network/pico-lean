@@ -19,11 +19,6 @@ One change, in `src/env.rs`: the fields of `InductiveData` are `pub` instead of 
 `all_ctor_names`). The statement crate hashes them into a public inductive block's digest, so a
 trusted block binds every field the checker reads. No behaviour changes.
 
-The guest never calls `check_all_declars` (it spawns a thread even with `num_threads = 1`); it
-calls `ExportFile::check_declar` per declaration on the calling thread.
-
-- `src/env.rs` uses `std::collections::HashSet` (RandomState) in a few places. Not patched: iteration order there does not reach any output, and the guest ran the T1/T2 test fixtures correctly on the pico target.
-
 A second change adds a binary front end to the parser, so the guest does not parse JSON:
 
 - `src/parser.rs`: `go1` is split into JSON decoding and `Parser::apply`, which inserts one decoded
@@ -49,7 +44,8 @@ them; this removes the cause as well.
 
 A fourth change, the largest, rewrites how the checker walks its terms and how it stores them
 (`iterative-compact-dag-v1`). Against upstream, `src/tc.rs` has 2,318 lines added and 1,017
-removed, `src/expr.rs` 948 and 331, `src/level.rs` 330 and 136.
+removed, `src/expr.rs` 948 and 331, `src/level.rs` 330 and 136 (the whole copy's difference in
+those files when it was counted; the sixth to eighth changes touch the same files).
 
 - *One loop in place of the type checker's recursion.* The entry points of `src/tc.rs`
   (`infer`, `whnf`, `whnf_no_unfolding`, `def_eq`, `try_reduce_nat`, `infer_then_whnf`,
@@ -151,3 +147,8 @@ structures reduce to the same term. `try_def_eq_proj_or_whnf` now compares the `
 `CallLazyDeltaStep` on the original structures. Although it changes no mathematical verdict, a
 check that previously exhausted guest heap on the unfolding path can now succeed within budget, so
 `NANODA_PATCH` carries `proj-cheap-whnf-v1`.
+
+## Not changed
+
+- `check_all_declars` spawns a thread even with `num_threads = 1`. The guest never calls it; it
+  calls `ExportFile::check_declar_at` per declaration on the calling thread.

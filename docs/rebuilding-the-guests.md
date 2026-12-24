@@ -32,6 +32,6 @@ the committed one. In both modes it ends with `cargo test --release -p pico-lean
 
 The guests depend on `pico-sdk` by git revision, so the ELFs do not depend on where the checkout
 lives or on the Cargo home; the second guest takes `con-ron-core` by git revision in the same way.
-The committed ELFs reproduce byte for byte on Linux x86_64; a build on macOS currently gives
-different ELFs and program ids, so check reproducibility on Linux. To use rebuilt ELFs, run the
+The committed ELFs reproduce byte for byte on Linux x86_64; a build on macOS gives different
+ELFs and program ids, so check reproducibility on Linux. To use rebuilt ELFs, run the
 script without `--check` and reinstall `pico-lean`.

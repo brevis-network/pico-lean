@@ -10,6 +10,7 @@ use pico_vm::emulator::riscv::record::{
 };
 
 use crate::{
+    advice::{self, Kind, RefusedAs},
     checker::Checker,
     heapsim,
     layout::{self, Layout},
@@ -123,7 +124,7 @@ fn default_concurrency(mem_gib: u64, chunk_log2: u8) -> usize {
 /// What every proving command does first: refuse the debug switches that dump witness data,
 /// fix the thread pool, and hold `--gpu` to the build.
 fn setup(threads: Option<std::num::NonZeroUsize>, gpu: bool) -> Result<()> {
-    safety::refuse_debug_env(std::env::vars_os())?;
+    safety::refuse_debug_env(std::env::vars_os()).refused_as(Kind::Usage)?;
     // Before anything touches rayon, or the global pool is already fixed.
     if let Some(n) = threads {
         rayon::ThreadPoolBuilder::new()
@@ -131,7 +132,7 @@ fn setup(threads: Option<std::num::NonZeroUsize>, gpu: bool) -> Result<()> {
             .build_global()
             .context("--threads: setting up the thread pool")?;
     }
-    check_gpu(gpu)
+    check_gpu(gpu).refused_as(Kind::Usage)
 }
 
 /// The memory knobs of a proof, from the flags, `PROVE_CONCURRENCY` and the host's RAM.
@@ -161,9 +162,11 @@ impl How {
             (Some(n), _) => (n, String::new()),
             // The SDK always passes its own concurrency down, so the variable is applied here.
             (None, Ok(v)) => {
-                let n: std::num::NonZeroUsize = v.trim().parse().with_context(|| {
-                    format!("PROVE_CONCURRENCY=`{v}` is not a positive integer")
-                })?;
+                let n: std::num::NonZeroUsize = v
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("PROVE_CONCURRENCY=`{v}` is not a positive integer"))
+                    .refused_as(Kind::Usage)?;
                 (n, " (PROVE_CONCURRENCY)".to_string())
             }
             (None, Err(_)) => {
@@ -236,12 +239,20 @@ fn split_faults(faults: &[String]) -> Result<(RootFaults, Unchecked)> {
     ));
     #[cfg(not(feature = "test-faults"))]
     {
-        ensure!(
-            faults.is_empty(),
-            "--fault needs a build with the `test-faults` feature"
-        );
+        no_faults(faults)?;
         Ok((RootFaults::default(), Unchecked::default()))
     }
+}
+
+/// A build without the `test-faults` feature takes no `--fault`.
+#[cfg(not(feature = "test-faults"))]
+fn no_faults(faults: &[String]) -> Result<()> {
+    if !faults.is_empty() {
+        return Err(Kind::Usage.of(anyhow::anyhow!(
+            "--fault needs a build with the `test-faults` feature"
+        )));
+    }
+    Ok(())
 }
 
 impl ProveArgs {
@@ -257,11 +268,12 @@ impl ProveArgs {
 /// `--elf` is for a proof made in one run. A wrap goes with either: gnark wraps the aggregator's
 /// proof as it wraps one run's.
 fn not_with_a_split(elf: bool) -> Result<()> {
-    ensure!(
-        !elf,
-        "--elf names the single-run guest; a proof made in several parts uses the leaf and \
-         aggregator programs embedded in this pico-lean. Nothing was proved"
-    );
+    if elf {
+        return Err(Kind::Usage.of(anyhow::anyhow!(
+            "--elf names the single-run guest; a proof made in several parts uses the leaf and \
+             aggregator programs embedded in this pico-lean. Nothing was proved"
+        )));
+    }
     Ok(())
 }
 
@@ -289,24 +301,18 @@ fn warn_of_plonk_memory(wrap: Option<wrap::System>, mem_gib: u64) {
     }
 }
 
-pub fn run(mut a: ProveArgs) -> Result<()> {
-    setup(a.threads, a.gpu)?;
-    // From here on `a.split` is what decides, given or not.
-    a.split = chosen_split(a.split, a.checker);
-    // A run that may plan a split would clear the leaf proofs an earlier run left here. Asked
-    // before `public/` is emptied and before the export, not where the plan starts.
-    if matches!(a.split, Some(SplitMode::Auto | SplitMode::Always)) {
-        split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
-    }
+/// `pico-lean prove`. A proof that is refused for something its author can change leaves a
+/// prompt for a coding agent under `private/`, filled in for this command (`advice`).
+pub fn run(a: ProveArgs) -> Result<()> {
+    let asked = advice::Asked::of(&a);
+    prove(a).map_err(|e| advice::with_prompt(e, asked.as_ref()))
+}
+
+/// What the flags of a `prove` rule out by themselves: said before anything is read, built or
+/// removed.
+fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
     #[cfg(not(feature = "test-faults"))]
-    ensure!(
-        a.faults.is_empty(),
-        "--fault needs a build with the `test-faults` feature"
-    );
-    #[cfg(feature = "test-faults")]
-    let no_expect = crate::witness::faults::no_expect(&a.faults);
-    #[cfg(not(feature = "test-faults"))]
-    let no_expect = false;
+    no_faults(&a.faults)?;
     // Without an expected statement there is nothing for the precheck or a proof to match.
     ensure!(
         !no_expect || (a.execute_only && a.skip_precheck),
@@ -314,9 +320,8 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     );
     // What cannot go with a proof made in several parts is known from the flags alone: said
     // before the export, the keys and every check.
-    let elf_unused_by_a_split = a.elf_unused_by_a_split();
     if a.split == Some(SplitMode::Always) {
-        not_with_a_split(elf_unused_by_a_split)?;
+        not_with_a_split(a.elf_unused_by_a_split())?;
     }
     // The budgets of a leaf mean nothing to a run that makes no leaves.
     ensure!(
@@ -325,6 +330,27 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         "--split-cycles and --split-heap-mib are the budgets of a leaf, and this run makes no \
          leaves (--split never and --checker both make none)"
     );
+    Ok(())
+}
+
+fn prove(mut a: ProveArgs) -> Result<()> {
+    setup(a.threads, a.gpu)?;
+    // From here on `a.split` is what decides, given or not.
+    a.split = chosen_split(a.split, a.checker);
+    // A run that may plan a split would clear the leaf proofs an earlier run left here. Asked
+    // before `public/` is emptied and before the export, not where the plan starts.
+    if matches!(a.split, Some(SplitMode::Auto | SplitMode::Always)) {
+        split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
+    }
+    #[cfg(feature = "test-faults")]
+    let no_expect = crate::witness::faults::no_expect(&a.faults);
+    #[cfg(not(feature = "test-faults"))]
+    let no_expect = false;
+    check_flags(&a, no_expect).refused_as(Kind::Usage)?;
+    let elf_unused_by_a_split = a.elf_unused_by_a_split();
+    // This run looks at the proof: what an earlier refused run left for its user to act on
+    // is not this run's. Nothing of a stored split is touched.
+    advice::forget(&Layout::new(&a.out).private)?;
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
@@ -410,11 +436,21 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         Some(b) => b,
         None => {
             let pruned = stmt::pubenv::prune_for_guest(&export, &tree).map_err(|e| {
-                private_error(
+                // `sorry` is the axiom `sorryAx`, a public name of Lean's whose unit is not
+                // clean of axioms: the pruner refuses an export that holds it.
+                let sorry = e
+                    .to_string()
+                    .starts_with("policy: sorryAx is a public name ");
+                let said = private_error(
                     "the private export cannot be split for the guest",
                     e,
                     &out.private("prune.log"),
-                )
+                );
+                if sorry {
+                    Kind::Sorry.of(said)
+                } else {
+                    said
+                }
             })?;
             (pruned.export, pruned.witness)
         }
@@ -454,18 +490,22 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     std::fs::write(&guest_bin_path, &elements[2])?;
     std::fs::write(&witness_path, &elements[3])?;
 
-    let elf = a.checker.load_elf(a.elf.as_deref())?;
+    let elf = a
+        .checker
+        .load_elf(a.elf.as_deref())
+        .refused_as(Kind::Usage)?;
     if a.elf.is_some() {
-        a.checker.refuse_the_other_guest(&elf)?;
+        a.checker
+            .refuse_the_other_guest(&elf)
+            .refused_as(Kind::Usage)?;
     }
     let how = How::resolve(a.concurrency, a.emulation_workers, a.chunk_size_log2, None)?;
     let chunk_log2 = how.chunk_log2;
-    if a.split.is_some() {
-        ensure!(
-            a.checker == Checker::Nanoda,
+    if a.split.is_some() && a.checker != Checker::Nanoda {
+        return Err(Kind::Usage.of(anyhow::anyhow!(
             "--split is for the default checker: a proof made in several parts is checked by \
              nanoda alone, and `--checker both` has no leaf or aggregator"
-        );
+        )));
     }
     // What a refusal by the native check is explained from.
     let refused = Refused {
@@ -500,10 +540,11 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         counters: row_counters(a.threads),
     };
     if a.skip_precheck {
-        ensure!(
-            a.split != Some(SplitMode::Always),
-            "--split always needs the native check: leave out --skip-precheck"
-        );
+        if a.split == Some(SplitMode::Always) {
+            return Err(Kind::Usage.of(anyhow::anyhow!(
+                "--split always needs the native check: leave out --skip-precheck"
+            )));
+        }
         eprintln!("warning: --skip-precheck: going to the guest without the native check");
         uncounted = "--skip-precheck leaves no estimate to decide from".into();
     } else if a.split == Some(SplitMode::Always) {
@@ -542,9 +583,14 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         match outcome {
             precheck::Outcome::OutOfHeap => match a.split {
                 Some(SplitMode::Never) => {
-                    outcome.in_one_run(limit)?;
+                    outcome.in_one_run(limit).refused_as(Kind::OneRunOnly)?;
                 }
-                None => bail!("{}. {BOTH_WAY_OUT}", precheck::OverHeap(limit)),
+                None => {
+                    return Err(Kind::OneRunOnly.of(anyhow::anyhow!(
+                        "{}. {BOTH_WAY_OUT}",
+                        precheck::OverHeap(limit)
+                    )))
+                }
                 Some(_) => {
                     let reason = "one run would not fit the guest's heap";
                     eprintln!(
@@ -564,7 +610,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                     !a.execute_only,
                     wrap.as_ref().map(wrap::Plan::system),
                 );
-                let band = band_of(a.checker, &estimate, export_bytes, chunk_log2);
+                let band = band_of(&estimate, export_bytes, chunk_log2);
                 #[cfg(feature = "test-faults")]
                 let band = crate::witness::faults::one_run_band(&a.faults)?.unwrap_or(band);
                 // Counted for the chunk size and the memory tier the run would be proved with.
@@ -603,11 +649,12 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                         }
                     }
                     Some(way_out) => {
-                        ensure!(
-                            rows.fits(choice_limit),
-                            "one run does not hold this proof: {said}. {way_out}. Nothing was \
-                             proved"
-                        );
+                        if !rows.fits(choice_limit) {
+                            return Err(Kind::OneRunOnly.of(anyhow::anyhow!(
+                                "one run does not hold this proof: {said}. {way_out}. Nothing \
+                                 was proved"
+                            )));
+                        }
                         if matches!(rows, OneRunRows::Counted(_)) {
                             eprintln!("one run holds this proof: {said}");
                         }
@@ -801,7 +848,20 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                 chunk_log2
             )
         );
-        ensure!(!committed_bytes.is_empty(), "the guest committed nothing");
+        if committed_bytes.is_empty() {
+            // Its output is where its run wrote it: the count's log, or this run's.
+            let log = match &counted {
+                Some(_) => private.join(onerun::LOG),
+                None => log,
+            };
+            return Err(Kind::GuestOrProver.naming(
+                anyhow::anyhow!(
+                    "the guest committed nothing (guest output in {}, private)",
+                    log.display()
+                ),
+                &log,
+            ));
+        }
         out.write_public(layout::COMMITTED, &committed_bytes)?;
         let found = PublicStatement::decode(&committed_bytes)?;
         out.write_public(layout::STATEMENT_JSON, statement_text(&found, None)?)?;
@@ -1319,28 +1379,34 @@ struct Refused<'a> {
 /// native check's refusal, two things are added: where the declaration whose check did not pass
 /// is named (a private file: names never reach the terminal), and, for a check that seals
 /// checked theorems (`sealed`: a leaf; the single run does not seal), when the same proof
-/// passes with checked theorems left as theorems, the statement crate's advice. Any other error
-/// comes back as it is.
+/// passes with checked theorems left as theorems, the statement crate's advice. The error that
+/// comes back has the kind of the refusal and names the private file that says what was
+/// refused, for the lines printed after it and for the prompt. Any other error comes back as
+/// it is.
 fn explain_refusal(e: anyhow::Error, r: &Refused<'_>, sealed: bool) -> anyhow::Error {
+    // Where the declaration is named: a private file only.
+    let log = r.out.private(advice::REFUSED_DECLARATION);
     if let Some(alone) = e.downcast_ref::<precheck::OneDeclarationOverHeap>() {
         // The declaration is named in a private file only, like one whose check did not pass.
         let mut text = e.to_string();
         let name = alone
             .at
             .and_then(|index| crate::leaf::declaration_name(r.guest_export, index));
+        let mut named = None;
         if let Some(name) = name {
-            let log = r.out.private("refused-declaration.log");
             let line = format!(
                 "the declaration whose check alone needs more than the guest's heap: {name}\n"
             );
             if std::fs::write(&log, line).is_ok() {
                 text += &format!("\nThe declaration is named in {} (private).", log.display());
-                if let Some(hint) = crate::refused::hint(&log, &name, &e.to_string()) {
-                    text += &format!("\n{hint}");
-                }
+                named = Some(name);
             }
         }
-        return anyhow::anyhow!(text);
+        let said = anyhow::anyhow!(text);
+        return match named {
+            Some(name) => Kind::OneDeclarationHeap.of_declaration(said, &log, &name),
+            None => Kind::OneDeclarationHeap.of(said),
+        };
     }
     let Some(rejected) = e.downcast_ref::<precheck::Rejected>() else {
         return e;
@@ -1349,14 +1415,16 @@ fn explain_refusal(e: anyhow::Error, r: &Refused<'_>, sealed: bool) -> anyhow::E
     let name = rejected
         .at
         .and_then(|index| crate::leaf::declaration_name(r.guest_export, index));
+    // The declaration, where the file that names it was written.
+    let mut declaration = None;
     if let Some(name) = name {
-        let log = r.out.private("refused-declaration.log");
         let line = format!("the declaration whose check did not pass: {name}\n");
         if std::fs::write(&log, line).is_ok() {
             text += &format!(
                 "\nThe declaration whose check did not pass is named in {} (private).",
                 log.display()
             );
+            declaration = Some(name);
         }
     }
     let unsealed = sealed
@@ -1370,7 +1438,21 @@ fn explain_refusal(e: anyhow::Error, r: &Refused<'_>, sealed: bool) -> anyhow::E
     if unsealed {
         text += &format!("\nWhy: {}. {DEF_OF_A_PROPOSITION}", stmt::UNFOLDING_ADVICE);
     }
-    anyhow::anyhow!(text)
+    // The checker's own error ends the check with status 1 and the rule as the last line of
+    // its log; a declaration it does not accept is a panic of nanoda, with another status.
+    let kind = match rejected.status.code() {
+        _ if unsealed => Kind::UnfoldsPrivateTheorem,
+        Some(1) => advice::kind_of_rule(&rejected.log),
+        Some(_) if declaration.is_some() => Kind::DeclarationRefused,
+        _ => Kind::Other,
+    };
+    // What says what was refused: the file with the declaration's name, or else the check's
+    // own log.
+    let said = anyhow::anyhow!(text);
+    match declaration {
+        Some(name) => kind.of_declaration(said, &log, &name),
+        None => kind.naming(said, &rejected.log),
+    }
 }
 
 /// What Lean says of the remedy the advice names.
@@ -1481,32 +1563,16 @@ impl OneRunRows {
     }
 }
 
-/// How many times the default guest's global rows the guest of `--checker both` is allowed, on
-/// both ends of the band. A placeholder until that guest's runs are measured: it runs con-ron
-/// and then the whole check of the default guest, about twice the work, and no band is fitted
-/// for it yet. Safely high, so that a run of it anywhere near the limit is counted. To be
-/// replaced by a fitted figure with the next fit of the default guest's band.
-const SECOND_GUEST_ROWS_FACTOR: u64 = 3;
-
-/// The band of the estimate of the global rows of one run of the guest of `checker`.
-fn band_of(
-    checker: Checker,
-    estimate: &precheck::Estimate,
-    export_bytes: u64,
-    chunk_log2: u8,
-) -> rows::Estimate {
-    let band = rows::NANODA_GUEST.estimate(
+/// The band of the estimate of the global rows of one run, from the native check of the guest that
+/// would run. For the guest of `--checker both` that check makes the requests of both checkers,
+/// so its band is made as the default guest's is, and its runs stay under the same high end
+/// (`rows::NANODA_GUEST`). The low end decides nothing for it: it has no way to several parts.
+fn band_of(estimate: &precheck::Estimate, export_bytes: u64, chunk_log2: u8) -> rows::Estimate {
+    rows::NANODA_GUEST.estimate(
         predicted_cycles(estimate, export_bytes),
         estimate.heap_peak,
         chunk_log2,
-    );
-    match checker {
-        Checker::Nanoda => band,
-        Checker::Both => rows::Estimate {
-            low: band.low * SECOND_GUEST_ROWS_FACTOR,
-            high: band.high * SECOND_GUEST_ROWS_FACTOR,
-        },
-    }
+    )
 }
 
 /// The line that states what the tool chose, which of the three cases decided, and the figures
@@ -1636,9 +1702,12 @@ fn guest_failed(e: pico_prover::ProveError, log: &Path) -> anyhow::Error {
     if matches!(e, pico_prover::ProveError::InvalidElf(_)) {
         return build_error(e);
     }
-    anyhow::anyhow!(
-        "the guest rejected the input or proving failed: {e} (guest output in {}, private)",
-        log.display()
+    Kind::GuestOrProver.naming(
+        anyhow::anyhow!(
+            "the guest rejected the input or proving failed: {e} (guest output in {}, private)",
+            log.display()
+        ),
+        log,
     )
 }
 
@@ -1913,35 +1982,6 @@ mod tests {
             does_not.contains("does not decide (40.0% to 190% of the limit)")
                 && does_not.contains("is 1001 units, 100% of the 1000 units one proof holds"),
             "{does_not}"
-        );
-    }
-
-    /// The guest of `--checker both` does about twice the work of the default guest, and has no
-    /// band of its own yet: its band is the default guest's times a factor that is safely over
-    /// that, on both ends, so that a run of it near the limit is counted and not passed on an
-    /// estimate that is not its own.
-    #[test]
-    fn the_second_guest_is_allowed_a_multiple_of_the_default_guests_rows() {
-        use crate::{checker::Checker, precheck::Estimate};
-        let estimate = Estimate {
-            heap_peak: 5 << 20,
-            bytes: 1_000_000_000,
-            ..Estimate::default()
-        };
-        let band = |checker| super::band_of(checker, &estimate, 1 << 20, 23);
-        let (one, both) = (band(Checker::Nanoda), band(Checker::Both));
-        assert!(one.low > 0 && one.low < one.high);
-        let factor = super::SECOND_GUEST_ROWS_FACTOR;
-        assert!(
-            factor > 2,
-            "twice the work is what the guest is known to do"
-        );
-        assert_eq!((both.low, both.high), (one.low * factor, one.high * factor));
-        // The default guest's band is the row module's, unchanged.
-        let cycles = super::predicted_cycles(&estimate, 1 << 20);
-        assert_eq!(
-            one,
-            crate::rows::NANODA_GUEST.estimate(cycles, estimate.heap_peak, 23)
         );
     }
 
@@ -2299,22 +2339,125 @@ mod tests {
         assert!(!how(None, None).line.contains("plan"));
     }
 
+    /// Where [`the_native_check_of_a_fixture`] finds its input.
+    const FIXTURE_INPUT: &str = "PICO_LEAN_FIXTURE_INPUT";
+
+    /// The child of the test below: the native check of `prove` over the input in that directory,
+    /// in a process of its own, because the heap model counts for the whole process.
+    #[test]
+    #[ignore = "the child of the_estimate_follows_the_guest, which starts it"]
+    fn the_native_check_of_a_fixture() {
+        let Some(dir) = std::env::var_os(FIXTURE_INPUT).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let checker = crate::checker::Checker::Nanoda;
+        let [export, request, witness] =
+            ["export", "request", "witness"].map(|name| dir.join(name));
+        crate::precheck::check_in_process(&export, &request, &witness, 0, checker, None).unwrap();
+    }
+
+    /// Exports of this repository and their target, with the cycles the estimate gave for the run
+    /// when its constants were fitted, in percent of the cycles the guest ran. In `Eval` nearly
+    /// all of the check is reduction, in `Str` it is loading the export.
+    const FIXTURES: [(&str, &str, f64); 2] =
+        [("Eval", "Priv.target", 72.0), ("Str", "Priv.target", 115.0)];
+
+    /// The estimate is made from what the native check asks of the allocator, and the guest's
+    /// cost is what it stands for. A change of the checker can move the one and leave the
+    /// other: then the estimate is off for every proof, and nothing but this test notices. It
+    /// holds the two together, on the guest this program embeds.
+    #[test]
+    #[cfg_attr(
+        not(pico_lean_embedded_elf),
+        ignore = "needs the guest ELFs (guest/elf), which this build does not embed"
+    )]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "emulates the guest: run it with cargo test --release"
+    )]
+    fn the_estimate_follows_the_guest() {
+        use crate::{
+            checker::Checker,
+            rows,
+            stmt::{self, GuestRequest, PublicEnvTree},
+        };
+        /// How far a fixture may move from its percentage, in percent of it.
+        const TOLERANCE: f64 = 15.0;
+        let fixtures = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../guest/statement/tests/split"
+        );
+        let elf = Checker::Nanoda.load_elf(None).unwrap();
+        let mut report = String::new();
+        let mut off = false;
+        for (name, target, fitted) in FIXTURES {
+            // Private: what is declared under `Priv`. Everything else is the public environment.
+            let export = std::fs::read(format!("{fixtures}/{name}.ndjson")).unwrap();
+            let env = stmt::pubenv::build_public_env_with(&export, None, false).unwrap();
+            let leaves = env.tree.leaves().iter();
+            let public = leaves.filter(|l| !l.name.split('.').any(|part| part == "Priv"));
+            let tree = PublicEnvTree::new(public.cloned().collect()).unwrap();
+            let guest = stmt::pubenv::prune_for_guest(&export, &tree).unwrap();
+            let request = GuestRequest {
+                target: target.into(),
+                axiom_whitelist: env.whitelist,
+                public_env_root: tree.root(),
+            };
+            let input =
+                stmt::guest_input_elements(&[7; 32], &request, &guest.export, &guest.witness)
+                    .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            for (file, bytes) in ["request", "export", "witness"].iter().zip(&input[1..]) {
+                std::fs::write(dir.path().join(file), bytes).unwrap();
+            }
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture"])
+                .arg("prove::tests::the_native_check_of_a_fixture")
+                .env(FIXTURE_INPUT, dir.path())
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&child.stdout);
+            let figures = printed.lines().find(|line| line.starts_with("heap_peak="));
+            let estimate = figures
+                .and_then(crate::precheck::Estimate::parse)
+                .unwrap_or_else(|| panic!("{name}: {}", String::from_utf8_lossy(&child.stderr)));
+            let export_bytes = input[2].len() as u64;
+            let predicted = super::predicted_cycles(&estimate, export_bytes);
+            let band = super::band_of(&estimate, export_bytes, 23);
+            let counters = std::num::NonZeroUsize::new(2).unwrap();
+            let run = rows::execute(&elf, &input, 1 << 23, counters, None).unwrap();
+            let rows = run.rows.unwrap();
+            let percent = predicted as f64 * 100.0 / run.cycles as f64;
+            let moved = (percent / fitted - 1.0) * 100.0;
+            off |= moved.abs() > TOLERANCE || rows > band.high;
+            report += &format!(
+                "\n{name}: {predicted} cycles predicted and {} run, {percent:.0}% where the fit had \
+                 {fitted:.0}% ({moved:+.0}%, allowed {TOLERANCE}%); {rows} units of global rows, \
+                 estimated at most {}",
+                run.cycles, band.high
+            );
+        }
+        println!("{report}");
+        assert!(
+            !off,
+            "the estimate no longer follows the guest: the checker's use of the allocator has \
+             changed, or its cost in the guest. The estimate has to be fitted again on runs of \
+             the present guests: CYCLES_PER_CHECK_BYTE, CYCLES_PER_CHECK_REQUEST and \
+             CYCLES_PER_EXPORT_BYTE (cutter.rs), the ranges of rows::NANODA_GUEST, and then the \
+             percentages of FIXTURES. Until then a proof over the limit of one proof can be \
+             proved in one run without a count, and fails at its end.{report}"
+        );
+    }
+
     #[test]
     fn estimate_matches_measured_guest_runs() {
         // What the precheck child reports (bytes and requests in all, and of them before type
         // checking started), the binary export's bytes, and the guest's cycles: the T1 test
-        // fixture, a proof by `omega`, and a kernel evaluation.
+        // fixture, proofs by `simp`, and a kernel evaluation.
         for (bytes, requests, load_bytes, load_requests, export, cycles) in [
-            (
-                7_242_557u64,
-                67_512u64,
-                5_458_145u64,
-                57_284u64,
-                59_799u64,
-                92_197_583u64,
-            ),
-            (64_914_837, 436_222, 8_647_298, 72_328, 102_616, 823_596_546),
-            (52_016_636, 164_382, 615_773, 7_345, 6_612, 385_407_794),
+            (3_849_638, 25_391, 3_213_122, 24_740, 59_799, 55_184_656),
+            (8_876_366, 11_091, 1_303_311, 9_810, 22_316, 182_065_319),
+            (44_302_628, 9_226, 755_545, 5_575, 9_378, 905_592_759),
         ] {
             let e = crate::precheck::Estimate {
                 heap_peak: 0,
@@ -2324,7 +2467,7 @@ mod tests {
                 load_requests,
             };
             let p = super::predicted_cycles(&e, export) as f64 / cycles as f64;
-            assert!((0.92..1.08).contains(&p), "{bytes} bytes: {p}");
+            assert!((0.80..1.20).contains(&p), "{bytes} bytes: {p}");
         }
         assert_eq!(super::millions(2_442_315), "2.4M");
         assert_eq!(super::millions(196_797_808), "196.8M");

@@ -17,7 +17,7 @@ W=${W:-$PWD/split-work}
 mkdir -p "$W"
 FAILS=0
 SKIPS=0
-PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero|harmless'
+PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero|harmless|spin_many'
 
 record() { # id ok note
   local verdict=PASS
@@ -58,9 +58,9 @@ ok=0; [[ $RC == 0 && $(leaves_of "$D") == 1 ]] && same_statement "$D" "$Q" $QT s
 record SP1 $ok "quick, default budgets: rc=$RC leaves=$(leaves_of "$D")"
 
 # SP2: a budget below one declaration: every declaration a leaf of its own.
-split SP2 "$Q" $QT --split always --split-cycles 1000000
+split SP2 "$Q" $QT --split always --split-cycles 100000
 ok=0; [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT split && ok=1
-record SP2 $ok "quick, 1M cycles a leaf: rc=$RC leaves=$(leaves_of "$D")"
+record SP2 $ok "quick, 0.1M cycles a leaf: rc=$RC leaves=$(leaves_of "$D")"
 
 # SP3: sum-list-reverse under a small budget.
 split SP3 "$S" $ST --split always --split-cycles 20000000
@@ -186,6 +186,21 @@ ok=0
   grep -q 'linter.defProp' "$D/stderr" &&
   grep -q 'depth_zero' "$D/out/private/refused-declaration.log" && ok=1
 record "SP9:always" $ok "rc=$RC $(grep -c 'Why:' "$D/stderr") advice line(s)"
+# The refusal ends with where the guide has it and with the prompt for a coding agent, which
+# `prompt` prints: the dry run of this command, and the declaration, which the terminal never
+# names. The next run on the directory removes the prompt and the file that names the
+# declaration before it looks at the proof.
+ok=0
+grep -q '^guide: PROVING.md, section 6, ' "$D/stderr" &&
+  grep -q "^prompt: $D/out/private/agent-prompt.txt holds a prompt" "$D/stderr" &&
+  "$PL" prompt "$D/out" >"$D/prompt" 2>/dev/null &&
+  grep -q -- "--out $D/out --split always --execute-only" "$D/prompt" &&
+  grep -q 'stopped at: `Priv.depth_zero`' "$D/prompt" && clean "$D" && ok=1
+(cd "$U" && "$PL" prove MyProof.lean --theorem Priv.target --challenge Challenge.lean \
+    --out "$D/out" --execute-only --split never) >"$D/stdout2" 2>"$D/stderr2"
+[[ $? == 0 && ! -e $D/out/private/agent-prompt.txt && ! -e $D/out/private/refused-declaration.log ]] || ok=0
+"$PL" prompt "$D/out" >/dev/null 2>"$D/noprompt"; [[ $? == 1 ]] && grep -q '^error: no prompt in ' "$D/noprompt" || ok=0
+record "SP9:prompt" $ok "the prompt of the refusal, printed by \`prompt\`; gone after the next run: $(cut -c1-60 "$D/noprompt")"
 UD=$(unfold_project UnfoldDef)
 split SP10 "$UD" Priv.target --split always --fault "split-at:1,2,3,4"
 ok=0; [[ $RC == 0 && $(leaves_of "$D") == 5 ]] && same_statement "$D" "$UD" Priv.target split && ok=1
@@ -434,7 +449,7 @@ fi
 
 # SP31: a plan on an output directory that holds an earlier one leaves nothing of it, and is
 # not made over a leaf proof: that run is refused and removes nothing.
-split SP31 "$Q" $QT --split always --split-cycles 1000000; r1=$RC
+split SP31 "$Q" $QT --split always --split-cycles 100000; r1=$RC
 # The leaf directories of the plan that is there, and how many they are.
 plan() { (cd "$D/out/private/split" 2>/dev/null && ls -d leaf-* 2>/dev/null | tr '\n' ' '); }
 leaves() { set -- $(plan); echo $#; }
@@ -448,7 +463,7 @@ again 2 --split always; r2=$?
 second=$(plan); n2=$(leaves)
 proved=$D/out/private/split/${second%% *}/root.v3
 echo "a leaf proof" >"$proved"
-again 3 --split always --split-cycles 1000000; r3=$?
+again 3 --split always --split-cycles 100000; r3=$?
 ok=0
 [[ $r1 == 0 && $r2 == 0 && $n1 == 2 && $n2 == 1 && $first != *"$second"* && $r3 == 1 &&
    $(plan) == "$second" && -s $proved ]] &&
@@ -475,7 +490,7 @@ record SP32 $ok "rc=$RC $(grep -E '^choice' "$D/stderr" | cut -c1-90)"
 # the low end of the small example's estimate is over it: leaves, the split's statement, the
 # choice and its case, and no count of the single run.
 D=$W/SP33; rm -rf "$D"; mkdir -p "$D"
-auto --execute-only --fault one-run-rows:1 --split-cycles 1000000
+auto --execute-only --fault one-run-rows:1 --split-cycles 100000
 ok=0
 [[ $RC == 0 && $(leaves_of "$D") == 2 && ! -e $D/out/private/emulated.txt ]] &&
   same_statement "$D" "$Q" $QT split &&
@@ -541,7 +556,7 @@ record SP36 $ok "rc=$RC rows=$(counted_rows "$D") at a limit of $N"
 
 # SP37: one unit under the count, the default makes several parts, by count.
 D=$W/SP37; rm -rf "$D"; mkdir -p "$D"
-auto --execute-only "${BAND[@]}" --fault "one-run-rows:$((N - 1))" --split-cycles 1000000
+auto --execute-only "${BAND[@]}" --fault "one-run-rows:$((N - 1))" --split-cycles 100000
 ok=0
 [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT split &&
   grep -q "^choice: several parts, by count: .* its count in the emulator is $N units" "$D/stderr" && ok=1
@@ -608,6 +623,43 @@ ok=0
   grep -q "^error: one run does not hold this proof: .* its count in the emulator is $NB units" "$D/stderr" &&
   grep -q 'there is no leaf program for the second checker' "$D/stderr" && ok=1
 record SP40 $ok "counted rc=$r1 rows=$NB (default guest $N); one unit under: rc=$RC"
+
+# SP43 and SP44: a declaration whose own check needs more than the guest's whole heap
+# (`spin_many` of fixtures/lean/Big: the kernel evaluates 600000 steps of a recursion). No cut
+# helps there, so it is refused as that: by the default at once, without a check in several
+# parts, and by `--split always` in the profile, which stops at the declaration and does not
+# run to the precheck's timeout. The refusal does not name the declaration (SP8): a private
+# file does, and so does the prompt for a coding agent, which has this command's dry run.
+B=$W/Big; rm -rf "$B"; cp -r "$HERE/fixtures/lean/Big" "$B"
+alone() { # <id> <prove args...>: `prove --execute-only` of that theorem; sets RC and SECS
+  D=$W/$1; rm -rf "$D"; mkdir -p "$D"; shift
+  local t0=$SECONDS
+  (cd "$B" && "$PL" prove MyProof.lean --theorem Big.main --challenge Challenge.lean \
+      --out "$D/out" --execute-only --precheck-timeout 600 "$@") >"$D/stdout" 2>"$D/stderr"; RC=$?
+  SECS=$((SECONDS - t0))
+}
+ALONE='^error: the guest would run out of heap on one declaration alone: its check needs at least [0-9]+ MiB of guest heap by itself, and the guest has [0-9]+ MiB\. Making the proof in several parts does not help'
+prompted() { # <the command's --split, if any>: the lines after the error, and the prompt
+  grep -q '^what to do: rewrite the proof of that declaration only' "$D/stderr" &&
+    grep -q "^prompt: $D/out/private/agent-prompt.txt holds a prompt" "$D/stderr" &&
+    "$PL" prompt "$D/out" >"$D/prompt" 2>/dev/null &&
+    grep -q 'stopped at: `Big.spin_many' "$D/prompt" &&
+    grep -q -- "--out $D/out --precheck-timeout 600$1 --execute-only" "$D/prompt"
+}
+alone SP43
+ok=0
+[[ $RC == 1 && ! -e $D/out/private/split && ! -e $D/out/public/committed.bin ]] &&
+  grep -qE "$ALONE" "$D/stderr" && ! grep -q '^choice: ' "$D/stderr" &&
+  grep -q 'spin_many' "$D/out/private/refused-declaration.log" && prompted "" && ok=1
+record SP43 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
+alone SP44 --split always
+ok=0
+[[ $RC == 1 && $SECS -lt 600 && ! -e $D/out/public/committed.bin ]] &&
+  grep -qE "$ALONE" "$D/stderr" &&
+  grep -q 'the declaration is named in .*failure.log (private)' "$D/stderr" &&
+  grep -q 'spin_many' "$D/out/private/split/failure.log" && prompted " --split always" &&
+  ! grep -q 'timed out' "$D/stderr" && ok=1
+record SP44 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
 
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""

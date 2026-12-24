@@ -6,8 +6,17 @@ inside the Pico RISC-V guest. The prover keeps the Lean source, the proof terms 
 helper lemmas on their own machine. The verifier receives a succinct proof and a short public
 statement, and checks them against their own copy of the theorem statement.
 
-**Two kernel checkers.** `pico-lean` ships two guest programs, built on two Lean kernel checkers
-written independently of each other. The default guest checks a proof with nanoda_lib. The second
+**Start here.**
+
+- To prove a theorem of your own, a large one included: [PROVING.md](PROVING.md), a guide in
+  seven steps.
+- To verify a proof, starting with the example proofs shipped in this repository:
+  [VERIFYING.md](VERIFYING.md).
+- For the components, data formats and trust assumptions: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+**Two kernel checkers.** `pico-lean` checks a proof made in one run with one of two guest programs,
+built on two Lean kernel checkers written independently of each other. The default guest checks a
+proof with nanoda_lib. The second
 guest, which `--checker both` selects, first checks every private declaration with
 [con-ron](https://github.com/leanprover/con-ron) and then runs the whole check of the default
 guest, so a proof passes only if both checkers accept it. See [Two checkers](docs/two-checkers.md#two-checkers).
@@ -38,14 +47,6 @@ By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` 
 [Security and limitations](docs/security-and-limitations.md#security-and-limitations) before relying on any mode.
 
 > Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
-
-**Start here.**
-
-- To prove a theorem of your own, a large one included: [PROVING.md](PROVING.md), a guide in
-  seven steps.
-- To verify a proof, starting with the example proofs shipped in this repository:
-  [VERIFYING.md](VERIFYING.md).
-- For the components, data formats and trust assumptions: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## How it works
 
@@ -136,7 +137,8 @@ Its program id is:
 0x6b83f4871a2d2f7a4834548b292f3a965d0337082b3d22ce0f9d220673f4e61e
 ```
 
-This id is for this ELF; recheck it after rebuilding the guest (see below).
+This id is for this ELF; recheck it after rebuilding the guest
+([Do I need to install Pico?](docs/rebuilding-the-guests.md)).
 
 It also embeds the second guest, `guest/elf/pico-lean-guest-both.elf`, which `--checker both`
 selects (see [Two checkers](docs/two-checkers.md#two-checkers)). `pico-lean vkey --checker both` prints its program id:
@@ -180,7 +182,7 @@ cd examples/quick
    ```
 
    Expect "executed: 843983 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
-   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.3M cycles, 1 chunk(s)"
+   after the precheck estimate
    and the line that states the choice, "choice: one run, on the estimate: ...".
 
 2. Full proof to COMPRESS (see Expected cost).
@@ -214,9 +216,8 @@ pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.
   --checker both --vkey "$(pico-lean vkey --checker both)"
 ```
 
-The first command is the dry run. Expect "executed: 2997419 cycle(s) in 1 chunk(s)" and "matches
-the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 8.1M
-cycles, 2 chunk(s)".
+The first command is the dry run. Expect "executed: 2997419 cycle(s) in 1 chunk(s)" and
+"matches the challenge's: true", after the precheck estimate.
 
 ## Examples
 
@@ -255,20 +256,21 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
-| `quick` | 0.84M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
+| `quick` | 0.84M (1) | 2 min 53 s, 20 GiB (192-core server); an earlier guest: ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
 | `sum-list-reverse` | 83.0M (10) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
-| `elliptic-logarithm-search` | 13 leaves planned at 75.0G, each counted at 2 to 3.3 times its plan (its README) | - | 8 GPUs (its README) | - |
+| `elliptic-logarithm-search` | 208.5G (24,938), in 20 leaves (its README) | - | 8 GPUs: ~3 h 44 min end to end, 75 GiB host (its README) | 16 s, 2.9 GB |
 
-Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
-see [Memory](docs/gpu-and-memory.md#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
-guest build that ran more cycles on these examples, so they are upper bounds: with the present
-guest, a CPU proof of `quick` took 2 min 53 s and 20 GiB on a 192-core server at concurrency 4.
-GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about
-85 GiB at concurrency 1. The `ethlib-nonce-reuse` GPU time includes about 2.5 minutes of first
-public-environment export and precheck. `elliptic-logarithm-search` is proved in several
-parts on one host with 8 GPUs of the same tier (its README has the details); the other
-examples ran on one card.
+Machines: CPU on a 124-core x86 server, except where a 192-core one is named, at concurrency 4
+(the default only from 284 GiB of RAM; see [Memory](docs/gpu-and-memory.md#memory)); GPU on an RTX
+5090 32 GB. Except for the `elliptic-logarithm-search` row, the prove
+times and memory come from an earlier guest build that ran more cycles on these examples, so they
+are upper bounds. GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with
+concurrency, about 85 GiB at concurrency 1. The `ethlib-nonce-reuse` GPU time includes about 2.5
+minutes of first public-environment export and precheck. `elliptic-logarithm-search` is proved
+in several parts on one host with 8 GPUs of the same tier, and its time is end to end, from the
+export to the aggregator's proof, the leaves' counts in the emulator included (its README has
+the stages); the other examples ran on one card.
 
 With `--checker both` the guest runs longer, because con-ron checks every private declaration
 before nanoda does:
@@ -288,8 +290,8 @@ cache: under a minute and about 1 GB for Lean core only; a few minutes and about
 `ethlib-nonce-reuse` (about 305,000 public leaves: EthLib plus the Mathlib modules its Challenge
 imports). [VERIFYING.md](VERIFYING.md) has the verifier's costs.
 
-On a 24 GB Apple Silicon Mac, use `--execute-only` and `verify` only. A full proof needs a Linux
-host with about 72 GB of RAM or more (below 95 GiB `prove` picks 2^22 chunks, which peak at about
+On a 24 GB Apple Silicon Mac, use `--execute-only` and `verify` only. A full proof needs a host
+with about 72 GB of RAM or more (below 95 GiB `prove` picks 2^22 chunks, which peak at about
 61 GiB at `--concurrency 1`), or a Linux host with an NVIDIA GPU; a 24 GB machine swaps heavily.
 See [Memory](docs/gpu-and-memory.md#memory).
 
@@ -391,13 +393,15 @@ Other commands:
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
 | `pico-lean plonk-srs DIR [--unsafe-test]` | gnark's progress, while it makes the SRS directory a PLONK `--setup` reads |
 
-The prover has two more, for a proof made in several parts (see
-[Proofs too large for one run](docs/large-proofs.md#proofs-too-large-for-one-run)):
+The prover has three more: two for a proof made in several parts (see
+[Proofs too large for one run](docs/large-proofs.md#proofs-too-large-for-one-run)), and one
+for a proof that `prove` refused (see [When `prove` stops](PROVING.md#6-when-prove-stops)):
 
 | Command | Does |
 |---|---|
 | `pico-lean prove-leaf out [--leaf N]... [--execute-only]` | proves, or only counts, the stored leaves |
 | `pico-lean aggregate out [--groth16 \| --plonk] [--keys DIR]` | makes the proof over the stored leaf proofs |
+| `pico-lean prompt out` | prints the prompt for a coding agent that the last refused `prove` wrote to `out/private/agent-prompt.txt`; private, like that directory |
 
 ## Security and limitations
 

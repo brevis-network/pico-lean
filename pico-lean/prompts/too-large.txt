@@ -1,0 +1,30 @@
+This Lean 4 project (toolchain v4.36.0) is proved with pico-lean, which checks it inside a
+zkVM. One declaration is too expensive to check there by itself: more than about 1.9 GiB of
+heap, or more work than one proof holds. pico-lean cuts a proof between top-level declarations,
+never inside one, so the declaration has to become cheaper or become several declarations.
+Work in the directory <Dir>: the paths below start there. What pico-lean printed:
+<Refusal>
+<Declaration>
+1. Rewrite the proof of that declaration only: keep its name and its statement, and leave
+   every other declaration as it is. <LogFile> names it, where it is not named above. A name
+   such as `foo._proof_1` or `foo.match_1` is a part that Lean made of `foo`: the declaration
+   to rewrite is `foo`.
+2. Find what makes its proof term large or makes the kernel compute: `decide`, `rfl`, `simp`
+   or `norm_num` evaluating large terms or numerals; `omega` or `linarith` over unfolded
+   constants; the value of a `let` or `set` carried through the proof; long `calc` or `have`
+   chains kept in one term; large case splits.
+3. Make it cheaper, in this order of preference: (a) use lemmas of a library the Challenge
+   imports instead of computing; (b) `generalize` unfolded constants before `omega` or
+   `linarith`, and make a `let` or `set` binder opaque where the proof never looks inside it
+   (`obtain`, or `set … with h; clear_value`); (c) move each large `have`, and each large
+   algebraic step, into a top-level lemma of its own, which may be `private`, and use it by
+   name; (d) one lemma per case of a large case analysis; (e) prove the general statement
+   once and instantiate it.
+4. Do not change <Challenge> or the statement of the target theorem. Add no axiom, no
+   `sorry`, no `native_decide`: `#print axioms` of the declaration may list only `propext`,
+   `Classical.choice` and `Quot.sound`.
+5. After each change run `lake build`, then
+   `pico-lean prove <ProofFile> --theorem <Name> --challenge <Challenge> --out <OUT> <Options> --execute-only`.
+   Stop when it prints `matches the challenge's: true`. If it stops with another error, read
+   that error: `pico-lean prompt <OUT>` prints the prompt for it, when it has one.
+Report what you split or replaced.
