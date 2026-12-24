@@ -58,7 +58,7 @@ pub const FORMAT_VERSION: u32 = 2;
 /// this guest version. Changing either changes `checker_id`, and [`checker_id_split`] with it.
 pub const NANODA_COMMIT: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
 pub const NANODA_PATCH: &str =
-    "pub-inductive-fields-v1+binary-export-v2+block-types-are-not-containers-v1+iterative-compact-dag-v1+let-fvar-infer-v1";
+    "pub-inductive-fields-v1+binary-export-v2+block-types-are-not-containers-v1+iterative-compact-dag-v1+let-fvar-infer-v1+proj-cheap-whnf-v1";
 pub const GUEST_VERSION: &str = "pico-lean-guest 0.3.1";
 /// The version of the two programs of a proof made in several parts, the leaf and the
 /// aggregator. They share `guest/statement` with the single-run guest but not its identity:

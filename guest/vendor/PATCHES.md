@@ -7,11 +7,12 @@ copied without `.git`, `.github/`, `.gitignore`, `Cargo.lock`, `target/` and `te
 (the one directory under `test_resources/` is a fixture of this repository, see the eighth
 change).
 
-The copy differs from upstream in nine ways. `NANODA_PATCH` in the statement crate, which enters
-the checker ids, names five of them, in this order: `pub-inductive-fields-v1` (the first below),
+The copy differs from upstream in ten ways. `NANODA_PATCH` in the statement crate, which enters
+the checker ids, names six of them, in this order: `pub-inductive-fields-v1` (the first below),
 `binary-export-v2` (the second), `block-types-are-not-containers-v1` (the third),
-`iterative-compact-dag-v1` (the fourth) and `let-fvar-infer-v1` (the eighth). The fifth is not
-in a guest, and the sixth, seventh and ninth change no result; none of the four has a name there.
+`iterative-compact-dag-v1` (the fourth), `let-fvar-infer-v1` (the eighth) and `proj-cheap-whnf-v1`
+(the tenth). The fifth is not in a guest, and the sixth, seventh and ninth change no result; none
+of the four has a name there.
 
 One change, in `src/env.rs`: the fields of `InductiveData` are `pub` instead of `pub(crate)`
 (`info`, `is_recursive`, `is_nested`, `num_params`, `num_indices`, `all_ind_names`,
@@ -138,3 +139,15 @@ index for `O(1)` `Env::get_old_declar` lookups) and removes temporary `HashSet` 
 index in `O(1)`, pre-count `string_bytes` in `prescan_counts`, and decode binary `u32` lists
 into a reusable scratch buffer. `src/lookup.rs` (host-only `lookups` feature) also counts
 `TypeChecker::eval` steps. No result changes.
+
+A tenth change is in `src/tc.rs` (`proj-cheap-whnf-v1`), where definitional equality meets two
+projections of the same field, `a.i =?= b.i`. Because `whnf_core` leaves a projection whose
+structure is not a constructor application un-reduced, comparing a beta/zeta redex such as
+`(fun i => c i) t` against `c t` inside matching projections previously entered lazy delta
+reduction directly and unfolded the definition chain under `c` instead of noticing that both
+structures reduce to the same term. `try_def_eq_proj_or_whnf` now compares the `whnf_core`
+(`cheap_proj = true`) forms of both structures first: if `def_eq_quick_check_sync` returns
+`Some(true)` the projections are equal immediately; otherwise checking continues unchanged via
+`CallLazyDeltaStep` on the original structures. Although it changes no mathematical verdict, a
+check that previously exhausted guest heap on the unfolding path can now succeed within budget, so
+`NANODA_PATCH` carries `proj-cheap-whnf-v1`.
