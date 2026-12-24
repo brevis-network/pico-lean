@@ -559,8 +559,12 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         // With `--split auto` only the precheck says that the proof takes several parts: said
         // here, before the leaves are checked and run in the emulator, which can take hours.
         not_with_a_split(elf_unused_by_a_split, wrap.is_some())
-            .with_context(|| format!("this proof takes several parts ({reason})"))?;
+            .with_context(|| several_parts(reason))?;
         eprintln!("checking the proof in several parts: {reason}");
+        if cfg!(feature = "cuda") && !a.execute_only {
+            // Said now, before the hours of the leaves, and again when they are made.
+            eprintln!("{}", gpu_build_notice(&a.out));
+        }
         let expected = expected.as_ref().context("no expected statement")?;
         #[cfg(feature = "test-faults")]
         let (cuts, corrupt_leaf, by_lookups) = (
@@ -789,6 +793,22 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         out.private.display()
     );
     Ok(())
+}
+
+/// What stands before the refusal of an option that goes with one run only, when the precheck
+/// has just said that this proof takes several parts.
+fn several_parts(reason: &str) -> String {
+    format!("this proof takes several parts ({reason}); --split never tries it in one run")
+}
+
+/// What a `cuda` build says as soon as a proof is known to take several parts: it will make
+/// the leaf proofs and stop.
+fn gpu_build_notice(out: &Path) -> String {
+    format!(
+        "note: this GPU build makes the leaf proofs only and then ends with an error. The \
+         proof itself is made afterwards, by {}",
+        aggregate_command(out, true)
+    )
 }
 
 /// The command that makes the proof from the stored leaf proofs, as the user of this build has
@@ -1518,6 +1538,21 @@ mod tests {
             over.contains("more than the 1909 MiB of the guest's heap"),
             "{over}"
         );
+    }
+
+    /// What is said when the precheck decides for several parts: the way to one run for an
+    /// option that needs one, and, in a `cuda` build, that the leaves are all it makes.
+    #[test]
+    fn what_several_parts_mean_is_said_when_they_are_decided() {
+        let refusal = super::several_parts("the global rows of one run may not fit one proof");
+        assert!(refusal.starts_with("this proof takes several parts (the global rows"));
+        assert!(
+            refusal.ends_with("--split never tries it in one run"),
+            "{refusal}"
+        );
+        let notice = super::gpu_build_notice(std::path::Path::new("out"));
+        assert!(notice.contains("makes the leaf proofs only"), "{notice}");
+        assert!(notice.ends_with("`pico-lean aggregate out` from a pico-lean built without `cuda`"));
     }
 
     /// The budgets of a leaf are refused where no leaf is made: with `--split never` and with
