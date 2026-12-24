@@ -227,7 +227,7 @@ All under `examples/`. Each is a lake project with `Challenge.lean` and `MyProof
 | `quick` | `Quick.eq_chain` | Lean core | Smallest end-to-end run: a private helper, a public theorem loaded by Merkle proof |
 | `sum-list-reverse` | `Bar.sumList_reverse` | Lean core | A public definition shared through `Defs.lean`, private lemmas, `decide` |
 | `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost` | EthLib, Mathlib | One procedure of at most 7 scalar-field operations returns the private key from any two valid ECDSA signatures that share a nonce and sign different message hashes. The procedure model `Prog`, with its value and cost, is public in `Defs.lean`, so the verifier needs that file too |
-| `elliptic-logarithm-search` | `elliptic_logarithm_search` | an 880-module development, Mathlib | The privacy axis at scale: one agreed statement from a public module, proved by the development's 879 other modules (13,951 private declarations), which take no part in the verification. Proved with `--split` (31 leaves); no proof ships |
+| `elliptic-logarithm-search` | `elliptic_logarithm_search` | an 880-module development, Mathlib | The privacy axis at scale: one agreed statement from a public module, proved by the development's 879 other modules (13,951 private declarations), which take no part in the verification. Proved in several leaves on 8 GPUs; no proof ships |
 
 `quick` and `sum-list-reverse` ship a proof of their theorem in `proof/public/`, which
 [VERIFYING.md](VERIFYING.md) verifies without proving anything. Only the examples that depend on
@@ -258,7 +258,7 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | `quick` | 0.97M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
 | `sum-list-reverse` | 93.0M (12) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
-| `elliptic-logarithm-search` | 222.7G (27,834) as 31 leaves with `--split` | - | - | - |
+| `elliptic-logarithm-search` | 13 leaves planned at 75.0G, each counted at 2 to 3.3 times its plan (its README) | - | 8 GPUs (its README) | - |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
 see [Memory](docs/gpu-and-memory.md#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
@@ -266,7 +266,9 @@ guest build that ran more cycles on these examples, so they are upper bounds: wi
 guest, a CPU proof of `quick` took 2 min 53 s and 20 GiB on a 192-core server at concurrency 4.
 GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about
 85 GiB at concurrency 1. The `ethlib-nonce-reuse` GPU time includes about 2.5 minutes of first
-public-environment export and precheck.
+public-environment export and precheck. `elliptic-logarithm-search` is proved in several
+parts on one host with 8 GPUs of the same tier (its README has the details); the other
+examples ran on one card.
 
 With `--checker both` the guest runs longer, because con-ron checks every private declaration
 before nanoda does:
