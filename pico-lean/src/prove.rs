@@ -844,6 +844,17 @@ fn finish_split(
     Ok(())
 }
 
+/// Make `private/` readable by its owner only, as `prove` creates it.
+fn close_private(private: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if private.is_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot close `{}` to other users", private.display()))?;
+    }
+    Ok(())
+}
+
 /// What `prove-leaf` and `aggregate` are given: the `--out` directory of a `prove --split` run
 /// and how to prove.
 pub struct StoredArgs {
@@ -868,6 +879,9 @@ impl StoredArgs {
         )?;
         let out = Layout::new(&self.out);
         let dir = out.private("split");
+        // Proofs and logs are written under `private/`, which here may be a copy from another
+        // machine, with the mode it was copied with.
+        close_private(&out.private)?;
         let checked = split::load(&dir, how.chunk_log2)?;
         Ok((out, dir, checked, how))
     }
@@ -1374,6 +1388,31 @@ mod tests {
         assert_eq!(got, [1, 1, 1, 1, 2, 2, 3, 3, 4, 4]);
         let got = [126, 127, 181, 182, 237].map(|g| super::default_concurrency(g, 22));
         assert_eq!(got, [1, 2, 2, 3, 4]);
+    }
+
+    /// `prove-leaf` and `aggregate` write into `private/` of a directory that may have been
+    /// copied from another machine: they close it to other users first, as `prove` does.
+    #[test]
+    #[cfg(unix)]
+    fn a_stored_split_is_opened_with_private_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let private = tmp.path().join("private");
+        std::fs::create_dir_all(private.join("split")).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = super::StoredArgs {
+            out: tmp.path().into(),
+            gpu: false,
+            concurrency: None,
+            threads: None,
+            emulation_workers: None,
+            chunk_size_log2: None,
+            faults: vec![],
+        };
+        // Nothing is stored here, so the split is refused: the directory is closed all the same.
+        assert!(args.open().is_err());
+        let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
