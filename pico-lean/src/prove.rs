@@ -294,6 +294,13 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     if a.split == Some(SplitMode::Always) {
         not_with_a_split(elf_unused_by_a_split, a.groth16.is_some())?;
     }
+    // The budgets of a leaf mean nothing to a run that makes no leaves.
+    ensure!(
+        matches!(a.split, Some(SplitMode::Auto | SplitMode::Always))
+            || (a.split_cycles.is_none() && a.split_heap_mib.is_none()),
+        "--split-cycles and --split-heap-mib are the budgets of a leaf, and this run makes no \
+         leaves: pass them with --split auto or --split always"
+    );
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
@@ -1310,6 +1317,55 @@ mod tests {
         }
         std::fs::write(&path, meta).unwrap();
         super::read_export(&path).unwrap();
+    }
+
+    /// The budgets of a leaf are refused where no leaf is made: without `--split`, and with
+    /// `--split never`. They would do nothing there, without a word.
+    #[test]
+    fn leaf_budgets_are_refused_where_no_leaf_is_made() {
+        let args = |split, cycles: Option<u64>, heap_mib: Option<u64>| super::ProveArgs {
+            file: Some("nowhere/MyProof.lean".into()),
+            theorem: "Foo.t".into(),
+            challenge: "nowhere/Challenge.lean".into(),
+            project: None,
+            out: "nowhere/out".into(),
+            gpu: false,
+            elf: None,
+            checker: crate::checker::Checker::Nanoda,
+            env_args: Default::default(),
+            execute_only: true,
+            groth16: None,
+            export: None,
+            skip_precheck: false,
+            precheck_timeout: std::num::NonZeroU64::MIN,
+            ignore_heap_estimate: false,
+            split,
+            split_cycles: cycles.and_then(std::num::NonZeroU64::new),
+            split_heap_mib: heap_mib.and_then(std::num::NonZeroU64::new),
+            faults: vec![],
+            concurrency: None,
+            threads: None,
+            emulation_workers: None,
+            chunk_size_log2: None,
+        };
+        let refusal = |a| format!("{:#}", super::run(a).unwrap_err());
+        for split in [None, Some(super::SplitMode::Never)] {
+            for (cycles, heap_mib) in [(Some(1_000_000), None), (None, Some(100))] {
+                let e = refusal(args(split, cycles, heap_mib));
+                assert!(e.starts_with("--split-cycles and --split-heap-mib"), "{e}");
+            }
+        }
+        // Where leaves are made, and where no budget is given, the run gets as far as looking
+        // for the project, which is not there.
+        for (split, cycles) in [
+            (Some(super::SplitMode::Auto), Some(1_000_000)),
+            (Some(super::SplitMode::Always), Some(1_000_000)),
+            (None, None),
+        ] {
+            let e = refusal(args(split, cycles, None));
+            assert!(!e.contains("budgets of a leaf"), "{e}");
+        }
+        assert!(!std::path::Path::new("nowhere").exists());
     }
 
     /// `--elf` and `--groth16` with `--split always` are refused from the flags, before anything
