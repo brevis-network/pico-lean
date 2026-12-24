@@ -1,0 +1,336 @@
+# Proving your own theorem with pico-lean
+
+This guide takes a Lean 4 theorem of your own to a proof that a verifier can check, one step at
+a time. The verifier's side is in [VERIFYING.md](VERIFYING.md). Every option, cost and limit is
+in the [README](README.md); this guide links to it where a step needs more.
+
+## What you need
+
+| | Dry run and `verify` | Making the proof |
+|---|---|---|
+| Lean | v4.36.0, the only version accepted | the same |
+| OS | Linux x86_64 or macOS on Apple silicon | the same; GPU proving on Linux x86_64 |
+| Machine | a laptop: 1 GB of memory for a proof on Lean core, about 11 GB with Mathlib | about 72 GB of RAM or more, or an NVIDIA GPU (a 32 GB card is the one tested) |
+
+A project on another Lean version has to move to v4.36.0 first: `lean-toolchain` set to
+`leanprover/lean4:v4.36.0`, and its dependencies at the revisions that go with it (for Mathlib,
+the tag `v4.36.0`).
+
+Install Rust and Lean as the README says ([Prerequisites](README.md#prerequisites)), then
+`pico-lean` from a clone of this repository ([Install](README.md#install)):
+
+```sh
+git clone https://github.com/brevis-network/pico-lean
+cd pico-lean
+cargo install --locked --path pico-lean
+pico-lean vkey       # prints the program id the README gives
+```
+
+The README's [Quick start](README.md#quick-start) is this guide on an example that ships with
+the repository; run it once. Your own project can live anywhere on the machine.
+
+## 1. Set up the project
+
+Your proof lives in a lake project, next to the challenge: the statement you and the verifier
+agree on. Four files are enough.
+
+`lean-toolchain`:
+
+```
+leanprover/lean4:v4.36.0
+```
+
+`lakefile.toml`:
+
+```toml
+name = "myproject"
+defaultTargets = ["MyProject"]
+
+[[lean_lib]]
+name = "MyProject"
+roots = ["Challenge", "MyProof"]
+```
+
+`Challenge.lean`, the statement with its proof left as `sorry`:
+
+```lean
+namespace Foo
+
+theorem my_add_comm (a b : Nat) : a + b = b + a := by
+  sorry
+
+end Foo
+```
+
+`MyProof.lean`, the same theorem, proved, with whatever helpers it needs:
+
+```lean
+namespace Foo
+
+theorem swap_aux (a b : Nat) : a + b = b + a := Nat.add_comm a b
+
+theorem my_add_comm (a b : Nat) : a + b = b + a :=
+  swap_aux a b
+
+end Foo
+```
+
+The rules:
+
+- **The two files declare the same theorem**: the same full name (`Foo.my_add_comm`) and the
+  same statement. The verifier checks your proof against their own copy of `Challenge.lean`.
+- **A definition the statement uses lives in one module that both files import**, and the
+  verifier needs that module too; `examples/sum-list-reverse` does this with `Defs.lean`. A
+  definition written out in each file can come out under different names on the two sides (a
+  `private` helper is enough), and `prove` then stops on a statement that differs.
+- **`MyProof.lean` and everything else your proof needs beyond the Challenge's imports stay on
+  your machine.** They are checked inside the guest and never sent.
+- **A challenge you did not write is code**: building it runs it on your machine. Read it first
+  ([Prover](README.md#prover)).
+
+**With Mathlib.** Add it to `lakefile.toml` at the tag for this Lean version. `lake update`
+then fetches its prebuilt files (about 8 GB of disk) instead of building it:
+
+```toml
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.36.0"
+```
+
+```sh
+ulimit -n 65536      # Linux, in the same shell: with the common default of 1024 the download fails
+lake update
+```
+
+On Linux, an export that fails with "failed to read file" needs a higher `vm.max_map_count`
+([Memory](README.md#memory)).
+
+**What is public.** Everything `Challenge.lean` imports is the public environment: the verifier
+has it too, and the guest takes its declarations without checking them again. What your proof
+uses beyond that is private and is checked in the guest, which costs cycles. A library module
+your proof uses and the Challenge does not import can be made public with `--public-module M`,
+passed by both sides. It is then loaded and no longer checked, which takes far fewer cycles.
+The price: the verifier decides that list, must have the module, and trusts it without a
+check; and the module is no longer private, so never name a module of your own proof
+([How it works](README.md#how-it-works)).
+
+## 2. Try it: the dry run
+
+```sh
+cd MyProject
+pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean \
+  --out out --execute-only
+```
+
+It builds the project, exports the theorem, checks it natively and runs the guest once. No
+proof is made. Read four lines:
+
+| Line | What it tells you |
+|---|---|
+| `estimate: guest heap … of 1909 MiB; about … cycles, … chunk(s)` | a prediction of the check's size, the heap against the guest's limit |
+| `choice: …` | whether the proof will be made in one run or in several parts, and on which figures |
+| `executed: … cycle(s) in … chunk(s)` | the guest ran your proof to the end. This chunk count is the main driver of proving time and memory |
+| `executed: the guest committed a statement for …; matches the challenge's: true` | the guest accepted the proof, and the statement it committed is the Challenge's |
+
+`global rows of this run: not counted (…)` is no fault: the estimate was far enough from the
+limit of one proof that no count was needed. The first run for a project also prints
+`exporting the public environment (…)` and caches it: half a minute for Lean core, a minute or
+more with Mathlib. Run the dry run before every proof: it shows whether the guest accepts your
+proof without the cost of proving it.
+
+## 3. Make the proof
+
+The same command without `--execute-only`:
+
+```sh
+pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean --out out
+```
+
+- **On a GPU**: build `pico-lean` with the `cuda` feature and add `--gpu`, on the dry run too
+  ([GPU proving](README.md#gpu-proving)).
+- **On a CPU**: `prove` prints the settings it chose and warns when the host has less memory
+  than the run needs; `--concurrency` and `--chunk-size-log2 22` lower the peak
+  ([Memory](README.md#memory)).
+- Reference times and memory are in [Expected cost](README.md#expected-cost).
+
+A run that succeeded ends with these lines, and writes two directories:
+
+```
+proved `Foo.my_add_comm`
+vkey: 0x…                    <- the program id of this proof
+public env root: 0x…
+hand to the verifier: out/public (never out/private)
+```
+
+```
+out/public/    proof.bin  bundle.bin  committed.bin  statement.json   <- send this directory
+out/private/   exports, guest input, logs                              <- never send
+```
+
+`out/private` holds your proof in clear, and its logs and any error output can quote it: do not
+forward them either.
+
+## 4. Hand it over
+
+Send `out/public`. The verifier runs, in their own project with their own `Challenge.lean`:
+
+```sh
+pico-lean verify out/public --theorem Foo.my_add_comm --challenge Challenge.lean \
+  --vkey "$(pico-lean vkey)" --vkey "$(pico-lean vkey --program agg)"
+```
+
+The two ids are those of a proof made in one run and of a proof made in several parts. The
+verifier takes them from the README of a commit they trust, where their own build prints the
+same; you can run the same command first. Both sides need the same `pico-lean` commit,
+toolchain, dependency revisions and `--public-module` list ([VERIFYING.md](VERIFYING.md)).
+
+## 5. A large proof
+
+**The command does not change.** One run of the guest is limited: about 1.9 GiB of heap, and
+Pico's bound on the global rows of one proof, which this guest reaches somewhere between 6 and
+20 G cycles. Beyond that `prove` makes the proof in several parts by itself: leaf proofs, each
+of a consecutive stretch of your private declarations, and one aggregator proof over them. The
+result is one proof in `out/public`, verified in one step, under the aggregator's program id.
+
+What you see: the `choice:` line says several parts; then a plan with one line per leaf (its
+estimated cycles, chunks, heap and global rows); then each leaf's exact count from the
+emulator; then the proofs. The dry run does all of this but the proofs, so it tells you the
+number of leaves and their sizes beforehand. To see it on a small project, add `--split always`
+to the dry run: it forces several parts, and says so in place of the `choice:` line.
+
+For scale, one proof whose three leaves run 15.5 G cycles (833, 781 and 245 chunks): the leaves
+took 6 min 16 s on eight RTX 5090 cards and the aggregator 1 min 28 s. Before that, on a
+192-core server shared with other jobs, counting the single run to decide took 33 minutes (the
+estimate could not tell), and planning the parts, with each leaf's count, 20 minutes. These
+figures are of the guest build before the present one.
+
+**After an interruption**, once the leaves' counts were printed the plan is stored, and you go
+on with the two steps `prove` is made of (repeating `prove` on a directory that holds leaf
+proofs is refused, because it would plan again). A run that stopped before that has stored no
+plan: run `prove` again.
+
+```sh
+pico-lean prove-leaf out     # every leaf that has no proof yet
+pico-lean aggregate out      # the aggregator over the leaf proofs; writes out/public
+```
+
+**Planning on one machine, proving on another.** Plan where the Lean project is, with the dry
+run. Copy `out/private/split` to the machine with the cards, as `<dir>/private/split`, and run
+the two commands above there on `<dir>` with `--gpu`: the proof comes out in `<dir>/public`.
+That machine needs `pico-lean` of the same commit and no Lean; the copy is your private proof,
+so it must be a machine you would keep `out/private` on. In the run above one `prove-leaf` for
+all leaves used all eight cards. The plan counts each leaf for cards of 30 GiB or more unless
+`PICO_GPU_MEM=24gb` is set for the planning run; a leaf counted for the other kind of card is
+refused before it is proved, and `pico-lean prove-leaf out --leaf N --execute-only` on that
+machine counts it again ([Proofs too large for one run](README.md#proofs-too-large-for-one-run)).
+
+`--checker both` has no proof in several parts: such a proof is made in one run or not at all.
+
+## 6. When `prove` stops
+
+Each of these ends `prove` with `error: …` before anything is proved, and none is decided on an
+estimate. A refusal does not name a declaration on the terminal: where the tool knows which
+one is at fault, the message names a file under `out/private` that holds its name.
+
+| What you see | Why | What to do |
+|---|---|---|
+| `` `lake build …` failed `` | Lean itself does not accept the proof file (details in `out/private/lake.log`) or the Challenge (details on the terminal) | run `lake build` in the project and fix what it reports |
+| `challenge: policy: declaration … not found` | the Challenge has no theorem of the name given as `--theorem` | give the theorem's full name |
+| ``lean-toolchain pins `…`, but pico-lean supports only `leanprover/lean4:v4.36.0` `` | only Lean v4.36.0 is accepted | move the project to v4.36.0 |
+| `native precheck accepted the proof, but for a different statement than the challenge's` | the two files do not state the same theorem, or a definition the statement uses differs between them | make the statements identical; put shared definitions in one module both import |
+| `the private export cannot be split for the guest; details in out/private/prune.log` | the log says why. `sorryAx …`: the proof uses `sorry` | finish the proof |
+| `native precheck rejected the proof (exit status: 1); details in out/private/precheck.log` | a rule of the checker, which the log gives. `private axiom`: `native_decide`, or an `axiom` of yours. `target not found`: the proof file has no theorem of that name. `inductive block not in Lean's staged form`: an inductive type in a shape the checker does not take | prompt 3 |
+| `native precheck rejected the proof (exit status: 101)`, then `The declaration whose check did not pass is named in out/private/refused-declaration.log` | the checker does not accept that declaration, although Lean does: [Other limits](README.md#security-and-limitations) lists the known cases | prompt 3, or make its module public |
+| the same, then `Why: …`, in a proof made in several parts | a proof unfolds the proof of an earlier private theorem, which a leaf seals once it is checked | state that theorem as a `def` (prompt 1) |
+| `the guest would run out of heap on one declaration alone: …`; the name is in `out/private/refused-declaration.log`, or in `out/private/split/failure.log` for a proof in several parts | the check of one declaration needs more than the guest's whole heap; no cut helps | make it cheaper or several declarations (prompt 2), or make its module public |
+| `one private declaration alone needs more than the … MiB of guest heap a leaf has`, or `… alone takes … units of global rows in the emulator …, and one proof has 2076672`; details in `out/private/split/failure.log` | one declaration is over a leaf's heap, or over the global rows of one proof, by itself | the same |
+| with `--split never` or `--checker both`: `one run does not hold this proof: …`, or `the guest would run out of heap: …` | one run cannot hold the proof | without `--split never`, and without `--checker both`, the proof is made in several parts |
+| `native precheck timed out after 1800 s and was stopped` | the native check takes longer than the limit | `--precheck-timeout <SECONDS>` |
+| `` `…/private/split` holds the proof of … leaf(s) from an earlier run `` | `prove` was repeated on a directory with leaf proofs | `pico-lean prove-leaf`, then `aggregate` (section 5) |
+| `another pico-lean is working on this output directory` | one `prove` or `aggregate` at a time works on a directory | wait for it, or give another `--out` |
+
+**Without changing your Lean code**: a declaration that is too large or that the checker
+rejects stops mattering once its module is public (`--public-module`, section 1), at that
+option's price.
+
+**With a coding agent.** Each prompt below is for an agent working in your project. All three
+leave `Challenge.lean` and the theorem's statement alone and end with a dry run.
+
+Prompt 1, for `Why: …`:
+
+```text
+This Lean 4 project (toolchain v4.36.0) is proved with pico-lean, which refused it while
+proving in several parts. Its rule there: once a private theorem is checked, later declarations
+see only its statement, never its proof term. A proof that has to unfold the proof of an
+earlier private theorem is refused, although Lean accepts it. The cause is a computation that
+goes through the proof itself: for example `decide` evaluating a recursor applied to that
+theorem.
+1. Read the file the last error names, out/private/refused-declaration.log, for the declaration
+   that failed, and find the earlier theorem whose proof it unfolds.
+2. Prefer the smallest change: state that earlier theorem as a `def` with the same name, type
+   and body (`set_option linter.defProp false` silences the linter). A definition's value stays
+   visible to later proofs.
+3. Otherwise rewrite the failing proof so that it uses the earlier theorem through its
+   statement only (rewriting, `apply`, simp lemmas), not by computation.
+4. Do not change Challenge.lean or the statement of the target theorem. Add no axiom, no
+   `sorry`, no `native_decide`.
+5. After each change run `lake build`, then
+   `pico-lean prove <ProofFile> --theorem <Name> --challenge Challenge.lean --out out --split always --execute-only`.
+   Stop when it prints `matches the challenge's: true`.
+Report each declaration you changed and why.
+```
+
+Prompt 2, for one declaration that is too large:
+
+```text
+This Lean 4 project (toolchain v4.36.0) is proved with pico-lean, which checks it inside a
+zkVM. One declaration is too expensive to check there by itself: more than about 1.9 GiB of
+heap, or more work than one proof holds. pico-lean cuts a proof between top-level declarations,
+never inside one, so the declaration has to become cheaper or become several declarations.
+1. Read the file the last error names (out/private/refused-declaration.log, or
+   out/private/split/failure.log for a proof in several parts) for the declaration.
+2. Find what makes the kernel compute: `decide`, `rfl`, `simp` or `norm_num` evaluating large
+   terms or numerals; long `calc` or `have` chains kept in one term; large case splits.
+3. Make it cheaper, in this order of preference: (a) use lemmas of a library the Challenge
+   imports instead of computing; (b) move each large `have` into a top-level theorem of its own
+   and use it by name; (c) one lemma per case of a large case analysis; (d) prove the general
+   statement once and instantiate it.
+4. Do not change Challenge.lean or the statement of the target theorem. Add no axiom, no
+   `sorry`, no `native_decide`.
+5. After each change run `lake build`, then
+   `pico-lean prove <ProofFile> --theorem <Name> --challenge Challenge.lean --out out --execute-only`.
+   Stop when it prints `matches the challenge's: true`.
+Report what you split or replaced.
+```
+
+Prompt 3, for what the checker does not accept:
+
+```text
+This Lean 4 project (toolchain v4.36.0) is proved with pico-lean, whose checker accepts less
+than Lean does in the part of a proof that is not in the Challenge's imports. Make that part
+conform without changing what is proved. The rules:
+- Axioms: only `propext`, `Classical.choice` and `Quot.sound`. No `sorry`, no `native_decide`
+  (use `decide`, or a proof), no `axiom` of your own.
+- A theorem of a library the Challenge imports is available through its statement only, never
+  its proof term.
+- An inductive type may not have a `let` or an applied lambda in its type or constructor types
+  that mentions the type itself, and may not occur inside an index of itself.
+- A definition both Challenge.lean and the proof need lives in one module that both import.
+1. Read the last error `pico-lean prove` printed and the file under out/private that it names
+   (precheck.log, prune.log or refused-declaration.log) for what was refused.
+2. Fix that by the rules, with the smallest change.
+3. Do not change Challenge.lean or the statement of the target theorem.
+4. After each change run `lake build`, then
+   `pico-lean prove <ProofFile> --theorem <Name> --challenge Challenge.lean --out out --execute-only`.
+   Repeat until it prints `matches the challenge's: true`.
+Report each declaration you changed, the rule it broke, and what you did.
+```
+
+## 7. What the proof reveals
+
+The default proof ends at COMPRESS, which gives no zero-knowledge guarantee. It does not
+contain your Lean proof, and it shows its scale: the chunk count and other sizes, and whether
+it was made in several parts. `--groth16` or `--plonk` wraps it in an outer proof whose public
+inputs are the program id and a digest of the statement alone. Read
+[Security and limitations](README.md#security-and-limitations) before relying on either.
