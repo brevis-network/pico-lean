@@ -100,10 +100,14 @@ ok=0
 record SV3:cut $ok "leaf 2's file cut to 1000 bytes: rc=$RC, $(head -1 "$W/sv3cut.stdout" | cut -c1-40)"
 
 # SV4: the unsplit proof of the same theorem commits the same bytes but for the checker id
-# (bytes 4..36), and is not accepted under the aggregator's id.
-say "SV4: the unsplit proof"
+# (bytes 4..36), and is not accepted under the aggregator's id. Its run is counted in the
+# emulator first (the estimate's band is given for the test, so that it cannot tell), and the
+# proof is made on that count.
+say "SV4: the unsplit proof, counted first"
 U=$W/u/out
-prove_quick "$U" --split never "${PROVE[@]}"; rp=$RC
+prove_quick "$U" --split never --fault one-run-band:1:1000000000 "${PROVE[@]}"; rp=$RC
+grep -q '^one run holds this proof: .* its count in the emulator is [0-9]* units' "$U.stderr" &&
+  grep -qE '^cycles=[0-9]+ chunks=[0-9]+ rows=[0-9]+ ' "$U/private/emulated.txt" || rp="$rp (no count)"
 verify_quick "$U/public" --vkey "$SINGLE"; r1=$RC
 verify_quick "$U/public" --vkey "$AGG"; r2=$RC
 same_but_checker_id() { # <committed A> <committed B>

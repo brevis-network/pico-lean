@@ -462,18 +462,22 @@ auto() { # <prove args...>: `prove` without --split on the small example; sets R
 }
 auto --execute-only
 ok=0
-[[ $RC == 0 && ! -e $D/out/private/split ]] && same_statement "$D" "$Q" $QT &&
-  grep -qE '^choice: one run \(guest heap [0-9]+ of [0-9]+ MiB; global rows estimated at .* of the limit of one proof\)$' "$D/stderr" && ok=1
+[[ $RC == 0 && ! -e $D/out/private/split && ! -e $D/out/private/emulated.txt ]] &&
+  same_statement "$D" "$Q" $QT &&
+  grep -qE '^choice: one run, on the estimate: even the high end .* \([0-9.]+% to [0-9.]+% of the limit\); guest heap [0-9]+ of [0-9]+ MiB$' "$D/stderr" &&
+  grep -q '^global rows of this run: not counted (even the high end' "$D/stderr" && ok=1
 record SP32 $ok "rc=$RC $(grep -E '^choice' "$D/stderr" | cut -c1-90)"
 
 # SP33: the same command on a proof that does not fit one run makes several parts by itself.
-# The limit of one proof is moved for the choice alone (`--fault one-run-rows:`), so that the
-# small example does not fit: leaves, the split's statement, the choice and its reason.
+# The limit of one proof is moved for the choice alone (`--fault one-run-rows:`), so that even
+# the low end of the small example's estimate is over it: leaves, the split's statement, the
+# choice and its case, and no count of the single run.
 D=$W/SP33; rm -rf "$D"; mkdir -p "$D"
 auto --execute-only --fault one-run-rows:1 --split-cycles 1000000
 ok=0
-[[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT split &&
-  grep -q '^choice: several parts, because the global rows of one run may not fit one proof (guest heap ' "$D/stderr" && ok=1
+[[ $RC == 0 && $(leaves_of "$D") == 2 && ! -e $D/out/private/emulated.txt ]] &&
+  same_statement "$D" "$Q" $QT split &&
+  grep -q '^choice: several parts, on the estimate: even the low end of the estimate of one run.s global rows is over the limit' "$D/stderr" && ok=1
 record SP33 $ok "rc=$RC leaves=$(leaves_of "$D") $(grep -E '^choice' "$D/stderr" | cut -c1-70)"
 
 # SP34: --checker both has no leaf program: what does not fit one run is refused before any
@@ -485,6 +489,78 @@ ok=0
   grep -q '^error: one run does not hold this proof' "$D/stderr" &&
   grep -q 'there is no leaf program for the second checker' "$D/stderr" && ok=1
 record SP34 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+
+# SP35 to SP40: where the estimate cannot tell whether one run holds the proof, the single-run
+# guest is run once in the emulator and its count decides. The estimate's band is given for
+# the test (`--fault one-run-band:`), from one unit to far over the limit, so that the small
+# example stands in the middle whatever the model's constants are; the limit is moved to the
+# count itself and to one unit under it.
+BAND=(--fault one-run-band:1:1000000000)
+counted_rows() { sed -n 's/.* rows=\([0-9]*\) .*/\1/p' "$1/out/private/emulated.txt" 2>/dev/null; }
+
+# SP35: the count is within the limit: one run, chosen by count. The count is kept with what
+# it was taken on, the dry run gives the exact figure, and the guest is not run a second time.
+D=$W/SP35; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only "${BAND[@]}"
+N=$(counted_rows "$D")
+ok=0
+[[ $RC == 0 && -n $N && ! -e $D/out/private/split ]] && same_statement "$D" "$Q" $QT &&
+  grep -qE "^cycles=[0-9]+ chunks=[0-9]+ rows=$N gpu_mem=(24|32) chunk_log2=2[23] input=[0-9a-f]{64} program=[0-9a-f]{64}\$" "$D/out/private/emulated.txt" &&
+  grep -q '^the estimate cannot tell whether one run holds' "$D/stderr" &&
+  grep -q "^choice: one run, by count: .* its count in the emulator is $N units" "$D/stderr" &&
+  grep -q "^global rows of this run: $N units" "$D/stderr" &&
+  ! grep -q '^executing the guest' "$D/stderr" && ok=1
+record SP35 $ok "rc=$RC rows=$N $(grep -E '^choice' "$D/stderr" | cut -c1-40)"
+
+# SP36: at the limit the count still fits, with --split never too.
+D=$W/SP36; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only "${BAND[@]}" --fault "one-run-rows:$N" --split never
+ok=0
+[[ $RC == 0 && $(counted_rows "$D") == "$N" && ! -e $D/out/private/split ]] &&
+  same_statement "$D" "$Q" $QT &&
+  grep -q "^one run holds this proof: .* its count in the emulator is $N units, 100% of the limit" "$D/stderr" && ok=1
+record SP36 $ok "rc=$RC rows=$(counted_rows "$D") at a limit of $N"
+
+# SP37: one unit under the count, the default makes several parts, by count.
+D=$W/SP37; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only "${BAND[@]}" --fault "one-run-rows:$((N - 1))" --split-cycles 1000000
+ok=0
+[[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT split &&
+  grep -q "^choice: several parts, by count: .* its count in the emulator is $N units" "$D/stderr" && ok=1
+record SP37 $ok "rc=$RC leaves=$(leaves_of "$D") $(grep -E '^choice' "$D/stderr" | cut -c1-40)"
+
+# SP38: the same with --split never is refused before anything is proved or committed, with
+# the figure and the way out.
+D=$W/SP38; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only "${BAND[@]}" --fault "one-run-rows:$((N - 1))" --split never
+ok=0
+[[ $RC == 1 && ! -e $D/out/public/committed.bin && ! -e $D/out/private/split ]] &&
+  grep -q "^error: one run does not hold this proof: .* its count in the emulator is $N units" "$D/stderr" &&
+  grep -q 'with --split auto, the proof is made in several parts. Nothing was proved' "$D/stderr" && ok=1
+record SP38 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-60)"
+
+# SP39: --split never on a proof whose estimate is over the limit at its low end is refused on
+# the estimate, without a count.
+D=$W/SP39; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only --fault one-run-rows:1 --split never
+ok=0
+[[ $RC == 1 && ! -e $D/out/public/committed.bin && ! -e $D/out/private/emulated.txt ]] &&
+  grep -q '^error: one run does not hold this proof: even the low end' "$D/stderr" && ok=1
+record SP39 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-60)"
+
+# SP40: --checker both is counted with its own guest, and refused one unit under its count:
+# it has no way to several parts.
+D=$W/SP40; rm -rf "$D"; mkdir -p "$D/first"
+(cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+    --out "$D/first/out" --execute-only --checker both "${BAND[@]}") >"$D/first/stdout" 2>"$D/first/stderr"; r1=$?
+NB=$(counted_rows "$D/first")
+auto --execute-only --checker both "${BAND[@]}" --fault "one-run-rows:$((NB - 1))"
+ok=0
+[[ $r1 == 0 && -n $NB && $NB != "$N" && $RC == 1 && ! -e $D/out/public/committed.bin ]] &&
+  ! cmp -s <(sed 's/.* program=//' "$D/first/out/private/emulated.txt") <(sed 's/.* program=//' "$W/SP35/out/private/emulated.txt") &&
+  grep -q "^error: one run does not hold this proof: .* its count in the emulator is $NB units" "$D/stderr" &&
+  grep -q 'there is no leaf program for the second checker' "$D/stderr" && ok=1
+record SP40 $ok "counted rc=$r1 rows=$NB (default guest $N); one unit under: rc=$RC"
 
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""
