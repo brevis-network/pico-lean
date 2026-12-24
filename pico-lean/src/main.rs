@@ -12,6 +12,7 @@ mod heapsim;
 mod layout;
 mod leaf;
 mod lean;
+mod onerun;
 mod plonk;
 mod precheck;
 mod pretty;
@@ -287,6 +288,20 @@ enum Cmd {
         dir: PathBuf,
         chunk_log2: u8,
         counters: std::num::NonZeroUsize,
+    },
+    /// The single-run guest in the emulator, for its exact count of global rows. The salt is
+    /// read from standard input.
+    #[command(name = "__run-emulate", hide = true)]
+    RunEmulate {
+        request: PathBuf,
+        export: PathBuf,
+        witness: PathBuf,
+        chunk_log2: u8,
+        counters: std::num::NonZeroUsize,
+        #[arg(value_enum)]
+        checker: Checker,
+        /// The guest's ELF, where it is not the checker's embedded one.
+        elf: Option<PathBuf>,
     },
 }
 
@@ -623,6 +638,21 @@ fn run(cmd: Cmd) -> ExitCode {
             chunk_log2,
             counters,
         } => leaf::emulate_in_process(&dir, chunk_log2, counters),
+        Cmd::RunEmulate {
+            request,
+            export,
+            witness,
+            chunk_log2,
+            counters,
+            checker,
+            elf,
+        } => onerun::emulate_in_process(
+            [&request, &export, &witness],
+            chunk_log2,
+            counters,
+            checker,
+            elf.as_deref(),
+        ),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

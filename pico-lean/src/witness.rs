@@ -82,6 +82,20 @@ pub mod faults {
         Ok(Some(units))
     }
 
+    /// `one-run-band:<low>:<high>`: take this band, in units, for the estimate of the global
+    /// rows of one run, so that a small proof stands where the estimate cannot tell and its
+    /// run is counted.
+    pub fn one_run_band(faults: &[String]) -> Result<Option<crate::rows::Estimate>> {
+        let Some(band) = faults.iter().find_map(|f| f.strip_prefix("one-run-band:")) else {
+            return Ok(None);
+        };
+        let ends = band
+            .split_once(':')
+            .and_then(|(low, high)| Some((low.parse().ok()?, high.parse().ok()?)));
+        let (low, high) = ends.with_context(|| format!("one-run-band: `{band}`"))?;
+        Ok(Some(crate::rows::Estimate { low, high }))
+    }
+
     // `split-whole-reach:` (no argument): give every leaf all the declarations its units reach,
     // not only those its checks look up. Read where the split is set up (`prove.rs`).
 
@@ -244,7 +258,8 @@ pub mod faults {
             // applied before/instead of pruning, or to the expected statement
             "forge-env" | "force-private" | "force-public" | "raw-export" | "no-expect" => {}
             // applied to the split of the proof into leaves
-            "split-at" | "leaf-witness-flip" | "split-whole-reach" | "one-run-rows" => {}
+            "split-at" | "leaf-witness-flip" | "split-whole-reach" | "one-run-rows"
+            | "one-run-band" => {}
             // applied to the proofs of a split
             "leaf-root" | "leaf-roots-swap" | "leaf-root-drop" | "split-unchecked" => {}
             "env-root" => req.public_env_root = crate::public::decode32(arg)?,

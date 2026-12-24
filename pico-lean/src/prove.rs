@@ -5,14 +5,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use pico_prover::{Phase, Prover, Stdin};
-use pico_vm::emulator::riscv::record::{gpu_memory_tier_from_env, GpuMemoryTier};
+use pico_vm::emulator::riscv::record::{
+    get_prover_hardware_config, gpu_memory_tier_from_env, GpuMemoryTier,
+};
 
 use crate::{
     checker::Checker,
     heapsim,
     layout::{self, Layout},
     lean::{self, Toolchain},
-    plonk, precheck, public, rows, safety, split,
+    onerun, plonk, precheck, public, rows, safety, split,
     splitprove::{self, AggregatorProof, RootFaults, Unchecked},
     stmt::{self, GuestRequest, PublicStatement},
     vkey::{statement_json, vkey_of_bundle, vkey_of_elf, Program},
@@ -471,68 +473,31 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     #[cfg(not(feature = "test-faults"))]
     let choice_limit = rows::LIMIT;
     // `Some`: the proof is checked, and later proved, in several parts.
-    let mut split_reason = None;
+    let mut split_reason: Option<String> = None;
+    // The run of the single-run guest in the emulator that counted its global rows: taken where
+    // the estimate could not tell whether one run holds the proof.
+    let mut counted: Option<onerun::Count> = None;
+    // Why one run was not counted, for a dry run to say.
+    let mut uncounted = String::new();
+    let export_bytes = elements[2].len() as u64;
+    let (exe, private) = (std::env::current_exe()?, out.private.clone());
+    let emulator = onerun::Emulator {
+        exe: &exe,
+        files: [&request_path, &guest_bin_path, &witness_path],
+        private: &private,
+        checker: a.checker,
+        elf_path: a.elf.as_deref(),
+        counters: row_counters(a.threads),
+    };
     if a.skip_precheck {
         ensure!(
             a.split != Some(SplitMode::Always),
             "--split always needs the native check: leave out --skip-precheck"
         );
         eprintln!("warning: --skip-precheck: going to the guest without the native check");
+        uncounted = "--skip-precheck leaves no estimate to decide from".into();
     } else if a.split == Some(SplitMode::Always) {
-        split_reason = Some("--split always");
-    } else if let Some(mode) = a.split {
-        eprintln!("native precheck (nanoda, same checker as the guest)");
-        let heap = heapsim::guest_heap_bytes(&elf)?;
-        let expected = expected.as_ref().context("no expected statement")?;
-        let limit = if a.ignore_heap_estimate { 0 } else { heap };
-        let outcome = precheck::run(
-            precheck::Input {
-                export: &guest_bin_path,
-                request: &request_path,
-                witness: &witness_path,
-            },
-            expected,
-            limit,
-            a.checker,
-            &out.private("precheck.log"),
-            std::time::Duration::from_secs(a.precheck_timeout.get()),
-        )
-        .map_err(|e| explain_refusal(e, &refused, false))?;
-        if mode == SplitMode::Never {
-            // One run or none: a check over the heap is an error.
-            outcome.in_one_run(limit)?;
-        }
-        let too_large =
-            one_run_does_not_fit(&outcome, elements[2].len() as u64, chunk_log2, choice_limit);
-        if let precheck::Outcome::Passed(estimate) = &outcome {
-            report_estimate(
-                estimate,
-                elements[2].len() as u64,
-                heap,
-                chunk_log2,
-                !a.execute_only,
-                wrap.as_ref().map(wrap::Plan::system),
-            );
-        }
-        let (reason, warning) = split_decision(mode, too_large);
-        if mode == SplitMode::Auto {
-            let export_bytes = elements[2].len() as u64;
-            eprintln!(
-                "{}",
-                choice_line(
-                    &outcome,
-                    heap,
-                    export_bytes,
-                    chunk_log2,
-                    choice_limit,
-                    reason
-                )
-            );
-        }
-        split_reason = reason;
-        if let Some(warning) = warning {
-            eprintln!("{warning}");
-        }
+        split_reason = Some("--split always".into());
     } else {
         eprintln!(
             "native precheck ({})",
@@ -557,28 +522,97 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             std::time::Duration::from_secs(a.precheck_timeout.get()),
         )
         .map_err(|e| explain_refusal(e, &refused, false))?;
-        // This path has no way to several parts: what does not fit one run is refused here,
-        // before any work, and not at the end of a proof.
-        let estimate = one_run_or_nothing(
-            outcome,
-            limit,
-            elements[2].len() as u64,
-            chunk_log2,
-            choice_limit,
-        )?;
-        report_estimate(
-            &estimate,
-            elements[2].len() as u64,
-            heap,
-            chunk_log2,
-            !a.execute_only,
-            wrap.as_ref().map(wrap::Plan::system),
-        );
+        // Where the proof is one run or nothing, what to do about a run that does not hold it:
+        // `--split never` asks for one run, and `--checker both` has no way to several parts.
+        let one_run_only = match a.split {
+            Some(SplitMode::Never) => Some(NEVER_WAY_OUT),
+            None => Some(BOTH_WAY_OUT),
+            Some(_) => None,
+        };
+        match outcome {
+            precheck::Outcome::OutOfHeap => match a.split {
+                Some(SplitMode::Never) => {
+                    outcome.in_one_run(limit)?;
+                }
+                None => bail!("{}. {BOTH_WAY_OUT}", precheck::OverHeap(limit)),
+                Some(_) => {
+                    let reason = "one run would not fit the guest's heap";
+                    eprintln!(
+                        "choice: several parts, because {reason} (the check takes more than \
+                         the {} MiB of the guest's heap)",
+                        heap >> 20
+                    );
+                    split_reason = Some(reason.into());
+                }
+            },
+            precheck::Outcome::Passed(estimate) => {
+                report_estimate(
+                    &estimate,
+                    export_bytes,
+                    heap,
+                    chunk_log2,
+                    !a.execute_only,
+                    wrap.as_ref().map(wrap::Plan::system),
+                );
+                // The rows are estimated with the default guest's figures. The guest with both
+                // checkers does more work on the same proof, so for it they are a lower bound.
+                let band = rows::NANODA_GUEST.estimate(
+                    predicted_cycles(&estimate, export_bytes),
+                    estimate.heap_peak,
+                    chunk_log2,
+                );
+                #[cfg(feature = "test-faults")]
+                let band = crate::witness::faults::one_run_band(&a.faults)?.unwrap_or(band);
+                // Counted for the chunk size and the memory tier the run would be proved with.
+                let tier = planning_tier();
+                let rows = OneRunRows::settle(band, choice_limit, || {
+                    let log = private.join(onerun::LOG);
+                    eprintln!("{}", counting(band, choice_limit, chunk_log2, tier, &log));
+                    let run = onerun::Run {
+                        input: &elements,
+                        elf: &elf,
+                        chunk_log2,
+                        tier,
+                    };
+                    let count = emulator.count(&run)?;
+                    let figures = count.counted;
+                    counted = Some(count);
+                    Ok(figures)
+                })?;
+                let said = rows.said(band, choice_limit);
+                match one_run_only {
+                    None => {
+                        let heap = format!(
+                            "guest heap {} of {} MiB",
+                            estimate.heap_peak.div_ceil(1 << 20),
+                            heap >> 20
+                        );
+                        eprintln!("{}", choice_line(&rows, band, choice_limit, &heap));
+                        if !rows.fits(choice_limit) {
+                            split_reason = Some(said.clone());
+                        }
+                    }
+                    Some(way_out) => {
+                        ensure!(
+                            rows.fits(choice_limit),
+                            "one run does not hold this proof: {said}. {way_out}. Nothing was \
+                             proved"
+                        );
+                        if matches!(rows, OneRunRows::Counted(_)) {
+                            eprintln!("one run holds this proof: {said}");
+                        }
+                    }
+                }
+                if counted.is_none() {
+                    uncounted = said;
+                }
+            }
+        }
     }
     if let Some(reason) = split_reason {
         // With `--split auto` only the precheck says that the proof takes several parts: said
         // here, before the leaves are checked and run in the emulator, which can take hours.
-        not_with_a_split(elf_unused_by_a_split).with_context(|| several_parts(reason))?;
+        not_with_a_split(elf_unused_by_a_split).with_context(|| several_parts(&reason))?;
         eprintln!("checking the proof in several parts: {reason}");
         let expected = expected.as_ref().context("no expected statement")?;
         #[cfg(feature = "test-faults")]
@@ -722,29 +756,47 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     let log = out.private("prove.log");
 
     if a.execute_only {
-        eprintln!(
-            "executing the guest (no proof); guest output goes to {}",
-            log.display()
-        );
-        let execution = {
-            let _quiet = safety::Redirect::to_file(&log)?;
-            builder.execute_chunked(stdin)
+        let (cycles, chunks, committed_bytes) = match &counted {
+            // The run in the emulator that counted the rows was this run: it is not run again.
+            Some(count) => (
+                count.counted.cycles.to_string(),
+                count.counted.chunks.to_string(),
+                count.committed.clone(),
+            ),
+            None => {
+                eprintln!(
+                    "executing the guest (no proof); guest output goes to {}",
+                    log.display()
+                );
+                let execution = {
+                    let _quiet = safety::Redirect::to_file(&log)?;
+                    builder.execute_chunked(stdin)
+                };
+                let execution = execution.map_err(|e| guest_failed(e, &log))?;
+                (
+                    execution.cycles.to_string(),
+                    execution.chunks.to_string(),
+                    execution.committed_bytes,
+                )
+            }
         };
-        let execution = execution.map_err(|e| guest_failed(e, &log))?;
+        eprintln!("executed: {cycles} cycle(s) in {chunks} chunk(s)");
         eprintln!(
-            "executed: {} cycle(s) in {} chunk(s)",
-            execution.cycles, execution.chunks
+            "{}",
+            rows_of_a_dry_run(
+                counted.as_ref().map(|count| &count.counted),
+                &uncounted,
+                choice_limit,
+                chunk_log2
+            )
         );
-        ensure!(
-            !execution.committed_bytes.is_empty(),
-            "the guest committed nothing"
-        );
-        out.write_public(layout::COMMITTED, &execution.committed_bytes)?;
-        let found = PublicStatement::decode(&execution.committed_bytes)?;
+        ensure!(!committed_bytes.is_empty(), "the guest committed nothing");
+        out.write_public(layout::COMMITTED, &committed_bytes)?;
+        let found = PublicStatement::decode(&committed_bytes)?;
         out.write_public(layout::STATEMENT_JSON, statement_text(&found, None)?)?;
         out.require_exactly(false)?;
         let matches = expected.map_or("no challenge statement".to_string(), |e| {
-            (execution.committed_bytes == e.encode()).to_string()
+            (committed_bytes == e.encode()).to_string()
         });
         println!(
             "executed: the guest committed a statement for `{}`; matches the challenge's: {matches}",
@@ -759,7 +811,47 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         "keygen (whitelist mode), then proving to {phase}; guest output goes to {}",
         log.display()
     );
+    if let Some(count) = &counted {
+        ensure!(
+            count.committed == expected.encode(),
+            "in the emulator the guest committed a statement other than the challenge's; \
+             nothing was proved"
+        );
+    }
     let mut prover = builder.build().map_err(build_error)?;
+    if counted.is_some() {
+        // The cards that prove are known now. The count is this run's only if it was taken on
+        // this input, with this program, at this chunk size and for their memory tier.
+        let run = onerun::Run {
+            input: &elements,
+            elf: &elf,
+            chunk_log2,
+            tier: get_prover_hardware_config().tier(),
+        };
+        let held = match onerun::held(&private.join(onerun::COUNT), &run) {
+            Ok(held) => held,
+            Err(onerun::NotThisRuns::Tier { counted, proving }) => {
+                eprintln!(
+                    "the global rows of this run were counted for cards of the {} GB tier, \
+                     and this machine proves at the {} GB tier: counting them again for it",
+                    crate::leaf::tier_gb(counted),
+                    crate::leaf::tier_gb(proving)
+                );
+                emulator.count(&run)?.counted
+            }
+            Err(other) => bail!("{other}. Nothing was proved"),
+        };
+        ensure!(
+            held.rows <= choice_limit,
+            "one run does not hold this proof on this machine's cards: counted for the {gb} \
+             GB tier it takes {} units of global rows, {} of the limit of one proof. Set \
+             PICO_GPU_MEM={gb}gb and run again, so that the choice is made for these cards. \
+             Nothing was proved",
+            held.rows,
+            rows::percent(held.rows, choice_limit),
+            gb = crate::leaf::tier_gb(held.tier)
+        );
+    }
     let vk_bundle = prover.vk_bundle()?;
     let chunks = |proof: &pico_prover::Proof| {
         if let Some(n) = proof.chunk_count() {
@@ -807,10 +899,11 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     Ok(())
 }
 
-/// What stands before the refusal of `--elf`, which goes with one run only, when the precheck
-/// has just said that this proof takes several parts.
+/// What stands before the refusal of `--elf`, which goes with one run only, when the tool has
+/// just decided that this proof takes several parts. No way to one run is named: where one run
+/// does not hold a proof, `--split never` refuses it too.
 fn several_parts(reason: &str) -> String {
-    format!("this proof takes several parts ({reason}); --split never tries it in one run")
+    format!("this proof takes several parts ({reason})")
 }
 
 /// What `prove` says before it proves a split: what it will make, where the leaf proofs are
@@ -1246,131 +1339,143 @@ fn chosen_split(split: Option<SplitMode>, checker: Checker) -> Option<SplitMode>
     }
 }
 
-/// What `--split` makes of the precheck's answer on one run: the reason the proof is made in
-/// several parts, or the warning for a proof that may not fit one run and is not allowed
-/// several.
-fn split_decision(
-    mode: SplitMode,
-    too_large: Option<&'static str>,
-) -> (Option<&'static str>, Option<String>) {
-    match (mode, too_large) {
-        (SplitMode::Auto, reason) => (reason, None),
-        // Not refused: the estimate of the rows is a band, and only its high end is over.
-        (SplitMode::Never, Some(reason)) => (
-            None,
-            Some(format!(
-                "WARNING: {reason}, and --split never proves in one run or not at all: such a \
-                 proof fails only at its end. Pass --split auto to prove it in several parts"
-            )),
-        ),
-        _ => (None, None),
-    }
+/// What to do about a proof that one run does not hold, where one run was asked for.
+const NEVER_WAY_OUT: &str = "--split never proves in one run or not at all: without it, or with \
+    --split auto, the proof is made in several parts";
+
+/// The same where there is no way to several parts.
+const BOTH_WAY_OUT: &str = "`--checker both` proves in one run only: there is no leaf program for \
+    the second checker. Without `--checker both` the default checker proves it in several parts";
+
+/// How the global rows of one run stand against the limit of one proof. The precheck's estimate
+/// is a band, and either of its ends can settle the question; where neither does, the run is
+/// counted in the emulator, as a leaf is before it is proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OneRunRows {
+    /// Even the high end of the estimate is within the limit less the margin a leaf is filled
+    /// to: one run holds the proof. Not counted.
+    WithinByEstimate,
+    /// Even the low end of the estimate is over the limit: one run does not hold the proof.
+    /// Not counted.
+    OverByEstimate,
+    /// Neither end decides: the count of the run in the emulator.
+    Counted(crate::leaf::Counted),
 }
 
-/// The estimate of a check that has to fit one run because nothing can cut it: `--checker
-/// both` has no leaf program. Refused when the check is over the guest's heap (`heap_limit`,
-/// 0 for none), and when even the low end of the estimate of its global rows is over
-/// `row_limit`; a run whose high end alone is over gets a warning, since the estimate is a
-/// band.
-///
-/// The rows are estimated with the default guest's figures. The guest with both checkers does
-/// more work on the same proof, so for it they are a lower bound.
-fn one_run_or_nothing(
-    outcome: precheck::Outcome,
-    heap_limit: u64,
-    export_bytes: u64,
-    chunk_log2: u8,
-    row_limit: u64,
-) -> Result<precheck::Estimate> {
-    let way_out = "`--checker both` proves in one run only: there is no leaf program for the \
-                   second checker. Without `--checker both` the default checker proves it in \
-                   several parts";
-    let estimate = match outcome {
-        precheck::Outcome::Passed(estimate) => estimate,
-        precheck::Outcome::OutOfHeap => bail!("{}. {way_out}", precheck::OverHeap(heap_limit)),
-    };
-    let band = rows::NANODA_GUEST.estimate(
-        predicted_cycles(&estimate, export_bytes),
-        estimate.heap_peak,
-        chunk_log2,
-    );
-    let figures = format!(
-        "its global rows are estimated at {} to {} of the limit of one proof",
-        rows::percent(band.low, row_limit),
-        rows::percent(band.high, row_limit)
-    );
-    match band.outlook(row_limit) {
-        rows::Outlook::Fits => {}
-        rows::Outlook::Unsure => eprintln!(
-            "WARNING: one run may not hold this proof: {figures}. Such a proof fails only at \
-             its end. {way_out}"
-        ),
-        rows::Outlook::Over => {
-            bail!("one run does not hold this proof: {figures}. {way_out}. Nothing was proved")
+impl OneRunRows {
+    /// The case `band` stands in against `limit`; `count` runs the guest in the emulator, and
+    /// is called in the middle case alone.
+    fn settle(
+        band: rows::Estimate,
+        limit: u64,
+        count: impl FnOnce() -> Result<crate::leaf::Counted>,
+    ) -> Result<Self> {
+        // The high end is held to the limit less the margin, the low end to the limit itself.
+        let fill = crate::cutter::less_margin(limit, crate::cutter::ROW_MARGIN_PERCENT);
+        Ok(if band.outlook(limit) == rows::Outlook::Over {
+            Self::OverByEstimate
+        } else if band.outlook(fill) == rows::Outlook::Fits {
+            Self::WithinByEstimate
+        } else {
+            Self::Counted(count()?)
+        })
+    }
+
+    /// Whether one run holds the proof.
+    fn fits(&self, limit: u64) -> bool {
+        match self {
+            Self::WithinByEstimate => true,
+            Self::OverByEstimate => false,
+            Self::Counted(counted) => counted.rows <= limit,
         }
     }
-    Ok(estimate)
+
+    /// The case, with the figures it rests on.
+    fn said(&self, band: rows::Estimate, limit: u64) -> String {
+        let estimate = band.of_limit(limit);
+        match self {
+            Self::WithinByEstimate => format!(
+                "even the high end of the estimate of one run's global rows is within the \
+                 limit of one proof less a margin of {}% ({estimate} of the limit)",
+                crate::cutter::ROW_MARGIN_PERCENT
+            ),
+            Self::OverByEstimate => format!(
+                "even the low end of the estimate of one run's global rows is over the limit \
+                 of one proof ({estimate} of the limit)"
+            ),
+            Self::Counted(counted) => format!(
+                "the estimate of one run's global rows could not tell ({estimate} of the \
+                 limit), and its count in the emulator is {} units, {} of the {limit} units \
+                 one proof holds",
+                counted.rows,
+                rows::percent(counted.rows, limit)
+            ),
+        }
+    }
 }
 
-/// The line that states what `auto` chose, why, and the figures the choice rests on: the heap
-/// of the check against the guest's, and the band of the estimate of the global rows against
-/// the limit of one proof.
-fn choice_line(
-    outcome: &precheck::Outcome,
-    heap: u64,
-    export_bytes: u64,
+/// The line that states what the tool chose, which of the three cases decided, and the figures
+/// the choice rests on. `heap`: the heap of the check against the guest's.
+fn choice_line(rows: &OneRunRows, band: rows::Estimate, limit: u64, heap: &str) -> String {
+    let choice = if rows.fits(limit) {
+        "one run"
+    } else {
+        "several parts"
+    };
+    let by = match rows {
+        OneRunRows::Counted(_) => "by count",
+        _ => "on the estimate",
+    };
+    format!("choice: {choice}, {by}: {}; {heap}", rows.said(band, limit))
+}
+
+/// What is said before the single-run guest is run in the emulator for its count.
+fn counting(
+    band: rows::Estimate,
+    limit: u64,
     chunk_log2: u8,
-    row_limit: u64,
-    reason: Option<&str>,
+    tier: GpuMemoryTier,
+    log: &Path,
 ) -> String {
-    let figures = match outcome {
-        precheck::Outcome::OutOfHeap => format!(
-            "the check takes more than the {} MiB of the guest's heap",
-            heap >> 20
+    format!(
+        "the estimate cannot tell whether one run holds this proof's global rows ({} of the \
+         limit of one proof): running the guest once in the emulator to count them, at chunks \
+         of 2^{chunk_log2} instructions for GPU cards of the {} GB tier. Counting takes several \
+         times as long as a dry run; the guest's output goes to {} (private)",
+        band.of_limit(limit),
+        crate::leaf::tier_gb(tier),
+        log.display()
+    )
+}
+
+/// What a dry run in one run says of its global rows: the exact count when the run was
+/// counted, and otherwise that it was not, and why.
+fn rows_of_a_dry_run(
+    counted: Option<&crate::leaf::Counted>,
+    uncounted: &str,
+    limit: u64,
+    chunk_log2: u8,
+) -> String {
+    match counted {
+        Some(counted) => format!(
+            "global rows of this run: {} units, {} of the limit of one proof, counted in the \
+             emulator at chunks of 2^{chunk_log2} instructions for GPU cards of the {} GB tier",
+            counted.rows,
+            rows::percent(counted.rows, limit),
+            crate::leaf::tier_gb(counted.tier)
         ),
-        precheck::Outcome::Passed(e) => {
-            let band = rows::NANODA_GUEST.estimate(
-                predicted_cycles(e, export_bytes),
-                e.heap_peak,
-                chunk_log2,
-            );
-            format!(
-                "guest heap {} of {} MiB; global rows estimated at {} to {} of the limit of one \
-                 proof",
-                e.heap_peak.div_ceil(1 << 20),
-                heap >> 20,
-                rows::percent(band.low, row_limit),
-                rows::percent(band.high, row_limit)
-            )
-        }
-    };
-    match reason {
-        None => format!("choice: one run ({figures})"),
-        Some(reason) => format!("choice: several parts, because {reason} ({figures})"),
+        None => format!("global rows of this run: not counted ({uncounted})"),
     }
 }
 
-/// Under `--split auto`: why the proof is checked in several parts, or `None` when one run of
-/// the guest fits: the check stays within the guest's heap, and even the high end of the
-/// estimate of its global rows is within the limit of one proof.
-fn one_run_does_not_fit(
-    outcome: &precheck::Outcome,
-    export_bytes: u64,
-    chunk_log2: u8,
-    row_limit: u64,
-) -> Option<&'static str> {
-    match outcome {
-        precheck::Outcome::OutOfHeap => Some("one run would not fit the guest's heap"),
-        precheck::Outcome::Passed(e) => {
-            let band = rows::NANODA_GUEST.estimate(
-                predicted_cycles(e, export_bytes),
-                e.heap_peak,
-                chunk_log2,
-            );
-            (band.outlook(row_limit) != rows::Outlook::Fits)
-                .then_some("the global rows of one run may not fit one proof")
-        }
-    }
+/// Threads that shape the records of the single run in the emulator: as for a leaf, and no
+/// more than the run was given.
+fn row_counters(threads: Option<std::num::NonZeroUsize>) -> std::num::NonZeroUsize {
+    let jobs = threads.map_or_else(
+        || std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+        |n| n.get(),
+    );
+    std::num::NonZeroUsize::new(EMULATION_ROW_COUNTERS.min(jobs).max(1)).expect("at least one")
 }
 
 /// The guest's cycles as the native check predicts them: loading the binary export, then what
@@ -1530,86 +1635,172 @@ mod tests {
         }
     }
 
-    /// Where nothing can cut a proof, what does not fit one run is refused before any work: a
-    /// check over the heap, and rows over the limit even at the low end of their estimate.
+    /// The three cases of one run's global rows, on both sides of each bound: the high end of
+    /// the estimate against the limit less the margin, its low end against the limit, and in
+    /// between the count, which alone is called for there.
     #[test]
-    fn a_run_that_cannot_be_cut_is_refused_when_it_does_not_fit() {
-        use crate::precheck::{Estimate, Outcome};
-        let run = |outcome, limit| super::one_run_or_nothing(outcome, 1 << 30, 0, 23, limit);
-        let estimate = Estimate {
-            heap_peak: 1 << 20,
-            bytes: 1_000_000_000,
-            ..Estimate::default()
+    fn the_estimate_decides_at_either_end_and_the_count_in_between() {
+        use super::OneRunRows::{self, Counted, OverByEstimate, WithinByEstimate};
+        use crate::{cutter, leaf, rows::Estimate};
+        let limit = 100_000;
+        let fill = cutter::less_margin(limit, cutter::ROW_MARGIN_PERCENT);
+        assert!(fill < limit);
+        let counted = |rows| leaf::Counted {
+            cycles: 1,
+            chunks: 1,
+            rows,
+            tier: super::GpuMemoryTier::Tier32GB,
         };
-        // The band of this check, to place the limit below, inside and above it.
-        let band =
-            crate::rows::NANODA_GUEST.estimate(super::predicted_cycles(&estimate, 0), 1 << 20, 23);
-        assert!(band.low < band.high);
-        // Fits: the limit is the high end itself.
-        run(Outcome::Passed(estimate), band.high).unwrap();
-        // The high end alone is over: warned, not refused.
-        run(Outcome::Passed(estimate), band.high - 1).unwrap();
-        run(Outcome::Passed(estimate), band.low).unwrap();
-        // Even the low end is over: refused, with the figures and the way that exists.
-        let rows = run(Outcome::Passed(estimate), band.low - 1)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            rows.starts_with("one run does not hold this proof"),
-            "{rows}"
+        // The count is taken in the middle case, and nowhere else.
+        let settle = |low, high, rows: u64| {
+            let mut calls = 0;
+            let case = OneRunRows::settle(Estimate { low, high }, limit, || {
+                calls += 1;
+                Ok(counted(rows))
+            })
+            .unwrap();
+            (case, calls)
+        };
+        // The high end: within the limit less the margin up to it, counted from one unit over.
+        assert_eq!(settle(10, fill, 1), (WithinByEstimate, 0));
+        assert_eq!(settle(10, fill + 1, 1), (Counted(counted(1)), 1));
+        // Between the limit less the margin and the limit the estimate does not decide either.
+        assert_eq!(settle(10, limit, 1), (Counted(counted(1)), 1));
+        // The low end: counted up to the limit, over from one unit more.
+        assert_eq!(settle(limit, limit * 3, 1), (Counted(counted(1)), 1));
+        assert_eq!(settle(limit + 1, limit * 3, 1), (OverByEstimate, 0));
+        // What each case comes to, and the count on both sides of the limit.
+        assert!(WithinByEstimate.fits(limit));
+        assert!(!OverByEstimate.fits(limit));
+        assert!(Counted(counted(limit)).fits(limit));
+        assert!(!Counted(counted(limit + 1)).fits(limit));
+        // A count that fails is the run's failure: no case is made up for it.
+        let failed = OneRunRows::settle(
+            Estimate {
+                low: 10,
+                high: limit,
+            },
+            limit,
+            || anyhow::bail!("the guest did not accept its input"),
         );
-        assert!(rows.contains("of the limit of one proof"), "{rows}");
-        let heap = run(Outcome::OutOfHeap, band.high).unwrap_err().to_string();
-        for refusal in [&rows, &heap] {
-            assert!(!refusal.contains("--split auto"), "{refusal}");
-            assert!(refusal.contains("no leaf program"), "{refusal}");
+        assert!(failed.is_err());
+        // The margin is the one a leaf is filled to, whatever the limit.
+        assert_eq!(
+            fill,
+            cutter::Budgets {
+                row_limit: limit,
+                row_margin_percent: cutter::ROW_MARGIN_PERCENT,
+                ..budgets()
+            }
+            .row_fill()
+        );
+    }
+
+    fn budgets() -> crate::cutter::Budgets {
+        crate::cutter::Budgets {
+            cycles: u64::MAX,
+            heap: u64::MAX,
+            heap_alone: u64::MAX,
+            row_limit: u64::MAX,
+            row_margin_percent: 0,
+            chunk_log2: 23,
         }
     }
 
-    /// The choice is stated in one line, with its reason and the figures it rests on.
+    /// The choice is stated in one line: what was chosen, which of the three cases decided,
+    /// and the figures, with the exact count where the run was counted.
     #[test]
-    fn the_choice_is_stated_with_its_figures() {
-        use crate::precheck::{Estimate, Outcome};
-        let passed = Outcome::Passed(Estimate {
-            heap_peak: 5 << 20,
-            bytes: 1_000_000_000,
-            ..Estimate::default()
-        });
-        let limit = crate::rows::LIMIT;
-        let one = super::choice_line(&passed, 1909 << 20, 0, 23, limit, None);
+    fn the_choice_is_stated_with_its_case_and_its_figures() {
+        use super::OneRunRows::{Counted, OverByEstimate, WithinByEstimate};
+        use crate::rows::Estimate;
+        let band = Estimate {
+            low: 400,
+            high: 1900,
+        };
+        let heap = "guest heap 5 of 1909 MiB";
+        let line = |rows, limit| super::choice_line(&rows, band, limit, heap);
+        let counted = |rows| {
+            Counted(crate::leaf::Counted {
+                cycles: 7,
+                chunks: 1,
+                rows,
+                tier: super::GpuMemoryTier::Tier32GB,
+            })
+        };
+        let within = line(WithinByEstimate, 2000);
         assert!(
-            one.starts_with("choice: one run (guest heap 5 of 1909 MiB; "),
-            "{one}"
+            within.starts_with("choice: one run, on the estimate: even the high end"),
+            "{within}"
         );
         assert!(
-            one.contains("% to ") && one.ends_with("of the limit of one proof)"),
-            "{one}"
+            within.contains("less a margin of 5% (20.0% to 95.0% of the limit)"),
+            "{within}"
         );
-        let reason = "the global rows of one run may not fit one proof";
-        let parts = super::choice_line(&passed, 1909 << 20, 0, 23, limit, Some(reason));
+        assert!(within.ends_with("; guest heap 5 of 1909 MiB"), "{within}");
+        let over = line(OverByEstimate, 300);
         assert!(
-            parts.starts_with("choice: several parts, because the global rows"),
-            "{parts}"
-        );
-        assert!(parts.contains("guest heap 5 of 1909 MiB"), "{parts}");
-        let heap = "one run would not fit the guest's heap";
-        let over = super::choice_line(&Outcome::OutOfHeap, 1909 << 20, 0, 23, limit, Some(heap));
-        assert!(
-            over.contains("more than the 1909 MiB of the guest's heap"),
+            over.starts_with("choice: several parts, on the estimate: even the low end"),
             "{over}"
+        );
+        assert!(over.contains("(133% to 633% of the limit)"), "{over}");
+        let fits = line(counted(1000), 1000);
+        assert!(fits.starts_with("choice: one run, by count: "), "{fits}");
+        assert!(
+            fits.contains(
+                "its count in the emulator is 1000 units, 100% of the 1000 units one proof holds"
+            ),
+            "{fits}"
+        );
+        let does_not = line(counted(1001), 1000);
+        assert!(
+            does_not.starts_with("choice: several parts, by count: "),
+            "{does_not}"
+        );
+        assert!(
+            does_not.contains("could not tell (40.0% to 190% of the limit)")
+                && does_not.contains("is 1001 units, 100% of the 1000 units one proof holds"),
+            "{does_not}"
         );
     }
 
-    /// What is said when the precheck decides for several parts: the way to one run, for an
-    /// option that needs one.
+    /// A dry run in one run gives the exact rows when it counted them, and otherwise says that
+    /// it did not, and why.
+    #[test]
+    fn a_dry_run_says_its_rows_or_why_they_were_not_counted() {
+        let counted = crate::leaf::Counted {
+            cycles: 7,
+            chunks: 1,
+            rows: 1540,
+            tier: super::GpuMemoryTier::Tier24GB,
+        };
+        let exact = super::rows_of_a_dry_run(Some(&counted), "", 2000, 22);
+        assert_eq!(
+            exact,
+            "global rows of this run: 1540 units, 77.0% of the limit of one proof, counted in \
+             the emulator at chunks of 2^22 instructions for GPU cards of the 24 GB tier"
+        );
+        let why = "--skip-precheck leaves no estimate to decide from";
+        assert_eq!(
+            super::rows_of_a_dry_run(None, why, 2000, 23),
+            format!("global rows of this run: not counted ({why})")
+        );
+    }
+
+    /// What is said when the tool decides for several parts, before the refusal of an option
+    /// that needs one run: no way to one run is named, since `--split never` refuses too.
     #[test]
     fn what_several_parts_mean_is_said_when_they_are_decided() {
-        let refusal = super::several_parts("the global rows of one run may not fit one proof");
-        assert!(refusal.starts_with("this proof takes several parts (the global rows"));
-        assert!(
-            refusal.ends_with("--split never tries it in one run"),
-            "{refusal}"
+        let refusal = super::several_parts("one run would not fit the guest's heap");
+        assert_eq!(
+            refusal,
+            "this proof takes several parts (one run would not fit the guest's heap)"
         );
+        for way_out in [super::NEVER_WAY_OUT, super::BOTH_WAY_OUT] {
+            assert!(way_out.contains("several parts"), "{way_out}");
+        }
+        assert!(!super::BOTH_WAY_OUT.contains("--split auto"));
+        assert!(super::BOTH_WAY_OUT.contains("no leaf program"));
+        assert!(super::NEVER_WAY_OUT.contains("--split auto"));
     }
 
     /// The budgets of a leaf are refused where no leaf is made: with `--split never` and with
@@ -1721,66 +1912,6 @@ mod tests {
             assert!(!e.contains("several parts") && !e.contains("wrap"), "{e}");
         }
         assert!(!std::path::Path::new("nowhere").exists());
-    }
-
-    #[test]
-    fn auto_splits_when_one_run_is_over_the_heap_or_may_be_over_the_row_limit() {
-        use crate::precheck::{Estimate, Outcome};
-        let fits = |bytes: u64, heap_peak: u64| {
-            let estimate = Estimate {
-                heap_peak,
-                bytes,
-                ..Estimate::default()
-            };
-            super::one_run_does_not_fit(&Outcome::Passed(estimate), 0, 23, crate::rows::LIMIT)
-        };
-        // 3.57 cycles a byte the checks request: 6 G cycles fit one proof, 9 G may not.
-        assert_eq!(fits(6_000_000_000 * 100 / 357, 1 << 30), None);
-        assert!(fits(9_000_000_000 * 100 / 357, 1 << 30)
-            .unwrap()
-            .contains("global rows"));
-        let limit = crate::rows::LIMIT;
-        assert!(
-            super::one_run_does_not_fit(&Outcome::OutOfHeap, 0, 23, limit)
-                .unwrap()
-                .contains("heap")
-        );
-        // On both sides of the bound: one run while even the high end of the estimate is
-        // within the limit, several parts from one unit over it.
-        let estimate = Estimate {
-            heap_peak: 1 << 20,
-            bytes: 1_000_000_000,
-            ..Estimate::default()
-        };
-        let band =
-            crate::rows::NANODA_GUEST.estimate(super::predicted_cycles(&estimate, 0), 1 << 20, 23);
-        let at = |limit| super::one_run_does_not_fit(&Outcome::Passed(estimate), 0, 23, limit);
-        assert_eq!(at(band.high), None);
-        assert!(at(band.high - 1).unwrap().contains("global rows"));
-        assert!(at(band.low - 1).is_some());
-    }
-
-    /// `auto` splits a proof that one run may not hold; `never` proves it in one run and says
-    /// what that risks; a proof that fits is neither split nor warned about.
-    #[test]
-    fn split_never_warns_where_auto_would_split() {
-        use super::{split_decision, SplitMode};
-        let reason = "the global rows of one run may not fit one proof";
-        assert_eq!(
-            split_decision(SplitMode::Auto, Some(reason)),
-            (Some(reason), None)
-        );
-        let (split, warning) = split_decision(SplitMode::Never, Some(reason));
-        assert_eq!(split, None);
-        let warning = warning.expect("a warning");
-        assert!(warning.starts_with("WARNING: "), "{warning}");
-        assert!(
-            warning.contains(reason) && warning.contains("--split never"),
-            "{warning}"
-        );
-        for mode in [SplitMode::Auto, SplitMode::Never, SplitMode::Always] {
-            assert_eq!(split_decision(mode, None), (None, None));
-        }
     }
 
     /// A proof in several parts whose committed bytes are not the expected statement writes
