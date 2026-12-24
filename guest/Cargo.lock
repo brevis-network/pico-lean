@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "pico-lean-guest"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "pico-lean-statement",
  "pico-sdk",

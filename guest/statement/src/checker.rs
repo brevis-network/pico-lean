@@ -8,8 +8,8 @@
 //! type-checked by nanoda on the calling thread, in export order. Type errors panic inside
 //! nanoda; policy and witness errors return `Err`.
 //!
-//! [`check_export_binary`] is the default guest's check of a whole export, and the segment
-//! functions its chained form. Beside them the check is also written as a sequence of steps,
+//! [`check_export_binary`] is the default guest's check of a whole export. Beside it the check is
+//! also written as a sequence of steps,
 //! each once: [`load`], [`classify`] (one [`Class`] per declaration, from the witness),
 //! [`check_rules`] and [`check_declarations`]. [`check_unsplit`] makes the single run of them,
 //! for the host. [`check_leaf`] checks one segment of the private declarations of a proof that
@@ -27,24 +27,19 @@ use nanoda_lib::{
 use crate::canon::{encode_export, parse_export};
 #[cfg(feature = "host")]
 use crate::merkle::PublicEnvTree;
-#[cfg(feature = "host")]
-use crate::SegmentWitness;
 use crate::{
     axiom_whitelist_digest,
     canon::{name_key_of_str, parse_export_binary, Analysis, GuestDigests, GuestIndex, Kind},
-    chain_commitment, checker_id,
+    checker_id,
     merkle::{
         verify_membership, verify_membership_raw, verify_non_membership, verify_non_membership_raw,
         MembershipProof, NonMembershipProof, RawNeighbor,
     },
-    priv_env::{priv_key, verify_and_insert_priv_raw, verify_priv_membership_raw},
     split::{
         list_digest, split_context, LeafRecord, LeafWitness, ListEntry, ListKind, TargetReport,
     },
-    AnyRequest, CheckedOutput, DetMap, DetSet, Digest32, Error, GuestRequest, PublicStatement,
-    PublicWitness, Reader, SegmentRequest, SegmentStatement, FORMAT_VERSION, KERNEL_NAMES,
-    LEAN_EXPORT_FORMAT, NEVER_ADMITTED, SEGMENT_FORMAT_VERSION, SEGMENT_WITNESS_MAGIC,
-    WITNESS_MAGIC,
+    DetMap, DetSet, Digest32, Error, GuestRequest, PublicStatement, PublicWitness, Reader,
+    FORMAT_VERSION, KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED, WITNESS_MAGIC,
 };
 
 /// Build the witness the guest needs (host side). A unit is public when every member name is in
@@ -175,87 +170,9 @@ pub fn check_parsed_export_raw_witness(
     })
 }
 
-/// Guest entry point supporting either a single-proof [`GuestRequest`] (`PLW\x01`) or a chained
-/// [`SegmentRequest`] (`PLW\x02`).
-pub fn check_any_parsed_export_raw_witness(
-    request: &AnyRequest,
-    ef: ExportFile<'static>,
-    format: &str,
-    witness_raw: Vec<u8>,
-) -> Result<CheckedOutput, Error> {
-    match request {
-        AnyRequest::Single(req) => {
-            check_parsed_export_raw_witness(req, ef, format, witness_raw).map(CheckedOutput::Single)
-        }
-        AnyRequest::Segment(req) => check_parsed_segment_raw_witness(req, ef, format, witness_raw)
-            .map(CheckedOutput::Segment),
-    }
-}
-
-/// Host precheck entry point that also records the bytes allocated while kernel-checking each
-/// private unit in export order (used to slice large proofs into balanced segments).
-#[cfg(feature = "host")]
-pub fn check_any_parsed_export_raw_witness_profiled<M>(
-    request: &AnyRequest,
-    ef: ExportFile<'static>,
-    format: &str,
-    witness_raw: Vec<u8>,
-    meter: Option<M>,
-) -> Result<(CheckedOutput, Vec<u64>), Error>
-where
-    M: Fn() -> u64,
-{
-    match request {
-        AnyRequest::Single(req) => {
-            let mut opt_witness = Some(witness_raw);
-            let (stmt, unit_costs) = check_parsed_export_with_witness_inner(
-                req,
-                ef,
-                format,
-                |root, index, digests| {
-                    let raw = opt_witness.take().unwrap();
-                    let res = verify_raw_witness(root, &raw, index, digests);
-                    drop(raw);
-                    res
-                },
-                meter,
-            )?;
-            Ok((CheckedOutput::Single(stmt), unit_costs))
-        }
-        AnyRequest::Segment(req) => {
-            let stmt = check_parsed_segment_raw_witness(req, ef, format, witness_raw)?;
-            Ok((CheckedOutput::Segment(stmt), Vec::new()))
-        }
-    }
-}
-
-/// [`check_segment_export_binary`] on the binary encoding of an NDJSON segment export.
-#[cfg(feature = "host")]
-pub fn check_segment_export(
-    request: &SegmentRequest,
-    export_ndjson: &[u8],
-    witness: &SegmentWitness,
-) -> Result<SegmentStatement, Error> {
-    check_segment_export_binary(
-        request,
-        &encode_export(export_ndjson)?,
-        crate::encode_segment_witness(witness),
-    )
-}
-
-/// Check a binary segment export against a [`SegmentRequest`] and raw `PLW\x02` witness bytes.
-pub fn check_segment_export_binary(
-    request: &SegmentRequest,
-    export_bin: &[u8],
-    witness_raw: Vec<u8>,
-) -> Result<SegmentStatement, Error> {
-    let (ef, format) = parse_export_binary(export_bin)?;
-    check_parsed_segment_raw_witness(request, ef, &format, witness_raw)
-}
-
 fn check_parsed_export_with_witness<F>(
     request: &GuestRequest,
-    ef: ExportFile<'static>,
+    mut ef: ExportFile<'static>,
     format: &str,
     verify_witness: F,
 ) -> Result<PublicStatement, Error>
@@ -266,37 +183,12 @@ where
         &mut GuestDigests<'_, '_, 'static>,
     ) -> Result<Vec<bool>, Error>,
 {
-    let (stmt, _) = check_parsed_export_with_witness_inner::<F, fn() -> u64>(
-        request,
-        ef,
-        format,
-        verify_witness,
-        None,
-    )?;
-    Ok(stmt)
-}
-
-fn check_parsed_export_with_witness_inner<F, M>(
-    request: &GuestRequest,
-    mut ef: ExportFile<'static>,
-    format: &str,
-    verify_witness: F,
-    meter: Option<M>,
-) -> Result<(PublicStatement, Vec<u64>), Error>
-where
-    F: FnOnce(
-        &Digest32,
-        &GuestIndex,
-        &mut GuestDigests<'_, '_, 'static>,
-    ) -> Result<Vec<bool>, Error>,
-    M: Fn() -> u64,
-{
     if format != LEAN_EXPORT_FORMAT {
         return Err(Error::Policy("unsupported export format".into()));
     }
 
-    let (public, units, statement_digest) = ef.with_ctx(
-        |ctx| -> Result<(Vec<bool>, Vec<(u32, u32)>, Digest32), Error> {
+    let (public, statement_digest) =
+        ef.with_ctx(|ctx| -> Result<(Vec<bool>, Digest32), Error> {
             let index = GuestIndex::new(&ef, ctx)?;
             let mut digests = GuestDigests::new(&ef, &index, ctx);
             let public = verify_witness(&request.public_env_root, &index, &mut digests)?;
@@ -353,14 +245,8 @@ where
                 return Err(Error::Policy("target must be a private theorem".into()));
             }
             let statement_digest = digests.statement_digest(t)?;
-            let units = if meter.is_some() {
-                index.units.clone()
-            } else {
-                Vec::new()
-            };
-            Ok((public, units, statement_digest))
-        },
-    )?;
+            Ok((public, statement_digest))
+        })?;
 
     // A public theorem's leaf binds its type, not its proof, and nanoda unfolds theorem values:
     // the prover's proof body is never used. Trusted theorems enter as axioms of the same type.
@@ -374,167 +260,21 @@ where
     }
 
     // Type-check every private declaration in export order (an inductive checks its block).
-    let mut unit_costs = Vec::new();
-    if let Some(meter) = meter {
-        for (s_u32, e_u32) in units {
-            let (s, e) = (s_u32 as usize, e_u32 as usize);
-            if !public[s] {
-                let before = meter();
-                for i in s..e {
-                    let (_, d) = ef.declars.get_index(i).unwrap();
-                    ef.check_declar(d);
-                }
-                let after = meter();
-                unit_costs.push(after.saturating_sub(before));
-            }
-        }
-    } else {
-        for (i, &is_pub) in public.iter().enumerate() {
-            if !is_pub {
-                let (_, d) = ef.declars.get_index(i).unwrap();
-                ef.check_declar(d);
-            }
-        }
-    }
-
-    Ok((
-        PublicStatement {
-            format_version: FORMAT_VERSION,
-            checker_id: checker_id(),
-            lean_export_format: LEAN_EXPORT_FORMAT.to_string(),
-            target: request.target.clone(),
-            statement_digest,
-            public_env_root: request.public_env_root,
-            axiom_whitelist_digest: axiom_whitelist_digest(&request.axiom_whitelist),
-        },
-        unit_costs,
-    ))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UnitOrigin {
-    Public,
-    PriorPrivate,
-    NewPrivate,
-}
-
-fn check_parsed_segment_raw_witness(
-    request: &SegmentRequest,
-    mut ef: ExportFile<'static>,
-    format: &str,
-    witness_raw: Vec<u8>,
-) -> Result<SegmentStatement, Error> {
-    if format != LEAN_EXPORT_FORMAT {
-        return Err(Error::Policy("unsupported export format".into()));
-    }
-
-    let mut opt_witness = Some(witness_raw);
-    let (origins, statement_digest) =
-        ef.with_ctx(|ctx| -> Result<(Vec<UnitOrigin>, Digest32), Error> {
-            let index = GuestIndex::new(&ef, ctx)?;
-            let mut digests = GuestDigests::new(&ef, &index, ctx);
-            let raw = opt_witness.take().unwrap();
-            let origins = verify_raw_segment_witness(request, &raw, &index, &mut digests)?;
-            drop(raw);
-
-            if request
-                .axiom_whitelist
-                .iter()
-                .any(|w| w.name == NEVER_ADMITTED)
-            {
-                return Err(Error::Policy("sorryAx in the whitelist".into()));
-            }
-            let never = name_key_of_str(NEVER_ADMITTED);
-            for i in 0..index.len() {
-                match index.kinds[i] {
-                    Kind::Axiom if origins[i] != UnitOrigin::Public => {
-                        return Err(Error::Policy("private axiom".into()))
-                    }
-                    Kind::Axiom => {
-                        let d = digests.decl_digest(i)?;
-                        let ok = index.key(i) != never
-                            && request.axiom_whitelist.iter().any(|w| w.digest == d);
-                        if !ok {
-                            return Err(Error::Policy("axiom outside the whitelist".into()));
-                        }
-                    }
-                    Kind::Quot if origins[i] != UnitOrigin::Public => {
-                        return Err(Error::Policy("private Quot declaration".into()))
-                    }
-                    _ => {}
-                }
-            }
-
-            let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
-            for i in 0..index.len() {
-                if origins[i] != UnitOrigin::Public && kernel.contains(index.key(i)) {
-                    return Err(Error::Policy(
-                        "a kernel-special name is declared privately".into(),
-                    ));
-                }
-            }
-
-            let trusted: Vec<bool> = origins
-                .iter()
-                .map(|&o| o != UnitOrigin::NewPrivate)
-                .collect();
-            check_block_staging_ranges(
-                &ef,
-                &index.kinds,
-                index.units.iter().map(|&(s, e)| (s as usize, e as usize)),
-                &trusted,
-            )?;
-
-            let statement_digest = if request.is_final {
-                let t = index
-                    .find_key(&name_key_of_str(&request.target))
-                    .ok_or_else(|| Error::Policy("target not found".into()))?;
-                if index.kinds[t] != Kind::Theorem || origins[t] == UnitOrigin::Public {
-                    return Err(Error::Policy("target must be a private theorem".into()));
-                }
-                digests.statement_digest(t)?
-            } else {
-                if !request.target.is_empty() {
-                    return Err(Error::Policy(
-                        "non-final segment must have an empty target".into(),
-                    ));
-                }
-                [0u8; 32]
-            };
-
-            Ok((origins, statement_digest))
-        })?;
-
-    // Both public theorems and prior-segment private theorems enter as axioms of their verified
-    // type (their proof bodies were checked when published or in an earlier segment).
-    for (i, &orig) in origins.iter().enumerate() {
-        if orig != UnitOrigin::NewPrivate {
-            let (_, d) = ef.declars.get_index_mut(i).unwrap();
-            if let Declar::Theorem { info, .. } = d {
-                *d = Declar::Axiom { info: *info };
-            }
-        }
-    }
-
-    for (i, &orig) in origins.iter().enumerate() {
-        if orig == UnitOrigin::NewPrivate {
+    for (i, &is_pub) in public.iter().enumerate() {
+        if !is_pub {
             let (_, d) = ef.declars.get_index(i).unwrap();
             ef.check_declar(d);
         }
     }
 
-    Ok(SegmentStatement {
-        format_version: SEGMENT_FORMAT_VERSION,
+    Ok(PublicStatement {
+        format_version: FORMAT_VERSION,
         checker_id: checker_id(),
         lean_export_format: LEAN_EXPORT_FORMAT.to_string(),
-        is_final: request.is_final,
         target: request.target.clone(),
         statement_digest,
         public_env_root: request.public_env_root,
         axiom_whitelist_digest: axiom_whitelist_digest(&request.axiom_whitelist),
-        chain_commitment: chain_commitment(&request.chain_salt),
-        priv_root_in: request.priv_root_in,
-        priv_root_out: request.priv_root_out,
     })
 }
 
@@ -771,250 +511,6 @@ fn verify_raw_witness(
     }
 
     Ok(public)
-}
-
-const SEEN_PRIOR: u8 = 2;
-const SEEN_NEW: u8 = 4;
-
-fn read_raw_priv_siblings<'a>(r: &mut Reader<'a>) -> Result<(usize, &'a [u8]), Error> {
-    let n = read_count(r)?;
-    if n > 256 {
-        return Err(Error::Decode("segment witness: SMT path > 256".into()));
-    }
-    let bytes_len = n
-        .checked_mul(32)
-        .ok_or_else(|| Error::Decode("truncated".into()))?;
-    let siblings_bytes = r.take(bytes_len)?;
-    Ok((n, siblings_bytes))
-}
-
-fn verify_raw_segment_witness(
-    request: &SegmentRequest,
-    witness_raw: &[u8],
-    index: &GuestIndex,
-    digests: &mut GuestDigests<'_, '_, 'static>,
-) -> Result<Vec<UnitOrigin>, Error> {
-    let mut r = Reader {
-        b: witness_raw,
-        pos: 0,
-    };
-    if r.take(4)? != SEGMENT_WITNESS_MAGIC {
-        return Err(Error::Decode("segment witness: bad magic".into()));
-    }
-    let public_leaf_count = r.u64()?;
-    let pub_count = read_count(&mut r)?;
-
-    let num_decls = index.len();
-    let mut seen = vec![0u8; num_decls];
-    let mut entry_pos = vec![0u32; num_decls];
-    let mut extra_keys = false;
-    let mut dup_entry = false;
-
-    for _ in 0..pub_count {
-        let k = r.byte_slice()?;
-        let proof_start = r.pos;
-        let _ = read_raw_path(&mut r)?;
-        if let Some(i) = index.find_key(k) {
-            if seen[i] != 0 {
-                dup_entry = true;
-            } else {
-                seen[i] = SEEN_PUB;
-                entry_pos[i] = u32::try_from(proof_start)
-                    .map_err(|_| Error::Decode("segment witness: offset overflow".into()))?;
-            }
-        } else {
-            extra_keys = true;
-        }
-    }
-
-    let prior_count = read_count(&mut r)?;
-    for _ in 0..prior_count {
-        let k = r.byte_slice()?;
-        let proof_start = r.pos;
-        let _ = read_raw_priv_siblings(&mut r)?;
-        if let Some(i) = index.find_key(k) {
-            if seen[i] != 0 {
-                dup_entry = true;
-            } else {
-                seen[i] = SEEN_PRIOR;
-                entry_pos[i] = u32::try_from(proof_start)
-                    .map_err(|_| Error::Decode("segment witness: offset overflow".into()))?;
-            }
-        } else {
-            extra_keys = true;
-        }
-    }
-
-    let new_count = read_count(&mut r)?;
-    let mut last_new_idx: Option<usize> = None;
-    for _ in 0..new_count {
-        let k = r.byte_slice()?;
-        let proof_start = r.pos;
-        let _ = read_raw_neighbor(&mut r)?;
-        let _ = read_raw_neighbor(&mut r)?;
-        if r.flag()? {
-            let _ = r.digest_ref()?;
-            let _ = r.digest_ref()?;
-        }
-        let _ = read_raw_priv_siblings(&mut r)?;
-        if let Some(i) = index.find_key(k) {
-            if seen[i] != 0 {
-                dup_entry = true;
-            } else {
-                if let Some(prev) = last_new_idx {
-                    if i <= prev {
-                        return Err(Error::Witness(
-                            "new_private entries are not in export declaration order".into(),
-                        ));
-                    }
-                }
-                last_new_idx = Some(i);
-                seen[i] = SEEN_NEW;
-                entry_pos[i] = u32::try_from(proof_start)
-                    .map_err(|_| Error::Decode("segment witness: offset overflow".into()))?;
-            }
-        } else {
-            extra_keys = true;
-        }
-    }
-
-    if r.pos != witness_raw.len() {
-        return Err(Error::Decode("segment witness: trailing bytes".into()));
-    }
-    if dup_entry {
-        return Err(Error::Witness("duplicate witness entry".into()));
-    }
-    if extra_keys {
-        return Err(Error::Witness("unused witness entries".into()));
-    }
-
-    let mut origins = vec![UnitOrigin::NewPrivate; num_decls];
-    let mut used_pub = 0usize;
-    let mut used_prior = 0usize;
-    let mut used_new = 0usize;
-    let mut cur_priv_root = request.priv_root_in;
-
-    for (u, &(s_u32, e_u32)) in index.units.iter().enumerate() {
-        let (s, e) = (s_u32 as usize, e_u32 as usize);
-        let tag = seen[s];
-        if tag == 0 {
-            return Err(Error::Witness("missing witness entry".into()));
-        }
-        for i in (s + 1)..e {
-            if seen[i] != tag {
-                return Err(Error::Witness("unit has mixed witness origins".into()));
-            }
-        }
-        let digest = digests.unit_digest(u)?;
-        match tag {
-            SEEN_PUB => {
-                for i in s..e {
-                    let mut pr = Reader {
-                        b: witness_raw,
-                        pos: entry_pos[i] as usize,
-                    };
-                    let (idx, sib_cnt, sib_bytes) = read_raw_path(&mut pr)?;
-                    if !verify_membership_raw(
-                        &request.public_env_root,
-                        public_leaf_count,
-                        index.key(i),
-                        &digest,
-                        true,
-                        idx,
-                        sib_cnt,
-                        sib_bytes,
-                    ) {
-                        return Err(Error::Witness(
-                            "a unit claimed public is not a loadable public unit".into(),
-                        ));
-                    }
-                    origins[i] = UnitOrigin::Public;
-                    used_pub += 1;
-                }
-            }
-            SEEN_PRIOR => {
-                for i in s..e {
-                    let mut pr = Reader {
-                        b: witness_raw,
-                        pos: entry_pos[i] as usize,
-                    };
-                    let (sib_cnt, sib_bytes) = read_raw_priv_siblings(&mut pr)?;
-                    let pk = priv_key(&request.chain_salt, index.key(i));
-                    if !verify_priv_membership_raw(
-                        &request.priv_root_in,
-                        &pk,
-                        &digest,
-                        sib_cnt,
-                        sib_bytes,
-                    ) {
-                        return Err(Error::Witness(
-                            "a unit claimed prior-private is not in priv_root_in".into(),
-                        ));
-                    }
-                    origins[i] = UnitOrigin::PriorPrivate;
-                    used_prior += 1;
-                }
-            }
-            SEEN_NEW => {
-                for i in s..e {
-                    let mut pr = Reader {
-                        b: witness_raw,
-                        pos: entry_pos[i] as usize,
-                    };
-                    let left = read_raw_neighbor(&mut pr)?;
-                    let right = read_raw_neighbor(&mut pr)?;
-                    if !verify_non_membership_raw(
-                        &request.public_env_root,
-                        public_leaf_count,
-                        index.key(i),
-                        left,
-                        right,
-                    ) {
-                        return Err(Error::Witness(
-                            "a private declaration's name is in the public environment".into(),
-                        ));
-                    }
-                    let existing = if pr.flag()? {
-                        let ok = pr.digest_ref()?;
-                        let ov = pr.digest_ref()?;
-                        Some((ok, ov))
-                    } else {
-                        None
-                    };
-                    let (sib_cnt, sib_bytes) = read_raw_priv_siblings(&mut pr)?;
-                    let pk = priv_key(&request.chain_salt, index.key(i));
-                    cur_priv_root = verify_and_insert_priv_raw(
-                        &cur_priv_root,
-                        &pk,
-                        &digest,
-                        existing,
-                        sib_cnt,
-                        sib_bytes,
-                    )
-                    .ok_or_else(|| {
-                        Error::Witness(
-                            "private declaration already exists or has invalid SMT insertion proof"
-                                .into(),
-                        )
-                    })?;
-                    origins[i] = UnitOrigin::NewPrivate;
-                    used_new += 1;
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    if used_pub != pub_count || used_prior != prior_count || used_new != new_count {
-        return Err(Error::Witness("unused witness entries".into()));
-    }
-    if cur_priv_root != request.priv_root_out {
-        return Err(Error::Witness(
-            "computed priv_root_out does not match request.priv_root_out".into(),
-        ));
-    }
-
-    Ok(origins)
 }
 
 /// How one declaration of an export is bound. Derived once per unit from the witness, and the

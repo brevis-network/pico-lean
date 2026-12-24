@@ -44,3 +44,9 @@ declarations a check looks up, and `Env::get_old_declar` in `src/env.rs` tells i
 that the guest's build compiles out. It is added at the end of an existing line, and the module's
 declaration at the end of `src/lib.rs`, so no line of the guest's code moves. The host uses it to
 give a leaf of a split proof only the declarations its checks look up.
+
+A fifth change is to cost only: `src/util.rs` empties the per-call tables of `ExprCache` with
+`reset_scratch_map` and `reset_scratch_set`, which drop a table that its last use left mostly empty
+instead of clearing it. `clear` rewrites every control byte, and in the guest each 64 KiB of that is
+8,192 rows of the memory-copy chip: after one large term, some 130 small calls to `inst` filled a
+chunk. No result changes.

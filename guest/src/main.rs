@@ -4,9 +4,7 @@
 //! Nothing private is printed by this code.
 #![no_main]
 
-use pico_lean_statement::{
-    check_any_parsed_export_raw_witness, decode_any_request, parse_export_binary,
-};
+use pico_lean_statement::{check_parsed_export_raw_witness, decode_request, parse_export_binary};
 use pico_sdk::io::{commit_bytes, read_vec};
 
 pico_sdk::entrypoint!(main);
@@ -19,7 +17,7 @@ pub fn main() {
 
     let request = {
         let raw = read_vec();
-        decode_any_request(&raw).unwrap_or_else(|e| panic!("{e}"))
+        decode_request(&raw).unwrap_or_else(|e| panic!("{e}"))
     };
     // Parse and immediately drop the raw binary export buffer before reading the witness, so the
     // two large input buffers never coexist in the guest heap and `SimpleAlloc` can reuse the
@@ -30,7 +28,7 @@ pub fn main() {
     };
     let witness_raw = read_vec();
 
-    match check_any_parsed_export_raw_witness(&request, ef, &format, witness_raw) {
+    match check_parsed_export_raw_witness(&request, ef, &format, witness_raw) {
         Ok(statement) => commit_bytes(&statement.encode()),
         Err(e) => panic!("rejected: {e}"),
     }

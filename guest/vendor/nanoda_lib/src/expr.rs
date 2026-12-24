@@ -188,11 +188,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if x == y {
             return true;
         }
-        if self.expr_cache.alpha_eq_visited.capacity() > 65536 {
-            self.expr_cache.alpha_eq_visited = crate::util::new_fx_hash_set();
-        } else {
-            self.expr_cache.alpha_eq_visited.clear();
-        } 
+        crate::util::reset_scratch_set(&mut self.expr_cache.alpha_eq_visited);
         let mut todo = vec![(x, y)];
         while let Some((x, y)) = todo.pop() {
             if x == y || !self.expr_cache.alpha_eq_visited.insert(SortedPair::new(x, y)) {
@@ -255,11 +251,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if self.num_loose_bvars(e) == 0 || substs.is_empty() {
             return e;
         }
-        if self.expr_cache.inst_cache.capacity() > 65536 {
-            self.expr_cache.inst_cache = crate::util::new_fx_hash_map();
-        } else {
-            self.expr_cache.inst_cache.clear();
-        }
+        crate::util::reset_scratch_map(&mut self.expr_cache.inst_cache);
         self.inst_aux(e, substs, 0)
     }
 
@@ -605,11 +597,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if !self.has_fvars(e) {
             return e;
         }
-        if self.expr_cache.abstr_cache_levels.capacity() > 65536 {
-            self.expr_cache.abstr_cache_levels = crate::util::new_fx_hash_map();
-        } else {
-            self.expr_cache.abstr_cache_levels.clear();
-        }
+        crate::util::reset_scratch_map(&mut self.expr_cache.abstr_cache_levels);
         self.abstr_aux_levels(e, start_pos, self.dbj_level_counter)
     }
 
@@ -752,11 +740,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if !self.has_fvars(e) || locals.is_empty() {
             return e;
         }
-        if self.expr_cache.abstr_cache.capacity() > 65536 {
-            self.expr_cache.abstr_cache = crate::util::new_fx_hash_map();
-        } else {
-            self.expr_cache.abstr_cache.clear();
-        }
+        crate::util::reset_scratch_map(&mut self.expr_cache.abstr_cache);
         self.abstr_aux(e, locals, 0u16)
     }
 
@@ -904,11 +888,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if let Some(cached) = self.expr_cache.dsubst_cache.get(&(e, ks, vs)).copied() {
             return cached;
         }
-        if self.expr_cache.subst_cache.capacity() > 65536 {
-            self.expr_cache.subst_cache = crate::util::new_fx_hash_map();
-        } else {
-            self.expr_cache.subst_cache.clear();
-        }
+        crate::util::reset_scratch_map(&mut self.expr_cache.subst_cache);
         let out = self.subst_aux(e, ks, vs);
         self.expr_cache.dsubst_cache.insert((e, ks, vs), out);
         out

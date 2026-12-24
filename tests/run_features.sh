@@ -6,7 +6,7 @@
 #   <theorem> <nanoda|both> <ok|DIFFERS> expected=<...> observed=<...> <cycles> <chunks>
 #
 # Observed is `accept` when the guest committed the challenge's statement, `refuse:<reason>` when
-# the native precheck rejected the proof for a reason the table knows, `refuse:other` when it
+# the native precheck stopped the proof for a reason the table knows, `refuse:other` when it
 # rejected it for another one, and `ERROR` for anything else (no binary, a failed build, a
 # timeout). Exit status 1 if any row differs from the table or no row ran.
 #
@@ -31,7 +31,7 @@ cp -r "$HERE/fixtures/lean/Features" "$W/Features"
 TABLE="
 unfold_private_theorem     accept          refuse:conron
 have_rfl_small             accept          accept
-have_rfl_big               refuse:stack    refuse:stack
+have_rfl_big               refuse:heap     refuse:stack
 have_eta                   refuse:defeq    refuse:defeq
 string_literal             accept          accept
 string_length              accept          accept
@@ -53,9 +53,11 @@ bitvec                     accept          accept
 # The reasons, as the precheck's private log states them:
 #   conron  con-ron rejects the proof. `unfold_private_theorem` checks only if the proof of a
 #           private theorem is unfolded, which con-ron never does.
-#   stack   the checker overflows its stack. `have_rfl_big` is a `have` proved by `rfl` and used
-#           at a large term (https://github.com/leanprover/con-leche/issues/25); nanoda and
-#           con-ron each overflow on it.
+#   heap    the check of one declaration takes more than the guest's heap. `have_rfl_big` is a
+#           `have` proved by `rfl` and used at a large term
+#           (https://github.com/leanprover/con-leche/issues/25): nanoda keeps the comparison on
+#           its heap.
+#   stack   the checker overflows its stack: con-ron on the same proof.
 #   defeq   nanoda's `assertion failed: self.def_eq(u, v)`. `have_eta` is a `have` whose declared
 #           type differs from its value's type by structure eta.
 reason_pattern() {
@@ -79,6 +81,8 @@ while read -r thm want_nanoda want_both; do
       --precheck-timeout 300 >"$out.log" 2>&1
     if grep -q "matches the challenge's: true" "$out.log"; then
       got=accept
+    elif grep -q 'the guest would run out of heap' "$out.log"; then
+      got=refuse:heap
     elif grep -q 'native precheck rejected the proof' "$out.log"; then
       got=refuse:other
       for reason in conron stack defeq; do

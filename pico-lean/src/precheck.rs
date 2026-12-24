@@ -21,22 +21,6 @@ use crate::{
     stmt::{self, CheckEvent, PublicStatement},
 };
 
-/// Precheck estimate together with per-private-unit allocation costs (in topological export order)
-/// when running a single-export `nanoda` precheck.
-#[derive(Clone, Debug)]
-pub struct ProfiledEstimate {
-    pub estimate: Estimate,
-    pub private_unit_bytes: Vec<u64>,
-}
-
-fn parse_unit_bytes(line: &str) -> Option<Vec<u64>> {
-    let rest = line.strip_prefix("unit_bytes=")?;
-    if rest.is_empty() {
-        return Some(Vec::new());
-    }
-    rest.split(',').map(|s| s.parse::<u64>().ok()).collect()
-}
-
 /// What the precheck child measured, from which the guest's cost is estimated.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Estimate {
@@ -243,19 +227,15 @@ pub fn run(
         limit,
         Some(&progress),
     ) {
-        Ok(profiled) => Ok(Outcome::Passed(profiled.estimate)),
+        Ok(estimate) => Ok(Outcome::Passed(estimate)),
         Err(e) if e.is::<OverHeap>() => Ok(Outcome::OutOfHeap),
         Err(e) => Err(e),
     }
 }
 
 /// Run [`check_in_process`] in a child and require its committed bytes to equal
-/// `expected_committed`. Works for both single-proof [`PublicStatement`] and chained
-/// [`stmt::SegmentStatement`] runs, and returns per-private-unit allocation bytes when profiled
-/// (without `progress`; with it the child follows the single run's check instead, and a
-/// refusal names the declaration it stopped at). A check over the heap is the error
-/// [`OverHeap`].
-pub fn run_bytes(
+/// `expected_committed`. A check over the heap is the error [`OverHeap`].
+fn run_bytes(
     input: Input<'_>,
     expected_committed: &[u8],
     heap_limit: u64,
@@ -263,7 +243,7 @@ pub fn run_bytes(
     log: &Path,
     limit: Duration,
     progress: Option<&Path>,
-) -> Result<ProfiledEstimate> {
+) -> Result<Estimate> {
     let exe = std::env::current_exe()?;
     let mut child = Command::new(exe);
     child
@@ -303,7 +283,6 @@ pub fn run_bytes(
         .next()
         .and_then(Estimate::parse)
         .context("precheck printed no estimate")?;
-    let private_unit_bytes = lines.next().and_then(parse_unit_bytes).unwrap_or_default();
     ensure!(
         committed == expected_committed,
         "native precheck accepted the proof, but for a different statement than the challenge's \
@@ -311,10 +290,7 @@ pub fn run_bytes(
          does not match",
         log.display()
     );
-    Ok(ProfiledEstimate {
-        estimate,
-        private_unit_bytes,
-    })
+    Ok(estimate)
 }
 
 /// The command's exit status and stdout, or `None` if it was still running at `limit` and was
@@ -364,64 +340,30 @@ pub fn check_in_process(
     heapsim::start(heap_limit);
     // When type checking started: what loading took, for the estimate.
     let mut ready = heapsim::Mark::default();
-    let (committed, unit_costs) = match (checker, &progress) {
+    let export = std::fs::read(export)?;
+    let request = stmt::decode_request(&std::fs::read(request)?)?;
+    let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
+    let statement = match checker {
         // The single run as `prove` prechecks it: the guest's check in steps, told to an
         // observer that only reads the model's counters and notes which declaration is in
         // check, so that a refusal can name it.
-        (Checker::Nanoda, Some(progress)) => {
-            let export = std::fs::read(export)?;
-            let request = stmt::decode_request(&std::fs::read(request)?)?;
-            let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
-            let statement =
-                stmt::check_export_binary_observed(&request, &export, &witness, &mut |event| {
-                    if event == CheckEvent::Ready {
-                        ready = heapsim::mark();
-                    }
+        Checker::Nanoda => {
+            stmt::check_export_binary_observed(&request, &export, &witness, &mut |event| {
+                if event == CheckEvent::Ready {
+                    ready = heapsim::mark();
+                }
+                if let Some(progress) = &progress {
                     progress.follow(event);
-                })?;
-            (statement.encode(), Vec::new())
+                }
+            })?
         }
-        // A single or a segment request, with the per-unit costs the segment planner needs.
-        (Checker::Nanoda, None) => {
-            let (ef, format) = {
-                let export = std::fs::read(export)?;
-                stmt::parse_export_binary(&export)?
-            };
-            let request = {
-                let raw = std::fs::read(request)?;
-                stmt::decode_any_request(&raw)?
-            };
-            let witness_raw = std::fs::read(witness)?;
-            let (out, costs) = stmt::check_any_parsed_export_raw_witness_profiled(
-                &request,
-                ef,
-                &format,
-                witness_raw,
-                Some(&heapsim::current_bytes),
-            )?;
-            (out.encode(), costs)
-        }
-        (Checker::Both, _) => {
-            let export = std::fs::read(export)?;
-            let request = stmt::decode_request(&std::fs::read(request)?)?;
-            let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
-            let statement = checker.check(&request, &export, &witness)?;
-            (statement.encode(), Vec::new())
-        }
+        Checker::Both => checker.check(&request, &export, &witness)?,
     };
     eprintln!("precheck passed");
     // Stop the model before the output below allocates.
     let stats = heapsim::stop();
-    println!("{}", hex::encode(committed));
+    println!("{}", hex::encode(statement.encode()));
     println!("{}", Estimate::of(stats, ready).line());
-    if !unit_costs.is_empty() {
-        let joined = unit_costs
-            .iter()
-            .map(|c| c.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        println!("unit_bytes={joined}");
-    }
     Ok(())
 }
 

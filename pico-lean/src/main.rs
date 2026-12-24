@@ -115,16 +115,9 @@ enum Cmd {
         #[arg(long)]
         ignore_heap_estimate: bool,
         /// Check, and prove, in several parts, to one proof: `auto` when one run would not fit,
-        /// `never` (one run or nothing), or `always` (testing). Without it a proof that does not
-        /// fit one run is chained in segments (`--segment-chunks`; the two exclude each other).
-        /// With --execute-only the parts are checked natively and stored, for `prove-leaf` and
-        /// `aggregate`.
-        #[arg(
-            long,
-            value_enum,
-            value_name = "WHEN",
-            conflicts_with_all = ["checker", "segment_chunks"]
-        )]
+        /// `never` (one run or nothing), or `always` (testing). With --execute-only the parts
+        /// are checked natively and stored, for `prove-leaf` and `aggregate`.
+        #[arg(long, value_enum, value_name = "WHEN", conflicts_with = "checker")]
         split: Option<prove::SplitMode>,
         /// A cap on the predicted guest cycles of one part [default: none: a part is filled
         /// toward Pico's limit of global rows].
@@ -150,10 +143,6 @@ enum Cmd {
         /// program id is the same for both [default: from RAM, see the README].
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
         chunk_size_log2: Option<u8>,
-        /// Target chunk budget per COMPRESS proof segment (`0` disables automatic segmentation)
-        /// [default: 450, safely below Pico's single-proof Global LogUp limit].
-        #[arg(long, value_name = "CHUNKS", default_value_t = prove::DEFAULT_SEGMENT_CHUNKS)]
-        segment_chunks: u64,
     },
     /// Prove leaves of a proof made in several parts, from the inputs a `prove --split` run
     /// stored in <OUT>. A leaf that already has its proof is skipped: run it again after a stop.
@@ -385,13 +374,11 @@ fn run(cmd: Cmd) -> ExitCode {
             threads,
             emulation_workers,
             chunk_size_log2,
-            segment_chunks,
         } => prove::run(prove::ProveArgs {
             concurrency,
             threads,
             emulation_workers,
             chunk_size_log2,
-            segment_chunks,
             file,
             theorem,
             challenge,
@@ -487,16 +474,7 @@ fn run(cmd: Cmd) -> ExitCode {
         })(),
         Cmd::Decode { committed } => (|| {
             let b = std::fs::read(&committed)?;
-            if let Ok(s) = stmt::PublicStatement::decode(&b) {
-                print_statement(&s)
-            } else {
-                let seg = stmt::SegmentStatement::decode(&b)?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&vkey::segment_statement_json(&seg))?
-                );
-                Ok(())
-            }
+            print_statement(&stmt::PublicStatement::decode(&b)?)
         })(),
         Cmd::Precheck {
             export,
@@ -662,8 +640,6 @@ mod tests {
         assert_eq!(split(&["--split", "auto"]).unwrap().0, Some(Auto));
         assert!(split(&["--split", "sometimes"]).is_err());
         assert!(split(&["--split", "auto", "--checker", "both"]).is_err());
-        assert!(split(&["--split", "auto", "--segment-chunks", "3"]).is_err());
-        assert!(split(&["--split", "never", "--segment-chunks", "0"]).is_err());
         // `statement --split` prints what such a proof commits; it is the default checker's.
         let statement =
             |opts: &[&str]| parse(&[&["statement", "C.lean", "--theorem", "T"][..], opts].concat());
