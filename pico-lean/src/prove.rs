@@ -510,7 +510,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         let heap = heapsim::guest_heap_bytes(&elf)?;
         let expected = expected.as_ref().context("no expected statement")?;
         let limit = if a.ignore_heap_estimate { 0 } else { heap };
-        let estimate = precheck::run(
+        let outcome = precheck::run(
             precheck::Input {
                 export: &guest_bin_path,
                 request: &request_path,
@@ -522,8 +522,16 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             &out.private("precheck.log"),
             std::time::Duration::from_secs(a.precheck_timeout.get()),
         )
-        .map_err(|e| explain_refusal(e, &refused, false))?
-        .in_one_run(limit)?;
+        .map_err(|e| explain_refusal(e, &refused, false))?;
+        // This path has no way to several parts: what does not fit one run is refused here,
+        // before any work, and not at the end of a proof.
+        let estimate = one_run_or_nothing(
+            outcome,
+            limit,
+            elements[2].len() as u64,
+            chunk_log2,
+            rows::LIMIT,
+        )?;
         report_estimate(
             &estimate,
             elements[2].len() as u64,
@@ -1174,6 +1182,51 @@ fn split_decision(
     }
 }
 
+/// The estimate of a check that has to fit one run because nothing can cut it: `--checker
+/// both` has no leaf program. Refused when the check is over the guest's heap (`heap_limit`,
+/// 0 for none), and when even the low end of the estimate of its global rows is over
+/// `row_limit`; a run whose high end alone is over gets a warning, since the estimate is a
+/// band.
+///
+/// The rows are estimated with the default guest's figures. The guest with both checkers does
+/// more work on the same proof, so for it they are a lower bound.
+fn one_run_or_nothing(
+    outcome: precheck::Outcome,
+    heap_limit: u64,
+    export_bytes: u64,
+    chunk_log2: u8,
+    row_limit: u64,
+) -> Result<precheck::Estimate> {
+    let way_out = "`--checker both` proves in one run only: there is no leaf program for the \
+                   second checker. Without `--checker both` the default checker proves it in \
+                   several parts";
+    let estimate = match outcome {
+        precheck::Outcome::Passed(estimate) => estimate,
+        precheck::Outcome::OutOfHeap => bail!("{}. {way_out}", precheck::OverHeap(heap_limit)),
+    };
+    let band = rows::NANODA_GUEST.estimate(
+        predicted_cycles(&estimate, export_bytes),
+        estimate.heap_peak,
+        chunk_log2,
+    );
+    let figures = format!(
+        "its global rows are estimated at {} to {} of the limit of one proof",
+        rows::percent(band.low, row_limit),
+        rows::percent(band.high, row_limit)
+    );
+    match band.outlook(row_limit) {
+        rows::Outlook::Fits => {}
+        rows::Outlook::Unsure => eprintln!(
+            "WARNING: one run may not hold this proof: {figures}. Such a proof fails only at \
+             its end. {way_out}"
+        ),
+        rows::Outlook::Over => {
+            bail!("one run does not hold this proof: {figures}. {way_out}. Nothing was proved")
+        }
+    }
+    Ok(estimate)
+}
+
 /// Under `--split auto`: why the proof is checked in several parts, or `None` when one run of
 /// the guest fits: the check stays within the guest's heap, and even the high end of the
 /// estimate of its global rows is within the limit of one proof.
@@ -1342,6 +1395,42 @@ mod tests {
         assert_eq!(chosen_split(None, Both), None);
         for mode in [SplitMode::Auto, SplitMode::Never, SplitMode::Always] {
             assert_eq!(chosen_split(Some(mode), Nanoda), Some(mode));
+        }
+    }
+
+    /// Where nothing can cut a proof, what does not fit one run is refused before any work: a
+    /// check over the heap, and rows over the limit even at the low end of their estimate.
+    #[test]
+    fn a_run_that_cannot_be_cut_is_refused_when_it_does_not_fit() {
+        use crate::precheck::{Estimate, Outcome};
+        let run = |outcome, limit| super::one_run_or_nothing(outcome, 1 << 30, 0, 23, limit);
+        let estimate = Estimate {
+            heap_peak: 1 << 20,
+            bytes: 1_000_000_000,
+            ..Estimate::default()
+        };
+        // The band of this check, to place the limit below, inside and above it.
+        let band =
+            crate::rows::NANODA_GUEST.estimate(super::predicted_cycles(&estimate, 0), 1 << 20, 23);
+        assert!(band.low < band.high);
+        // Fits: the limit is the high end itself.
+        run(Outcome::Passed(estimate), band.high).unwrap();
+        // The high end alone is over: warned, not refused.
+        run(Outcome::Passed(estimate), band.high - 1).unwrap();
+        run(Outcome::Passed(estimate), band.low).unwrap();
+        // Even the low end is over: refused, with the figures and the way that exists.
+        let rows = run(Outcome::Passed(estimate), band.low - 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rows.starts_with("one run does not hold this proof"),
+            "{rows}"
+        );
+        assert!(rows.contains("of the limit of one proof"), "{rows}");
+        let heap = run(Outcome::OutOfHeap, band.high).unwrap_err().to_string();
+        for refusal in [&rows, &heap] {
+            assert!(!refusal.contains("--split auto"), "{refusal}");
+            assert!(refusal.contains("no leaf program"), "{refusal}");
         }
     }
 
