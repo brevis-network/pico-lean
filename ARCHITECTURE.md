@@ -367,7 +367,10 @@ binary form, and the `PublicWitness`. `check_export_binary` then:
    type-checks every private declaration with nanoda, in export order. A checked private
    theorem stays a theorem, so a later proof may unfold its proof; a leaf of a proof made in
    several parts seals it instead (`LEAF_SEALS_CHECKED_THEOREMS`, part of the split checker's
-   identity `checker_id_split`; the README lists this among the limits of `--split`).
+   identity `checker_id_split`; the README lists this among the limits of `--split`). The two
+   checks so differ in both directions: a proof that needs the unfolding passes here and is
+   refused by a leaf, and a check that fails only where the proof is unfolded is refused here
+   and passes in a leaf (`guest/statement/tests/split_cuts.rs` holds a fixture of each).
 
 Any failure panics, so the run exits non-zero and no proof exists. On success the guest commits
 `PublicStatement::encode()`. The salt is read and never committed: it only makes the execution

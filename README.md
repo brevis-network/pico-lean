@@ -330,9 +330,10 @@ which `vkey --program` names; the verifier of such a proof pins the aggregator's
 
 A proof made in several parts commits the statement the single run commits for the same
 theorem, with the last `checker_id` in place of the first: the leaf seals a checked private
-theorem, and the single run does not, so the two are not the same check. A cut refuses more
-than one run does, and nothing else: a proof that unfolds an earlier private theorem's proof
-(see "Proofs too large for one run").
+theorem, and the single run does not, so the two are not the same check. They differ by that
+one rule, in both directions: a proof that needs an earlier private theorem's proof unfolded
+passes in one run and is refused in every cut, and a check that fails only where such a proof
+is unfolded passes in a cut and is refused in one run (see "Proofs too large for one run").
 
 The second guest first checks every private declaration, and every `Quot` record of the export,
 with [con-ron](https://github.com/leanprover/con-ron), a Lean kernel checker written independently
@@ -644,20 +645,22 @@ leaves at once as it has 16 GiB of memory for, eight at most (fewer with a small
 `--threads`). `prove-leaf --execute-only` emulates one leaf at a time.
 
 **What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
-what its checks look up, and the declarations of the names the checker treats specially. That
-is the prover's choice of input, as the whole export is. It cannot make a false statement
-accepted: the leaf guest binds every declaration it is given, by a Merkle proof, by the list
-of what it assumes, or by its own check, and the aggregator holds the lists together. The
-leaves this tool writes accept exactly what one run accepts. A check depends on two things:
-the declarations it looks up, and which of about thirty special names the export holds (the
-checker reads literals and reduces arithmetic through them, and takes them from the export's
-table of names without a lookup: it can open the literal `""` only while `Char.ofNat` and
-`List.cons` are names of the export). A leaf holds every declaration its checks found in the
-single run and every special name's declaration the single run's export holds, so each check
-does what it did there. The leaf's own check on the reduced input runs before anything is
-proved. Should it refuse the leaf all the same, the leaf is checked once more with everything
-its declarations reach, and the run's summary counts such leaves: they load more than they
-need, and the proof is checked as before. None is expected.
+what its checks look up, and the declarations of the names the checker treats specially. That is
+the prover's choice of input, as the whole export is. It cannot make a false statement accepted:
+the leaf guest binds every declaration it is given, by a Merkle proof, by the list of what it
+assumes, or by its own check, and the aggregator holds the lists together. Reducing a leaf's input
+in this way changes nothing about what the leaf accepts: each of its checks does what it would do
+if the leaf were given everything its declarations reach. (How a leaf differs from the single run
+is another matter, in the list below.) A check depends on two things: the declarations it looks
+up, and which of about thirty special names the export holds (the checker reads literals and
+reduces arithmetic through them, and takes them from the export's table of names without a lookup:
+it can open the literal `""` only while `Char.ofNat` and `List.cons` are names of the export). A
+leaf holds every declaration its checks looked up in the check of step 1, which checks the whole
+proof as the leaves do, and every special name's declaration the whole export holds, so each check
+does what it did there. The leaf's own check on the reduced input runs before anything is proved.
+Should it refuse the leaf all the same, the leaf is checked once more with everything its
+declarations reach, and the run's summary counts such leaves: they load more than they need, and
+the proof is checked as before. None is expected.
 
 Splitting costs cycles: every leaf loads the public declarations and the assumed ones it is
 given, and checks their Merkle proofs and digests again. On the example above, cut far finer than
@@ -679,12 +682,14 @@ What the cut cannot do:
   `out/private/split/failure.log`. Neither is decided on an estimate: the heap by the
   declaration's own check under the heap model (already in the profile of step 1, which stops
   at a declaration whose check alone passes a whole heap), the rows by the emulator's count.
-- A cut refuses more than one run does, in one case. In a leaf a private theorem counts as an
-  axiom of its type as soon as it is checked, where the single run, like Lean's kernel, can
-  still unfold its proof. A proof that needs that unfolding passes in one run and is refused in
-  every cut; `prove` says so (`Why: ...`) and names the way out: state that theorem as a
-  definition (`def`), whose value stays visible to the proofs after it. Nothing a cut accepts
-  is refused in one run.
+- A cut and one run differ by one rule, in both directions. In a leaf a private theorem counts
+  as an axiom of its type as soon as it is checked, where the single run, like Lean's kernel,
+  can still unfold its proof. A proof that needs that unfolding passes in one run and is
+  refused in every cut; `prove` says so (`Why: ...`) and names the way out: state that theorem
+  as a definition (`def`), whose value stays visible to the proofs after it. In the other
+  direction, a check that fails only where the proof of an earlier private theorem is unfolded
+  passes in a leaf and is refused in one run. What a leaf accepts in that case holds for any
+  proof of the sealed theorem, so the statement it proves is true.
 - Each leaf has its own salt. Unlike the salt of an unsplit run it is written to disk, with the
   leaf's other files under `out/private/split/`: it has to last until the aggregator has run.
 

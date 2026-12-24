@@ -251,10 +251,12 @@ Never give the leaf's id (`pico-lean vkey --program leaf`): a leaf's proof is ab
 the private proof, not about your theorem. If you want to accept only proofs made in one run,
 give `$VKEY` alone; a proof made in several parts is then rejected with exit 3.
 
-The two kinds accept the same proofs but for one case: in a proof made in several parts a
-private theorem cannot be unfolded by the proofs after it (README,
-[Proofs too large for one run](README.md#proofs-too-large-for-one-run)). That can make the
-prover's tool refuse a proof; it cannot make a false statement accepted.
+The two kinds differ by one rule: in a proof made in several parts a private theorem cannot
+be unfolded by the proofs after it (README,
+[Proofs too large for one run](README.md#proofs-too-large-for-one-run)). So a proof that needs
+that unfolding passes in one run and is refused in several parts, and a check that fails only
+where such a proof is unfolded passes in several parts and is refused in one run. Neither makes
+a false statement accepted: what passes with the theorem sealed holds for any proof of it.
 
 A proof made with `--checker both` is for the second guest program, in which con-ron and nanoda
 must both accept (README, [Two checkers](README.md#two-checkers)). Verify it with
