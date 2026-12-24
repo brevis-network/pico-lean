@@ -741,7 +741,8 @@ impl<'x, 't, 'p> PrettyPrinter<'x, 't, 'p> {
                 Var { dbj_idx, .. } => DocPtr::from(dbj_idx.to_string()).as_unparenable(),
                 Sort { level, .. } => self.pp_sort(level),
                 Const { name, levels, .. } => self.pp_const(name, levels),
-                Local { binder_name, .. } => self.pp_name_safe(binder_name).as_unparenable(),
+                Local { binder_name, .. } | LetLocal { binder_name, .. } =>
+                    self.pp_name_safe(binder_name).as_unparenable(),
                 Lambda { .. } | Pi { .. } => {
                     let (binders, instd) = self.parse_binders(e);
                     let new_inner = self.pp_expr_aux(instd);
@@ -910,7 +911,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 self.has_var(binder_type, i) || self.has_var(val, i) || self.has_var(body, i + 1),
             Proj { structure, .. } => self.has_var(structure, i),
             Sort { .. } | Const { .. } | NatLit { .. } | StringLit { .. } => false,
-            Local { .. } => panic!(),
+            Local { .. } | LetLocal { .. } => panic!(),
         }
     }
 

@@ -763,7 +763,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                     buf.push(9);
                     put_bytes(&mut buf, self.ctx.read_string(ptr).as_bytes());
                 }
-                Expr::Local { .. } => {
+                Expr::Local { .. } | Expr::LetLocal { .. } => {
                     return Err(Error::Encoding("free variable in export".into()))
                 }
             }
@@ -902,6 +902,12 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                     stack.push(structure);
                 }
                 Expr::Local { binder_type, .. } => stack.push(binder_type),
+                Expr::LetLocal {
+                    binder_type, val, ..
+                } => {
+                    stack.push(binder_type);
+                    stack.push(val);
+                }
                 _ => {}
             }
         }

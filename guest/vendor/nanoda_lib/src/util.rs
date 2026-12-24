@@ -791,6 +791,20 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         self.alloc_expr(Expr::Local { binder_name, binder_style, binder_type, id, has_univ_params })
     }
 
+    /// Open a `let` binder: a free variable at the next deBruijn level that carries the
+    /// binder's declared type and its value, and increment the context's counter.
+    pub fn mk_dbj_let_level(
+        &mut self,
+        binder_name: NamePtr<'t>,
+        binder_type: ExprPtr<'t>,
+        val: ExprPtr<'t>,
+    ) -> ExprPtr<'t> {
+        let level = self.dbj_level_counter;
+        self.dbj_level_counter += 1;
+        let has_univ_params = self.has_univ_params(binder_type) || self.has_univ_params(val);
+        self.alloc_expr(Expr::LetLocal { binder_name, binder_type, val, level, has_univ_params })
+    }
+
     /// Construct a free variable expression representing a deBruijn level, reusing
     /// a particular level counter, and without incrementing the context's counter for
     /// open binders.
@@ -825,7 +839,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// counter, so that level can be reused as appropriate.
     pub(crate) fn replace_dbj_level(&mut self, e: ExprPtr<'t>) {
         match self.read_expr(e) {
-            Expr::Local { id: FVarId::DbjLevel(level), .. } => {
+            Expr::Local { id: FVarId::DbjLevel(level), .. } | Expr::LetLocal { level, .. } => {
                 debug_assert_eq!(level + 1, self.dbj_level_counter);
                 self.dbj_level_counter -= 1;
             }

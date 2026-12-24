@@ -308,21 +308,30 @@ enum TcFrame<'t> {
     ContInferPi(Box<InferPiState<'t>>),
     ContInferPiFinish(Box<InferPiState<'t>>),
     ContInferLetAfterSort {
+        binder_name: NamePtr<'t>,
         binder_type: ExprPtr<'t>,
         val: ExprPtr<'t>,
         body: ExprPtr<'t>,
         flag: InferFlag,
     },
     ContInferLetAfterVal {
+        binder_name: NamePtr<'t>,
         binder_type: ExprPtr<'t>,
         val: ExprPtr<'t>,
         body: ExprPtr<'t>,
         flag: InferFlag,
     },
     ContInferLetAfterEq {
+        binder_name: NamePtr<'t>,
+        binder_type: ExprPtr<'t>,
         val: ExprPtr<'t>,
         body: ExprPtr<'t>,
         flag: InferFlag,
+    },
+    /// The body's type has been inferred under the let-local `local`; close the binder.
+    ContInferLetFinish {
+        local: ExprPtr<'t>,
+        start_pos: u16,
     },
     ContInferProj(Box<InferProjState<'t>>),
 
@@ -1210,6 +1219,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     }
                     TcFrame::ContInferLambdaFinish(mut state) => {
                         let TcRet::Expr(infd) = val else { unreachable!() };
+                        let infd = self.ctx.cheap_beta_reduce(infd);
                         let mut abstrd = self.ctx.abstr_levels(infd, state.start_pos);
                         while let Some(local) = state.locals.pop() {
                             match self.ctx.read_expr(local) {
@@ -1241,21 +1251,43 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         self.free_pi.push(state);
                         ret = Some(TcRet::Expr(self.ctx.mk_sort(infd)));
                     }
-                    TcFrame::ContInferLetAfterSort { binder_type, val: let_val, body, flag } => {
+                    TcFrame::ContInferLetAfterSort { binder_name, binder_type, val: let_val, body, flag } => {
                         let TcRet::Level(_) = val else { unreachable!() };
-                        stack.push(TcFrame::ContInferLetAfterVal { binder_type, val: let_val, body, flag });
+                        stack.push(TcFrame::ContInferLetAfterVal {
+                            binder_name,
+                            binder_type,
+                            val: let_val,
+                            body,
+                            flag,
+                        });
                         stack.push(TcFrame::CallInfer(let_val, flag));
                     }
-                    TcFrame::ContInferLetAfterVal { binder_type, val: let_val, body, flag } => {
+                    TcFrame::ContInferLetAfterVal { binder_name, binder_type, val: let_val, body, flag } => {
                         let TcRet::Expr(val_ty) = val else { unreachable!() };
-                        stack.push(TcFrame::ContInferLetAfterEq { val: let_val, body, flag });
+                        stack.push(TcFrame::ContInferLetAfterEq { binder_name, binder_type, val: let_val, body, flag });
                         stack.push(TcFrame::CallDefEq(val_ty, binder_type));
                     }
-                    TcFrame::ContInferLetAfterEq { val: let_val, body, flag } => {
+                    TcFrame::ContInferLetAfterEq { binder_name, binder_type, val: let_val, body, flag } => {
                         let TcRet::Bool(ok) = val else { unreachable!() };
                         assert!(ok);
-                        let instd = self.ctx.inst(body, &[let_val]);
-                        stack.push(TcFrame::CallInfer(instd, flag));
+                        self.open_let(&mut stack, binder_name, binder_type, let_val, body, flag);
+                    }
+                    TcFrame::ContInferLetFinish { local, start_pos } => {
+                        let TcRet::Expr(infd) = val else { unreachable!() };
+                        // Lean's `infer_let`: `cheap_beta_reduce`, then `mk_pi(fvars, r, remove_dead_let)`,
+                        // which keeps the `let` only when the body's type mentions the variable.
+                        let r = self.ctx.cheap_beta_reduce(infd);
+                        let abstrd = self.ctx.abstr_levels(r, start_pos);
+                        self.ctx.replace_dbj_level(local);
+                        let LetLocal { binder_name, binder_type, val: let_val, .. } = self.ctx.read_expr(local) else {
+                            unreachable!()
+                        };
+                        let out = if self.ctx.num_loose_bvars(abstrd) == 0 {
+                            r
+                        } else {
+                            self.ctx.mk_let(binder_name, binder_type, let_val, abstrd, false)
+                        };
+                        ret = Some(TcRet::Expr(out));
                     }
                     TcFrame::ContInferProj(state) => {
                         self.resume_infer_proj(&mut stack, &mut ret, state, val);
@@ -1487,6 +1519,12 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 Let { val, body, .. } => {
                     let instd = self.ctx.inst(body, &[val]);
                     let next = self.ctx.foldl_apps(instd, args.into_iter());
+                    push_whnf_trail(stack, e, cheap_proj);
+                    e = next;
+                }
+                // Lean's `whnf_fvar`: a let-local reduces to its value.
+                LetLocal { val, .. } => {
+                    let next = self.ctx.foldl_apps(val, args.into_iter());
                     push_whnf_trail(stack, e, cheap_proj);
                     e = next;
                 }
@@ -1754,19 +1792,22 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 let state = self.alloc_pi_state(e, c0, flag);
                 self.drive_infer_pi(stack, state);
             }
-            Let { binder_type, val, body, .. } => {
+            Let { binder_name, binder_type, val, body, .. } => {
                 stack.push(TcFrame::ContInferCache { e, flag });
                 if flag == Check {
-                    stack.push(TcFrame::ContInferLetAfterSort { binder_type, val, body, flag });
+                    stack.push(TcFrame::ContInferLetAfterSort { binder_name, binder_type, val, body, flag });
                     stack.push(TcFrame::CallInferSortOf(
                         binder_type,
                         flag,
                         "infer_sort_of could not infer a sort",
                     ));
                 } else {
-                    let instd = self.ctx.inst(body, &[val]);
-                    stack.push(TcFrame::CallInfer(instd, flag));
+                    self.open_let(stack, binder_name, binder_type, val, body, flag);
                 }
+            }
+            LetLocal { binder_type, .. } => {
+                self.store_infer_cache(e, flag, binder_type);
+                *ret = Some(TcRet::Expr(binder_type));
             }
             Proj { ty_name, idx, structure, .. } => {
                 let idx = idx as usize;
@@ -1875,6 +1916,26 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 }
             }
         }
+    }
+
+    /// Infer the type of a `let` body under a let-local for its variable, as Lean's `infer_let`
+    /// does, instead of substituting the value: the value would be copied to every use and the
+    /// uses' types would take the value's shape rather than the declared type. The variable
+    /// unfolds to the value in `whnf_core` (zeta), so nothing is lost.
+    fn open_let(
+        &mut self,
+        stack: &mut Vec<TcFrame<'t>>,
+        binder_name: NamePtr<'t>,
+        binder_type: ExprPtr<'t>,
+        val: ExprPtr<'t>,
+        body: ExprPtr<'t>,
+        flag: InferFlag,
+    ) {
+        let start_pos = self.ctx.dbj_level_counter;
+        let local = self.ctx.mk_dbj_let_level(binder_name, binder_type, val);
+        let instd = self.ctx.inst(body, &[local]);
+        stack.push(TcFrame::ContInferLetFinish { local, start_pos });
+        stack.push(TcFrame::CallInfer(instd, flag));
     }
 
     fn drive_infer_lambda(&mut self, stack: &mut Vec<TcFrame<'t>>, mut state: Box<InferLambdaState<'t>>) {

@@ -997,6 +997,12 @@ gives only the second guest a new id leaves them valid.
   example proof against the program id the README states and against the recorded digest of its
   example's inputs. A test that needs generated exports or a proved split is ignored by default
   and says what it needs (the matrix, "Split proofs").
+- **nanoda's own tests:** the vendored crate is not a workspace member, so `cargo test` at the
+  root does not run `guest/vendor/nanoda_lib/src/tests/`; `src/tests/infer_let.rs` there is the
+  only test of the shape of the types nanoda infers (`test_resources/InferLet`). Run them from
+  the crate's directory, where cargo resolves them under the guest workspace:
+  `cd guest/vendor/nanoda_lib && cargo test infer_let`. Without the filter, some of upstream's
+  own tests fail in the vendored copy; they did before any change here.
 - **The second checker:** `cargo test` also runs `guest/conron/tests/both.rs`. Of the twelve
   inductive blocks of `guest/statement/tests/upstream` that Lean's kernel refuses, con-ron
   refuses nine for the block itself, among them the five that the vendored nanoda alone
