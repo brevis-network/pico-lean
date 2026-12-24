@@ -25,10 +25,13 @@ use anyhow::{anyhow, ensure, Context, Result};
 use pico_mle_core::p3_field::PrimeField32;
 use pico_prover::{Prover, Stdin};
 use pico_verifier::envelope::decode_root_proof_v3;
-use pico_vm::mle::machine::{
-    convert::ProofWithVk,
-    exe::RiscvVmVk,
-    vk_bundle::{encode_vk_bundle_v3, riscv_vm_vk_for_elf},
+use pico_vm::{
+    emulator::riscv::record::{get_prover_hardware_config, GpuMemoryTier},
+    mle::machine::{
+        convert::ProofWithVk,
+        exe::RiscvVmVk,
+        vk_bundle::{encode_vk_bundle_v3, riscv_vm_vk_for_elf},
+    },
 };
 
 use crate::{
@@ -541,7 +544,14 @@ pub fn count_leaves(
         settings.chunk_log2,
         NonZeroUsize::new(4).expect("not zero"),
         NonZeroUsize::MIN,
+        // Counted for the tier this machine proves at. The prover a `cuda` build makes to
+        // learn it is not kept: nothing is proved here.
+        proving_tier(&mut None, settings, term, &mut stages)?,
     );
+    term.line(&format!(
+        "counting for GPU cards of the {} GB tier, the one this machine proves at",
+        leaf::tier_gb(emulator.tier)
+    ));
     for (i, done) in checked.leaves.iter().enumerate() {
         let n = i + 1;
         if only.is_some_and(|only| !only.contains(&n)) {
@@ -577,6 +587,9 @@ enum NoCount {
     Stale,
     /// The count is good, and over the limit of one proof.
     OverLimit,
+    /// The count was taken for cards of another memory tier than this prover's, which is the
+    /// one given.
+    OtherTier(GpuMemoryTier),
 }
 
 impl NoCount {
@@ -595,8 +608,49 @@ impl NoCount {
                  at the chunk size of that command"
             ),
             NoCount::OverLimit => String::new(),
+            // `--uncounted` is not for this leaf: it has a count, for other cards.
+            NoCount::OtherTier(proving) => format!(
+                ". {command}, run on this machine, counts its global rows again for the cards \
+                 here; on another machine it does with PICO_GPU_MEM={}gb set",
+                leaf::tier_gb(proving)
+            ),
         }
     }
+}
+
+/// The leaf prover of an invocation, made when it is first needed: its keys take seconds.
+fn leaf_prover<'a>(
+    prover: &'a mut Option<LeafProver>,
+    settings: &Settings,
+    term: &Terminal,
+    stages: &mut Stages,
+) -> Result<&'a mut LeafProver> {
+    if prover.is_none() {
+        term.line("keygen for the leaf program (whitelist mode)");
+        stages.begin("leaf keygen");
+        *prover = Some(LeafProver::new(settings)?);
+        stages.end();
+    }
+    Ok(prover.as_mut().expect("made above"))
+}
+
+/// The memory tier this process proves leaves at. Pico cuts the records of some precompiles by
+/// it, so a leaf's count of global rows holds for one tier.
+///
+/// A build with `cuda` has the tier from its cards, and Pico sets it when the prover is made:
+/// there the prover comes first. Read before, the tier would latch at the default, and the
+/// prover would then be refused on cards of the other tier. A build without `cuda` has no card
+/// to ask: `PICO_GPU_MEM`, else the 32 GB tier.
+fn proving_tier(
+    prover: &mut Option<LeafProver>,
+    settings: &Settings,
+    term: &Terminal,
+    stages: &mut Stages,
+) -> Result<GpuMemoryTier> {
+    if cfg!(feature = "cuda") {
+        leaf_prover(prover, settings, term, stages)?;
+    }
+    Ok(get_prover_hardware_config().tier())
 }
 
 /// Prove leaves of a checked split, each from the input its native check was given, held to
@@ -655,8 +709,10 @@ pub fn prove_leaves(
             leaf::read_input(&leaf_dir).with_context(|| format!("the input of leaf {n}"))?;
         // The run's exact count of global rows, taken in the emulator when the split was
         // checked: a leaf over the limit of one proof would be proved to its end and refused
-        // at its root.
-        match leaf::count_before_proving(&leaf_dir, settings.chunk_log2, rows::LIMIT) {
+        // at its root. The count holds for the memory tier it was taken for, and has to be
+        // this prover's.
+        let tier = proving_tier(&mut prover, settings, term, &mut stages)?;
+        match leaf::count_before_proving(&leaf_dir, settings.chunk_log2, rows::LIMIT, tier) {
             Ok(counted) => term.line(&format!(
                 "leaf {n} of {parts}: proving, {} cycles in {} chunk(s), global rows {} of the \
                  limit of one proof",
@@ -673,11 +729,13 @@ pub fn prove_leaves(
                 ))
             }
             Err(e) => {
-                let why = if !leaf_dir.join(leaf::COUNT).is_file() {
+                let limitless =
+                    || leaf::count_before_proving(&leaf_dir, settings.chunk_log2, u64::MAX, tier);
+                let why = if e.downcast_ref::<leaf::TierMismatch>().is_some() {
+                    NoCount::OtherTier(tier)
+                } else if !leaf_dir.join(leaf::COUNT).is_file() {
                     NoCount::Missing
-                } else if leaf::count_before_proving(&leaf_dir, settings.chunk_log2, u64::MAX)
-                    .is_ok()
-                {
+                } else if limitless().is_ok() {
                     NoCount::OverLimit
                 } else {
                     NoCount::Stale
@@ -687,12 +745,7 @@ pub fn prove_leaves(
                 });
             }
         }
-        if prover.is_none() {
-            term.line("keygen for the leaf program (whitelist mode)");
-            stages.begin("leaf keygen");
-            prover = Some(LeafProver::new(settings)?);
-            stages.end();
-        }
+        leaf_prover(&mut prover, settings, term, &mut stages)?;
         let log = leaf_dir.join(LEAF_LOG);
         stages.begin(format!("leaf {n}"));
         let proof = {
@@ -1047,6 +1100,11 @@ mod tests {
         assert!(!stale.contains("--uncounted"), "{stale}");
         // Over the limit: neither helps.
         assert_eq!(NoCount::OverLimit.advice(3), "");
+        // Counted for other cards: counted again for these, and never proved uncounted.
+        let tier = NoCount::OtherTier(GpuMemoryTier::Tier24GB).advice(3);
+        assert!(tier.contains("--leaf 3 --execute-only"), "{tier}");
+        assert!(tier.contains("PICO_GPU_MEM=24gb"), "{tier}");
+        assert!(!tier.contains("--uncounted"), "{tier}");
     }
 
     #[test]

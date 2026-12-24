@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use pico_prover::{Phase, Prover, Stdin};
+use pico_vm::emulator::riscv::record::{gpu_memory_tier_from_env, GpuMemoryTier};
 
 use crate::{
     aggtree::Unchecked,
@@ -550,9 +551,17 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             Some(_) => {
                 let counters = EMULATION_ROW_COUNTERS.min(jobs).max(1);
                 let at_once = emulations_at_once(how.mem_gib, jobs);
+                let tier = planning_tier();
                 eprintln!(
                     "each leaf's guest is run in the emulator, for its exact count of global \
-                     rows: {at_once} at a time, {counters} row counter(s) each"
+                     rows on GPU cards of the {} GB tier (PICO_GPU_MEM={}gb counts for {}): \
+                     {at_once} at a time, {counters} row counter(s) each",
+                    crate::leaf::tier_gb(tier),
+                    crate::leaf::tier_gb(other_tier(tier)),
+                    match tier {
+                        GpuMemoryTier::Tier32GB => "cards under 30 GiB",
+                        GpuMemoryTier::Tier24GB => "cards of 30 GiB or more",
+                    }
                 );
                 Some(crate::leaf::Emulated::new(
                     std::env::current_exe()?,
@@ -560,6 +569,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                     chunk_log2,
                     std::num::NonZeroUsize::new(counters).expect("at least one"),
                     std::num::NonZeroUsize::new(at_once).expect("at least one"),
+                    tier,
                 ))
             }
             None => {
@@ -1051,6 +1061,22 @@ fn emulations_at_once(mem_gib: u64, jobs: usize) -> usize {
         (mem_gib / EMULATION_GIB) as usize
     };
     by_memory.clamp(1, jobs.max(1))
+}
+
+/// The memory tier a planning run counts the leaves for: the one a process without a card
+/// proves at, `PICO_GPU_MEM` or else the 32 GB tier. It is read from the variable and not from
+/// Pico's config of the process, which latches on its first reading: a `cuda` build's prover
+/// sets that config from its cards later in the same process, and is refused if the default
+/// was latched before.
+fn planning_tier() -> GpuMemoryTier {
+    gpu_memory_tier_from_env().unwrap_or(GpuMemoryTier::Tier32GB)
+}
+
+fn other_tier(tier: GpuMemoryTier) -> GpuMemoryTier {
+    match tier {
+        GpuMemoryTier::Tier24GB => GpuMemoryTier::Tier32GB,
+        GpuMemoryTier::Tier32GB => GpuMemoryTier::Tier24GB,
+    }
 }
 
 /// The unsplit guest input and where to write, for [`explain_refusal`].
