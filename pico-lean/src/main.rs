@@ -304,6 +304,14 @@ enum Cmd {
         chunk_log2: u8,
         counters: std::num::NonZeroUsize,
     },
+    /// The memory tier of the cards, learned as a process that proves leaves learns it, for a
+    /// process that keeps off the cards itself. Prints the tier in GB.
+    #[command(name = "__card-tier", hide = true)]
+    CardTier {
+        chunk_log2: u8,
+        concurrency: std::num::NonZeroUsize,
+        emulation_workers: Option<std::num::NonZeroUsize>,
+    },
     /// The single-run guest in the emulator, for its exact count of global rows. The salt is
     /// read from standard input.
     #[command(name = "__run-emulate", hide = true)]
@@ -683,6 +691,11 @@ fn run(cmd: Cmd) -> ExitCode {
             chunk_log2,
             counters,
         } => leaf::emulate_in_process(&dir, chunk_log2, counters),
+        Cmd::CardTier {
+            chunk_log2,
+            concurrency,
+            emulation_workers,
+        } => splitprove::card_tier_child(chunk_log2, concurrency, emulation_workers),
         Cmd::RunEmulate {
             request,
             export,
@@ -724,6 +737,8 @@ fn workers_of(cmd: &Cmd) -> Option<Option<std::num::NonZeroUsize>> {
         Cmd::Statement { .. } => Some(None),
         // A guest in Pico's emulator, in a child process.
         Cmd::LeafEmulate { .. } | Cmd::RunEmulate { .. } => Some(None),
+        // Pico's prover, made on the cards in a child process to learn their memory tier.
+        Cmd::CardTier { .. } => Some(None),
         // Lean's files, a stored prompt, gnark, and the native checks, which run on a thread of
         // their own size.
         Cmd::EnvRoot { .. }
@@ -1377,6 +1392,8 @@ mod tests {
         );
         // The children that run a guest in the emulator, and not those of the native checks.
         assert_eq!(workers(&["__leaf-emulate", "leaf", "23", "4"]), Some(None));
+        assert_eq!(workers(&["__card-tier", "23", "4"]), Some(None));
+        assert_eq!(workers(&["__card-tier", "22", "1", "2"]), Some(None));
         let run = ["__run-emulate", "r", "e", "w", "23", "4", "nanoda", "9"];
         assert_eq!(workers(&run), Some(None));
         assert_eq!(workers(&["__leaf-precheck", "leaf", "0"]), None);

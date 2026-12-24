@@ -158,3 +158,43 @@ fn only_the_worker_of_the_prove_that_holds_the_directory_works_under_its_lock() 
         "{by_hand:?}"
     );
 }
+
+/// `__card-tier`, the child that learns the memory tier of the cards for a process that keeps
+/// off them itself. A build without cards has none to ask: the child prints the tier Pico is
+/// told by `PICO_GPU_MEM`, or its default, on a line that its mark begins. Like every child it ends when the process that
+/// started it is not its parent.
+#[test]
+#[cfg(not(feature = "cuda"))]
+fn the_child_that_learns_the_tier_of_the_cards_prints_it() {
+    let tier = |parent: u32, mem: Option<&str>| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pico-lean"));
+        child.args(["__card-tier", "22", "1"]);
+        child.env(PARENT_VAR, parent.to_string());
+        child.env_remove("PICO_GPU_MEM");
+        if let Some(mem) = mem {
+            child.env("PICO_GPU_MEM", mem);
+        }
+        child.output().unwrap()
+    };
+    let this = std::process::id();
+    let default = tier(this, None);
+    assert!(default.status.success(), "{default:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&default.stdout),
+        "pico-lean card tier: 32\n",
+        "{default:?}"
+    );
+    let smaller = tier(this, Some("24gb"));
+    assert!(smaller.status.success(), "{smaller:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&smaller.stdout),
+        "pico-lean card tier: 24\n",
+        "{smaller:?}"
+    );
+    let orphan = tier(std::os::unix::process::parent_id(), None);
+    assert_eq!(orphan.status.code(), Some(EXIT_PARENT_GONE), "{orphan:?}");
+    assert!(
+        orphan.stdout.is_empty() && orphan.stderr.is_empty(),
+        "{orphan:?}"
+    );
+}
