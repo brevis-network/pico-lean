@@ -227,9 +227,10 @@ number of leaves and their sizes beforehand. To see it on a small project, add `
 to the dry run: it forces several parts, and says so in place of the `choice:` line. The last line
 of a dry run in several parts is `checked in … leaf run(s) and an aggregator run, natively (…):
 they accept a statement for …; matches the challenge's: true`, in place of the `executed:` lines
-of section 2. After such a dry run do not run `prove` again: it would plan and count from the
-start. The message before that line says what proves the stored plan: `pico-lean prove-leaf
-out`, then `pico-lean aggregate out` (both with `--gpu` on a `cuda` build).
+of section 2. After such a dry run do not run `prove` again: it removes the stored plan, and
+would plan and count from the start. The message before that line says what proves the stored
+plan: `pico-lean prove-leaf out`, then `pico-lean aggregate out` (both with `--gpu` on a `cuda`
+build).
 
 For a worked case, see [`examples/elliptic-logarithm-search`](examples/elliptic-logarithm-search/README.md):
 a theorem over Mathlib whose proof has 13,951 private declarations, proved with one `prove`
@@ -240,8 +241,10 @@ sizes.
 
 **After an interruption**, once the leaves' counts were printed the plan is stored, and you go
 on with the two steps `prove` is made of (repeating `prove` on a directory that holds leaf
-proofs is refused, because it would plan again). A run that stopped before that has stored no
-plan: run `prove` again.
+proofs is refused, because it would remove them). A run that stopped before that has stored no
+plan: run `prove` again. A plan is the plan of the last `prove` on the directory: every `prove`
+removes the one an earlier run stored, as soon as it has found its project, and the two
+commands say which theorem and statement the plan they work on is for.
 
 ```sh
 pico-lean prove-leaf out     # every leaf that has no proof yet

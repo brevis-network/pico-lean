@@ -302,6 +302,40 @@ pub fn run(a: ProveArgs) -> Result<()> {
     prove(a).map_err(|e| advice::with_prompt(e, asked.as_ref()))
 }
 
+/// How far a new `prove` has come, for [`forget_the_earlier_run`].
+#[derive(Clone, Copy)]
+enum Reached {
+    /// Past the refusals that change nothing: those of its flags, and the one over leaf proofs
+    /// in the directory.
+    PastItsFlags,
+    /// The project, its toolchain and the files the run was given are found; nothing is built
+    /// yet.
+    TheProject,
+}
+
+/// What a new `prove` removes of an earlier run on its directory: the one
+/// place that says it, in the order in which it happens.
+///
+/// 1. Once the run is past the refusals that change nothing ([`Reached::PastItsFlags`]): what
+///    an earlier refused run left for its user to act on, the prompt and the name of the
+///    declaration a check stopped at (`advice::forget`). They are worthless once a new run
+///    starts.
+/// 2. Once the project, its toolchain and the files the run was given are found, and before
+///    anything is built ([`Reached::TheProject`]): the split an earlier run stored, whatever
+///    this run comes to
+///    (`split::forget`). A stored split was checked for the project as it was then, and
+///    `prove-leaf` and `aggregate`, which work on what is stored, are to find the split of
+///    this run or none. Not earlier: a stored split can be most of an hour of counting, and a
+///    `prove` started in the wrong directory, or with a mistyped proof file, must not cost it.
+/// 3. A little later, where the output directories are made: the earlier run's public files
+///    (`Layout::create`).
+fn forget_the_earlier_run(out: &Layout, reached: Reached) -> Result<()> {
+    match reached {
+        Reached::PastItsFlags => advice::forget(&out.private),
+        Reached::TheProject => split::forget(&out.private("split")),
+    }
+}
+
 /// What the flags of a `prove` rule out by themselves: said before anything is read, built or
 /// removed.
 fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
@@ -331,11 +365,10 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     setup(a.gpu)?;
     // From here on `a.split` is what decides, given or not.
     a.split = chosen_split(a.split, a.checker);
-    // A run that may plan a split would clear the leaf proofs an earlier run left here. Asked
-    // before `public/` is emptied and before the export, not where the plan starts.
-    if matches!(a.split, Some(SplitMode::Auto | SplitMode::Always)) {
-        split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
-    }
+    // Every `prove` that finds its project removes the split an earlier run stored here, with
+    // its leaf proofs (below). Asked before anything is changed, in every mode: a run that
+    // plans no split would remove them as well.
+    split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
     #[cfg(feature = "test-faults")]
     let no_expect = crate::witness::faults::no_expect(&a.faults);
     #[cfg(not(feature = "test-faults"))]
@@ -343,13 +376,22 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     check_flags(&a, no_expect).refused_as(Kind::Usage)?;
     let elf_unused_by_a_split = a.elf_unused_by_a_split();
     // This run looks at the proof: what an earlier refused run left for its user to act on
-    // is not this run's. Nothing of a stored split is touched.
-    advice::forget(&Layout::new(&a.out).private)?;
+    // is not this run's.
+    forget_the_earlier_run(&Layout::new(&a.out), Reached::PastItsFlags)?;
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
     let tc = Toolchain::locate(&project)?;
+    // The files this run was given are there: a mistyped path removes nothing of an earlier
+    // run, with `--project` as without it.
+    for given in a.file.iter().chain(&a.export).chain([&a.challenge]) {
+        given
+            .canonicalize()
+            .with_context(|| format!("`{}`", given.display()))?;
+    }
     let mut out = Layout::new(&a.out);
+    // The project is found: the split an earlier run stored goes, before anything is built.
+    forget_the_earlier_run(&out, Reached::TheProject)?;
     out.create()?;
     let wrap = a
         .wrap
@@ -1158,8 +1200,21 @@ impl StoredArgs {
         // machine, with the mode it was copied with.
         close_private(&out.private)?;
         let checked = split::load(&dir, how.chunk_log2)?;
+        eprintln!("{}", stored_for(&checked.statement));
         Ok((out, dir, checked, how))
     }
+}
+
+/// What `prove-leaf` and `aggregate` say of the split they work on, before anything else: the
+/// theorem and the digest of its statement. They have no Challenge to hold it to, and may run
+/// where there is no project: the line is what the prover compares with the Challenge.
+fn stored_for(statement: &PublicStatement) -> String {
+    format!(
+        "the split stored here is for `{target}`, statement digest {}. `pico-lean statement \
+         <Challenge> --theorem {target}` prints the digest of the Challenge as it is now",
+        stmt::hex32(&statement.statement_digest),
+        target = statement.target
+    )
 }
 
 /// The chunk size a stored split was planned at, from its plan. `None` where the plan does not
@@ -2164,6 +2219,33 @@ mod tests {
         assert_eq!(std::fs::read_dir(&out.public).unwrap().count(), 0);
     }
 
+    /// `prove-leaf` and `aggregate` have no Challenge to hold a stored split to: they say what
+    /// it is for, so that the prover can.
+    #[test]
+    fn the_commands_on_a_stored_split_say_what_it_is_for() {
+        use crate::stmt::{self, PublicStatement};
+        let said = super::stored_for(&PublicStatement {
+            format_version: stmt::FORMAT_VERSION,
+            checker_id: [1; 32],
+            lean_export_format: "3.1.0".into(),
+            target: "Foo.t".into(),
+            statement_digest: [0xab; 32],
+            public_env_root: [3; 32],
+            axiom_whitelist_digest: [4; 32],
+        });
+        let digest = format!("0x{}", "ab".repeat(32));
+        assert!(
+            said.starts_with(&format!(
+                "the split stored here is for `Foo.t`, statement digest {digest}. "
+            )),
+            "{said}"
+        );
+        assert!(
+            said.contains("`pico-lean statement <Challenge> --theorem Foo.t` prints the digest"),
+            "{said}"
+        );
+    }
+
     #[test]
     fn leaves_are_emulated_as_memory_allows() {
         let at_once = super::emulations_at_once;
@@ -2506,17 +2588,22 @@ mod tests {
             emulation_workers: None,
             chunk_size_log2: None,
         };
-        for split in [super::SplitMode::Auto, super::SplitMode::Always] {
-            let e = format!("{:#}", super::run(args(Some(split))).unwrap_err());
+        // In every mode: a run that plans no split (`--split never`, and `None`, which is
+        // `--checker both`) removes the stored split of an earlier run as well.
+        use super::SplitMode::{Always, Auto, Never};
+        for split in [Some(Auto), Some(Always), Some(Never), None] {
+            let checker = match split {
+                Some(_) => crate::checker::Checker::Nanoda,
+                None => crate::checker::Checker::Both,
+            };
+            let refused = super::run(super::ProveArgs {
+                checker,
+                ..args(split)
+            });
+            let e = format!("{:#}", refused.unwrap_err());
             assert!(e.contains("holds the proof of 1 leaf(s)"), "{e}");
             assert!(e.contains("prove-leaf"), "{e}");
         }
-        // `--split never` plans no split: it gets as far as the project that is not there.
-        let e = format!(
-            "{:#}",
-            super::run(args(Some(super::SplitMode::Never))).unwrap_err()
-        );
-        assert!(!e.contains("holds the proof of"), "{e}");
         assert_eq!(
             std::fs::read(out.public(PROOF)).unwrap(),
             b"of the earlier run"

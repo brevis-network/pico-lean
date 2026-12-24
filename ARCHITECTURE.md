@@ -298,9 +298,14 @@ One `pico-lean` at a time works on an output directory (`exclusive.rs`). `prove`
 and holds the `root.lock` of the leaf it is proving alone, so a leaf another run is proving is
 skipped. The locks are the operating system's: they go with the process, and the files stay.
 On a file system without locks a run warns and goes on. A leaf's proof is written whole or
-not at all, under a temporary name first. Planning a split clears `private/split/`, so
-`prove` first asks `split::refuse_over_leaf_proofs`, before `public/` is emptied and before
-the export: no plan is made over a leaf proof.
+not at all, under a temporary name first. Every `prove` removes the split an earlier run
+stored, once it has found its project and its toolchain and before it builds anything
+(`prove::forget_the_earlier_run`, which says what a new `prove` removes and when): the split
+was checked for the project as it was then, and `prove-leaf` and `aggregate` are to find the
+split of the last `prove` or none. A `prove` that cannot find its project removes no split.
+So `prove` first asks `split::refuse_over_leaf_proofs`, in every mode, before anything is
+removed: no leaf proof is removed. `prove-leaf` and `aggregate` print
+the theorem and the statement digest of the split they work on.
 
 - *Leaves* (`prove_leaves`, `prove_leaf`). The leaf program, whitelist mode, on the four stored
   vectors, with Pico's SDK to its complete combine root; the committed bytes must be the record

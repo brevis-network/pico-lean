@@ -280,7 +280,8 @@ record SP20 $ok "leaf 2: $(chunks "$at23") chunk(s) at 2^23, $(chunks "$at22") a
 # pico-lean work on an output directory.
 has() { LC_ALL=C grep -aqF -- "$1" "$PL"; }
 change_stored() { has 'another pico-lean is working on this output directory'; }
-change_replan() { has 'from an earlier run, and planning the split again would delete them'; }
+change_replan() { has 'from an earlier run, and a new `prove` on this directory would delete them'; }
+change_forget() { has 'removes the split an earlier run stored'; }
 change_tier() { has 'were counted for cards of the '; }
 # with <id> <change>...: whether the binary has every change the case needs. If not: the case's
 # line, and nothing of an earlier run of the case left for SP8 to read.
@@ -660,6 +661,62 @@ ok=0
   grep -q 'spin_many' "$D/out/private/split/failure.log" && prompted " --split always" &&
   ! grep -q 'timed out' "$D/stderr" && ok=1
 record SP44 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
+
+# SP45: a stored split does not outlive the next `prove` on its directory. A split of the
+# theorem is stored; its statement is then changed under the same name. A `prove` of the new
+# statement that makes one run leaves no split behind, so `prove-leaf` and `aggregate` find
+# none, where they used to prove the stored split of the old statement. The same for a `prove`
+# that is refused once it has found its project, here because the proof file no longer builds.
+# A `prove` that cannot find its project, as one started in the wrong directory, costs the
+# stored split nothing.
+if with SP45 forget; then
+  D=$W/SP45; rm -rf "$D"; mkdir -p "$D"; cp -r "$HERE/../examples/quick" "$D/proj"
+  rm -rf "$D/proj/proof" "$D/proj/.lake"
+  again() { # <suffix of the output files> <prove args...>
+    local to=$1; shift
+    (cd "$D/proj" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+        --out "$D/out" --execute-only "$@") >"$D/stdout$to" 2>"$D/stderr$to"
+  }
+  stored() { "$PL" decode "$D/out/private/split/statement.bin" 2>/dev/null |
+    python3 -I -c 'import json,sys; print(json.load(sys.stdin)["statement_digest"])' 2>/dev/null; }
+  again "" --split always; r1=$?
+  d1=$(stored)
+  "$PL" prove-leaf "$D/out" --execute-only >"$D/stdout-leaf1" 2>"$D/stderr-leaf1"; l1=$?
+  (cd "$D" && "$PL" prove nowhere/MyProof.lean --theorem $QT --challenge nowhere/Challenge.lean \
+      --out "$D/out" --execute-only) >"$D/stdout-lost" 2>"$D/stderr-lost"; r0=$?
+  kept0=0; [[ $(stored) == "$d1" ]] && kept0=1
+  # The same with the project named and the proof file mistyped.
+  (cd "$D/proj" && "$PL" prove MyProf.lean --theorem $QT --challenge Challenge.lean --project "$D/proj" \
+      --out "$D/out" --execute-only) >"$D/stdout-typo" 2>"$D/stderr-typo"; r0=$((r0 * $?))
+  [[ $(stored) == "$d1" ]] || kept0=0
+  # The same name, another statement, in both files.
+  python3 -I - "$D/proj" <<'PY'
+import pathlib, re, sys
+proj = pathlib.Path(sys.argv[1])
+for name in ("Challenge.lean", "MyProof.lean"):
+    text = (proj / name).read_text(encoding="utf-8")
+    text = text.replace(": a = c :=", ": c = a :=")
+    text = re.sub(r"^  (h.*)$", r"  symm_aux (\1)", text, flags=re.M)
+    (proj / name).write_text(text, encoding="utf-8")
+PY
+  again 2; r2=$?
+  gone2=0; [[ ! -e $D/out/private/split ]] && gone2=1
+  "$PL" prove-leaf "$D/out" --execute-only >"$D/stdout-leaf2" 2>"$D/stderr-leaf2"; l2=$?
+  "$PL" aggregate "$D/out" >"$D/stdout-agg2" 2>"$D/stderr-agg2"; a2=$?
+  again 3 --split always; r3=$?
+  d3=$(stored)
+  echo "this is not Lean" >>"$D/proj/MyProof.lean"
+  again 4 --split always; r4=$?
+  gone4=0; [[ ! -e $D/out/private/split ]] && gone4=1
+  ok=0
+  [[ $r1 == 0 && $l1 == 0 && -n $d1 && $r0 == 1 && $kept0 == 1 && $r2 == 0 && $gone2 == 1 && $l2 == 1 && $a2 == 1 &&
+     $r3 == 0 && -n $d3 && $d3 != "$d1" && $r4 == 1 && $gone4 == 1 ]] &&
+    grep -qF "the split stored here is for \`$QT\`, statement digest $d1" "$D/stderr-leaf1" &&
+    grep -q "matches the challenge's: true" "$D/stdout2" &&
+    grep -q 'no checked split here' "$D/stderr-leaf2" && grep -q 'no checked split here' "$D/stderr-agg2" &&
+    grep -q 'lake build' "$D/stderr4" && ok=1
+  record SP45 $ok "stored rc=$r1, prove-leaf rc=$l1; after a prove without its project (rc=$r0): split kept=$kept0; after a prove of the changed statement (rc=$r2): split gone=$gone2, prove-leaf rc=$l2, aggregate rc=$a2; after a refused prove (rc=$r4): gone=$gone4"
+fi
 
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""
