@@ -1330,4 +1330,156 @@ fn units_follow_declaration_order_with_mixed_inductives_and_defs() {
         stmt,
         check_export(&base_req, &pruned.export, &pruned.witness).unwrap()
     );
+
+    // Split the 3 private units (PrivProp, Wrap, target) into 2 leaves:
+    // Leaf 0 (0..2): public True, establishes PrivProp + Wrap (target absent).
+    // Leaf 1 (2..3): public True, assumes PrivProp + Wrap, establishes target.
+    let salt0 = [0x11u8; 32];
+    let salt1 = [0x22u8; 32];
+    let leaf0 = crate::pubenv::prune_for_leaf(&pruned.export, &tree, 0..2).unwrap();
+    let leaf1 = crate::pubenv::prune_for_leaf(&pruned.export, &tree, 2..3).unwrap();
+
+    // Verify LeafSlicer produces byte-for-byte identical exports and witnesses across all cuts
+    // and wanted filters (including theorem stubbing when an earlier private theorem is assumed).
+    let slicer = crate::pubenv::LeafSlicer::new(&pruned.export, &tree).unwrap();
+    for range in [0..1, 0..2, 1..2, 1..3, 2..3, 0..3] {
+        let s_full = slicer.prune_leaf(range.clone(), None).unwrap();
+        let ref_full = crate::pubenv::prune_for_leaf(&pruned.export, &tree, range.clone()).unwrap();
+        assert_eq!(s_full.export, ref_full.export);
+        assert_eq!(s_full.witness, ref_full.witness);
+
+        let mut wanted = std::collections::HashSet::new();
+        wanted.insert(name_key_of_str("True"));
+        wanted.insert(name_key_of_str("Wrap"));
+        let s_kept = slicer.prune_leaf(range.clone(), Some(&wanted)).unwrap();
+        let ref_kept =
+            crate::pubenv::prune_for_leaf_keeping(&pruned.export, &tree, range, &wanted).unwrap();
+        assert_eq!(s_kept.export, ref_kept.export);
+        assert_eq!(s_kept.witness, ref_kept.witness);
+    }
+
+    for (lp, salt) in [(&leaf0, &salt0), (&leaf1, &salt1)] {
+        let bin = encode_export(&lp.export).unwrap();
+        let raw_w = crate::encode_leaf_witness(&lp.witness);
+        let expected = crate::check_leaf(&base_req, &bin, &lp.witness, salt).unwrap();
+        let (lef, lfmt) = parse_export_binary(&bin).unwrap();
+        let got =
+            crate::check_parsed_leaf_raw_witness(&base_req, lef, &lfmt, raw_w, salt).unwrap();
+        assert_eq!(got, expected.record);
+    }
+
+    // Wire-format & semantic tampering parity on Leaf 1 (exercises Public + Assumed + Established).
+    let bin1 = encode_export(&leaf1.export).unwrap();
+    let valid_w1 = leaf1.witness.clone();
+    let valid_raw1 = crate::encode_leaf_witness(&valid_w1);
+    let run_raw1 = |raw: Vec<u8>| {
+        let (lef, lfmt) = parse_export_binary(&bin1).unwrap();
+        crate::check_parsed_leaf_raw_witness(&base_req, lef, &lfmt, raw, &salt1)
+    };
+
+    let mut bad_magic = valid_raw1.clone();
+    bad_magic[3] = 99;
+    assert!(matches!(run_raw1(bad_magic), Err(Error::Decode(_))));
+    assert!(matches!(
+        run_raw1(valid_raw1[..valid_raw1.len() - 1].to_vec()),
+        Err(Error::Decode(_))
+    ));
+    let mut trailing = valid_raw1.clone();
+    trailing.push(0);
+    assert!(matches!(run_raw1(trailing), Err(Error::Decode(_))));
+
+    let mut bad_cases: Vec<crate::LeafWitness> = Vec::new();
+    // 1. Duplicate public entry
+    let mut w = valid_w1.clone();
+    w.public.push(w.public[0].clone());
+    bad_cases.push(w);
+    // 2. Duplicate assumed entry
+    let mut w = valid_w1.clone();
+    w.assumed.push(w.assumed[0].clone());
+    bad_cases.push(w);
+    // 3. Duplicate established entry
+    let mut w = valid_w1.clone();
+    w.established.push(w.established[0].clone());
+    bad_cases.push(w);
+    // 4. Missing established entry
+    let mut w = valid_w1.clone();
+    w.established.pop();
+    bad_cases.push(w);
+    // 5. Partly public inductive block (move True.rec from public to assumed)
+    let mut w = valid_w1.clone();
+    let (true_rec_k, _) = w.public.pop().unwrap();
+    w.assumed.push(true_rec_k);
+    bad_cases.push(w);
+    // 6. Partly assumed inductive block (move Wrap.rec from assumed to established)
+    let mut w = valid_w1.clone();
+    let wrap_rec_k = w.assumed.pop().unwrap();
+    w.established
+        .push((wrap_rec_k, valid_w1.established[0].1.clone()));
+    bad_cases.push(w);
+    // 7. Unused extra public entry
+    let mut w = valid_w1.clone();
+    w.public
+        .push((name_key_of_str("nonexistent"), w.public[0].1.clone()));
+    bad_cases.push(w);
+    // 8. Unused extra assumed entry
+    let mut w = valid_w1.clone();
+    w.assumed.push(name_key_of_str("nonexistent"));
+    bad_cases.push(w);
+    // 9. Unused extra established entry
+    let mut w = valid_w1.clone();
+    w.established
+        .push((name_key_of_str("nonexistent"), w.established[0].1.clone()));
+    bad_cases.push(w);
+    // 10. Declaration present in both assumed and established
+    let mut w = valid_w1.clone();
+    w.assumed.push(w.established[0].0.clone());
+    bad_cases.push(w);
+    // 11. Tampered membership sibling
+    let mut w = valid_w1.clone();
+    w.public[0].1.siblings[0][0] ^= 1;
+    bad_cases.push(w);
+    // 12. Tampered non-membership neighbor
+    let mut w = valid_w1.clone();
+    if let Some(ref mut left) = w.established[0].1.left {
+        left.digest[0] ^= 1;
+    } else if let Some(ref mut right) = w.established[0].1.right {
+        right.digest[0] ^= 1;
+    }
+    bad_cases.push(w);
+
+    for bad_w in bad_cases {
+        let expected_err = crate::check_leaf(&base_req, &bin1, &bad_w, &salt1).unwrap_err();
+        let got_err = run_raw1(crate::encode_leaf_witness(&bad_w)).unwrap_err();
+        assert_eq!(got_err, expected_err);
+    }
+
+    // Kernel-special units (`KERNEL_NAMES`) must stay in `LeafSlicer::prune_leaf` even when
+    // `wanted` omits them, byte-for-byte matching `prune_for_leaf_keeping` on `Str.ndjson`.
+    let str_export = include_bytes!("../tests/split/Str.ndjson");
+    let str_env = crate::pubenv::build_public_env_with(str_export, None, false).unwrap();
+    let str_public: Vec<EnvLeaf> = str_env
+        .tree
+        .leaves()
+        .iter()
+        .filter(|leaf| !leaf.name.split('.').any(|part| part == "Priv"))
+        .cloned()
+        .collect();
+    let str_tree = PublicEnvTree::new(str_public).unwrap();
+    let str_guest = crate::pubenv::prune_for_guest(str_export, &str_tree).unwrap();
+    let str_slicer = crate::pubenv::LeafSlicer::new(&str_guest.export, &str_tree).unwrap();
+    let empty_wanted = std::collections::HashSet::new();
+    for range in [0..1, 1..2, 2..3, 0..2, 1..3, 0..3] {
+        let s_out = str_slicer
+            .prune_leaf(range.clone(), Some(&empty_wanted))
+            .unwrap();
+        let ref_out = crate::pubenv::prune_for_leaf_keeping(
+            &str_guest.export,
+            &str_tree,
+            range,
+            &empty_wanted,
+        )
+        .unwrap();
+        assert_eq!(s_out.export, ref_out.export);
+        assert_eq!(s_out.witness, ref_out.witness);
+    }
 }

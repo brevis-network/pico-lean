@@ -5,11 +5,11 @@
 Upstream https://github.com/ammkrn/nanoda_lib at `7aa17cf6d5aca6a298db935f5a317076db2d1e25` (0.4.33),
 copied without `.git`, `.github/`, `.gitignore`, `Cargo.lock`, `target/` and `test_resources/`.
 
-The copy differs from upstream in six ways. `NANODA_PATCH` in the statement crate, which enters
+The copy differs from upstream in seven ways. `NANODA_PATCH` in the statement crate, which enters
 the checker ids, names four of them, in this order: `pub-inductive-fields-v1` (the first below),
 `binary-export-v2` (the second), `block-types-are-not-containers-v1` (the third) and
-`iterative-compact-dag-v1` (the fourth). The fifth is not in a guest, and the sixth changes no
-result; neither has a name there.
+`iterative-compact-dag-v1` (the fourth). The fifth is not in a guest, and the sixth and seventh
+change no result; none of the three has a name there.
 
 One change, in `src/env.rs`: the fields of `InductiveData` are `pub` instead of `pub(crate)`
 (`info`, `is_recursive`, `is_nested`, `num_params`, `num_indices`, `all_ind_names`,
@@ -92,3 +92,12 @@ otherwise. `clear` rewrites one control byte for every bucket, whatever the tabl
 the guest each 64 KiB of that is 8,192 rows of the memory-copy chip: after one large term had
 grown a table, every small call paid for its full size. No result changes: each of these tables
 is a cache of one call and is empty at the start of the next either way.
+
+A seventh change is to cost only. `src/util.rs` adds `reset_scratch_vec` and `src/expr.rs` keeps
+the explicit traversal stacks of `alpha_eq`, `inst`, `abstr` and `subst_aux` on `ExprCache` so
+calls reuse them instead of allocating new vectors. `src/util.rs` and `src/level.rs` add
+`read_levels_slice` to borrow universe-level lists without atomic `Arc` reference-count updates
+and fast-path shallow universe simplification and substitution without heap maps or vectors.
+`src/tc.rs` stores short argument spines and universe lists inline (`AppArgs`, `InlineLevels`),
+unboxes `WhnfRecState` inside `TcFrame`, and recycles per-declaration trampoline state boxes on
+`TypeChecker`. No result changes.

@@ -163,8 +163,8 @@ mod tests {
             return;
         };
         // `_heap_start` to `_heap_end` (0x777f0000) in the two shipped ELFs.
-        assert_eq!(nanoda, 0x777f_0000 - 0x2c_7050);
-        assert_eq!(both, 0x777f_0000 - 0x41_f050);
+        assert_eq!(nanoda, 0x777f_0000 - 0x2c_b050);
+        assert_eq!(both, 0x777f_0000 - 0x42_2050);
         assert_eq!((nanoda >> 20, both >> 20), (1909, 1907));
     }
 

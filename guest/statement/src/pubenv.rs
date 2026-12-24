@@ -390,6 +390,417 @@ pub fn prune_for_leaf_keeping(
 /// The recorder of the checker's environment lookups, for a profile run on the host.
 pub use nanoda_lib::lookup;
 
+enum SlicerLine {
+    Table {
+        tab: Tab,
+        id: u64,
+        val: Value,
+    },
+    Decl {
+        unit: Option<usize>,
+        full: Value,
+        full_refs: Vec<(Tab, u64)>,
+        stub: Option<(Value, Vec<(Tab, u64)>)>,
+    },
+}
+
+/// Pre-indexed guest export for cutting many leaves of one `--split` proof without re-parsing
+/// `guest_export`, re-running [`Analysis::new`], or re-parsing each rewritten leaf in
+/// [`build_leaf_witness`] on every leaf.
+pub struct LeafSlicer<'a> {
+    tree: &'a PublicEnvTree,
+    a: Analysis,
+    public: Vec<bool>,
+    private: Vec<usize>,
+    rank: Vec<usize>,
+    kernel_units: Vec<usize>,
+    deps_no_proof: Vec<(Vec<usize>, bool)>,
+    deps_with_proof: Vec<(Vec<usize>, bool)>,
+    meta_line: Vec<u8>,
+    lines: Vec<SlicerLine>,
+    dense_refs: Option<[Vec<Vec<(Tab, u64)>>; 3]>,
+    sparse_refs: [HashMap<u64, Vec<(Tab, u64)>>; 3],
+}
+
+impl<'a> LeafSlicer<'a> {
+    /// Parse and index `guest_export` once for repeated [`Self::prune_leaf`] calls.
+    pub fn new(guest_export: &'a [u8], tree: &'a PublicEnvTree) -> Result<Self, Error> {
+        let ef = parse_export(guest_export)?;
+        let a = Analysis::new(&ef)?;
+        drop(ef);
+
+        let (public, private) = split_units(&a, tree);
+        let n = a.units.len();
+        let mut rank = vec![usize::MAX; n];
+        for (r, &u) in private.iter().enumerate() {
+            rank[u] = r;
+        }
+        let mut kernel_units = Vec::new();
+        for k in KERNEL_NAMES {
+            if let Some(i) = a.find_key(&name_key_of_str(k)) {
+                kernel_units.push(a.unit_of[i]);
+            }
+        }
+        let deps_no_proof: Vec<(Vec<usize>, bool)> =
+            (0..n).map(|u| unit_deps(&a, u, false)).collect();
+        let deps_with_proof: Vec<(Vec<usize>, bool)> =
+            (0..n).map(|u| unit_deps(&a, u, true)).collect();
+
+        let mut key_to_unit: HashMap<&[u8], usize> = HashMap::with_capacity(a.keys.len());
+        for (i, k) in a.keys.iter().enumerate() {
+            key_to_unit.insert(k.as_slice(), a.unit_of[i]);
+        }
+
+        let raw_lines: Vec<&[u8]> = guest_export
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .collect();
+        let meta_line = raw_lines
+            .first()
+            .ok_or_else(|| Error::Parse("empty export".into()))?
+            .to_vec();
+
+        let mut names: HashMap<u64, (u64, NamePart)> = HashMap::new();
+        let mut sparse_refs: [HashMap<u64, Vec<(Tab, u64)>>; 3] = Default::default();
+        let mut max_id = [0u64; 3];
+        let mut lines = Vec::with_capacity(raw_lines.len().saturating_sub(1));
+
+        for (li, &line) in raw_lines.iter().enumerate().skip(1) {
+            let v: Value =
+                serde_json::from_slice(line).map_err(|e| Error::Parse(e.to_string()))?;
+            if is_decl_line(line) {
+                let first = decl_member_name_ids(&v).first().copied().unwrap_or(0);
+                let key = json_key(&names, first);
+                let unit = key_to_unit.get(key.as_slice()).copied();
+                let mut full_refs = Vec::new();
+                let stub = if unit.is_some() {
+                    refs_of(&v, &mut full_refs);
+                    if v.get("thm").is_some() {
+                        let mut sv = v.clone();
+                        if let Some(b) = sv.get_mut("thm") {
+                            let ty = b.get("type").cloned().unwrap_or(Value::Null);
+                            b["value"] = ty;
+                        }
+                        let mut sr = Vec::new();
+                        refs_of(&sv, &mut sr);
+                        Some((sv, sr))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                lines.push(SlicerLine::Decl {
+                    unit,
+                    full: v,
+                    full_refs,
+                    stub,
+                });
+                continue;
+            }
+            let (t, id) = if let Some(i) = v.get("in").and_then(Value::as_u64) {
+                if let Some((id, pre, part)) = json_name(&v) {
+                    names.insert(id, (pre, part));
+                }
+                (Tab::Name, i)
+            } else if let Some(i) = v.get("il").and_then(Value::as_u64) {
+                (Tab::Level, i)
+            } else if let Some(i) = v.get("ie").and_then(Value::as_u64) {
+                (Tab::Expr, i)
+            } else {
+                return Err(Error::Parse(format!("unknown record on line {}", li + 1)));
+            };
+            let mut r = Vec::new();
+            refs_of(&v, &mut r);
+            let ti = t as usize;
+            max_id[ti] = max_id[ti].max(id);
+            sparse_refs[ti].insert(id, r);
+            lines.push(SlicerLine::Table { tab: t, id, val: v });
+        }
+
+        let cap_bound = (raw_lines.len() as u64).saturating_mul(4).saturating_add(64);
+        let is_dense = max_id.iter().all(|&m| m <= cap_bound);
+        let dense_refs = if is_dense {
+            let mut dense: [Vec<Vec<(Tab, u64)>>; 3] = Default::default();
+            for ti in 0..3 {
+                dense[ti].resize_with(max_id[ti] as usize + 1, Vec::new);
+                for (id, r) in std::mem::take(&mut sparse_refs[ti]) {
+                    dense[ti][id as usize] = r;
+                }
+            }
+            Some(dense)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            tree,
+            a,
+            public,
+            private,
+            rank,
+            kernel_units,
+            deps_no_proof,
+            deps_with_proof,
+            meta_line,
+            lines,
+            dense_refs,
+            sparse_refs,
+        })
+    }
+
+    /// Build the [`LeafPruned`] export and witness for `units` (with optional `wanted` filter),
+    /// producing byte-for-byte identical output to [`prune_for_leaf`] /
+    /// [`prune_for_leaf_keeping`].
+    pub fn prune_leaf(
+        &self,
+        units: std::ops::Range<usize>,
+        wanted: Option<&HashSet<Vec<u8>>>,
+    ) -> Result<LeafPruned, Error> {
+        if units.start > units.end || units.end > self.private.len() {
+            return Err(Error::Policy(format!(
+                "no private units {units:?}: the export has {}",
+                self.private.len()
+            )));
+        }
+        let n = self.a.units.len();
+        let established = |u: usize| !self.public[u] && units.contains(&self.rank[u]);
+
+        let mut keep = vec![false; n];
+        let mut stack: Vec<usize> = self.private[units.clone()].to_vec();
+        stack.extend_from_slice(&self.kernel_units);
+        while let Some(u) = stack.pop() {
+            if keep[u] {
+                continue;
+            }
+            if !self.public[u] && self.rank[u] >= units.end {
+                return Err(Error::Policy(format!(
+                    "{} is needed before the leaf that establishes it",
+                    self.a.names[self.a.units[u].0]
+                )));
+            }
+            keep[u] = true;
+            let (deps, missing) = if established(u) {
+                &self.deps_with_proof[u]
+            } else {
+                &self.deps_no_proof[u]
+            };
+            if *missing {
+                return Err(Error::Policy(format!(
+                    "{} refers to a constant missing from the export",
+                    self.a.names[self.a.units[u].0]
+                )));
+            }
+            stack.extend(deps.iter().copied().filter(|&d| !keep[d]));
+        }
+
+        if let Some(wanted) = wanted {
+            for u in 0..n {
+                if keep[u] && !established(u) && !self.kernel_units.contains(&u) {
+                    let (s, e, _) = self.a.units[u];
+                    keep[u] = self.a.keys[s..e].iter().any(|k| wanted.contains(k));
+                }
+            }
+        }
+
+        let mut ref_stack: Vec<(Tab, u64)> = Vec::new();
+        for item in &self.lines {
+            if let SlicerLine::Decl {
+                unit: Some(u),
+                full_refs,
+                stub,
+                ..
+            } = item
+            {
+                if keep[*u] {
+                    if !established(*u) {
+                        if let Some((_, sr)) = stub {
+                            ref_stack.extend_from_slice(sr);
+                        } else {
+                            ref_stack.extend_from_slice(full_refs);
+                        }
+                    } else {
+                        ref_stack.extend_from_slice(full_refs);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.meta_line);
+        out.push(b'\n');
+
+        if let Some(dense) = &self.dense_refs {
+            let mut live_bits: [Vec<bool>; 3] = [
+                vec![false; dense[0].len()],
+                vec![false; dense[1].len()],
+                vec![false; dense[2].len()],
+            ];
+            let mut live_ids: [Vec<u64>; 3] = Default::default();
+            while let Some((t, id)) = ref_stack.pop() {
+                if t != Tab::Expr && id == 0 {
+                    continue;
+                }
+                let ti = t as usize;
+                let idx = id as usize;
+                if idx >= live_bits[ti].len() || live_bits[ti][idx] {
+                    continue;
+                }
+                live_bits[ti][idx] = true;
+                live_ids[ti].push(id);
+                ref_stack.extend_from_slice(&dense[ti][idx]);
+            }
+            let mut remap: [Vec<u64>; 3] = [
+                vec![0; dense[0].len()],
+                vec![0; dense[1].len()],
+                vec![0; dense[2].len()],
+            ];
+            for t in [Tab::Name, Tab::Level, Tab::Expr] {
+                let ti = t as usize;
+                live_ids[ti].sort_unstable();
+                let base = if t == Tab::Expr { 0 } else { 1 };
+                for (k, &id) in live_ids[ti].iter().enumerate() {
+                    remap[ti][id as usize] = k as u64 + base;
+                }
+            }
+            let map = |t: Tab, i: u64| -> u64 { remap[t as usize][i as usize] };
+            for item in &self.lines {
+                match item {
+                    SlicerLine::Decl {
+                        unit: Some(u),
+                        full,
+                        stub,
+                        ..
+                    } if keep[*u] => {
+                        let mut v = if !established(*u) {
+                            if let Some((sv, _)) = stub {
+                                sv.clone()
+                            } else {
+                                full.clone()
+                            }
+                        } else {
+                            full.clone()
+                        };
+                        remap_refs(&mut v, &map);
+                        serde_json::to_writer(&mut out, &v)
+                            .map_err(|e| Error::Encoding(e.to_string()))?;
+                        out.push(b'\n');
+                    }
+                    SlicerLine::Decl { .. } => {}
+                    SlicerLine::Table { tab, id, val } => {
+                        let ti = *tab as usize;
+                        let idx = *id as usize;
+                        if idx >= live_bits[ti].len() || !live_bits[ti][idx] {
+                            continue;
+                        }
+                        let mut v = val.clone();
+                        remap_refs(&mut v, &map);
+                        serde_json::to_writer(&mut out, &v)
+                            .map_err(|e| Error::Encoding(e.to_string()))?;
+                        out.push(b'\n');
+                    }
+                }
+            }
+        } else {
+            let mut live: [HashSet<u64>; 3] = Default::default();
+            while let Some((t, id)) = ref_stack.pop() {
+                if (t != Tab::Expr && id == 0) || !live[t as usize].insert(id) {
+                    continue;
+                }
+                if let Some(r) = self.sparse_refs[t as usize].get(&id) {
+                    ref_stack.extend_from_slice(r);
+                }
+            }
+            let mut maps: [HashMap<u64, u64>; 3] = Default::default();
+            for t in [Tab::Name, Tab::Level, Tab::Expr] {
+                let ti = t as usize;
+                let mut ids: Vec<u64> = live[ti].iter().copied().collect();
+                ids.sort_unstable();
+                let base = if t == Tab::Expr { 0 } else { 1 };
+                if t != Tab::Expr {
+                    maps[ti].insert(0, 0);
+                }
+                for (k, id) in ids.into_iter().enumerate() {
+                    maps[ti].insert(id, k as u64 + base);
+                }
+            }
+            let map = |t: Tab, i: u64| -> u64 {
+                *maps[t as usize]
+                    .get(&i)
+                    .expect("reference to a live record")
+            };
+            for item in &self.lines {
+                match item {
+                    SlicerLine::Decl {
+                        unit: Some(u),
+                        full,
+                        stub,
+                        ..
+                    } if keep[*u] => {
+                        let mut v = if !established(*u) {
+                            if let Some((sv, _)) = stub {
+                                sv.clone()
+                            } else {
+                                full.clone()
+                            }
+                        } else {
+                            full.clone()
+                        };
+                        remap_refs(&mut v, &map);
+                        serde_json::to_writer(&mut out, &v)
+                            .map_err(|e| Error::Encoding(e.to_string()))?;
+                        out.push(b'\n');
+                    }
+                    SlicerLine::Decl { .. } => {}
+                    SlicerLine::Table { tab, id, val } => {
+                        if !live[*tab as usize].contains(id) {
+                            continue;
+                        }
+                        let mut v = val.clone();
+                        remap_refs(&mut v, &map);
+                        serde_json::to_writer(&mut out, &v)
+                            .map_err(|e| Error::Encoding(e.to_string()))?;
+                        out.push(b'\n');
+                    }
+                }
+            }
+        }
+
+        let mut witness = LeafWitness {
+            leaf_count: self.tree.len(),
+            ..Default::default()
+        };
+        for u in (0..n).filter(|&u| keep[u]) {
+            let (s, e, _) = self.a.units[u];
+            let is_pub = self.public[u];
+            let is_est = established(u);
+            for i in s..e {
+                let k = &self.a.keys[i];
+                if is_pub {
+                    witness
+                        .public
+                        .push((k.clone(), self.tree.membership(k).unwrap()));
+                } else if !is_est {
+                    witness.assumed.push(k.clone());
+                } else {
+                    let p = self.tree.non_membership(k).ok_or_else(|| {
+                        Error::Witness(format!(
+                            "private declaration {} reuses a public name",
+                            self.a.names[i]
+                        ))
+                    })?;
+                    witness.established.push((k.clone(), p));
+                }
+            }
+        }
+
+        Ok(LeafPruned {
+            export: out,
+            witness,
+        })
+    }
+}
+
 fn prune_leaf(
     export: &[u8],
     tree: &PublicEnvTree,

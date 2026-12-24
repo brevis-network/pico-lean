@@ -221,6 +221,17 @@ pub(crate) fn reset_scratch_set<K>(set: &mut FxHashSet<K>) {
     }
 }
 
+/// [`reset_scratch_map`] for a scratch stack `Vec`: drops oversized buffers (`> 1024`) so one deep
+/// term does not pin large capacity across small calls, while keeping common stack buffers hot.
+#[inline]
+pub(crate) fn reset_scratch_vec<T>(v: &mut Vec<T>) {
+    if v.capacity() > 1024 {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn new_fx_index_set<K>() -> FxIndexSet<K> { FxIndexSet::with_hasher() }
 #[allow(dead_code)]
@@ -325,6 +336,11 @@ pub struct ExprCache<'t> {
     /// A cache for (expr, starting deBruijn level, current deBruijn level)
     pub(crate) abstr_cache_levels: FxHashMap<(ExprPtr<'t>, u16, u16), ExprPtr<'t>>,
     pub(crate) alpha_eq_visited: FxHashSet<SortedPair<'t>>,
+    pub(crate) alpha_eq_todo: Vec<(ExprPtr<'t>, ExprPtr<'t>)>,
+    pub(crate) inst_stack: Vec<(ExprPtr<'t>, u16, bool)>,
+    pub(crate) abstr_levels_stack: Vec<(ExprPtr<'t>, u16, bool)>,
+    pub(crate) abstr_stack: Vec<(ExprPtr<'t>, u16, bool)>,
+    pub(crate) subst_stack: Vec<(ExprPtr<'t>, bool)>,
 }
 
 impl<'t> ExprCache<'t> {
@@ -336,6 +352,11 @@ impl<'t> ExprCache<'t> {
             dsubst_cache: new_fx_hash_map(),
             abstr_cache_levels: new_fx_hash_map(),
             alpha_eq_visited: new_fx_hash_set(),
+            alpha_eq_todo: Vec::new(),
+            inst_stack: Vec::new(),
+            abstr_levels_stack: Vec::new(),
+            abstr_stack: Vec::new(),
+            subst_stack: Vec::new(),
         }
     }
 }
@@ -505,6 +526,14 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         match p.dag_marker() {
             DagMarker::ExportFile => self.export_file.dag.uparams.get_index(p.idx()).cloned().unwrap(),
             DagMarker::TcCtx => self.dag.uparams.get_index(p.idx()).cloned().unwrap(),
+        }
+    }
+
+    #[inline]
+    pub fn read_levels_slice(&self, p: LevelsPtr<'t>) -> &[LevelPtr<'t>] {
+        match p.dag_marker() {
+            DagMarker::ExportFile => self.export_file.dag.uparams.get_index(p.idx()).unwrap().as_ref(),
+            DagMarker::TcCtx => self.dag.uparams.get_index(p.idx()).unwrap().as_ref(),
         }
     }
 

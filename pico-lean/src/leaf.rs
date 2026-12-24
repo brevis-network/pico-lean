@@ -23,9 +23,11 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use pico_vm::emulator::riscv::record::{get_prover_hardware_config, GpuMemoryTier};
 
+#[cfg(test)]
+use crate::stmt::PublicEnvTree;
 use crate::{
     heapsim, precheck,
-    stmt::{self, CheckEvent, GuestRequest, LeafChecked, LeafRecord, PublicEnvTree},
+    stmt::{self, CheckEvent, GuestRequest, LeafChecked, LeafRecord},
 };
 
 /// What the leaf guest reads, in the order it reads it, and the leaf's export as NDJSON, which
@@ -46,6 +48,7 @@ impl LeafInput {
     /// unsplit guest export, as NDJSON). With `wanted`, of what its units reach the leaf is
     /// given only the declarations with these name keys; without, all of it. An earlier private
     /// declaration it is given, it assumes.
+    #[cfg(test)]
     pub fn build(
         guest_export: &[u8],
         tree: &PublicEnvTree,
@@ -59,6 +62,22 @@ impl LeafInput {
             }
             None => stmt::pubenv::prune_for_leaf(guest_export, tree, units)?,
         };
+        Self::from_pruned(request, pruned)
+    }
+
+    /// [`Self::build`] from a pre-indexed [`stmt::pubenv::LeafSlicer`], avoiding re-parsing
+    /// `guest_export` across the leaves of a split proof.
+    pub fn build_from_slicer(
+        slicer: &stmt::pubenv::LeafSlicer<'_>,
+        request: &GuestRequest,
+        units: Range<usize>,
+        wanted: Option<&HashSet<Vec<u8>>>,
+    ) -> Result<Self> {
+        let pruned = slicer.prune_leaf(units, wanted)?;
+        Self::from_pruned(request, pruned)
+    }
+
+    fn from_pruned(request: &GuestRequest, pruned: stmt::pubenv::LeafPruned) -> Result<Self> {
         let mut salt = [0u8; 32];
         getrandom::getrandom(&mut salt).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
         let [_, request, export, witness]: [Vec<u8>; 4] =
@@ -675,13 +694,20 @@ pub fn check_in_process(dir: &Path, heap_limit: u64) -> Result<()> {
     precheck::end_with_parent();
     let progress = precheck::Progress::create(&dir.join(PROGRESS))?;
     heapsim::start(heap_limit);
-    // In the order the leaf guest reads them.
+    // In the order the leaf guest reads them: drop the raw export buffer before reading the
+    // witness so the precheck heap model tracks the guest's staged peak.
     let salt: [u8; 32] = std::fs::read(dir.join(SALT))?
         .try_into()
         .map_err(|_| anyhow::anyhow!("the salt must be 32 bytes"))?;
-    let request = stmt::decode_request(&std::fs::read(dir.join(REQUEST))?)?;
+    let request = {
+        let raw = std::fs::read(dir.join(REQUEST))?;
+        stmt::decode_request(&raw)?
+    };
     let export = std::fs::read(dir.join(EXPORT))?;
-    let witness = stmt::decode_leaf_witness(&std::fs::read(dir.join(WITNESS))?)?;
+    let witness = {
+        let raw = std::fs::read(dir.join(WITNESS))?;
+        stmt::decode_leaf_witness(&raw)?
+    };
     // The counters when type checking starts: what loading the leaf's export took.
     let mut ready = heapsim::Mark::default();
     let checked = stmt::check_leaf_observed(&request, &export, &witness, &salt, &mut |event| {
