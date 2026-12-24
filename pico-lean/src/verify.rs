@@ -751,4 +751,59 @@ mod tests {
         let message = f.to_string();
         assert_eq!(message.lines().count(), 2, "{message}");
     }
+
+    /// `verify` checks a proof under the program ids it was given and no other. No proof is
+    /// needed: a bundle for a program is made from its ELF, and the id is looked at before the
+    /// proof.
+    #[test]
+    #[cfg(pico_lean_embedded_elf)]
+    fn a_proof_is_checked_only_under_an_id_the_verifier_gave() {
+        use crate::vkey::{vkey_of_elf, Program};
+        use pico_vm::mle::machine::vk_bundle::{encode_vk_bundle_v3, riscv_vm_vk_for_elf};
+        let agg = Program::Agg.embedded_elf().unwrap();
+        let id = vkey_of_elf(agg).unwrap();
+        let bundle = encode_vk_bundle_v3(
+            &riscv_vm_vk_for_elf(agg).unwrap(),
+            &crate::aggtree::shipped_map().unwrap(),
+        )
+        .unwrap();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(layout::BUNDLE), &bundle).unwrap();
+        std::fs::write(d.path().join(layout::PROOF), b"not a proof").unwrap();
+        let other = format!("0x{}", "00".repeat(32));
+
+        // The bundle names the aggregator; the verifier pinned another program: exit 3, and
+        // the message names both.
+        let e = verify_compress(d.path(), std::slice::from_ref(&other), b"x").unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(
+            e.to_string().contains(&id) && e.to_string().contains(&other),
+            "{e}"
+        );
+        // Pinned, alone or beside another id: the proof itself is looked at, and refused.
+        for accepted in [vec![id.clone()], vec![other.clone(), id.clone()]] {
+            let e = verify_compress(d.path(), &accepted, b"x").unwrap_err();
+            assert_eq!(e.exit_code(), 4, "{e}");
+        }
+    }
+
+    /// A Groth16 proof names no program, so it is checked under exactly one id.
+    #[test]
+    fn groth16_takes_one_program_id() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(layout::COMMITTED), b"x").unwrap();
+        let e = run(VerifyArgs {
+            public_dir: d.path().into(),
+            challenge: d.path().join("C.lean"),
+            project: None,
+            vkeys: vec!["00".repeat(32), "01".repeat(32)],
+            groth16_vk: Some(d.path().join("vk")),
+            theorem: "Foo.t".into(),
+            checker: Checker::Nanoda,
+            env_args: Default::default(),
+        })
+        .err()
+        .expect("refused");
+        assert!(e.to_string().contains("exactly one --vkey"), "{e}");
+    }
 }
