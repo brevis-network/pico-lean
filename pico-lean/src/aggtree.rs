@@ -10,6 +10,10 @@
 //! `SDK:` marks a setting or a check the SDK makes on its own path and keeps private, written
 //! again here. This file goes when the SDK takes sub-proofs; `splitprove::prove_aggregator` is
 //! its one caller.
+//!
+//! `SDK-ENTRY-POINT:` marks, across this crate, what else waits for that entry point: search
+//! for it when the pinned Pico has one. Until then no unit test runs the tree made here, only
+//! `tests/run_split_prove.sh`, with real proofs: run it whenever the pinned revision changes.
 
 use std::{
     borrow::Borrow,

@@ -11,6 +11,10 @@ name = "pico-lean"
 path = "src/main.rs"
 
 [dependencies]
+# Before the Pico revision below is raised: the aggregator's proof is assembled from pico-vm's
+# machines in src/aggtree.rs, and no `cargo test` runs that tree. Run tests/run_split_prove.sh,
+# which does, with real proofs. What waits for the SDK to prove a run with sub-proofs itself is
+# marked SDK-ENTRY-POINT in src/.
 # Include embed/wrap for --groth16. Only that mode invokes the external gnark CLI.
 # Pico by git revision: the same commit the guest builds against (guest/Cargo.toml), so the
 # whitelist root this binary proves and verifies under is that commit's.

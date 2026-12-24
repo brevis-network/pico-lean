@@ -348,6 +348,8 @@ pub fn prove_aggregator(
 /// The aggregator's tree is built for a CPU build. A `cuda` build of Pico proves the RISC-V
 /// chunks and compress on a card, which needs device set-up the SDK does inside its own
 /// `Prover` and this path does not have; nothing of it is tried here.
+///
+/// SDK-ENTRY-POINT: this refusal goes with `aggtree`.
 pub fn refuse_gpu_build() -> Result<()> {
     ensure!(
         !cfg!(feature = "cuda"),
