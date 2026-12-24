@@ -209,7 +209,8 @@ What the cut cannot do:
 
 - A declaration that alone needs more than the guest's heap, or more global rows than one
   proof has, cannot be proved in any cut. `prove` stops with its name in
-  `out/private/split/failure.log`. Neither is decided on an estimate: the heap by the
+  `out/private/split/failure.log`; its proof has to change
+  ([When `prove` stops](../PROVING.md#6-when-prove-stops)). Neither is decided on an estimate: the heap by the
   declaration's own check under the heap model (already in the profile of step 1, which stops
   at a declaration whose check alone passes a whole heap), the rows by the emulator's count.
 - A cut and one run differ by one rule, in both directions. In a leaf a private theorem counts

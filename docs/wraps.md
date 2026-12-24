@@ -38,7 +38,9 @@ To choose the backend yourself, set exactly one of these. Docker is never chosen
   checkout cloned above (`pico-gnark-src`, at the pinned revision) and then
   `PICO_GNARK_IMAGE=pico-gnark`. pico-lean never pulls: build or `docker pull` the image yourself
   first (pin a registry image by digest). The container
-  runs without networking and mounts work files plus, for proving, the key directory.
+  runs without networking and mounts work files plus, for proving, the key directory. Two
+  exceptions: `plonk-srs` has the network, to download the Ignition SRS, and a PLONK `--setup`
+  also mounts the SRS directory, read-only.
 
 The backend handles private witness data. Use a dedicated key directory. No mode downloads keys
 or runs setup implicitly.

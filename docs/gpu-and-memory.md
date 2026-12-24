@@ -31,10 +31,11 @@ another.
 
 The build writes `libgpu_api.so` to the root of Cargo's checkout of Pico
 (`$CARGO_HOME/git/checkouts/pico-*/<short rev>/`), and the binary does not record where it or the
-CUDA libraries are. Point the loader at both before proving:
+CUDA libraries are. Point the loader at both before running any command of this build (`$C` is
+the toolkit above, or `/usr/local/cuda`):
 
 ```sh
-export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/4354494/libgpu_api.so)):$C/lib64:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/4354494/libgpu_api.so)):${C:-/usr/local/cuda}/lib64:$LD_LIBRARY_PATH
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
@@ -55,16 +56,17 @@ set, whose shape the whitelist fixes, so a CPU proof with many chunks peaks at a
 | 2^23 (default) | ~85 GiB | ~150 GiB | ~207 GiB |
 | 2^22 | ~61 GiB | ~116 GiB | ~152 GiB |
 
-(measured on a 25-chunk guest with an earlier guest build. The peak is set by the per-chunk working
-set, not the cycle count, so the figures still hold; a guest with fewer chunks than the concurrency
-peaks lower, e.g. `quick` is one chunk.) The table is for the default guest; the second guest
-peaks about 3 GiB higher on the one-chunk `quick`. The knobs:
+(measured on a 25-chunk guest. The peak is set by the per-chunk working set, not by the cycle
+count; a guest with fewer chunks than the concurrency peaks lower, e.g. `quick` is one chunk.) The table is for the default guest; the second guest peaks about 3 GiB
+higher on the one-chunk `quick`. The knobs:
 
 - `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. The default is the
-  largest N up to 4 whose peak above, plus 10 GiB, fits in detected RAM: at 2^23, 1 below
-  158 GiB, 2 below 221 GiB, 3 below 284 GiB, else 4. Lower means less memory, slower proving.
-- `--chunk-size-log2 22|23`: instructions per chunk. 2^22 peaks about 20 GiB lower but makes
-  about 1.7x as many chunks. The program id is the same for both. The
+  largest N up to 4 whose modelled peak (85 GiB, plus 63 GiB per further chunk, at 2^23; 62 plus
+  55 at 2^22), plus 10 GiB, fits in detected RAM: at 2^23, 1 below 158 GiB, 2 below 221 GiB,
+  3 below 284 GiB, else 4. Lower means less memory, slower proving.
+- `--chunk-size-log2 22|23`: instructions per chunk. 2^22 peaks about 24 GiB lower at
+  `--concurrency 1`, more at higher concurrency, but makes about 1.7x as many chunks. The
+  program id is the same for both. The
   default is 2^23, or 2^22 on a CPU build when detected RAM is under 95 GiB (one 2^23 chunk plus
   headroom). For `prove-leaf` and `aggregate` the default is the size the split was planned at.
 - `--threads N` (or `RAYON_NUM_THREADS`): prover worker threads [default: all cores]. Little
