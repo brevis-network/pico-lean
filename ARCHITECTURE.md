@@ -32,10 +32,10 @@ flowchart LR
     PE -. "must match" .-> P6
     P3["prune_for_guest<br/>pruned export + witness"] --> P4["native precheck<br/>(same check_export, child process)"]
     P4 --> P5["Pico guest<br/>check_export → commit PublicStatement"]
-    P5 --> P6["Pico prover<br/>COMPRESS (default) or Groth16 wrap"]
+    P5 --> P6["Pico prover<br/>COMPRESS (default), Groth16 or PLONK wrap"]
   end
   subgraph Verifier["Verifier machine (pico-lean verify)"]
-    V1["verify proof<br/>COMPRESS: vkey pin + verify_compress<br/>Groth16: gnark verify"] --> V3
+    V1["verify proof<br/>COMPRESS: vkey pin + verify_compress<br/>Groth16, PLONK: gnark verify"] --> V3
     V2["own Challenge.lean export<br/>+ own public env root<br/>→ PublicStatement::expected"] --> V3["committed bytes ==<br/>expected.encode() ?"]
   end
   P6 -- "public/: proof + committed.bin" --> V1
@@ -64,7 +64,7 @@ prover.
 | `guest/elf-tests/` | Tests of the single-run, leaf and aggregator ELFs: their ids, how they halt, and runs in Pico's emulator against the native checks. |
 | `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. Those listed in `proofs.tsv` also ship a proof in `proof/public/`, made by `regen-proofs.sh`. |
 | `env-roots/` | The recorded public-environment roots of the examples (`roots.json`) and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
-| `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 test, Lean fixtures and export generators. |
+| `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 and PLONK tests, Lean fixtures and export generators. |
 | `bench/` | Phase-by-phase measurement of one sample ([`bench/README.md`](bench/README.md)). |
 
 This repository is one Cargo workspace (`pico-lean`, `guest/statement`, `guest/conron` and
@@ -81,6 +81,7 @@ This repository is one Cargo workspace (`pico-lean`, `guest/statement`, `guest/c
 | `env-root` | either | Prints the public-environment root (`public::public_env`). |
 | `vkey` | either | Prints the guest program id of an ELF (`vkey::vkey_of_elf`). |
 | `decode` | either | Decodes `committed.bin` to JSON. |
+| `plonk-srs` | either | Makes the SRS directory a PLONK `--setup` reads, with the gnark backend (`plonk::build_srs`). |
 | `__precheck` | internal | Hidden. The child process the precheck runs in (`precheck::check_in_process`). |
 
 `prove`, `verify`, `statement` and `vkey` take `--checker nanoda|both` (`checker::Checker`, default
@@ -129,9 +130,20 @@ expected statement.
    checker's identity; the host has no copy of it.
 7. **Prove** with a fresh 32-byte salt from the OS RNG, in Pico whitelist mode
    (`Prover::builder(..).shipped_whitelist()`). Default: `prove_to(.., Phase::Compress)`, then a
-   self-check with `pico_verifier::verify_compress`. With `--groth16`: `prove_evm`, then gnark
-   (`groth16::Plan::prove`) and a self-check of the proof file. Either way the committed bytes
-   must equal the expected statement before anything is written to `public/`.
+   self-check with `pico_verifier::verify_compress`. With `--groth16` or `--plonk`: `prove_evm`,
+   then gnark (`wrap::Plan::prove`) and a self-check of the proof file. Either way the committed
+   bytes must equal the expected statement before anything is written to `public/`. Before a
+   PLONK wrap the backend is asked whether its prover makes zero-knowledge proofs
+   (`plonk::require_plonk`), when the run is prepared and again just before gnark is given the
+   witness.
+8. **Check what is handed over** (`Layout::require_exactly`), for a proof made in one run.
+   `public/` was empty when the run began (`Layout::require_empty_public`), each file was created
+   there, never written into an existing one (`Layout::write_public`), and it must now hold
+   exactly those files, with the bytes the run wrote. Building the Challenge runs its code on
+   the prover's machine in between, and that code can write files; whatever is in `public/` is
+   what the prover sends. The check runs once: a program left running can still write after it.
+   A proof made in several parts starts from an empty `public/` as well; its files are written
+   without this check.
 
 **In several parts** (`--split`, `split::run`). When one run of the guest does not fit (the
 precheck ends over the guest's heap, or the estimate of the run's global rows reaches past the
@@ -371,13 +383,16 @@ guest 17, and the one difference is of that kind.
 1. **Check the proof.**
    - COMPRESS: read `bundle.bin`, require its `vm_vk` digest to equal `--vkey` (exit 3; an undecodable bundle is exit 4), then
      `pico_verifier::verify_compress(bundle, proof.bin, committed.bin)` (exit 4).
-   - Groth16 (`groth16::verify`): the verifying key must come from outside `public/`. The verifier
-     builds gnark's public inputs itself, the program id in BN254 form
-     (`vkey::vkey_hash_bn254(--vkey)`) and `committed.bin`, and runs `pico-gnark -cmd verify`. A
-     proof gnark rejects, including one for another program id, is exit 4. One case is told
-     apart (`verify::verify_groth16`): when `--vkey` is the id of one of this build's guests, a
+   - Groth16 or PLONK (`wrap::Trust::verify`, to `groth16::verify` or `plonk::verify`): the
+     verifying key must come from outside `public/`. The verifier builds gnark's public inputs
+     itself, the program id in BN254 form (`vkey::vkey_hash_bn254(--vkey)`) and `committed.bin`,
+     and runs `pico-gnark -cmd verify`. A proof gnark rejects, including one for another program
+     id, is exit 4; a key the backend does not take (unreadable, the other system's, or a PLONK
+     key made from the test SRS without `--plonk-test-keys`) is exit 1. One case is told apart
+     (`verify::verify_wrapped`): when `--vkey` is the id of one of this build's guests, a
      rejected proof that verifies under the id of the other one is exit 3, as in the COMPRESS
-     path.
+     path. The wrap is chosen from all the flags that bear on it (`wrap_trust` in `main.rs`): a
+     mix of the two systems' flags is refused, never read as a request for the COMPRESS check.
    - Either way the proof is now valid for the program `--vkey` names. If that program committed
      the checker id of this build's other checker, `--vkey` and `--checker` name different
      guests, and `verify` stops with exit 1 (`verify::refuse_contradictory_arguments`).
@@ -447,12 +462,14 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 
 | File | Mode | Content |
 |---|---|---|
-| `public/committed.bin` | both | the committed `PublicStatement` bytes |
+| `public/committed.bin` | all | the committed `PublicStatement` bytes |
 | `public/proof.bin` | COMPRESS | the COMPRESS proof (`export_compress_v5`) |
 | `public/bundle.bin` | COMPRESS | the verifying-key bundle; its `vm_vk` is the program id |
 | `public/proof.data` | Groth16 | the gnark proof |
-| `public/statement.json` | both | informational JSON; never read by `verify` |
-| `private/*` | both | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700) |
+| `public/proof.plonk` | PLONK | the gnark proof (610 bytes) |
+| `public/statement.json` | all | informational JSON; never read by `verify` |
+| `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700) |
+| `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
 
 ## What is public, what is private
 
@@ -466,7 +483,66 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | | for a split: the cut, the exact number of private declarations, every leaf's record and lists |
 
 COMPRESS is not zero-knowledge: its public values reveal the chunk count and other size
-information. See the README's "Security and limitations" for what leaks.
+information. The two wraps expose two public inputs, the guest id and a digest of
+`committed.bin`, and a proof file of one size: the sizes COMPRESS reveals are private witness
+there. Neither hides that a proof exists, or how long it took. See the README's "Security and
+limitations" for what leaks.
+
+### Why the PLONK proof reveals nothing of the witness
+
+This is the basis of the zero-knowledge claim for `--plonk`. File and function names are those
+of gnark v0.14.0 and gnark-crypto v0.19.0, the versions `pico-gnark` is built with.
+
+*Claim.* For given public inputs, every witness gives the same distribution of `proof.plonk`,
+up to a statistical error below 2^-220. The file then says nothing about the private Lean
+proof beyond the public statement.
+
+*Setting.* n = 2^25 is the domain size, ω a generator of the n-th roots of unity, τ the secret
+of the SRS. A commitment to a polynomial p is [p(τ)]. The argument hands the reader p(τ) itself,
+and τ: that only makes the reader stronger, and it is why nothing below rests on BN254 or on
+how the SRS was made.
+
+1. *What the proof holds* (`Proof` in gnark's `backend/plonk/bn254/prove.go`): commitments to
+   the wires l, r, o, to the permutation polynomial z, to three parts h1, h2, h3 of the
+   quotient, and to the range checker's committed values d; the values at a point ζ of l, r, o
+   and of public circuit polynomials; z(ωζ); the value at ζ of the linearized polynomial; two
+   opening proofs.
+2. *What is redundant.* The verifier recomputes the linearized polynomial's value (`Verify` in
+   `verify.go`), and with τ known each opening proof is a quotient of values already listed. So
+   everything is a public function of twelve scalars: l, r, o at τ and at ζ; z at τ and at ωζ;
+   d, h1, h2, h3 at τ.
+3. *Where the randomness is* (all in `prove.go`). l, r and o each get a random polynomial of
+   two coefficients times Xⁿ − 1, and z one of three (`initBlindingPolynomials`,
+   `commitToPolyAndBlinding`). d gets two random entries in rows the circuit does not read
+   (`bsb22Hint`). With the statistical zero-knowledge option, two more random values are moved
+   between the parts of the quotient (`newInstance`, `h1`, `h2`, `h3`). (The two entries of d
+   enter everything below only through d(τ), so they count as one random value.)
+4. *The twelve scalars are uniform and independent, whatever the witness*, in the order the
+   prover fixes them. d(τ) is shifted by a random multiple of a Lagrange value that is not
+   zero. l(τ), r(τ), o(τ) are each shifted by a random value times τⁿ − 1. z(τ) and z(ωτ) are
+   uniform by two of z's three coefficients, and the whole quotient h(τ) is a public function
+   of the values so far plus a nonzero multiple of z(ωτ), so it is uniform too. h1(τ) and h2(τ)
+   are shifted by the two extra random values, and h3(τ), which makes the three add up to
+   h(τ), is then uniform as well. ζ is a hash of what came before; l, r, o and z each have one
+   random coefficient left, so l(ζ), r(ζ), o(ζ) and z(ωζ) are uniform given everything else. A
+   simulator that knows τ can therefore draw the twelve scalars at random and compute the rest.
+5. *Why the option is needed.* Without it h1(τ) and h2(τ) have no randomness of their own:
+   twelve scalars would rest on ten random values. `pico-gnark` passes the option on its one
+   PLONK proving call, its tests fail if that call loses the option or a second call appears,
+   and pico-lean refuses a backend that does not report it, asking again just before the
+   backend is given the witness.
+
+*Conditions.* The random values come from the operating system (`fr.Element.SetRandom` reads
+`crypto/rand`). τⁿ ≠ 1, or the blinding would vanish; `pico-gnark` refuses such an SRS. The
+circuit makes one commitment, and the 610-byte length of the proof is that of exactly one. The
+proving key holds the points of that SRS: keys made by someone else are held to the hashes in
+the README. The error bound covers ζ, τ or a hash value falling on one of a few times n
+exceptional points, with SHA-256 behaving as a random function.
+
+*Not covered.* The time taken, the module list and that a proof exists; the files, memory and
+swap of the prover's own machine; other users of that machine; and the `pico-gnark` binary
+itself, which is trusted to be what its source says.
+
 
 ## Trust assumptions
 
@@ -480,8 +556,13 @@ What a verifier relies on when it accepts:
   matches the prover's Pico revision (otherwise exit 4).
 - **For Groth16, the verifying key.** Whoever runs setup can forge proofs; `--setup` keys are for
   tests only. The key must come from a setup you trust, independently of the proof.
-- **For Groth16, the gnark backend it runs:** `PICO_GNARK_BIN` or `PICO_GNARK_IMAGE` if set, else
-  a `pico-gnark` on `PATH`, else one built from the Pico source pico-lean was built against.
+- **For Groth16 and PLONK, the gnark backend it runs:** `PICO_GNARK_BIN` or `PICO_GNARK_IMAGE` if
+  set, else a `pico-gnark` on `PATH`, else one built from the Pico source pico-lean was built
+  against.
+- **For PLONK, the SRS and the verifying key.** The key is computed from the wrap circuit and the
+  SRS of the AZTEC Ignition ceremony, so a verifier can recompute it; a proof is as sound as that
+  ceremony (one honest participant among 176) and gnark's PLONK. A key made from the unsafe test
+  SRS is accepted only with `--plonk-test-keys`, and anyone can forge proofs for it.
 - **The verifier's own Lean side.** Its toolchain and `leanexport` produce the Challenge export and
   the public environment from which the expected statement is computed.
 - **The public environment.** Its declarations are loaded without kernel checking, and their
@@ -664,7 +745,9 @@ recorded one.
 | `pico-lean/src/aggtree.rs` | the proof of a guest that claims other proofs, from `pico-vm`'s machines: deferred nodes, combine, compress |
 | `pico-lean/src/rows.rs` | Pico's limit on global rows and an estimate of a run's count |
 | `pico-lean/src/heapsim.rs` | global allocator that models the guest heap in the precheck child |
-| `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 verify |
+| `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 prove and verify; what the PLONK wrap shares is `pub(crate)` here |
+| `pico-lean/src/plonk.rs` | the PLONK wrap: SRS directory, test keys, the backend's capability check, prove and verify |
+| `pico-lean/src/wrap.rs` | the choice between the two wraps for `prove` and `verify` (`System`, `Options`, `Plan`, `Trust`) |
 | `pico-lean/src/gnark_build.rs` | default `pico-gnark`: from `PATH`, or built once from the linked Pico source and cached |
 | `pico-lean/src/vkey.rs` | program id from an ELF or a bundle, BN254 form, statement JSON |
 | `pico-lean/src/layout.rs` | the `public/` and `private/` directories |
@@ -832,6 +915,8 @@ gives only the second guest a new id leaves them valid.
   small examples (natively; needs the `test-faults` build); the rules are in the CLI's unit tests
   (`split::tests`, `cutter::tests`). See "Split proofs" in the matrix.
 - **Groth16:** `tests/run_groth16.sh` (slow; builds `pico-gnark` unless a backend is set).
+- **PLONK:** `tests/run_plonk.sh` (slow; the same backend; makes the unsafe test SRS and keys
+  from it).
 - **Recorded roots:** `python3 env-roots/check.py` recomputes every root in
   `env-roots/roots.json` from a clean copy of its project. It needs a `pico-lean` installed from
   this checkout, elan and network access, and takes about 14 minutes and 9 GB of disk (`--core`:

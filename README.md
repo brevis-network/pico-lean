@@ -34,8 +34,8 @@ flowchart LR
 
 By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` checks it.
 **COMPRESS provides no zero-knowledge guarantee.** Both parties can opt into the
-[Groth16 wrap](#optional-groth16-wrap) with gnark. Read
-[Security and limitations](#security-and-limitations) before relying on either mode.
+[Groth16 wrap](#optional-groth16-wrap) or the [PLONK wrap](#optional-plonk-wrap) with gnark. Read
+[Security and limitations](#security-and-limitations) before relying on any mode.
 
 > Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
 
@@ -55,7 +55,7 @@ To verify a proof, starting with the example proofs shipped in this repository, 
    checks every private declaration, public ones are loaded by Merkle proof without re-checking,
    the theorem's statement digest and the axiom whitelist (`propext`, `Classical.choice`,
    `Quot.sound`) are enforced, and a `PublicStatement` is committed. The prover produces a
-   COMPRESS proof by default or a Groth16 proof with `--groth16`.
+   COMPRESS proof by default, a Groth16 proof with `--groth16`, or a PLONK proof with `--plonk`.
 3. The verifier runs `pico-lean verify`. It pins the guest program id, verifies the selected proof,
    recomputes the whole expected `PublicStatement` from **their own** `Challenge.lean` and **their
    own** export of the public environment, and requires the committed bytes to be exactly that.
@@ -428,9 +428,9 @@ Steps, in order:
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
    proved.
 5. Draw a fresh 32-byte salt from the OS RNG and prove in Pico whitelist mode. By default,
-   stop at COMPRESS and check the result with `verify_compress`. With `--groth16`, continue
-   through wrap and check the final gnark proof. Both modes check the committed statement
-   against the challenge before writing public files.
+   stop at COMPRESS and check the result with `verify_compress`. With `--groth16` or `--plonk`,
+   continue through wrap and check the final gnark proof. Every mode checks the committed
+   statement against the challenge before writing public files.
 
 `--execute-only` stops after running the guest once, without proving. It writes
 `out/public/committed.bin` and `statement.json` even when the statement does not match the
@@ -445,6 +445,17 @@ out/private/   exports, guest input, lake/precheck/prove logs          <- never 
 ```
 
 `statement.json` is informational; `verify` ignores it.
+
+`prove` writes into an empty `public/` (after removing the files of an earlier run). A proof made
+in one run never writes into a file that is already there, and before it tells you to hand the
+directory over it checks that `public/` holds exactly the files above, with the bytes it wrote,
+and nothing else: building the Challenge runs its code on your machine, and that code could have
+written there. The check is made once, at the end: it does not see what a program still running
+writes afterwards. If `prove` ends with an error, do not send the directory as it is. One such
+error leaves a finished proof: other files beside the run's own in `public/`, which a file manager
+can leave too. Its message names them, says that the run's files are complete, and says how to
+finish. A proof made in several parts starts from an empty `public/` too; its files are not held
+to the check at the end.
 
 The guest's own stdout/stderr goes to `out/private/prove.log`, not the terminal. `private/` holds
 your proof in clear: keep it or delete it, but never share it. The salt of an unsplit run is not
@@ -486,8 +497,8 @@ leaves can be proved one at a time and in any order. A leaf is proved only with 
 global rows, taken at the chunk size it is proved with and within the limit of one proof
 (`prove-leaf --execute-only` counts again; `--uncounted` proves a leaf that has no count). Before the aggregator is proved, each
 stored leaf proof is held to what the aggregator will claim: a missing, stale or foreign file
-is refused in seconds, by leaf. Not in this version: `--groth16` for a proof made in several
-parts. A build with `cuda` proves the leaves (`prove-leaf --gpu`) and not the aggregator, which
+is refused in seconds, by leaf. Not in this version: `--groth16` or `--plonk` for a proof made in
+several parts. A build with `cuda` proves the leaves (`prove-leaf --gpu`) and not the aggregator, which
 a build without `cuda` proves from the same files.
 
 - `--split auto`: one run when the precheck passes within the guest's heap and even the high
@@ -591,7 +602,7 @@ What the cut cannot do:
 
 ### Optional Groth16 wrap
 
-Only `--groth16` runs [gnark](https://github.com/brevis-network/pico/tree/88ae199c9d32494f54891139645dc21a36092590/gnark), from the pinned Pico revision.
+Only `--groth16`, `--plonk` and `plonk-srs` run [gnark](https://github.com/brevis-network/pico/tree/88ae199c9d32494f54891139645dc21a36092590/gnark), from the pinned Pico revision.
 The default commands require no Go installation, Docker daemon, image or Groth16 keys. A CPU build can run the whole flow.
 The CLI selects one Pico v3.3 entry point before proving. The default calls
 `Prover::prove_to` with `Phase::Compress`. With `--groth16`, `Prover::prove_evm` takes the
@@ -661,7 +672,7 @@ Send only `public/`, containing `proof.data`, `committed.bin` and the informatio
 `statement.json`. The wrap files live in a temporary directory under `private/` and gnark's
 proving log stays there. The verifier constructs its own gnark inputs from the pinned guest
 id and committed bytes, verifies the proof, then checks those bytes against its own Lean
-statement. Neither mode falls back to the other.
+statement. No mode falls back to another.
 
 The slow test uses separate prover and verifier projects. It creates disposable keys by
 default or reuses the key directory passed as its first argument. To test Docker from the
@@ -674,6 +685,111 @@ PICO_GNARK_IMAGE=pico-gnark tests/run_groth16.sh
 The test checks valid and tampered proofs. In Docker mode it also checks that the CLI
 exits with code 1 if the image is missing, even for a valid proof. Set `PL` to the path
 of the `pico-lean` binary if it is outside `PATH`.
+
+### Optional PLONK wrap
+
+`--plonk` runs the same wrap circuit through gnark's PLONK (KZG, BN254) instead of Groth16.
+The gnark backend is chosen as for the [Groth16 wrap](#optional-groth16-wrap), and the staging
+and the verifier's inputs are the same; `--groth16` and `--plonk` exclude each other, on both
+sides. Before it proves or verifies, pico-lean asks the backend whether it has the PLONK wrap
+with its zero-knowledge option (`pico-gnark -cmd capabilities`) and stops if it does not: a
+`pico-gnark` found on `PATH`, or one you set, may be older than the pinned Pico.
+
+What differs from the Groth16 wrap is where the keys come from:
+
+- **No setup of its own.** A Groth16 key needs a trusted setup for this one circuit, and this
+  project has none. A PLONK key is computed from the circuit and a public structured reference
+  string, here that of the AZTEC Ignition ceremony (2019, 176 participants). The setup samples
+  nothing, so it gives everyone the same keys, and a verifier can recompute the verifying key
+  instead of trusting whoever sends it.
+- **Soundness rests on the ceremony** having had one honest participant, and on BN254 as with
+  Groth16: about 100 bits, not post-quantum.
+
+Both wraps are meant to hide your proof; what that rests on for PLONK is in
+[Security and limitations](#security-and-limitations).
+
+**The SRS**, once per machine:
+
+```sh
+pico-lean plonk-srs "$HOME/pico-plonk-srs"
+```
+
+It downloads the first seven files of the ceremony's sealed transcript (2.3 GB), refuses anything
+but the pinned files, and writes an SRS of 2.1 GB; the downloads under `transcripts/` can be
+deleted afterwards. What that establishes, and what it does not, is in
+[Pico's gnark README](https://github.com/brevis-network/pico/tree/88ae199c9d32494f54891139645dc21a36092590/gnark#the-ignition-srs). Keep the directory writable by you alone:
+pico-lean refuses one owned by another user or writable by everyone.
+
+**Prove and verify**, in `examples/quick`:
+
+```sh
+VK=$(pico-lean vkey)
+KEYS="$PWD/out-plonk-keys"
+pico-lean prove MyProof.lean --challenge Challenge.lean --theorem Quick.eq_chain \
+  --out out --plonk --keys "$KEYS" --setup --srs "$HOME/pico-plonk-srs"
+pico-lean verify out/public --challenge Challenge.lean --theorem Quick.eq_chain \
+  --vkey "$VK" --plonk --plonk-vk "$KEYS/vk"
+```
+
+`--setup` writes `pk`, `vk`, `ccs` and `manifest.json` into a new `--keys` directory; omit it
+(and `--srs`) afterwards. The wrap circuit is the same for every program under one Pico
+whitelist, so one key directory serves every theorem. On reuse the CLI checks, before proving,
+that the manifest is a PLONK one for Pico's shipped whitelist; gnark then holds the circuit, the
+key files and their SRS to the manifest.
+
+Send only `public/`: `proof.plonk`, `committed.bin` and the informational `statement.json`.
+
+`--plonk` wraps a proof made in one run, of either guest: with `--checker both` the commands are
+the same, with that guest's `--vkey` and `--checker both` on both sides, and one key directory
+serves both guests. `verify --plonk` takes exactly one `--vkey`, since the proof file names no
+program. A proof that takes several parts is not wrapped in this version: with `--split`,
+`--plonk` stops before any proof is made, as `--groth16` does.
+
+**The verifier's key.** `--plonk-vk` must come from outside the proof directory. Since the
+setup is deterministic, the verifier can make it: run one `--plonk --setup` proof (of `quick`,
+say) from their own SRS directory and use the `vk` it writes. For the pinned Pico's whitelist
+and the Ignition SRS, the three key files have these SHA-256, which `manifest.json` records
+(with `circuit_sha256` `85e705d7104e0064c945685515418b8e832bee10fb07d3889b689d950326a303`):
+
+```
+vk   8f56c1a9cf5fd2274bde19f3988be9702ac69d31157e4f1d35030502a109c361
+pk   b4a432efc19208d685bf939d1c2c1af54b12b41ee6c2b35e71a419e4acab56d4
+ccs  e018b9650e58d9471a33c7685a5f7f970d280afbc700bd517c6dddee2d6ed9d6
+```
+
+A key directory taken from someone else is held to these, or made again. Keep `--vkey` (the
+guest program id) pinned independently as well.
+
+**Test keys.** `pico-lean plonk-srs DIR --unsafe-test` makes an SRS whose secret is public,
+without network. Keys set up from it are marked `test_only` in their manifest, anyone can forge
+proofs for them, and `verify` does not take their verifying key (exit 1) unless it is given
+`--plonk-test-keys`, which it then says on every run. `tests/run_plonk.sh` is the slow test on
+such keys (it needs about 5 GB under `TMPDIR` and 82 GiB of RAM); pass it an existing key
+directory to exercise reuse. Like the Groth16 test it runs with the Docker backend when
+`PICO_GNARK_IMAGE` is set, and then also checks that a missing image is exit 1.
+
+**Cost**, beside the Pico proof through wrap, on a 192-core EPYC 9R14 (the first two rows at 96
+threads, the others at 64):
+
+| | Groth16 | PLONK |
+|---|---|---|
+| gnark's prover alone | 9 s, 12 GiB | 85 s, 55 to 69 GiB |
+| the whole gnark run | 1 min | 2 min 17 s |
+| keys on disk | 2.3 GB | 2.8 GB |
+| SRS, once | none | Ignition: about 10 min, 16 GiB. Test SRS: 1.5 min, 15 GiB |
+| setup, once | 6 min, 14 GiB (with one trial proof) | 3 min, 32 GiB |
+| proof | 937 bytes | 610 bytes |
+| verify (gnark) | milliseconds | milliseconds |
+
+gnark's PLONK prover runs after the Pico proof, in a process of its own, and is usually the
+peak of the run: on a CPU proof of `quick` the two processes held 67 to 82 GiB together at
+that point (gnark 55 to 69 GiB, the most in a run that also made the keys, and pico-lean
+13 GiB), and a GPU proof needs far less of the host until then. `prove` warns when the host has
+less than 82 GiB of RAM.
+
+The circuit has 32,300,279 PLONK constraints, 96.3% of the 2^25 domain the SRS is built for.
+A wrap circuit that grows by 3.9% needs a 2^26 domain, an SRS for it, and about twice the
+time and memory.
 
 ### GPU proving
 
@@ -749,6 +865,10 @@ When RAM is below the peak for the chosen settings, `prove` warns that the run w
 `prove` prints the settings it chose before proving. `MEMORY_POOL_SIZE` and the GPU event pool
 affect CUDA builds only.
 
+These are the peaks of the Pico proof. `--plonk` adds one after it: gnark's PLONK prover needs
+55 to 69 GiB of host memory, in GPU builds too, and `prove` warns when the host has less than
+82 GiB (see [Optional PLONK wrap](#optional-plonk-wrap)).
+
 For CPU proving on Linux, `cargo install --locked --path pico-lean --features jemalloc`
 builds the CLI with jemalloc in place of the default system allocator. It can reduce peak
 resident memory across chunks at the cost of longer proving times. The precheck still models
@@ -773,6 +893,7 @@ Other commands:
 | `pico-lean env-root Challenge.lean [--public-module M]...` | the public-environment root |
 | `pico-lean vkey [--elf path \| --checker both]` | the guest program id |
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
+| `pico-lean plonk-srs DIR [--unsafe-test]` | gnark's progress, while it makes the SRS directory a PLONK `--setup` reads |
 
 ## Security and limitations
 
@@ -790,10 +911,31 @@ RISC-V cells, but there is no argument that nothing can be extracted from it. It
   `prove` mixes a fresh 32-byte salt into the guest input to prevent this (by design; not tested).
 - **Proving time**, to whoever watches you prove.
 
-**Groth16 mode.** The intended hiding layer is the [outer proof](#optional-groth16-wrap).
-Sharing the intermediate STARK, witness or private logs defeats that separation. The statement,
-guest id and any observed proving time remain visible. This PoC has no production setup or
-independent privacy audit.
+**Groth16 and PLONK modes.** The intended hiding layer is the outer proof
+([Groth16](#optional-groth16-wrap) or [PLONK](#optional-plonk-wrap)). Its public inputs are the
+guest id and a digest of `committed.bin`: the chunk count and the other sizes COMPRESS reveals
+are not among them, and the proof file has one size whatever was proved. Sharing the
+intermediate STARK, witness or private logs defeats that separation. This PoC has no production
+Groth16 setup and no independent privacy audit.
+
+- *What hides.* For PLONK, gnark's blinding of every polynomial it commits to, with its
+  statistical zero-knowledge option, and the operating system's random source: the distribution
+  of `proof.plonk` depends on the public statement alone, up to a negligible statistical error.
+  The argument is in
+  [ARCHITECTURE.md](ARCHITECTURE.md#why-the-plonk-proof-reveals-nothing-of-the-witness). It does
+  not rest on BN254 or on the ceremony: someone who breaks either can forge a proof, but learns
+  nothing from an old `proof.plonk`. It does rest on the `pico-gnark` that ran: the one built
+  from the pinned Pico always passes the option, and pico-lean refuses a backend that does not
+  report it, asking before it proves and again just before it runs gnark.
+- *What does not hide.* That a proof exists, and how long it took. A verifier who knows when
+  you were given the Challenge sees the delay until your answer, and the files' modification
+  times: they bound your proving time and with it the size of your proof. If that matters,
+  reset the times (`touch -t 200001010000 out/public out/public/*`) and answer after a fixed
+  delay. The statement, the guest id and the `--public-module` list are public by design.
+- *Soundness.* Both proofs are over BN254: about 100 bits, and not post-quantum. A Groth16
+  proof is as sound as the setup behind its key. A PLONK proof is as sound as the Ignition
+  ceremony (one honest participant among 176) and gnark's PLONK, and a verifier who accepts
+  test keys (`--plonk-test-keys`) accepts proofs anyone can forge.
 
 **What a verified proof means.** "Some Lean export, every private declaration of which is accepted
 by **nanoda_lib at commit 7aa17cf** (plus the patch in `guest/vendor/PATCHES.md`), proves a theorem
@@ -840,8 +982,8 @@ Lean version/githash line is the prover's claim; the format the verifier expects
 verifier's own export).
 
 **Rejection means no proof.** When the guest rejects (type error, unknown axiom, wrong statement,
-bad Merkle path) it panics and exits non-zero. Both proving modes fail. Only accept the selected
-COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
+bad Merkle path) it panics and exits non-zero. Every proving mode fails. Only accept the selected
+COMPRESS, Groth16 or PLONK proof. Pico's raw RISC-V proofs do not check the exit code.
 
 **Other limits.**
 
@@ -898,8 +1040,9 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   multiplication needs over 5 GiB under the guest's allocator; the precheck now rejects it in
   seconds (in the guest it ran out of heap after about 30 minutes).
 - Pin the exact Pico revision. COMPRESS verification checks the whitelist shipped with the
-  verifier. Groth16 verification uses the whitelist bound into the circuit behind the trusted
-  `--groth16-vk`. The verifier must independently select the key for the intended circuit.
+  verifier. Groth16 and PLONK verification use the whitelist bound into the circuit behind the
+  trusted `--groth16-vk` or `--plonk-vk`. The verifier must independently select the key for the
+  intended circuit.
 
 ## License
 

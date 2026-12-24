@@ -209,7 +209,8 @@ Everything it prints before the JSON is the theorem's type, from your own files.
 out implicit arguments and does not expand definitions: what was proved is what your
 `Challenge.lean` and its local modules say. `verify` reads `proof.bin`, `bundle.bin` and
 `committed.bin` from the directory; `statement.json` is informational and never read. For a
-Groth16 proof see the README's [Optional Groth16 wrap](README.md#optional-groth16-wrap).
+Groth16 proof see the README's [Optional Groth16 wrap](README.md#optional-groth16-wrap), and for a
+PLONK proof its [Optional PLONK wrap](README.md#optional-plonk-wrap).
 
 A proof made with `--checker both` is for the second guest program, in which con-ron and nanoda
 must both accept (README, [Two checkers](README.md#two-checkers)). Verify it with
@@ -266,10 +267,10 @@ statements (exit 5). Only exit 0 is an acceptance.
 
 | Exit | Output starts with | Meaning | What to do |
 |---|---|---|---|
-| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; `--theorem` is not in your Challenge (`declaration … not found`); or, for Groth16, the backend could not run or read its key | Fix what the message names and run again |
+| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; or, for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, another proof system's, or a PLONK test key without `--plonk-test-keys`) | Fix what the message names and run again |
 | 2 | `error:`, then a usage line, or `[possible values: nanoda, both]` for `--checker` | A required argument is missing or unknown, or `--checker` has an unknown value | Fix the command line |
-| 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than your `--vkey`; for Groth16, the proof verifies under the id of the other `--checker`'s guest | Check the id you pinned. If it is right, the proof was made by another program: reject it |
-| 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16, also a proof for another program id, unless that id is the other `--checker`'s guest (exit 3) | Have the directory sent again; check that both sides built the same commit |
+| 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than your `--vkey`; for Groth16 or PLONK, the proof verifies under the id of the other `--checker`'s guest | Check the id you pinned. If it is right, the proof was made by another program: reject it |
+| 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16 or PLONK, also a proof for another program id, unless that id is the other `--checker`'s guest (exit 3) | Have the directory sent again; check that both sides built the same commit |
 | 5 | `REJECTED: the proof is valid but proves a different statement:` | A real proof of something else. The lines that follow name each field that differs | See below |
 
 Fields named at exit 5:
