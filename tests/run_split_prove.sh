@@ -3,7 +3,7 @@
 # (proved)"): a split proof of examples/quick and its verification, the two steps as commands of
 # their own, and the refusal of leaf proofs the aggregator does not claim. Slow: every case that
 # proves takes minutes on a CPU host, about an hour in all on 64 threads.
-# Prints one line per case: <id> <PASS|FAIL> <note>. Exit status 1 if any case fails.
+# Prints one line per case: <id> <PASS|FAIL|SKIP> <note>. Exit status 1 if any case fails.
 #
 # Each wrong leaf proof is given to `aggregate` twice: with pico-lean's own comparison of the
 # aggregator's claims with the leaf proofs (it must be refused at once, by leaf), and with that
@@ -33,6 +33,7 @@ record() { # id ok note
   if [[ $2 != 1 ]]; then verdict=FAIL; FAILS=$((FAILS + 1)); fi
   printf '%-12s %-5s %s\n' "$1" "$verdict" "$3"
 }
+skip() { printf '%-12s %-5s %s\n' "$1" SKIP "$2"; } # id note
 say() { echo "---- $* ($(date -u +%H:%M:%S))"; }
 
 rm -rf "$W/quick"; cp -r "$HERE/../examples/quick" "$W/quick"
@@ -157,14 +158,22 @@ UNCHECKED=(--fault split-unchecked:own)
 ROOT='stopped at \[root verify\]'
 
 say "refusals with pico-lean's own checks: at once, by leaf"
-[[ -n $OTHER ]] && refuse SR1 'leaf 1 of 2.*proof of another program' --fault "leaf-root:1=$OTHER"
+if [[ -n $OTHER ]]; then
+  refuse SR1 'leaf 1 of 2.*proof of another program' --fault "leaf-root:1=$OTHER"
+else
+  skip SR1 "no OTHER_PROGRAM: a leaf proof of another program is not tried"
+fi
 refuse SR2 'leaf 1 of 2.*committed another record' --fault "leaf-root:1=$B/$L1/root.v3"
 refuse SR3 'leaf 1 of 2.*is the proof of leaf 2' --fault leaf-roots-swap:1,2
 refuse SR4 'claims 2 leaf proof\(s\) and 1 are given' --fault leaf-root-drop:2
 refuse SR5 'leaf 1 of 2.*committed another record' --fault "leaf-root:1=$C/$L1/root.v3"
 
 say "the same without them: the aggregator's tree is proved and its root must not verify"
-[[ -n $OTHER ]] && refuse SR1:proved "$ROOT" --fault "leaf-root:1=$OTHER" "${UNCHECKED[@]}"
+if [[ -n $OTHER ]]; then
+  refuse SR1:proved "$ROOT" --fault "leaf-root:1=$OTHER" "${UNCHECKED[@]}"
+else
+  skip SR1:proved "no OTHER_PROGRAM"
+fi
 refuse SR2:proved "$ROOT" --fault "leaf-root:1=$B/$L1/root.v3" "${UNCHECKED[@]}"
 refuse SR3:proved "$ROOT" --fault leaf-roots-swap:1,2 "${UNCHECKED[@]}"
 refuse SR4:proved "$ROOT" --fault leaf-root-drop:2 "${UNCHECKED[@]}"

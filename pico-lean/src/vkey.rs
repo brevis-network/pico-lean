@@ -262,6 +262,18 @@ mod tests {
     }
 
     /// The eight words of a printed id.
+    /// Without the guest ELFs the tests of the program ids below are not compiled. This one
+    /// then shows as ignored, with the reason, so that a run without them cannot be taken for
+    /// a run with them.
+    #[test]
+    #[cfg(not(all(
+        pico_lean_embedded_elf,
+        pico_lean_embedded_elf_leaf,
+        pico_lean_embedded_elf_agg
+    )))]
+    #[ignore = "built without the guest ELFs: the tests of the program ids are not compiled"]
+    fn the_program_id_tests_need_the_guest_elfs() {}
+
     #[cfg(all(
         pico_lean_embedded_elf,
         pico_lean_embedded_elf_leaf,
