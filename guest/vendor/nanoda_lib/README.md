@@ -1,6 +1,7 @@
 > Vendored copy of [nanoda_lib](https://github.com/ammkrn/nanoda_lib) at `7aa17cf`, modified for
-> pico-lean: `src/env.rs` and `src/parser.rs` are changed and `src/parser/binary.rs` is new. See
-> `../PATCHES.md` for the changes. Licensed under Apache-2.0 (`LICENSE`), as upstream.
+> pico-lean: the type checker's traversals and the representation of terms are rewritten, the
+> parser has a binary front end (`src/parser/binary.rs`, new), and `src/lookup.rs` is new.
+> `../PATCHES.md` describes every change. Licensed under Apache-2.0 (`LICENSE`), as upstream.
 
 # About
 

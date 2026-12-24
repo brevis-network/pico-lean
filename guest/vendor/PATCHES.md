@@ -3,7 +3,7 @@
 ## nanoda_lib
 
 Upstream https://github.com/ammkrn/nanoda_lib at `7aa17cf6d5aca6a298db935f5a317076db2d1e25` (0.4.33),
-copied without `.git`, `target/` and `test_resources/`.
+copied without `.git`, `.github/`, `.gitignore`, `Cargo.lock`, `target/` and `test_resources/`.
 
 The copy differs from upstream in six ways. `NANODA_PATCH` in the statement crate, which enters
 the checker ids, names four of them, in this order: `pub-inductive-fields-v1` (the first below),
@@ -48,18 +48,21 @@ A fourth change, the largest, rewrites how the checker walks its terms and how i
 (`iterative-compact-dag-v1`). Against upstream, `src/tc.rs` has 2,318 lines added and 1,017
 removed, `src/expr.rs` 948 and 331, `src/level.rs` 330 and 136.
 
-- *No recursion in the type checker.* `infer`, `whnf`, `def_eq` and the functions they call in
-  `src/tc.rs` are entry points of one loop, `TypeChecker::eval`, over a `Vec` of `TcFrame` values
-  on the heap (`eval_stack`). A call pushes a frame; a function that waits for the result of
-  another leaves a continuation frame and takes the result as a `TcRet`. What the recursive
-  functions kept in their locals is written out as state types (`InferAppState`, `InferPiState`,
-  `InferLambdaState`, `InferProjState`, `DefEqBinderState`, `DefEqBodyState`, `LazyDeltaState`,
-  `WhnfRecState`). So the depth of a term no longer decides the depth of the native stack in
-  these functions.
-- *Explicit stacks elsewhere.* Instantiation, abstraction and universe substitution in
-  `src/expr.rs` (`inst_aux`, `abstr_aux`, `abstr_aux_levels`, `subst_aux`), the level functions
-  of `src/level.rs` (`simplify`, `subst_level`, `is_never_zero`, `collect_params_aux` and two
-  more) and two traversals of `src/inductive.rs` walk a `Vec` in place of the native stack.
+- *One loop in place of the type checker's recursion.* The entry points of `src/tc.rs`
+  (`infer`, `whnf`, `whnf_no_unfolding`, `def_eq`, `try_reduce_nat`, `infer_then_whnf`,
+  `infer_sort_of`) each start the same loop, `TypeChecker::eval`, over a `Vec` of `TcFrame`
+  values on the heap (`eval_stack`). Where upstream's function calls another and waits, the
+  loop pushes a frame for the call and a continuation frame, and the continuation takes the
+  result as a `TcRet`. What the recursive functions kept in their locals is written out as
+  state types (`InferAppState`, `InferPiState`, `InferLambdaState`, `InferProjState`,
+  `DefEqBinderState`, `DefEqBodyState`, `LazyDeltaState`, `WhnfRecState`). On these paths the
+  depth of a term no longer decides the depth of the native stack.
+- *Explicit stacks elsewhere.* These walk a `Vec` in place of the native stack: in
+  `src/expr.rs`, instantiation, abstraction, universe substitution and the searches (`inst_aux`,
+  `abstr_aux`, `abstr_aux_levels`, `subst_aux`, `find_e`, `find_const`, `collect_uparams`); in
+  `src/level.rs`, `simplify`, `subst_level`, `level_has_param`, `all_uparams_defined`,
+  `is_never_zero` and `collect_params_aux`; in `src/inductive.rs`, `replace_all_nested` and
+  `restore_replace`. `concat_name` in `src/name.rs` is a loop.
 - *Smaller expressions.* An `Expr` no longer stores its 64-bit hash; it is 20 bytes, which a
   compile-time assertion in `src/expr.rs` holds. A projection's index is a `u32`, the flags of a
   `let` are one byte (`SubExprFlags`), and a node records whether it mentions a universe
