@@ -27,7 +27,8 @@ pub use checker::{
 };
 pub use checker::{
     check_export_binary, check_export_binary_raw_witness, check_leaf, check_leaf_with,
-    check_parsed_export_raw_witness, CheckEvent, Class, LeafChecked, LeafOptions,
+    check_parsed_export_raw_witness, check_parsed_leaf_raw_witness,
+    check_parsed_leaf_raw_witness_with, CheckEvent, Class, LeafChecked, LeafOptions,
     LEAF_SEALS_CHECKED_THEOREMS,
 };
 pub use merkle::{EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof, PublicEnvTree};

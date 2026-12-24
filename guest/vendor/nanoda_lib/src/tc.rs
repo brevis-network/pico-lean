@@ -1,6 +1,6 @@
 use crate::env::ReducibilityHint;
 use crate::env::{ConstructorData, Declar, DeclarInfo, Env, InductiveData, RecRule};
-use crate::expr::{AppArgs, BinderStyle, Expr};
+use crate::expr::{AppArgs, BinderStyle, Expr, InlineLevels};
 use crate::util::{
     nat_div, nat_gcd, nat_land, nat_lor, nat_mod, nat_shl, nat_shr, nat_sub, nat_xor, ExportFile,
     ExprPtr, LevelPtr, LevelsPtr, NamePtr, SortedPair, TcCache, TcCtx,
@@ -60,6 +60,12 @@ pub struct TypeChecker<'x, 't, 'p> {
     pub(crate) tc_cache: TcCache<'t>,
     pub(crate) declar_info: Option<DeclarInfo<'t>>,
     eval_stack: Vec<TcFrame<'t>>,
+    free_app: Vec<Box<InferAppState<'t>>>,
+    free_lam: Vec<Box<InferLambdaState<'t>>>,
+    free_pi: Vec<Box<InferPiState<'t>>>,
+    free_binder: Vec<Box<DefEqBinderState<'t>>>,
+    free_lazy_delta: Vec<Box<LazyDeltaState<'t>>>,
+    free_defeq_body: Vec<Box<DefEqBodyState<'t>>>,
 }
 
 enum TcRet<'t> {
@@ -91,8 +97,8 @@ enum WhnfRecPhase<'t> {
 
 struct InferAppState<'t> {
     fun: ExprPtr<'t>,
-    args: Vec<ExprPtr<'t>>,
-    ctx: Vec<ExprPtr<'t>>,
+    args: AppArgs<'t>,
+    ctx: AppArgs<'t>,
     flag: InferFlag,
     phase: InferAppPhase<'t>,
 }
@@ -106,7 +112,7 @@ enum InferAppPhase<'t> {
 
 struct InferLambdaState<'t> {
     cursor: ExprPtr<'t>,
-    locals: Vec<ExprPtr<'t>>,
+    locals: AppArgs<'t>,
     start_pos: u16,
     flag: InferFlag,
     pending_binder: Option<(NamePtr<'t>, BinderStyle, ExprPtr<'t>)>,
@@ -114,8 +120,8 @@ struct InferLambdaState<'t> {
 
 struct InferPiState<'t> {
     cursor: ExprPtr<'t>,
-    universes: Vec<LevelPtr<'t>>,
-    locals: Vec<ExprPtr<'t>>,
+    universes: InlineLevels<'t>,
+    locals: AppArgs<'t>,
     c0: u16,
     flag: InferFlag,
     pending_binder: Option<(NamePtr<'t>, BinderStyle, ExprPtr<'t>)>,
@@ -148,7 +154,7 @@ enum InferProjPhase<'t> {
 struct DefEqBinderState<'t> {
     x: ExprPtr<'t>,
     y: ExprPtr<'t>,
-    locals: Vec<ExprPtr<'t>>,
+    locals: AppArgs<'t>,
     pending_local: Option<(NamePtr<'t>, BinderStyle, ExprPtr<'t>)>,
 }
 
@@ -275,7 +281,7 @@ enum TcFrame<'t> {
     ContNatBinAfterRhs { x_whnf: ExprPtr<'t>, op: NatBinOp },
     ContReduceProjCoreAfterStr { ty_name: NamePtr<'t>, idx: usize },
 
-    ContWhnfNoUnfoldTrail(Vec<ExprPtr<'t>>),
+    ContWhnfNoUnfoldTrail(AppArgs<'t>),
     ContWhnfProjAfterStruct {
         orig_e: ExprPtr<'t>,
         e_fun: ExprPtr<'t>,
@@ -293,7 +299,7 @@ enum TcFrame<'t> {
         rest_idx: usize,
         cheap_proj: bool,
     },
-    ContWhnfRec(Box<WhnfRecState<'t>>),
+    ContWhnfRec(WhnfRecState<'t>),
 
     ContInferCache { e: ExprPtr<'t>, flag: InferFlag },
     ContInferApp(Box<InferAppState<'t>>),
@@ -355,7 +361,9 @@ fn push_whnf_trail<'t>(stack: &mut Vec<TcFrame<'t>>, e: ExprPtr<'t>, cheap_proj:
         if let Some(TcFrame::ContWhnfNoUnfoldTrail(trail)) = stack.last_mut() {
             trail.push(e);
         } else {
-            stack.push(TcFrame::ContWhnfNoUnfoldTrail(vec![e]));
+            let mut trail = AppArgs::new();
+            trail.push(e);
+            stack.push(TcFrame::ContWhnfNoUnfoldTrail(trail));
         }
     }
 }
@@ -492,6 +500,144 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             tc_cache: TcCache::new(),
             declar_info,
             eval_stack: Vec::new(),
+            free_app: Vec::new(),
+            free_lam: Vec::new(),
+            free_pi: Vec::new(),
+            free_binder: Vec::new(),
+            free_lazy_delta: Vec::new(),
+            free_defeq_body: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn alloc_app_state(
+        &mut self,
+        fun: ExprPtr<'t>,
+        args: AppArgs<'t>,
+        flag: InferFlag,
+    ) -> Box<InferAppState<'t>> {
+        if let Some(mut b) = self.free_app.pop() {
+            b.fun = fun;
+            b.args = args;
+            b.ctx.clear();
+            b.flag = flag;
+            b.phase = InferAppPhase::InferFun;
+            b
+        } else {
+            Box::new(InferAppState {
+                fun,
+                args,
+                ctx: AppArgs::new(),
+                flag,
+                phase: InferAppPhase::InferFun,
+            })
+        }
+    }
+
+    #[inline]
+    fn alloc_lam_state(
+        &mut self,
+        cursor: ExprPtr<'t>,
+        start_pos: u16,
+        flag: InferFlag,
+    ) -> Box<InferLambdaState<'t>> {
+        if let Some(mut b) = self.free_lam.pop() {
+            b.cursor = cursor;
+            b.locals.clear();
+            b.start_pos = start_pos;
+            b.flag = flag;
+            b.pending_binder = None;
+            b
+        } else {
+            Box::new(InferLambdaState {
+                cursor,
+                locals: AppArgs::new(),
+                start_pos,
+                flag,
+                pending_binder: None,
+            })
+        }
+    }
+
+    #[inline]
+    fn alloc_pi_state(
+        &mut self,
+        cursor: ExprPtr<'t>,
+        c0: u16,
+        flag: InferFlag,
+    ) -> Box<InferPiState<'t>> {
+        if let Some(mut b) = self.free_pi.pop() {
+            b.cursor = cursor;
+            b.universes.clear();
+            b.locals.clear();
+            b.c0 = c0;
+            b.flag = flag;
+            b.pending_binder = None;
+            b
+        } else {
+            Box::new(InferPiState {
+                cursor,
+                universes: InlineLevels::new(),
+                locals: AppArgs::new(),
+                c0,
+                flag,
+                pending_binder: None,
+            })
+        }
+    }
+
+    #[inline]
+    fn alloc_binder_state(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Box<DefEqBinderState<'t>> {
+        if let Some(mut b) = self.free_binder.pop() {
+            b.x = x;
+            b.y = y;
+            b.locals.clear();
+            b.pending_local = None;
+            b
+        } else {
+            Box::new(DefEqBinderState {
+                x,
+                y,
+                locals: AppArgs::new(),
+                pending_local: None,
+            })
+        }
+    }
+
+    #[inline]
+    fn alloc_lazy_delta_state(
+        &mut self,
+        x: ExprPtr<'t>,
+        y: ExprPtr<'t>,
+        phase: LazyDeltaPhase<'t>,
+    ) -> Box<LazyDeltaState<'t>> {
+        if let Some(mut b) = self.free_lazy_delta.pop() {
+            b.x = x;
+            b.y = y;
+            b.phase = phase;
+            b
+        } else {
+            Box::new(LazyDeltaState { x, y, phase })
+        }
+    }
+
+    #[inline]
+    fn alloc_defeq_body_state(
+        &mut self,
+        x_n: ExprPtr<'t>,
+        y_n: ExprPtr<'t>,
+    ) -> Box<DefEqBodyState<'t>> {
+        if let Some(mut b) = self.free_defeq_body.pop() {
+            b.x_n = x_n;
+            b.y_n = y_n;
+            b.phase = DefEqBodyPhase::ProofIrrelInferX;
+            b
+        } else {
+            Box::new(DefEqBodyState {
+                x_n,
+                y_n,
+                phase: DefEqBodyPhase::ProofIrrelInferX,
+            })
         }
     }
 
@@ -501,7 +647,12 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         assert!(self.ctx.no_dupes_all_params(info.uparams));
         {
             let used_levels = self.ctx.collect_uparams(info.ty);
-            let declar_uparams = self.ctx.read_levels(info.uparams).iter().copied().collect::<FxHashSet<_>>();
+            let declar_uparams = self
+                .ctx
+                .read_levels_slice(info.uparams)
+                .iter()
+                .copied()
+                .collect::<FxHashSet<_>>();
             assert!(used_levels.is_subset(&declar_uparams));
         }
         assert!(!self.ctx.has_fvars(info.ty));
@@ -523,7 +674,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     fn infer_const(&mut self, c_name: NamePtr<'t>, c_uparams: LevelsPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
         if let Some(declar_info) = self.env.get_declar(&c_name).map(|x| x.info()).cloned() {
             if let (Check, Some(this_declar_info)) = (flag, self.declar_info) {
-                for c_uparam in self.ctx.read_levels(c_uparams).iter().copied() {
+                let slice = self.ctx.read_levels_slice(c_uparams);
+                for &c_uparam in slice {
                     assert!(self.ctx.all_uparams_defined(c_uparam, this_declar_info.uparams))
                 }
             }
@@ -703,7 +855,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let (fun, args) = self.ctx.unfold_apps(e);
         let (name, levels) = self.ctx.try_const_info(fun)?;
         let (def_uparams, def_value) = self.env.get_declar_val(&name)?;
-        if self.ctx.read_levels(levels).len() == self.ctx.read_levels(def_uparams).len() {
+        if self.ctx.read_levels_slice(levels).len() == self.ctx.read_levels_slice(def_uparams).len() {
             let def_val = self.ctx.subst_expr_levels(def_value, def_uparams, levels);
             Some(self.ctx.foldl_apps(def_val, args.into_iter()))
         } else {
@@ -1069,6 +1221,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                                 _ => panic!(),
                             }
                         }
+                        self.free_lam.push(state);
                         ret = Some(TcRet::Expr(abstrd));
                     }
                     TcFrame::ContInferPi(mut state) => {
@@ -1085,6 +1238,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                             self.ctx.replace_dbj_level(local);
                         }
                         assert_eq!(state.c0, self.ctx.dbj_level_counter);
+                        self.free_pi.push(state);
                         ret = Some(TcRet::Expr(self.ctx.mk_sort(infd)));
                     }
                     TcFrame::ContInferLetAfterSort { binder_type, val: let_val, body, flag } => {
@@ -1116,6 +1270,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                             self.drive_def_eq_binder(&mut stack, state);
                         } else {
                             self.ctx.dbj_level_counter -= u16::try_from(state.locals.len()).unwrap();
+                            state.locals.clear();
+                            self.free_binder.push(state);
                             ret = Some(TcRet::Bool(false));
                         }
                     }
@@ -1241,12 +1397,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     }
 
                     TcFrame::CallDefEqBinder(x, y) => {
-                        let state = Box::new(DefEqBinderState {
-                            x,
-                            y,
-                            locals: Vec::new(),
-                            pending_local: None,
-                        });
+                        let state = self.alloc_binder_state(x, y);
                         self.drive_def_eq_binder(&mut stack, state);
                     }
 
@@ -1360,25 +1511,25 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         if let Some(&major0) = args.get(rec.major_idx()) {
                             let is_k = rec.is_k;
                             if is_k {
-                                let state = Box::new(WhnfRecState {
+                                let state = WhnfRecState {
                                     orig_e: e,
                                     const_name: name,
                                     const_levels: levels,
                                     cheap_proj,
                                     major: major0,
                                     phase: WhnfRecPhase::KInferMajorTy,
-                                });
+                                };
                                 stack.push(TcFrame::ContWhnfRec(state));
                                 stack.push(TcFrame::CallInferThenWhnf(major0, InferOnly));
                             } else {
-                                let state = Box::new(WhnfRecState {
+                                let state = WhnfRecState {
                                     orig_e: e,
                                     const_name: name,
                                     const_levels: levels,
                                     cheap_proj,
                                     major: major0,
                                     phase: WhnfRecPhase::WhnfMajor,
-                                });
+                                };
                                 stack.push(TcFrame::ContWhnfRec(state));
                                 stack.push(TcFrame::CallWhnf(major0));
                             }
@@ -1437,7 +1588,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         &mut self,
         stack: &mut Vec<TcFrame<'t>>,
         ret: &mut Option<TcRet<'t>>,
-        mut state: Box<WhnfRecState<'t>>,
+        mut state: WhnfRecState<'t>,
         val: TcRet<'t>,
     ) {
         match state.phase {
@@ -1484,7 +1635,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 match self.ctx.read_expr(major_whnf) {
                     NatLit { ptr, .. } => {
                         state.major = self.ctx.nat_lit_to_constructor(ptr).unwrap_or(major_whnf);
-                        self.finish_whnf_rec(stack, ret, *state);
+                        self.finish_whnf_rec(stack, ret, state);
                     }
                     StringLit { ptr, .. } => {
                         if let Some(s) = self.ctx.str_lit_to_constructor(ptr) {
@@ -1492,14 +1643,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                             stack.push(TcFrame::ContWhnfRec(state));
                             stack.push(TcFrame::CallWhnf(s));
                         } else {
-                            self.finish_whnf_rec(stack, ret, *state);
+                            self.finish_whnf_rec(stack, ret, state);
                         }
                     }
                     _ => {
                         let rec = self.env.get_recursor(&state.const_name).unwrap();
                         let ind_name = self.ctx.get_major_induct(rec).unwrap();
                         if (!self.env.can_be_struct(&ind_name)) || self.is_ctor_app(major_whnf).is_some() {
-                            self.finish_whnf_rec(stack, ret, *state);
+                            self.finish_whnf_rec(stack, ret, state);
                         } else {
                             state.phase = WhnfRecPhase::EtaInferType { ind_name };
                             stack.push(TcFrame::ContWhnfRec(state));
@@ -1511,7 +1662,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             WhnfRecPhase::StrLitWhnf => {
                 let TcRet::Expr(s_whnf) = val else { unreachable!() };
                 state.major = s_whnf;
-                self.finish_whnf_rec(stack, ret, *state);
+                self.finish_whnf_rec(stack, ret, state);
             }
             WhnfRecPhase::EtaInferType { ind_name } => {
                 let TcRet::Expr(e_type) = val else { unreachable!() };
@@ -1522,7 +1673,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         stack.push(TcFrame::ContWhnfRec(state));
                         stack.push(TcFrame::CallInferSortOf(e_type, InferOnly, "expected a sort"));
                     }
-                    _ => self.finish_whnf_rec(stack, ret, *state),
+                    _ => self.finish_whnf_rec(stack, ret, state),
                 }
             }
             WhnfRecPhase::EtaMayBeProp { e_type } => {
@@ -1530,7 +1681,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 if !self.ctx.may_be_prop(level) {
                     state.major = self.expand_eta_struct_aux(e_type, state.major).unwrap_or(state.major);
                 }
-                self.finish_whnf_rec(stack, ret, *state);
+                self.finish_whnf_rec(stack, ret, state);
             }
         }
     }
@@ -1586,38 +1737,21 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             }
             App { .. } => {
                 stack.push(TcFrame::ContInferCache { e, flag });
-                let (fun, args) = self.ctx.unfold_apps_stack(e);
-                let state = Box::new(InferAppState {
-                    fun,
-                    args,
-                    ctx: Vec::new(),
-                    flag,
-                    phase: InferAppPhase::InferFun,
-                });
+                let (fun, args) = self.ctx.unfold_apps_stack_args(e);
+                let state = self.alloc_app_state(fun, args, flag);
                 stack.push(TcFrame::ContInferApp(state));
                 stack.push(TcFrame::CallInfer(fun, flag));
             }
             Lambda { .. } => {
                 stack.push(TcFrame::ContInferCache { e, flag });
-                let state = Box::new(InferLambdaState {
-                    cursor: e,
-                    locals: Vec::new(),
-                    start_pos: self.ctx.dbj_level_counter,
-                    flag,
-                    pending_binder: None,
-                });
+                let start_pos = self.ctx.dbj_level_counter;
+                let state = self.alloc_lam_state(e, start_pos, flag);
                 self.drive_infer_lambda(stack, state);
             }
             Pi { .. } => {
                 stack.push(TcFrame::ContInferCache { e, flag });
-                let state = Box::new(InferPiState {
-                    cursor: e,
-                    universes: Vec::new(),
-                    locals: Vec::new(),
-                    c0: self.ctx.dbj_level_counter,
-                    flag,
-                    pending_binder: None,
-                });
+                let c0 = self.ctx.dbj_level_counter;
+                let state = self.alloc_pi_state(e, c0, flag);
                 self.drive_infer_pi(stack, state);
             }
             Let { binder_type, val, body, .. } => {
@@ -1692,6 +1826,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             }
         }
         *ret = Some(TcRet::Expr(self.ctx.inst(state.fun, state.ctx.as_slice())));
+        state.args.clear();
+        state.ctx.clear();
+        self.free_app.push(state);
     }
 
     fn resume_infer_app(
@@ -1933,6 +2070,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             let x = self.ctx.inst(state.x, state.locals.as_slice());
             let y = self.ctx.inst(state.y, state.locals.as_slice());
             let num_locals = u16::try_from(state.locals.len()).unwrap();
+            state.locals.clear();
+            self.free_binder.push(state);
             stack.push(TcFrame::ContDefEqBinderCleanup { num_locals });
             stack.push(TcFrame::CallDefEq(x, y));
         }
@@ -1964,20 +2103,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         // 2. Remainder of `delta_try_nat(x, y)`
         if (!self.ctx.has_fvars(x) && !self.ctx.has_fvars(y)) || self.ctx.eager_mode {
             if self.can_try_reduce_nat(x) {
-                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
-                    x,
-                    y,
-                    phase: LazyDeltaPhase::TryNatX,
-                })));
+                let s = self.alloc_lazy_delta_state(x, y, LazyDeltaPhase::TryNatX);
+                stack.push(TcFrame::ContLazyDelta(s));
                 stack.push(TcFrame::CallTryReduceNat(x));
                 return;
             }
             if self.can_try_reduce_nat(y) {
-                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
-                    x,
-                    y,
-                    phase: LazyDeltaPhase::TryNatY,
-                })));
+                let s = self.alloc_lazy_delta_state(x, y, LazyDeltaPhase::TryNatY);
+                stack.push(TcFrame::ContLazyDelta(s));
                 stack.push(TcFrame::CallTryReduceNat(y));
                 return;
             }
@@ -2000,56 +2133,38 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             }
             (Some(..), None) => {
                 if matches!(self.ctx.read_expr(self.ctx.unfold_apps_fun(y)), Proj { .. }) {
-                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
-                        x,
-                        y,
-                        phase: LazyDeltaPhase::UnfoldProjY,
-                    })));
+                    let s = self.alloc_lazy_delta_state(x, y, LazyDeltaPhase::UnfoldProjY);
+                    stack.push(TcFrame::ContLazyDelta(s));
                     stack.push(TcFrame::CallWhnfNoUnfold { e: y, cheap_proj: false });
                 } else {
                     let ux = self.unfold_def(x).unwrap();
-                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
-                        x,
-                        y,
-                        phase: LazyDeltaPhase::DeltaXOnly,
-                    })));
+                    let s = self.alloc_lazy_delta_state(x, y, LazyDeltaPhase::DeltaXOnly);
+                    stack.push(TcFrame::ContLazyDelta(s));
                     stack.push(TcFrame::CallWhnfNoUnfold { e: ux, cheap_proj: true });
                 }
             }
             (None, Some(..)) => {
                 if matches!(self.ctx.read_expr(self.ctx.unfold_apps_fun(x)), Proj { .. }) {
-                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
-                        x,
-                        y,
-                        phase: LazyDeltaPhase::UnfoldProjX,
-                    })));
+                    let s = self.alloc_lazy_delta_state(x, y, LazyDeltaPhase::UnfoldProjX);
+                    stack.push(TcFrame::ContLazyDelta(s));
                     stack.push(TcFrame::CallWhnfNoUnfold { e: x, cheap_proj: false });
                 } else {
                     let uy = self.unfold_def(y).unwrap();
-                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
-                        x,
-                        y,
-                        phase: LazyDeltaPhase::DeltaYOnly,
-                    })));
+                    let s = self.alloc_lazy_delta_state(x, y, LazyDeltaPhase::DeltaYOnly);
+                    stack.push(TcFrame::ContLazyDelta(s));
                     stack.push(TcFrame::CallWhnfNoUnfold { e: uy, cheap_proj: true });
                 }
             }
             (Some((_, l_hint)), Some((_, r_hint))) if l_hint.is_lt(&r_hint) => {
                 let uy = self.unfold_def(y).unwrap();
-                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
-                    x,
-                    y,
-                    phase: LazyDeltaPhase::DeltaYOnly,
-                })));
+                let s = self.alloc_lazy_delta_state(x, y, LazyDeltaPhase::DeltaYOnly);
+                stack.push(TcFrame::ContLazyDelta(s));
                 stack.push(TcFrame::CallWhnfNoUnfold { e: uy, cheap_proj: true });
             }
             (Some((_, l_hint)), Some((_, r_hint))) if r_hint.is_lt(&l_hint) => {
                 let ux = self.unfold_def(x).unwrap();
-                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
-                    x,
-                    y,
-                    phase: LazyDeltaPhase::DeltaXOnly,
-                })));
+                let s = self.alloc_lazy_delta_state(x, y, LazyDeltaPhase::DeltaXOnly);
+                stack.push(TcFrame::ContLazyDelta(s));
                 stack.push(TcFrame::CallWhnfNoUnfold { e: ux, cheap_proj: true });
             }
             (Some((x_name, l_hint)), Some((y_name, r_hint))) => {
@@ -2065,16 +2180,17 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         (Const { levels: l_levels, .. }, Const { levels: r_levels, .. }) => {
                             if l_args.len() == r_args.len() {
                                 if let (Some(ax), Some(ay)) = (l_args.pop(), r_args.pop()) {
-                                    stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
+                                    let s = self.alloc_lazy_delta_state(
                                         x,
                                         y,
-                                        phase: LazyDeltaPhase::CongrArgs {
+                                        LazyDeltaPhase::CongrArgs {
                                             l_levels,
                                             r_levels,
                                             l_args,
                                             r_args,
                                         },
-                                    })));
+                                    );
+                                    stack.push(TcFrame::ContLazyDelta(s));
                                     stack.push(TcFrame::CallDefEq(ax, ay));
                                     return;
                                 } else if self.ctx.eq_antisymm_many(l_levels, r_levels) {
@@ -2091,11 +2207,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     }
                 }
                 let ux = self.unfold_def(x).unwrap();
-                stack.push(TcFrame::ContLazyDelta(Box::new(LazyDeltaState {
-                    x,
-                    y,
-                    phase: LazyDeltaPhase::DeltaBothWaitX,
-                })));
+                let s = self.alloc_lazy_delta_state(x, y, LazyDeltaPhase::DeltaBothWaitX);
+                stack.push(TcFrame::ContLazyDelta(s));
                 stack.push(TcFrame::CallWhnfNoUnfold { e: ux, cheap_proj: true });
             }
         }
@@ -2129,30 +2242,38 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             LazyDeltaPhase::TryNatX => {
                 let TcRet::OptExpr(opt_x) = val else { unreachable!() };
                 if let Some(xprime) = opt_x {
+                    let sy = state.y;
+                    self.free_lazy_delta.push(state);
                     stack.push(TcFrame::ContBoolToDelta);
-                    stack.push(TcFrame::CallDefEq(xprime, state.y));
+                    stack.push(TcFrame::CallDefEq(xprime, sy));
                 } else if self.can_try_reduce_nat(state.y) {
                     let y = state.y;
                     state.phase = LazyDeltaPhase::TryNatY;
                     stack.push(TcFrame::ContLazyDelta(state));
                     stack.push(TcFrame::CallTryReduceNat(y));
                 } else {
-                    self.step_lazy_delta_defs(stack, ret, state.x, state.y);
+                    let (sx, sy) = (state.x, state.y);
+                    self.free_lazy_delta.push(state);
+                    self.step_lazy_delta_defs(stack, ret, sx, sy);
                 }
             }
             LazyDeltaPhase::TryNatY => {
                 let TcRet::OptExpr(opt_y) = val else { unreachable!() };
+                let (sx, sy) = (state.x, state.y);
+                self.free_lazy_delta.push(state);
                 if let Some(yprime) = opt_y {
                     stack.push(TcFrame::ContBoolToDelta);
-                    stack.push(TcFrame::CallDefEq(state.x, yprime));
+                    stack.push(TcFrame::CallDefEq(sx, yprime));
                 } else {
-                    self.step_lazy_delta_defs(stack, ret, state.x, state.y);
+                    self.step_lazy_delta_defs(stack, ret, sx, sy);
                 }
             }
             LazyDeltaPhase::UnfoldProjY => {
                 let TcRet::Expr(yprime) = val else { unreachable!() };
                 if yprime != state.y {
-                    self.finish_lazy_delta_step(stack, ret, state.x, yprime);
+                    let sx = state.x;
+                    self.free_lazy_delta.push(state);
+                    self.finish_lazy_delta_step(stack, ret, sx, yprime);
                 } else {
                     let ux = self.unfold_def(state.x).unwrap();
                     state.phase = LazyDeltaPhase::DeltaXOnly;
@@ -2163,7 +2284,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             LazyDeltaPhase::UnfoldProjX => {
                 let TcRet::Expr(xprime) = val else { unreachable!() };
                 if xprime != state.x {
-                    self.finish_lazy_delta_step(stack, ret, xprime, state.y);
+                    let sy = state.y;
+                    self.free_lazy_delta.push(state);
+                    self.finish_lazy_delta_step(stack, ret, xprime, sy);
                 } else {
                     let uy = self.unfold_def(state.y).unwrap();
                     state.phase = LazyDeltaPhase::DeltaYOnly;
@@ -2173,11 +2296,15 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             }
             LazyDeltaPhase::DeltaXOnly => {
                 let TcRet::Expr(x_d) = val else { unreachable!() };
-                self.finish_lazy_delta_step(stack, ret, x_d, state.y);
+                let sy = state.y;
+                self.free_lazy_delta.push(state);
+                self.finish_lazy_delta_step(stack, ret, x_d, sy);
             }
             LazyDeltaPhase::DeltaYOnly => {
                 let TcRet::Expr(y_d) = val else { unreachable!() };
-                self.finish_lazy_delta_step(stack, ret, state.x, y_d);
+                let sx = state.x;
+                self.free_lazy_delta.push(state);
+                self.finish_lazy_delta_step(stack, ret, sx, y_d);
             }
             LazyDeltaPhase::CongrArgs { l_levels, r_levels, l_args, r_args } => {
                 let TcRet::Bool(arg_eq) = val else { unreachable!() };
@@ -2191,6 +2318,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     stack.push(TcFrame::ContLazyDelta(state));
                     stack.push(TcFrame::CallDefEq(ax, ay));
                 } else if self.ctx.eq_antisymm_many(*l_levels, *r_levels) {
+                    state.phase = LazyDeltaPhase::TryNatX;
+                    self.free_lazy_delta.push(state);
                     *ret = Some(TcRet::Delta(FoundEqResult(true)));
                 } else {
                     self.failure_cache_insert(state.x, state.y);
@@ -2210,7 +2339,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             }
             LazyDeltaPhase::DeltaBothWaitY => {
                 let TcRet::Expr(y_d) = val else { unreachable!() };
-                self.finish_lazy_delta_step(stack, ret, state.x, y_d);
+                let sx = state.x;
+                self.free_lazy_delta.push(state);
+                self.finish_lazy_delta_step(stack, ret, sx, y_d);
             }
         }
     }
@@ -2231,11 +2362,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             stack.push(TcFrame::CallDefEqBinder(x_n, y_n));
         } else {
             stack.push(TcFrame::ContDefEqCacheFinish { x: orig_x, y: orig_y, eager });
-            let body = Box::new(DefEqBodyState {
-                x_n,
-                y_n,
-                phase: DefEqBodyPhase::ProofIrrelInferX,
-            });
+            let body = self.alloc_defeq_body_state(x_n, y_n);
             stack.push(TcFrame::ContDefEqBody(body));
             stack.push(TcFrame::CallInfer(x_n, InferOnly));
         }
@@ -2426,16 +2553,21 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             }
             DefEqBodyPhase::ProofIrrelInferY { l_type } => {
                 let TcRet::Expr(r_type) = val else { unreachable!() };
+                self.free_defeq_body.push(state);
                 stack.push(TcFrame::CallDefEq(l_type, r_type));
             }
             DefEqBodyPhase::LazyDelta => {
                 let TcRet::Delta(dr) = val else { unreachable!() };
                 match dr {
-                    FoundEqResult(short) => *ret = Some(TcRet::Bool(short)),
+                    FoundEqResult(short) => {
+                        self.free_defeq_body.push(state);
+                        *ret = Some(TcRet::Bool(short));
+                    }
                     Exhausted(x_n, y_n) => {
                         state.x_n = x_n;
                         state.y_n = y_n;
                         if self.def_eq_const(x_n, y_n) {
+                            self.free_defeq_body.push(state);
                             *ret = Some(TcRet::Bool(true));
                         } else if let (
                             Local { id: x_id, binder_type: tx, .. },
@@ -2458,6 +2590,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             DefEqBodyPhase::AfterLocalEq => {
                 let TcRet::Bool(eq) = val else { unreachable!() };
                 if eq {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(true));
                 } else {
                     self.try_def_eq_proj_or_whnf(stack, state);
@@ -2466,7 +2599,10 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             DefEqBodyPhase::ProjLazyDelta { ty_name, idx } => {
                 let TcRet::Delta(dr) = val else { unreachable!() };
                 match dr {
-                    FoundEqResult(true) => *ret = Some(TcRet::Bool(true)),
+                    FoundEqResult(true) => {
+                        self.free_defeq_body.push(state);
+                        *ret = Some(TcRet::Bool(true));
+                    }
                     FoundEqResult(false) => self.start_def_eq_full_whnf(stack, state),
                     Exhausted(sx, sy) => {
                         state.phase = DefEqBodyPhase::ProjCoreLhs { ty_name, idx, sx, sy };
@@ -2494,6 +2630,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             DefEqBodyPhase::AfterProjEq => {
                 let TcRet::Bool(eq) = val else { unreachable!() };
                 if eq {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(true));
                 } else {
                     self.start_def_eq_full_whnf(stack, state);
@@ -2510,7 +2647,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 let TcRet::Expr(y_n) = val else { unreachable!() };
                 state.y_n = y_n;
                 if state.x_n != xn0 || state.y_n != yn0 {
-                    stack.push(TcFrame::CallDefEq(state.x_n, state.y_n));
+                    let (nx, ny) = (state.x_n, state.y_n);
+                    self.free_defeq_body.push(state);
+                    stack.push(TcFrame::CallDefEq(nx, ny));
                 } else {
                     self.start_def_eq_fallbacks(stack, state);
                 }
@@ -2534,6 +2673,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             DefEqBodyPhase::AppFun => {
                 let TcRet::Bool(eq) = val else { unreachable!() };
                 if eq {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(true));
                 } else {
                     self.start_eta_expansion_1(stack, state);
@@ -2556,6 +2696,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             DefEqBodyPhase::Eta1DefEq => {
                 let TcRet::Bool(eq) = val else { unreachable!() };
                 if eq {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(true));
                 } else {
                     self.start_eta_expansion_2(stack, state);
@@ -2578,6 +2719,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             DefEqBodyPhase::Eta2DefEq => {
                 let TcRet::Bool(eq) = val else { unreachable!() };
                 if eq {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(true));
                 } else {
                     self.start_eta_struct_1(stack, state);
@@ -2620,6 +2762,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     stack.push(TcFrame::ContDefEqBody(state));
                     stack.push(TcFrame::CallDefEq(proj, rhs));
                 } else {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(true));
                 }
             }
@@ -2660,6 +2803,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     stack.push(TcFrame::ContDefEqBody(state));
                     stack.push(TcFrame::CallDefEq(proj, rhs));
                 } else {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(true));
                 }
             }
@@ -2673,6 +2817,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             DefEqBodyPhase::StrLit1DefEq => {
                 let TcRet::Bool(eq) = val else { unreachable!() };
                 if eq {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(true));
                 } else {
                     self.start_str_lit_2(stack, state);
@@ -2688,6 +2833,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             DefEqBodyPhase::StrLit2DefEq => {
                 let TcRet::Bool(eq) = val else { unreachable!() };
                 if eq {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(true));
                 } else {
                     self.start_def_eq_unit(stack, state);
@@ -2707,11 +2853,13 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     stack.push(TcFrame::ContDefEqBody(state));
                     stack.push(TcFrame::CallInfer(y_n, InferOnly));
                 } else {
+                    self.free_defeq_body.push(state);
                     *ret = Some(TcRet::Bool(false));
                 }
             }
             DefEqBodyPhase::UnitInferYTy { x_ty } => {
                 let TcRet::Expr(y_type) = val else { unreachable!() };
+                self.free_defeq_body.push(state);
                 stack.push(TcFrame::CallDefEq(x_ty, y_type));
             }
         }

@@ -198,15 +198,14 @@ pub fn wanted(job: &Job<'_>, units: &Range<usize>) -> Option<HashSet<Vec<u8>>> {
     Some(wanted)
 }
 
-fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<Ran, Failure> {
+fn run_one(
+    job: &Job<'_>,
+    slicer: &stmt::pubenv::LeafSlicer<'_>,
+    runner: &dyn Runner,
+    units: &Range<usize>,
+) -> Result<Ran, Failure> {
     let build = |wanted: Option<&HashSet<Vec<u8>>>| {
-        LeafInput::build(
-            job.guest_export,
-            job.tree,
-            job.request,
-            units.clone(),
-            wanted,
-        )
+        LeafInput::build_from_slicer(slicer, job.request, units.clone(), wanted)
     };
     let wanted = wanted(job, units);
     let mut input = build(wanted.as_ref())?;
@@ -271,6 +270,7 @@ pub const MOST_LEAVES_AT_ONCE: usize = 8;
 /// that was not started has no result.
 fn run_pending(
     job: &Job<'_>,
+    slicer: &stmt::pubenv::LeafSlicer<'_>,
     runner: &dyn Runner,
     slots: &[Slot],
     pending: &[usize],
@@ -293,7 +293,7 @@ fn run_pending(
                     *next - 1
                 };
                 let Some(&slot) = pending.get(k) else { break };
-                let ran = run_one(job, runner, &slots[slot].units);
+                let ran = run_one(job, slicer, runner, &slots[slot].units);
                 let ends_the_run = match &ran {
                     Ok(ran) => matches!(
                         ran.outcome,
@@ -335,6 +335,8 @@ fn max_rounds(units: usize) -> usize {
 /// theorem counts as an axiom from then on in the single run and in every leaf alike, so
 /// whether a proof is accepted does not depend on where it is cut, and no other cut would pass.
 pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Checked, Failure> {
+    let slicer =
+        stmt::pubenv::LeafSlicer::new(job.guest_export, job.tree).map_err(anyhow::Error::from)?;
     let mut slots: Vec<Slot> = cut
         .into_iter()
         .map(|l| Slot {
@@ -358,7 +360,7 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
         if pending.is_empty() {
             break;
         }
-        let ran = run_pending(job, runner, &slots, &pending);
+        let ran = run_pending(job, &slicer, runner, &slots, &pending);
         // From the last leaf to the first, so that cutting one in two moves no leaf that is
         // still to be looked at.
         for (&i, result) in pending.iter().zip(ran).rev() {

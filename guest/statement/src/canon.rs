@@ -15,6 +15,7 @@ use nanoda_lib::{
     name::Name,
     util::{Config, ExportFile, ExprPtr, LevelPtr, LevelsPtr, NamePtr, TcCtx},
 };
+use sha2::{Digest, Sha256};
 
 use crate::{sha256, AxiomSpec, DetMap, DetSet, Digest32, Error, NEVER_ADMITTED};
 
@@ -541,6 +542,8 @@ pub(crate) struct Canon<'c, 't, 'p> {
     ctx: &'c TcCtx<'t, 'p>,
     names: DetMap<NamePtr<'t>, Vec<u8>>,
     exprs: DetMap<ExprPtr<'t>, Digest32>,
+    name_chain: Vec<NamePtr<'t>>,
+    level_stack: Vec<LevelPtr<'t>>,
 }
 
 impl<'c, 't, 'p> Canon<'c, 't, 'p> {
@@ -549,39 +552,30 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
             ctx,
             names: DetMap::default(),
             exprs: DetMap::default(),
+            name_chain: Vec::with_capacity(16),
+            level_stack: Vec::with_capacity(8),
+        }
+    }
+
+    fn ensure_name_key(&mut self, n: NamePtr<'t>) {
+        if !self.names.contains_key(&n) {
+            let mut out = Vec::new();
+            append_name_key(self.ctx, n, &mut self.name_chain, &mut out);
+            self.names.insert(n, out);
         }
     }
 
     /// Injective name encoding: the components from the root, each tagged (Str 1, Num 2) and
     /// length-prefixed. [`name_key_of_str`] reads `display` back to this key.
     fn name_key(&mut self, n: NamePtr<'t>) -> Vec<u8> {
-        if let Some(k) = self.names.get(&n) {
-            return k.clone();
-        }
-        let mut comps = Vec::new();
-        let mut cur = n;
-        loop {
-            match self.ctx.read_name(cur) {
-                Name::Anon => break,
-                Name::Str(pfx, s, _) => {
-                    let s = self.ctx.read_string(s).as_bytes();
-                    let mut c = vec![1u8];
-                    c.extend_from_slice(&(s.len() as u32).to_be_bytes());
-                    c.extend_from_slice(s);
-                    comps.push(c);
-                    cur = pfx;
-                }
-                Name::Num(pfx, i, _) => {
-                    let mut c = vec![2u8];
-                    c.extend_from_slice(&i.to_be_bytes());
-                    comps.push(c);
-                    cur = pfx;
-                }
-            }
-        }
-        let out: Vec<u8> = comps.into_iter().rev().flatten().collect();
-        self.names.insert(n, out.clone());
-        out
+        self.ensure_name_key(n);
+        self.names[&n].clone()
+    }
+
+    #[inline]
+    fn put_name_key(&mut self, n: NamePtr<'t>, out: &mut Vec<u8>) {
+        self.ensure_name_key(n);
+        put_bytes(out, &self.names[&n]);
     }
 
     fn display(&self, n: NamePtr<'t>) -> String {
@@ -611,38 +605,39 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
     }
 
     fn level(&mut self, l: LevelPtr<'t>, out: &mut Vec<u8>) {
-        let mut stack = vec![l];
-        while let Some(cur) = stack.pop() {
+        self.level_stack.clear();
+        self.level_stack.push(l);
+        while let Some(cur) = self.level_stack.pop() {
             match self.ctx.read_level(cur) {
                 Level::Zero => out.push(0),
                 Level::Succ(a, _) => {
                     out.push(1);
-                    stack.push(a);
+                    self.level_stack.push(a);
                 }
                 Level::Max(a, b, _) => {
                     out.push(2);
-                    stack.push(b);
-                    stack.push(a);
+                    self.level_stack.push(b);
+                    self.level_stack.push(a);
                 }
                 Level::IMax(a, b, _) => {
                     out.push(3);
-                    stack.push(b);
-                    stack.push(a);
+                    self.level_stack.push(b);
+                    self.level_stack.push(a);
                 }
                 Level::Param(n, _) => {
                     out.push(4);
-                    let k = self.name_key(n);
-                    put_bytes(out, &k);
+                    self.put_name_key(n, out);
                 }
             }
         }
     }
 
     fn levels(&mut self, ls: LevelsPtr<'t>, out: &mut Vec<u8>) {
-        let ls = self.ctx.read_levels(ls);
-        out.extend_from_slice(&(ls.len() as u64).to_le_bytes());
-        for l in ls.iter() {
-            self.level(*l, out);
+        let slice = self.ctx.read_levels_slice(ls);
+        out.extend_from_slice(&(slice.len() as u64).to_le_bytes());
+        for i in 0..slice.len() {
+            let l = self.ctx.read_levels_slice(ls)[i];
+            self.level(l, out);
         }
     }
 
@@ -653,6 +648,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
         }
         let mut stack = vec![(root, false)];
         let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(DOMAIN_EXPR);
         while let Some((e, ready)) = stack.pop() {
             if self.exprs.contains_key(&e) {
                 continue;
@@ -697,7 +693,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 continue;
             }
             let d = |s: &Self, p: ExprPtr<'t>| s.exprs[&p];
-            buf.clear();
+            buf.truncate(DOMAIN_EXPR.len());
             match node {
                 Expr::Var { dbj_idx, .. } => {
                     buf.push(0);
@@ -709,8 +705,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 }
                 Expr::Const { name, levels, .. } => {
                     buf.push(2);
-                    let k = self.name_key(name);
-                    put_bytes(&mut buf, &k);
+                    self.put_name_key(name, &mut buf);
                     self.levels(levels, &mut buf);
                 }
                 Expr::App { fun, arg, .. } => {
@@ -752,8 +747,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                     ..
                 } => {
                     buf.push(7);
-                    let k = self.name_key(ty_name);
-                    put_bytes(&mut buf, &k);
+                    self.put_name_key(ty_name, &mut buf);
                     buf.extend_from_slice(&(idx as u64).to_le_bytes());
                     buf.extend_from_slice(&d(self, structure));
                 }
@@ -773,7 +767,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                     return Err(Error::Encoding("free variable in export".into()))
                 }
             }
-            let h = sha256(&[DOMAIN_EXPR, &buf]);
+            let h: Digest32 = Sha256::digest(&buf).into();
             self.exprs.insert(e, h);
         }
         Ok(self.exprs[&root])
@@ -782,8 +776,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
     fn names_list(&mut self, ns: &[NamePtr<'t>], out: &mut Vec<u8>) {
         out.extend_from_slice(&(ns.len() as u64).to_le_bytes());
         for n in ns {
-            let k = self.name_key(*n);
-            put_bytes(out, &k);
+            self.put_name_key(*n, out);
         }
     }
 
@@ -839,8 +832,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 self.names_list(&i.all_ctor_names, &mut buf);
             }
             Declar::Constructor(k) => {
-                let ind = self.name_key(k.inductive_name);
-                put_bytes(&mut buf, &ind);
+                self.put_name_key(k.inductive_name, &mut buf);
                 buf.extend_from_slice(&k.ctor_idx.to_le_bytes());
                 buf.extend_from_slice(&k.num_params.to_le_bytes());
                 buf.extend_from_slice(&k.num_fields.to_le_bytes());
@@ -853,8 +845,7 @@ impl<'c, 't, 'p> Canon<'c, 't, 'p> {
                 buf.push(r.is_k as u8);
                 buf.extend_from_slice(&(r.rec_rules.len() as u64).to_le_bytes());
                 for rule in r.rec_rules.iter() {
-                    let c = self.name_key(rule.ctor_name);
-                    put_bytes(&mut buf, &c);
+                    self.put_name_key(rule.ctor_name, &mut buf);
                     buf.extend_from_slice(&rule.ctor_telescope_size_wo_params.to_le_bytes());
                     let v = self.expr(rule.val)?;
                     buf.extend_from_slice(&v);

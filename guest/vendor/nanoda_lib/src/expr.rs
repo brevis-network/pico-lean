@@ -189,7 +189,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
             return true;
         }
         crate::util::reset_scratch_set(&mut self.expr_cache.alpha_eq_visited);
-        let mut todo = vec![(x, y)];
+        let mut todo = std::mem::take(&mut self.expr_cache.alpha_eq_todo);
+        crate::util::reset_scratch_vec(&mut todo);
+        todo.push((x, y));
+        let mut eq = true;
         while let Some((x, y)) = todo.pop() {
             if x == y || !self.expr_cache.alpha_eq_visited.insert(SortedPair::new(x, y)) {
                 continue
@@ -197,7 +200,8 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
             match self.read_expr_pair(x, y) {
                 (Const { name: a, levels: u, .. }, Const { name: b, levels: v, .. }) => {
                     debug_assert!((a != b) || (u != v));
-                    return false
+                    eq = false;
+                    break;
                 },
                 (App { fun: f, arg: a, .. }, App { fun: g, arg: b, .. }) => {
                     todo.push((f, g));
@@ -225,14 +229,15 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 (Local { id: i, binder_type: a, .. }, Local { id: j, binder_type: b, .. }) if i == j => {
                     todo.push((a, b));
                 }
-                (Sort { level: a, .. }, Sort { level: b, .. })       => { debug_assert_ne!(a, b); return false },
-                (Var { dbj_idx: a, .. }, Var { dbj_idx: b, .. })     => { debug_assert_ne!(a, b); return false },
-                (NatLit { ptr: a, .. }, NatLit { ptr: b, .. })       => { debug_assert_ne!(a, b); return false },
-                (StringLit { ptr: a, .. }, StringLit { ptr: b, .. }) => { debug_assert_ne!(a, b); return false },
-                _ => return false,
+                (Sort { level: a, .. }, Sort { level: b, .. })       => { debug_assert_ne!(a, b); eq = false; break; },
+                (Var { dbj_idx: a, .. }, Var { dbj_idx: b, .. })     => { debug_assert_ne!(a, b); eq = false; break; },
+                (NatLit { ptr: a, .. }, NatLit { ptr: b, .. })       => { debug_assert_ne!(a, b); eq = false; break; },
+                (StringLit { ptr: a, .. }, StringLit { ptr: b, .. }) => { debug_assert_ne!(a, b); eq = false; break; },
+                _ => { eq = false; break; },
             }
         }
-        true
+        self.expr_cache.alpha_eq_todo = todo;
+        eq
     }
     
     pub(crate) fn inst_forall_params(&mut self, mut e: ExprPtr<'t>, n: usize, all_args: &[ExprPtr<'t>]) -> ExprPtr<'t> {
@@ -262,7 +267,9 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if let Some(&cached) = self.expr_cache.inst_cache.get(&(root, start_offset)) {
             return cached;
         }
-        let mut stack: Vec<(ExprPtr<'t>, u16, bool)> = vec![(root, start_offset, false)];
+        let mut stack = std::mem::take(&mut self.expr_cache.inst_stack);
+        crate::util::reset_scratch_vec(&mut stack);
+        stack.push((root, start_offset, false));
         while let Some((e, offset, ready)) = stack.pop() {
             if self.expr_cache.inst_cache.contains_key(&(e, offset)) {
                 continue;
@@ -395,6 +402,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 self.expr_cache.inst_cache.insert((e, offset), calcd);
             }
         }
+        self.expr_cache.inst_stack = stack;
         self.expr_cache.inst_cache[&(root, start_offset)]
     }
 
@@ -421,7 +429,9 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         {
             return cached;
         }
-        let mut stack: Vec<(ExprPtr<'t>, u16, bool)> = vec![(root, start_binders, false)];
+        let mut stack = std::mem::take(&mut self.expr_cache.abstr_levels_stack);
+        crate::util::reset_scratch_vec(&mut stack);
+        stack.push((root, start_binders, false));
         while let Some((e, num_open_binders, ready)) = stack.pop() {
             if self
                 .expr_cache
@@ -590,6 +600,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     .insert((e, start_pos, num_open_binders), calcd);
             }
         }
+        self.expr_cache.abstr_levels_stack = stack;
         self.expr_cache.abstr_cache_levels[&(root, start_pos, start_binders)]
     }
 
@@ -608,7 +619,9 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if let Some(&cached) = self.expr_cache.abstr_cache.get(&(root, start_offset)) {
             return cached;
         }
-        let mut stack: Vec<(ExprPtr<'t>, u16, bool)> = vec![(root, start_offset, false)];
+        let mut stack = std::mem::take(&mut self.expr_cache.abstr_stack);
+        crate::util::reset_scratch_vec(&mut stack);
+        stack.push((root, start_offset, false));
         while let Some((e, offset, ready)) = stack.pop() {
             if self.expr_cache.abstr_cache.contains_key(&(e, offset)) {
                 continue;
@@ -731,6 +744,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 self.expr_cache.abstr_cache.insert((e, offset), calcd);
             }
         }
+        self.expr_cache.abstr_stack = stack;
         self.expr_cache.abstr_cache[&(root, start_offset)]
     }
 
@@ -751,7 +765,9 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if let Some(&cached) = self.expr_cache.subst_cache.get(&(root, ks, vs)) {
             return cached;
         }
-        let mut stack: Vec<(ExprPtr<'t>, bool)> = vec![(root, false)];
+        let mut stack = std::mem::take(&mut self.expr_cache.subst_stack);
+        crate::util::reset_scratch_vec(&mut stack);
+        stack.push((root, false));
         while let Some((e, ready)) = stack.pop() {
             if self.expr_cache.subst_cache.contains_key(&(e, ks, vs)) {
                 continue;
@@ -875,12 +891,13 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 self.expr_cache.subst_cache.insert((e, ks, vs), r);
             }
         }
+        self.expr_cache.subst_stack = stack;
         self.expr_cache.subst_cache[&(root, ks, vs)]
     }
 
     pub fn subst_expr_levels(&mut self, e: ExprPtr<'t>, ks: LevelsPtr<'t>, vs: LevelsPtr<'t>) -> ExprPtr<'t> {
-        let ks_len = self.read_levels(ks).len();
-        assert_eq!(ks_len, self.read_levels(vs).len());
+        let ks_len = self.read_levels_slice(ks).len();
+        assert_eq!(ks_len, self.read_levels_slice(vs).len());
         assert!(!self.has_fvars(e), "level substitution should not find locals");
         if ks_len == 0 || ks == vs || !self.has_univ_params(e) {
             return e;
@@ -951,6 +968,15 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
 
     pub(crate) fn unfold_apps_stack(&self, mut e: ExprPtr<'t>) -> (ExprPtr<'t>, Vec<ExprPtr<'t>>) {
         let mut args = Vec::new();
+        while let App { fun, arg, .. } = self.read_expr(e) {
+            args.push(arg);
+            e = fun;
+        }
+        (e, args)
+    }
+
+    pub(crate) fn unfold_apps_stack_args(&self, mut e: ExprPtr<'t>) -> (ExprPtr<'t>, AppArgs<'t>) {
+        let mut args = AppArgs::new();
         while let App { fun, arg, .. } = self.read_expr(e) {
             args.push(arg);
             e = fun;
@@ -1331,7 +1357,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
             match self.read_expr(cur) {
                 Sort { level, .. } => self.collect_params_aux(level, &mut params),
                 Const { levels, .. } => {
-                    for level in self.read_levels(levels).iter().copied() {
+                    for level in self.read_levels_slice(levels).iter().copied() {
                         self.collect_params_aux(level, &mut params);
                     }
                 }
@@ -1461,6 +1487,86 @@ impl<'t> AppArgs<'t> {
         match self {
             Self::Inline { buf, len } => buf[..*len as usize].reverse(),
             Self::Heap(v) => v.reverse(),
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => {
+                if v.capacity() > 1024 {
+                    let dummy = crate::util::Ptr::from(crate::util::DagMarker::ExportFile, 0);
+                    *self = Self::Inline { buf: [dummy; 8], len: 0 };
+                } else {
+                    v.clear();
+                }
+            }
+        }
+    }
+}
+
+/// Stack-inline buffer of up to 8 `LevelPtr`s (for `InferPiState::universes`), spilling to `Vec`
+/// only for telescopes deeper than 8 binders.
+#[derive(Debug, Clone)]
+pub enum InlineLevels<'t> {
+    Inline { buf: [LevelPtr<'t>; 8], len: u8 },
+    Heap(Vec<LevelPtr<'t>>),
+}
+
+impl<'t> InlineLevels<'t> {
+    #[inline]
+    pub fn new() -> Self {
+        let dummy = crate::util::Ptr::from(crate::util::DagMarker::ExportFile, 0);
+        Self::Inline { buf: [dummy; 8], len: 0 }
+    }
+
+    #[inline]
+    pub fn push(&mut self, x: LevelPtr<'t>) {
+        match self {
+            Self::Inline { buf, len } => {
+                let l = *len as usize;
+                if l < 8 {
+                    buf[l] = x;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(16);
+                    v.extend_from_slice(buf);
+                    v.push(x);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(x),
+        }
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<LevelPtr<'t>> {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    Some(buf[*len as usize])
+                }
+            }
+            Self::Heap(v) => v.pop(),
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => {
+                if v.capacity() > 1024 {
+                    let dummy = crate::util::Ptr::from(crate::util::DagMarker::ExportFile, 0);
+                    *self = Self::Inline { buf: [dummy; 8], len: 0 };
+                } else {
+                    v.clear();
+                }
+            }
         }
     }
 }

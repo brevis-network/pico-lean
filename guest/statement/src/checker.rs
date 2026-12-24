@@ -36,7 +36,8 @@ use crate::{
         MembershipProof, NonMembershipProof, RawNeighbor,
     },
     split::{
-        list_digest, split_context, LeafRecord, LeafWitness, ListEntry, ListKind, TargetReport,
+        list_digest, split_context, LeafRecord, LeafWitness, ListEntry, ListHasher, ListKind,
+        TargetReport, LEAF_WITNESS_MAGIC,
     },
     DetMap, DetSet, Digest32, Error, GuestRequest, PublicStatement, PublicWitness, Reader,
     FORMAT_VERSION, KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED, WITNESS_MAGIC,
@@ -513,6 +514,236 @@ fn verify_raw_witness(
     Ok(public)
 }
 
+const SEEN_ASSUMED: u8 = 2;
+const SEEN_EST: u8 = 4;
+
+fn verify_raw_leaf_witness(
+    root: &Digest32,
+    witness_raw: &[u8],
+    index: &GuestIndex,
+    digests: &mut GuestDigests<'_, '_, 'static>,
+) -> Result<Vec<Class>, Error> {
+    let mut r = Reader {
+        b: witness_raw,
+        pos: 0,
+    };
+    if r.take(4)? != LEAF_WITNESS_MAGIC {
+        return Err(Error::Decode("leaf witness: bad magic".into()));
+    }
+    let leaf_count = r.u64()?;
+    let pub_count = read_count(&mut r)?;
+
+    let num_decls = index.len();
+    let mut seen = vec![0u8; num_decls];
+    let mut pub_pos = vec![0u32; num_decls];
+    let mut est_pos = vec![0u32; num_decls];
+    let mut extra_pub: DetSet<&[u8]> = DetSet::default();
+    let mut extra_assumed: DetSet<&[u8]> = DetSet::default();
+    let mut extra_est: DetSet<&[u8]> = DetSet::default();
+    let mut dup_pub = false;
+    let mut dup_assumed = false;
+    let mut dup_est = false;
+
+    for _ in 0..pub_count {
+        let k = r.byte_slice()?;
+        let proof_start = r.pos;
+        let _ = read_raw_path(&mut r)?;
+        if let Some(i) = index.find_key(k) {
+            if (seen[i] & SEEN_PUB) != 0 {
+                dup_pub = true;
+            } else {
+                seen[i] |= SEEN_PUB;
+                pub_pos[i] = u32::try_from(proof_start)
+                    .map_err(|_| Error::Decode("leaf witness: offset overflow".into()))?;
+            }
+        } else if !extra_pub.insert(k) {
+            dup_pub = true;
+        }
+    }
+
+    let assumed_count = read_count(&mut r)?;
+    for _ in 0..assumed_count {
+        let k = r.byte_slice()?;
+        if let Some(i) = index.find_key(k) {
+            if (seen[i] & SEEN_ASSUMED) != 0 {
+                dup_assumed = true;
+            } else {
+                seen[i] |= SEEN_ASSUMED;
+            }
+        } else if !extra_assumed.insert(k) {
+            dup_assumed = true;
+        }
+    }
+
+    let est_count = read_count(&mut r)?;
+    for _ in 0..est_count {
+        let k = r.byte_slice()?;
+        let proof_start = r.pos;
+        let _ = read_raw_neighbor(&mut r)?;
+        let _ = read_raw_neighbor(&mut r)?;
+        if let Some(i) = index.find_key(k) {
+            if (seen[i] & SEEN_EST) != 0 {
+                dup_est = true;
+            } else {
+                seen[i] |= SEEN_EST;
+                est_pos[i] = u32::try_from(proof_start)
+                    .map_err(|_| Error::Decode("leaf witness: offset overflow".into()))?;
+            }
+        } else if !extra_est.insert(k) {
+            dup_est = true;
+        }
+    }
+
+    if r.pos != witness_raw.len() {
+        return Err(Error::Decode("leaf witness: trailing bytes".into()));
+    }
+    if dup_pub {
+        return Err(Error::Witness("duplicate public entry".into()));
+    }
+    if dup_assumed {
+        return Err(Error::Witness("duplicate assumed entry".into()));
+    }
+    if dup_est {
+        return Err(Error::Witness("duplicate established entry".into()));
+    }
+
+    let mut class = vec![Class::Established; num_decls];
+    let mut used_pub = 0usize;
+    let mut used_assumed = 0usize;
+    let mut used_est = 0usize;
+
+    for (u, &(s_u32, e_u32)) in index.units.iter().enumerate() {
+        let (s, e) = (s_u32 as usize, e_u32 as usize);
+        if (seen[s] & SEEN_PUB) != 0 {
+            let digest = digests.unit_digest(u)?;
+            for i in s..e {
+                if (seen[i] & SEEN_PUB) == 0 {
+                    return Err(Error::Witness("unit is partly public".into()));
+                }
+                let mut pr = Reader {
+                    b: witness_raw,
+                    pos: pub_pos[i] as usize,
+                };
+                let (idx, sib_cnt, sib_bytes) = read_raw_path(&mut pr)?;
+                if !verify_membership_raw(
+                    root,
+                    leaf_count,
+                    index.key(i),
+                    &digest,
+                    true,
+                    idx,
+                    sib_cnt,
+                    sib_bytes,
+                ) {
+                    return Err(Error::Witness(
+                        "a unit claimed public is not a loadable public unit".into(),
+                    ));
+                }
+                class[i] = Class::Public;
+                used_pub += 1;
+            }
+        } else if (seen[s] & SEEN_ASSUMED) != 0 {
+            for i in s..e {
+                if (seen[i] & SEEN_ASSUMED) == 0 {
+                    return Err(Error::Witness("unit is partly assumed".into()));
+                }
+                class[i] = Class::Assumed;
+                used_assumed += 1;
+            }
+        } else {
+            for i in s..e {
+                if (seen[i] & SEEN_EST) == 0 {
+                    return Err(Error::Witness("missing witness entry".into()));
+                }
+                let mut pr = Reader {
+                    b: witness_raw,
+                    pos: est_pos[i] as usize,
+                };
+                let left = read_raw_neighbor(&mut pr)?;
+                let right = read_raw_neighbor(&mut pr)?;
+                if !verify_non_membership_raw(root, leaf_count, index.key(i), left, right) {
+                    return Err(Error::Witness(
+                        "a private declaration's name is in the public environment".into(),
+                    ));
+                }
+                class[i] = Class::Established;
+                used_est += 1;
+            }
+        }
+    }
+
+    if used_pub != pub_count
+        || used_assumed != assumed_count
+        || used_est != est_count
+        || !extra_pub.is_empty()
+        || !extra_assumed.is_empty()
+        || !extra_est.is_empty()
+    {
+        return Err(Error::Witness("unused witness entries".into()));
+    }
+
+    Ok(class)
+}
+
+fn check_leaf_rules_indexed(
+    request: &GuestRequest,
+    ef: &ExportFile<'_>,
+    index: &GuestIndex,
+    digests: &mut GuestDigests<'_, '_, 'static>,
+    class: &[Class],
+) -> Result<Option<(usize, Digest32)>, Error> {
+    if request
+        .axiom_whitelist
+        .iter()
+        .any(|w| w.name == NEVER_ADMITTED)
+    {
+        return Err(Error::Policy("sorryAx in the whitelist".into()));
+    }
+    let never = name_key_of_str(NEVER_ADMITTED);
+    for i in 0..index.len() {
+        let public = class[i] == Class::Public;
+        match index.kinds[i] {
+            Kind::Axiom if !public => return Err(Error::Policy("private axiom".into())),
+            Kind::Axiom => {
+                let d = digests.decl_digest(i)?;
+                let ok = index.key(i) != never
+                    && request.axiom_whitelist.iter().any(|w| w.digest == d);
+                if !ok {
+                    return Err(Error::Policy("axiom outside the whitelist".into()));
+                }
+            }
+            Kind::Quot if !public => return Err(Error::Policy("private Quot declaration".into())),
+            _ => {}
+        }
+    }
+    let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
+    for i in 0..index.len() {
+        if class[i] != Class::Public && kernel.contains(index.key(i)) {
+            return Err(Error::Policy(
+                "a kernel-special name is declared privately".into(),
+            ));
+        }
+    }
+    let unchecked: Vec<bool> = class.iter().map(|c| !c.is_checked()).collect();
+    check_block_staging_ranges(
+        ef,
+        &index.kinds,
+        index.units.iter().map(|&(s, e)| (s as usize, e as usize)),
+        &unchecked,
+    )?;
+
+    let Some(t) = index.find_key(&name_key_of_str(&request.target)) else {
+        return Ok(None);
+    };
+    if !class[t].is_checked() {
+        return Ok(None);
+    }
+    if index.kinds[t] != Kind::Theorem {
+        return Err(Error::Policy("target must be a private theorem".into()));
+    }
+    Ok(Some((t, digests.statement_digest(t)?)))
+}
+
 /// How one declaration of an export is bound. Derived once per unit from the witness, and the
 /// only thing the later steps look at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,6 +790,7 @@ fn index<'w, V>(
 }
 
 /// Decode a binary export, require the one format the guest accepts, and analyse it.
+#[cfg(feature = "host")]
 fn load(export_bin: &[u8]) -> Result<(ExportFile<'static>, Analysis), Error> {
     // An unsafe or partial record is refused while decoding, before nanoda would exit on it.
     let (ef, format) = parse_export_binary(export_bin)?;
@@ -573,6 +805,7 @@ fn load(export_bin: &[u8]) -> Result<(ExportFile<'static>, Analysis), Error> {
 /// entry must be used, and all members of a unit are in one class. A unit's class is the list
 /// that holds its first name; a name in no list is taken as established, and the entry it then
 /// lacks refuses it.
+#[cfg(feature = "host")]
 fn classify(
     a: &Analysis,
     root: &Digest32,
@@ -639,6 +872,7 @@ fn classify(
 /// staging rule for the inductive blocks checked here. Then the target: if this export
 /// establishes `request.target`, its index in the export and its statement digest; `None` if
 /// the name is absent or not established here.
+#[cfg(feature = "host")]
 fn check_rules(
     request: &GuestRequest,
     ef: &ExportFile<'_>,
@@ -926,6 +1160,104 @@ pub struct LeafChecked {
     pub established: Vec<ListEntry>,
 }
 
+/// Leaf guest entry point after `parse_export_binary` has finished and the raw export buffer has
+/// already been dropped. Stream-verifies raw `PLW\x03` witness bytes without allocating a
+/// [`LeafWitness`], computes canonical digests via [`GuestIndex`] / [`GuestDigests`] without
+/// scanning proof terms, drops all witness and digest state before `nanoda_lib` type-checking
+/// begins, and returns the [`LeafRecord`] to commit.
+pub fn check_parsed_leaf_raw_witness(
+    request: &GuestRequest,
+    ef: ExportFile<'static>,
+    format: &str,
+    witness_raw: Vec<u8>,
+    salt: &[u8; 32],
+) -> Result<LeafRecord, Error> {
+    check_parsed_leaf_raw_witness_with(
+        &LeafOptions::default(),
+        request,
+        ef,
+        format,
+        witness_raw,
+        salt,
+    )
+}
+
+/// [`check_parsed_leaf_raw_witness`] for a leaf program with custom [`LeafOptions`].
+pub fn check_parsed_leaf_raw_witness_with(
+    options: &LeafOptions,
+    request: &GuestRequest,
+    mut ef: ExportFile<'static>,
+    format: &str,
+    witness_raw: Vec<u8>,
+    salt: &[u8; 32],
+) -> Result<LeafRecord, Error> {
+    if format != LEAN_EXPORT_FORMAT {
+        return Err(Error::Policy("unsupported export format".into()));
+    }
+    let mut opt_witness = Some(witness_raw);
+    let (class, record) = ef.with_ctx(|ctx| -> Result<(Vec<Class>, LeafRecord), Error> {
+        let index = GuestIndex::new(&ef, ctx)?;
+        let mut digests = GuestDigests::new(&ef, &index, ctx);
+        let raw = opt_witness.take().unwrap();
+        let class = verify_raw_leaf_witness(&request.public_env_root, &raw, &index, &mut digests)?;
+        drop(raw);
+
+        let target_decl = check_leaf_rules_indexed(request, &ef, &index, &mut digests, &class)?;
+        let assumed_len = class.iter().filter(|&&c| c == Class::Assumed).count();
+        let established_len = class.iter().filter(|&&c| c.is_checked()).count();
+        if established_len == 0 {
+            return Err(Error::Policy("the leaf establishes nothing".into()));
+        }
+
+        let mut assumed_hasher = ListHasher::new(ListKind::Assumed, assumed_len);
+        let mut established_hasher = ListHasher::new(ListKind::Established, established_len);
+        let mut est_seen = 0u32;
+        let mut target_idx = None;
+        for (i, &c) in class.iter().enumerate() {
+            match c {
+                Class::Public => {}
+                Class::Assumed => {
+                    let digest = digests.unit_digest(index.unit_of[i] as usize)?;
+                    assumed_hasher.entry_parts(index.key(i), &digest);
+                }
+                Class::Established => {
+                    if let Some((t, _)) = target_decl {
+                        if i == t {
+                            target_idx = Some(est_seen);
+                        }
+                    }
+                    let digest = digests.unit_digest(index.unit_of[i] as usize)?;
+                    established_hasher.entry_parts(index.key(i), &digest);
+                    est_seen += 1;
+                }
+            }
+        }
+        let target = match target_decl {
+            None => None,
+            Some((_, statement_digest)) => Some(TargetReport {
+                index: target_idx
+                    .ok_or_else(|| Error::Policy("the target was not checked".into()))?,
+                statement_digest,
+            }),
+        };
+        let record = LeafRecord {
+            context: split_context(
+                &options.checker_id,
+                &request.public_env_root,
+                &axiom_whitelist_digest(&request.axiom_whitelist),
+            ),
+            assumed_commitment: assumed_hasher.finish(),
+            established_commitment: established_hasher.finish(),
+            target,
+            salt: *salt,
+        };
+        Ok((class, record))
+    })?;
+
+    check_declarations(&mut ef, &class, options.seal_checked_theorems, |_| {});
+    Ok(record)
+}
+
 /// Check one leaf: a binary export in which every declaration is public, assumed or
 /// established. On success, the record to commit. This is what the leaf guest runs.
 ///
@@ -984,6 +1316,70 @@ pub fn check_leaf_observed(
     )
 }
 
+fn classify_indexed(
+    index: &GuestIndex,
+    digests: &mut GuestDigests<'_, '_, 'static>,
+    root: &Digest32,
+    leaf_count: u64,
+    mut w: Entries<'_>,
+) -> Result<Vec<Class>, Error> {
+    let n = leaf_count;
+    let mut class = vec![Class::Established; index.len()];
+    for (u, &(s_u32, e_u32)) in index.units.iter().enumerate() {
+        let (s, e) = (s_u32 as usize, e_u32 as usize);
+        let first = index.key(s);
+        let unit = if w.public.contains_key(first) {
+            Class::Public
+        } else if w.assumed.contains_key(first) {
+            Class::Assumed
+        } else {
+            Class::Established
+        };
+        let pub_digest = if unit == Class::Public {
+            Some(digests.unit_digest(u)?)
+        } else {
+            None
+        };
+        for i in s..e {
+            let k = index.key(i);
+            match unit {
+                Class::Public => {
+                    let p = w
+                        .public
+                        .remove(k)
+                        .ok_or_else(|| Error::Witness("unit is partly public".into()))?;
+                    if !verify_membership(root, n, k, pub_digest.as_ref().unwrap(), true, p) {
+                        return Err(Error::Witness(
+                            "a unit claimed public is not a loadable public unit".into(),
+                        ));
+                    }
+                }
+                Class::Assumed => {
+                    w.assumed
+                        .remove(k)
+                        .ok_or_else(|| Error::Witness("unit is partly assumed".into()))?;
+                }
+                Class::Established => {
+                    let p = w
+                        .established
+                        .remove(k)
+                        .ok_or_else(|| Error::Witness("missing witness entry".into()))?;
+                    if !verify_non_membership(root, n, k, p) {
+                        return Err(Error::Witness(
+                            "a private declaration's name is in the public environment".into(),
+                        ));
+                    }
+                }
+            }
+            class[i] = unit;
+        }
+    }
+    if !w.public.is_empty() || !w.assumed.is_empty() || !w.established.is_empty() {
+        return Err(Error::Witness("unused witness entries".into()));
+    }
+    Ok(class)
+}
+
 fn check_leaf_steps(
     options: &LeafOptions,
     request: &GuestRequest,
@@ -992,50 +1388,74 @@ fn check_leaf_steps(
     salt: &[u8; 32],
     mut observe: impl FnMut(CheckEvent),
 ) -> Result<LeafChecked, Error> {
-    let (mut ef, mut a) = load(export_bin)?;
-    observe(CheckEvent::Loaded);
-    let entries = Entries {
-        public: index(
-            witness.public.iter().map(|(k, p)| (k.as_slice(), p)),
-            "public",
-        )?,
-        assumed: index(
-            witness.assumed.iter().map(|k| (k.as_slice(), ())),
-            "assumed",
-        )?,
-        established: index(
-            witness.established.iter().map(|(k, p)| (k.as_slice(), p)),
-            "established",
-        )?,
-    };
-    let class = classify(&a, &request.public_env_root, witness.leaf_count, entries)?;
-    // The target, if this leaf establishes it.
-    let target = check_rules(request, &ef, &a, &class)?;
-    // A leaf that establishes nothing proves nothing, and the aggregator refuses it.
-    if !class.iter().any(|c| c.is_checked()) {
-        return Err(Error::Policy("the leaf establishes nothing".into()));
+    let (mut ef, format) = parse_export_binary(export_bin)?;
+    if format != LEAN_EXPORT_FORMAT {
+        return Err(Error::Policy("unsupported export format".into()));
     }
+    let (class, target, assumed, mut private) = ef.with_ctx(
+        |ctx| -> Result<
+            (
+                Vec<Class>,
+                Option<(usize, Digest32)>,
+                Vec<ListEntry>,
+                Vec<Option<ListEntry>>,
+            ),
+            Error,
+        > {
+            let g_index = GuestIndex::new(&ef, ctx)?;
+            let mut digests = GuestDigests::new(&ef, &g_index, ctx);
+            observe(CheckEvent::Loaded);
+            let entries = Entries {
+                public: index(
+                    witness.public.iter().map(|(k, p)| (k.as_slice(), p)),
+                    "public",
+                )?,
+                assumed: index(
+                    witness.assumed.iter().map(|k| (k.as_slice(), ())),
+                    "assumed",
+                )?,
+                established: index(
+                    witness.established.iter().map(|(k, p)| (k.as_slice(), p)),
+                    "established",
+                )?,
+            };
+            let class = classify_indexed(
+                &g_index,
+                &mut digests,
+                &request.public_env_root,
+                witness.leaf_count,
+                entries,
+            )?;
+            let target =
+                check_leaf_rules_indexed(request, &ef, &g_index, &mut digests, &class)?;
+            if !class.iter().any(|c| c.is_checked()) {
+                return Err(Error::Policy("the leaf establishes nothing".into()));
+            }
 
-    // What the leaf's lists are made of: for every private declaration, its name and the digest
-    // of its unit, both computed here from the content this leaf loaded.
-    let mut private: Vec<Option<ListEntry>> = Vec::with_capacity(class.len());
-    for (i, c) in class.iter().enumerate() {
-        private.push((*c != Class::Public).then(|| ListEntry {
-            digest: a.unit_digest(i),
-            key: std::mem::take(&mut a.keys[i]),
-        }));
-    }
-    drop(a);
-    let mut entry = |i: usize| {
-        private[i]
-            .take()
-            .expect("a private declaration, listed once")
-    };
-    // Assumed: every declaration of that class, in export order.
-    let assumed: Vec<ListEntry> = (0..class.len())
-        .filter(|&i| class[i] == Class::Assumed)
-        .map(&mut entry)
-        .collect();
+            let mut private: Vec<Option<ListEntry>> = Vec::with_capacity(class.len());
+            for (i, c) in class.iter().enumerate() {
+                if *c != Class::Public {
+                    let digest = digests.unit_digest(g_index.unit_of[i] as usize)?;
+                    private.push(Some(ListEntry {
+                        digest,
+                        key: g_index.key(i).to_vec(),
+                    }));
+                } else {
+                    private.push(None);
+                }
+            }
+            let assumed: Vec<ListEntry> = (0..class.len())
+                .filter(|&i| class[i] == Class::Assumed)
+                .map(|i| {
+                    private[i]
+                        .take()
+                        .expect("a private declaration, listed once")
+                })
+                .collect();
+            Ok((class, target, assumed, private))
+        },
+    )?;
+
     observe(CheckEvent::Ready);
     // Established: the declarations the checker has run on, in the order it ran.
     let checked = check_declarations(&mut ef, &class, options.seal_checked_theorems, observe);
@@ -1051,7 +1471,14 @@ fn check_leaf_steps(
             })
         }
     };
-    let established: Vec<ListEntry> = checked.into_iter().map(&mut entry).collect();
+    let established: Vec<ListEntry> = checked
+        .into_iter()
+        .map(|i| {
+            private[i]
+                .take()
+                .expect("a private declaration, listed once")
+        })
+        .collect();
 
     Ok(LeafChecked {
         record: LeafRecord {
@@ -1124,7 +1551,7 @@ where
         let ok = ef.with_ctx(|ctx| -> Result<(), &'static str> {
             let params = |i: usize| -> Option<Vec<NamePtr>> {
                 let d = ef.declars.get_index(i).unwrap().1;
-                ctx.read_levels(d.info().uparams)
+                ctx.read_levels_slice(d.info().uparams)
                     .iter()
                     .map(|&l| match ctx.read_level(l) {
                         Level::Param(n, _) => Some(n),
@@ -1291,7 +1718,7 @@ where
                                             "a block type occurs inside the arguments of a block type",
                                         );
                                     }
-                                    let ls = ctx.read_levels(levels);
+                                    let ls = ctx.read_levels_slice(levels);
                                     let same = ls.len() == block.len()
                                         && ls.iter().zip(block.iter()).all(|(&l, &p)| {
                                             matches!(ctx.read_level(l), Level::Param(n, _) if n == p)

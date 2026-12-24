@@ -7,6 +7,6 @@
   "public_env_root": "0x71ce827fb56ef86c394015cc02aff48011d584e25afd2872af7232b3f8432ed9",
   "statement_digest": "0x9e5a85ea9f59636b7b6bc6dcd77dfb2786f286e160d456fd02da1c0759c711b6",
   "target": "Bar.sumList_reverse",
-  "vkey": "0x35f2ea7b2db3b02a21ac263d46ce1163622455f82e2527e32902ed9f51b984ac",
-  "vkey_hash_bn254": "0x006be5d4f6b6cec0a90d6131ec6ce1163c448abf0b8949f8d48176cfd1b984ac"
+  "vkey": "0x62e6f2ed1e4237ca6b833ee251686eb51a9599a852b1401620bbcfbc583608c6",
+  "vkey_hash_bn254": "0x00c5cde5da7908df2b5c19f7151686eb5352b33514ac5005905de7de583608c6"
 }

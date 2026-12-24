@@ -60,10 +60,10 @@ pub enum ListKind {
 /// Hashes a list one entry at a time: the kind's tag, the number of entries, then each entry as
 /// its key's length, the key and the digest. The encoding is injective, and the two kinds never
 /// hash alike, the empty lists included.
-struct ListHasher(Sha256);
+pub(crate) struct ListHasher(Sha256);
 
 impl ListHasher {
-    fn new(kind: ListKind, len: usize) -> Self {
+    pub(crate) fn new(kind: ListKind, len: usize) -> Self {
         let mut h = Sha256::new();
         h.update(match kind {
             ListKind::Assumed => DOMAIN_ASSUMED,
@@ -74,13 +74,17 @@ impl ListHasher {
     }
 
     /// The bytes of one entry, written here and nowhere else.
-    fn entry(&mut self, e: &ListEntry) {
-        self.0.update((e.key.len() as u64).to_le_bytes());
-        self.0.update(&e.key);
-        self.0.update(e.digest);
+    pub(crate) fn entry(&mut self, e: &ListEntry) {
+        self.entry_parts(&e.key, &e.digest);
     }
 
-    fn finish(self) -> Digest32 {
+    pub(crate) fn entry_parts(&mut self, key: &[u8], digest: &Digest32) {
+        self.0.update((key.len() as u64).to_le_bytes());
+        self.0.update(key);
+        self.0.update(digest);
+    }
+
+    pub(crate) fn finish(self) -> Digest32 {
         self.0.finalize().into()
     }
 }
@@ -190,7 +194,7 @@ pub struct LeafWitness {
 }
 
 // `PLW\x01` is the single run's witness and `PLW\x02` a chained segment's.
-const LEAF_WITNESS_MAGIC: &[u8; 4] = b"PLW\x03";
+pub(crate) const LEAF_WITNESS_MAGIC: &[u8; 4] = b"PLW\x03";
 
 /// The leaf witness as the guest reads it, in the layout of [`encode_witness`](crate::encode_witness)
 /// with the list of assumed keys between the two lists of proofs.
