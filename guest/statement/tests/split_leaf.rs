@@ -134,7 +134,12 @@ fn an_assumed_theorem_never_lends_its_proof_body() {
     // message is the checker's own: a failed definitional equality).
     let attack = second(&["Priv.bad", "Priv.target"]);
     match forged.leaf(&attack, 2) {
-        Err(Refusal::Panic(_)) => {}
+        // The checker's own refusal and no other panic: a broken fixture or an index out of
+        // range would be one too.
+        Err(Refusal::Panic(message)) => assert!(
+            message.contains("assertion failed: ok"),
+            "refused, but not by the failed definitional equality: {message}"
+        ),
         Ok(leaf) => {
             let statement = aggregate_leaves(&forged, &[first, leaf]);
             panic!(

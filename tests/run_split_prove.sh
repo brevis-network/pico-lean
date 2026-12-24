@@ -3,17 +3,21 @@
 # (proved)"): a split proof of examples/quick and its verification, the two steps as commands of
 # their own, and the refusal of leaf proofs the aggregator does not claim. Slow: every case that
 # proves takes minutes on a CPU host, about an hour in all on 64 threads.
-# Prints one line per case: <id> <PASS|FAIL> <note>. Exit status 1 if any case fails.
+# Prints one line per case: <id> <PASS|FAIL|SKIP> <note>. Exit status 1 if any case fails.
 #
 # Each wrong leaf proof is given to `aggregate` twice: with pico-lean's own comparison of the
 # aggregator's claims with the leaf proofs (it must be refused at once, by leaf), and with that
-# comparison off (`--fault split-unchecked:own`), where the proof system has to refuse: the
-# aggregator's tree is proved and its root does not verify.
+# comparison off (`--fault split-unchecked:own`), where Pico's prover has to refuse: when it
+# takes the stored proof as a sub-proof, or when the guest's claims are not the sub-proofs it
+# was given. Nothing is proved in either case.
 #
 # Environment:
-#   PL     pico-lean built with `--features test-faults` and without `cuda`   (required)
+#   PL     pico-lean built with `--features test-faults`   (required). A build with `cuda`
+#          proves on its cards: give it `--gpu` in PROVE
 #   W      scratch dir                                    (default: ./split-prove-work)
-#   PROVE  extra arguments of every proving command, such as "--threads 64 --concurrency 2"
+#   PROVE  extra arguments of every command that plans or proves, such as
+#          "--threads 64 --concurrency 2" or "--gpu": settings that `prove`, `prove-leaf` and
+#          `aggregate` all take
 #   OTHER_PROGRAM  optional: a command `<cmd> <bytes file> <out file>` that proves, in whitelist
 #          mode at the pinned Pico revision, a program other than the leaf that commits the bytes
 #          of the first file, and writes the root envelope (v3) of that proof to the second.
@@ -32,6 +36,7 @@ record() { # id ok note
   if [[ $2 != 1 ]]; then verdict=FAIL; FAILS=$((FAILS + 1)); fi
   printf '%-12s %-5s %s\n' "$1" "$verdict" "$3"
 }
+skip() { printf '%-12s %-5s %s\n' "$1" SKIP "$2"; } # id note
 say() { echo "---- $* ($(date -u +%H:%M:%S))"; }
 
 rm -rf "$W/quick"; cp -r "$HERE/../examples/quick" "$W/quick"
@@ -83,11 +88,28 @@ ok=0
   ! grep -q 'proving' "$W/sv3.stderr" && ok=1
 record SV3 $ok "prove-leaf on a finished run: rc=$RC, $(grep -c 'not proved again' "$W/sv3.stderr") leaf proof(s) found"
 
+# SV3:cut: the count `prove-leaf` ends with is of leaf proofs it has looked at, not of files:
+# with leaf 2's file cut short it is one of two, and `aggregate` is not named.
+X=$W/x/out
+rm -rf "$W/x"; mkdir -p "$W/x"; cp -r "$A" "$X"
+L2=$(ls -d "$X"/private/split/leaf-*/ | sed -n 2p)
+head -c 1000 "${L2}root.v3" >"${L2}root.cut" && mv "${L2}root.cut" "${L2}root.v3"
+"$PL" prove-leaf "$X" --leaf 1 "${PROVE[@]}" >"$W/sv3cut.stdout" 2>"$W/sv3cut.stderr"; RC=$?
+ok=0
+[[ $RC == 0 ]] && grep -q '^1 of 2 leaf proof(s) are in' "$W/sv3cut.stdout" &&
+  ! grep -q 'makes the proof' "$W/sv3cut.stdout" &&
+  grep -q "leaf 2 of 2: the file .* is not this leaf's proof" "$W/sv3cut.stderr" && ok=1
+record SV3:cut $ok "leaf 2's file cut to 1000 bytes: rc=$RC, $(head -1 "$W/sv3cut.stdout" | cut -c1-40)"
+
 # SV4: the unsplit proof of the same theorem commits the same bytes but for the checker id
-# (bytes 4..36), and is not accepted under the aggregator's id.
-say "SV4: the unsplit proof"
+# (bytes 4..36), and is not accepted under the aggregator's id. Its run is counted in the
+# emulator first (the estimate's band is given for the test, so that it cannot tell), and the
+# proof is made on that count.
+say "SV4: the unsplit proof, counted first"
 U=$W/u/out
-prove_quick "$U" --split never "${PROVE[@]}"; rp=$RC
+prove_quick "$U" --split never --fault one-run-band:1:1000000000 "${PROVE[@]}"; rp=$RC
+grep -q '^one run holds this proof: .* its count in the emulator is [0-9]* units' "$U.stderr" &&
+  grep -qE '^cycles=[0-9]+ chunks=[0-9]+ rows=[0-9]+ ' "$U/private/emulated.txt" || rp="$rp (no count)"
 verify_quick "$U/public" --vkey "$SINGLE"; r1=$RC
 verify_quick "$U/public" --vkey "$AGG"; r2=$RC
 same_but_checker_id() { # <committed A> <committed B>
@@ -106,11 +128,11 @@ record SV4 $ok "unsplit: prove rc=$rp, verify with its own id rc=$r1, with the a
 # B: the same split planned again (other salts), leaf 1 proved.
 say "inputs: a second run of the split, and one under another public environment"
 B=$W/b/out
-prove_quick "$B" "${SPLIT[@]}" --execute-only
+prove_quick "$B" "${SPLIT[@]}" --execute-only "${PROVE[@]}"
 "$PL" prove-leaf "$B" --leaf 1 "${PROVE[@]}" >"$W/b.stdout" 2>"$W/b.stderr"; rb=$RC$?
 # C: the same split under another public environment (one more public module), leaf 1 proved.
 C=$W/c/out
-prove_quick "$C" "${SPLIT[@]}" --execute-only --public-module Std.Data.HashMap.Basic
+prove_quick "$C" "${SPLIT[@]}" --execute-only --public-module Std.Data.HashMap.Basic "${PROVE[@]}"
 "$PL" prove-leaf "$C" --leaf 1 "${PROVE[@]}" >"$W/c.stdout" 2>"$W/c.stderr"; rc_=$RC$?
 ok=0
 [[ $rb == 00 && $rc_ == 00 && -f $B/$L1/root.v3 && -f $C/$L1/root.v3 ]] &&
@@ -140,27 +162,30 @@ refuse() {
   record "$id" $ok "rc=$RC in $((SECONDS - t0)) s: $(grep -E '^error' "$W/r/$id.stderr" | cut -c1-230)"
 }
 UNCHECKED=(--fault split-unchecked:own)
-ROOT='stopped at \[root verify\]'
 
 say "refusals with pico-lean's own checks: at once, by leaf"
-[[ -n $OTHER ]] && refuse SR1 'leaf 1 of 2.*proof of another program' --fault "leaf-root:1=$OTHER"
+if [[ -n $OTHER ]]; then
+  refuse SR1 'leaf 1 of 2.*proof of another program' --fault "leaf-root:1=$OTHER"
+else
+  skip SR1 "no OTHER_PROGRAM: a leaf proof of another program is not tried"
+fi
 refuse SR2 'leaf 1 of 2.*committed another record' --fault "leaf-root:1=$B/$L1/root.v3"
 refuse SR3 'leaf 1 of 2.*is the proof of leaf 2' --fault leaf-roots-swap:1,2
 refuse SR4 'claims 2 leaf proof\(s\) and 1 are given' --fault leaf-root-drop:2
 refuse SR5 'leaf 1 of 2.*committed another record' --fault "leaf-root:1=$C/$L1/root.v3"
 
-say "the same without them: the aggregator's tree is proved and its root must not verify"
-[[ -n $OTHER ]] && refuse SR1:proved "$ROOT" --fault "leaf-root:1=$OTHER" "${UNCHECKED[@]}"
-refuse SR2:proved "$ROOT" --fault "leaf-root:1=$B/$L1/root.v3" "${UNCHECKED[@]}"
-refuse SR3:proved "$ROOT" --fault leaf-roots-swap:1,2 "${UNCHECKED[@]}"
-refuse SR4:proved "$ROOT" --fault leaf-root-drop:2 "${UNCHECKED[@]}"
-refuse SR5:proved "$ROOT" --fault "leaf-root:1=$C/$L1/root.v3" "${UNCHECKED[@]}"
-# The other wrong way: the aggregator's own leaves carry the digest the guest committed. Pico's
-# host-side check of the seam refuses before the tree; with that check off too, the tree does.
-refuse SR6:seam 'stopped at \[combine tree\].*do not start the deferred chain' \
-  --fault leaf-roots-swap:1,2 "${UNCHECKED[@]}" --fault split-chain:guest
-refuse SR6:tree 'stopped at \[(combine tree|root verify)\]' \
-  --fault leaf-roots-swap:1,2 --fault split-unchecked:pico --fault split-chain:guest
+say "the same without them: Pico's prover must refuse, by leaf, before anything is proved"
+if [[ -n $OTHER ]]; then
+  refuse SR1:pico 'proof given for leaf 1 is a proof of another program' \
+    --fault "leaf-root:1=$OTHER" "${UNCHECKED[@]}"
+else
+  skip SR1:pico "no OTHER_PROGRAM"
+fi
+NOT_ITS_RECORD="proof given for leaf 1 is not a proof of that leaf's record"
+refuse SR2:pico "$NOT_ITS_RECORD" --fault "leaf-root:1=$B/$L1/root.v3" "${UNCHECKED[@]}"
+refuse SR3:pico "$NOT_ITS_RECORD" --fault leaf-roots-swap:1,2 "${UNCHECKED[@]}"
+refuse SR4:pico 'none of them is the proof of leaf 2' --fault leaf-root-drop:2 "${UNCHECKED[@]}"
+refuse SR5:pico "$NOT_ITS_RECORD" --fault "leaf-root:1=$C/$L1/root.v3" "${UNCHECKED[@]}"
 
 # SC: the control. With no fault the same command proves, and the proof verifies.
 say "SC: control"
@@ -179,6 +204,21 @@ ok=0
 [[ $r1 == 0 && $r2 == 0 && $RC == 0 && $(grep -c 'not proved again' "$W/sv5.stderr") == 1 ]] &&
   cmp -s "$B/public/committed.bin" "$A/public/committed.bin" && ok=1
 record SV5 $ok "prove-leaf rc=$r1 (leaf 1 found, leaf 2 proved), aggregate rc=$r2, verify rc=$RC"
+
+# SU: the unit tests that need real leaf proofs, on run A's: every refusal of the comparison of
+# the aggregator's claims with the leaf proofs, one at a time. Nothing is proved. This builds
+# the test binary of this checkout, which has to be the source $PL was built from: other guests
+# make other leaf proofs.
+say "SU: unit tests on run A's leaf proofs"
+if command -v cargo >/dev/null; then
+  (cd "$HERE/.." && PICO_LEAN_PROVED_SPLIT=$A cargo test --release -p pico-lean -- \
+    --ignored real_leaf_proofs) >"$W/su.out" 2>&1; RC=$?
+  ok=0
+  [[ $RC == 0 ]] && grep -qE '^test result: ok\. [1-9][0-9]* passed' "$W/su.out" && ok=1
+  record SU $ok "rc=$RC $(grep -E '^test result: ok\. [1-9]' "$W/su.out" | head -1 | cut -c1-60)"
+else
+  printf '%-12s %-5s %s\n' SU SKIP "no cargo on PATH: the unit tests on real leaf proofs were not run"
+fi
 
 echo "---- $FAILS failed"
 [[ $FAILS == 0 ]]

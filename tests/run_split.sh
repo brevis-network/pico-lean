@@ -5,8 +5,10 @@
 # Prints one line per case: <id> <PASS|FAIL> <note>. Exit status 1 if any case fails.
 #
 # Environment:
-#   PL  pico-lean binary built with `--features test-faults`  (required)
+#   PL  pico-lean binary built with `--features test-faults` and without `cuda`: no
+#       command here is given `--gpu`                         (required)
 #   W   scratch dir                                           (default: ./split-work)
+#   NO_SKIP=1  a case the binary cannot run fails            (default: it is skipped, with a line)
 set -uo pipefail
 ulimit -c 0
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -14,7 +16,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=${W:-$PWD/split-work}
 mkdir -p "$W"
 FAILS=0
-PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero'
+SKIPS=0
+PRIVATE_RE='symm_aux|sumList_append|small_fact|_private|reach_zero|depth_zero|harmless'
 
 record() { # id ok note
   local verdict=PASS
@@ -40,7 +43,8 @@ same_statement() { # dir project theorem [split]
 }
 leaves_of() { grep -oE 'checked in [0-9]+ leaf' "$1/stdout" | grep -oE '[0-9]+'; }
 units_of() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["leaves"][-1]["units"][1])' "$1/out/private/split/plan.json"; }
-clean() { ! cat "$1/stdout" "$1/stderr" | grep -qE "$PRIVATE_RE"; }
+# No private name in what a case printed. A case that left no output is not clean: it did not run.
+clean() { [[ -f $1/stdout && -f $1/stderr ]] && ! grep -qE "$PRIVATE_RE" "$1"/std*; }
 
 for p in quick sum-list-reverse; do
   rm -rf "$W/$p"; cp -r "$HERE/../examples/$p" "$W/$p"
@@ -200,11 +204,447 @@ grep -q "^$UNITS of $UNITS leaf input(s) reduced to what their checks look up; 0
 grep -q "^0 of $UNITS leaf input(s) reduced" "$D/stderr" || ok=0
 record SP11 $ok "leaves given their whole reach load more than leaves given their lookups: $more"
 
+# SP17: a valid proof of another statement than the Challenge's is refused in several parts, by
+# the comparison of statements and not by the check.
+O=$W/other-statement; rm -rf "$O"; cp -r "$Q" "$O"; rm -rf "$O/out"
+python3 -I - "$O/MyProof.lean" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = "(h₂ : c = b) : a = c :=\n  h₁.trans (symm_aux h₂)"
+assert s.count(old) == 1
+open(p, "w").write(s.replace(old, "(h₂ : c = b) : c = a :=\n  h₂.trans (symm_aux h₁)"))
+PY
+split SP17 "$O" $QT --split always
+ok=0
+# Refused at the first of the two comparisons, the unsplit check's statement, before any leaf
+# is built. (The second, of what the aggregator commits, has its own unit test.)
+[[ $RC == 1 && ! -e $D/out/public/committed.bin ]] &&
+  grep -q "the native check accepted the proof, but for a different statement than the challenge's" "$D/stderr" &&
+  ! ls -d "$D"/out/private/split/leaf-* >/dev/null 2>&1 && ok=1
+record SP17 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+
+# SP18: the advice is given only where it applies. `Forged` is refused by the checker for another
+# reason (the body of `reach_zero` is no proof of it), with theorems sealed or not.
+F=$(unfold_project Forged)
+for mode in never always; do
+  split "SP18-$mode" "$F" Priv.target --split $mode
+  ok=0
+  [[ $RC == 1 && ! -e $D/out/public/committed.bin ]] &&
+    grep -q 'native precheck rejected the proof' "$D/stderr" && ! grep -q 'Why:' "$D/stderr" && ok=1
+  record "SP18:$mode" $ok "rc=$RC $(grep -c 'Why:' "$D/stderr") advice line(s): $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+done
+
+# SP19: --elf names the single-run guest, so a proof in several parts refuses it before proving.
+D=$W/SP19; rm -rf "$D"; mkdir -p "$D"
+(cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean --out "$D/out" \
+  --split always --elf "$HERE/../guest/elf/pico-lean-guest.elf") >"$D/stdout" 2>"$D/stderr"; RC=$?
+ok=0
+[[ $RC == 1 && ! -e $D/out/public/proof.bin ]] && grep -q -- '--elf names the single-run guest' "$D/stderr" && ok=1
+record SP19 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+
+# SP20: a leaf is counted at the chunk size the count is kept under: the same leaf takes more
+# chunks at 2^22 than at 2^23.
+split SP20 "$S" $ST --split always --split-cycles 20000000
+C=$(ls -d "$D"/out/private/split/leaf-*/ | sed -n 2p)emulated.txt
+at23=$(cat "$C" 2>/dev/null)
+"$PL" prove-leaf "$D/out" --leaf 2 --execute-only --chunk-size-log2 22 >>"$D/stdout" 2>>"$D/stderr"; r2=$?
+at22=$(cat "$C" 2>/dev/null)
+chunks() { sed -nE 's/.*chunks=([0-9]+) .*/\1/p' <<<"$1"; }
+ok=0
+[[ $RC == 0 && $r2 == 0 && $at23 == *" chunk_log2=23 "* && $at22 == *" chunk_log2=22 "* &&
+   $(chunks "$at22") -gt $(chunks "$at23") ]] && ok=1
+record SP20 $ok "leaf 2: $(chunks "$at23") chunk(s) at 2^23, $(chunks "$at22") at 2^22"
+
+# SP21 to SP30 hold changes to the commands that work on a stored split (SP21 to SP28), to the
+# start of `prove` (SP29) and to what a leaf's count holds for (SP30). A binary that does not
+# have the change a case holds does not run the case: its line says SKIP and why, and the last
+# line counts the skipped cases. NO_SKIP=1 makes such a case fail instead, which is what a
+# binary with all the changes is to be run with.
+# A change is told in the binary by a message only it prints. `stored` stands for all the
+# changes to the commands on a stored split, told by the message of the one that lets a single
+# pico-lean work on an output directory.
+has() { LC_ALL=C grep -aqF -- "$1" "$PL"; }
+change_stored() { has 'another pico-lean is working on this output directory'; }
+change_replan() { has 'from an earlier run, and planning the split again would delete them'; }
+change_tier() { has 'were counted for cards of the '; }
+# with <id> <change>...: whether the binary has every change the case needs. If not: the case's
+# line, and nothing of an earlier run of the case left for SP8 to read.
+with() {
+  local id=$1 c; shift
+  for c in "$@"; do
+    "change_$c" && continue
+    rm -rf "${W:?}/$id"
+    if [[ ${NO_SKIP:-0} == 1 ]]; then
+      record "$id" 0 "the binary under test does not have the change this case holds ($c)"
+    else
+      SKIPS=$((SKIPS + 1))
+      printf '%-10s %-5s %s\n' "$id" SKIP "the binary under test does not have the change this case holds ($c)"
+    fi
+    return 1
+  done
+}
+L1=private/split/leaf-000000-000001
+
+# SP21: a leaf that does not exist is refused with --execute-only too.
+if with SP21 stored; then
+  D=$W/SP21; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  "$PL" prove-leaf "$D/out" --leaf 99 --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+  ok=0; [[ $RC == 1 ]] && grep -q 'there is no leaf 99: this proof has 2' "$D/stderr" && ok=1
+  record SP21 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+fi
+
+# SP22: a leaf counted at another chunk size is not proved, --uncounted does not admit
+# it, and the refusal names counting again and not the flag.
+if with SP22 stored; then
+  D=$W/SP22; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  "$PL" prove-leaf "$D/out" --leaf 1 --chunk-size-log2 22 --uncounted >"$D/stdout" 2>"$D/stderr"; RC=$?
+  ok=0
+  [[ $RC == 1 && ! -e $D/out/$L1/root.v3 ]] && grep -q 'leaf 1 of 2 is not proved' "$D/stderr" &&
+    grep -q 'counts its global rows again' "$D/stderr" && grep -q 'another chunk size' "$D/stderr" &&
+    ! grep -E '^error' "$D/stderr" | grep -q -- '--uncounted' && ! grep -q 'keygen' "$D/stderr" && ok=1
+  record SP22 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+fi
+
+# SP23: without --chunk-size-log2 a stored split is proved at the chunk size of its
+# plan, whatever the RAM of this host would choose.
+if with SP23 stored; then
+  D=$W/SP23; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  sed -i.bak 's/"chunk_log2": 23/"chunk_log2": 22/' "$D/out/private/split/plan.json"
+  "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+  "$PL" prove-leaf "$D/out" --leaf 1 --execute-only --chunk-size-log2 23 >"$D/stdout2" 2>"$D/stderr2"; r2=$?
+  ok=0
+  [[ $RC == 0 && $r2 == 0 ]] && grep -q "chunk size 2^22 (the plan's)" "$D/stderr" &&
+    grep -q 'chunk size 2^23,' "$D/stderr2" && ok=1
+  record SP23 $ok "rc=$RC $(grep -oE 'chunk size [^,]*' "$D/stderr"); with the flag rc=$r2 $(grep -oE 'chunk size [^,]*' "$D/stderr2")"
+fi
+
+# SP24: a refused `aggregate` leaves no file of an earlier run in public/ (the proof, and the
+# statement's two files with it: `aggregate` starts on public/ as `prove` does), and a
+# directory without a stored split is left as it is.
+if with SP24 stored; then
+  D=$W/SP24; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  echo earlier >"$D/out/public/proof.bin"; echo earlier >"$D/out/public/bundle.bin"
+  python3 -I - "$D/out/$L1/record.bin" <<'PY'
+import sys
+b = bytearray(open(sys.argv[1], 'rb').read()); b[150] ^= 1; open(sys.argv[1], 'wb').write(b)
+PY
+  "$PL" aggregate "$D/out" >"$D/stdout" 2>"$D/stderr"; RC=$?
+  mkdir -p "$D/none/public"; echo earlier >"$D/none/public/proof.bin"
+  "$PL" aggregate "$D/none" >"$D/stdout2" 2>"$D/stderr2"; r2=$?
+  ok=0
+  [[ $RC == 1 && -d $D/out/public && -z $(ls -A "$D/out/public") &&
+     $r2 == 1 && -e $D/none/public/proof.bin ]] && ok=1
+  record SP24 $ok "refused rc=$RC, earlier proof $([[ -e $D/out/public/proof.bin ]] && echo left || echo gone); no split rc=$r2"
+fi
+
+# SP25: private/ of a copied directory is closed to other users before anything is
+# written into it.
+if with SP25 stored; then
+  D=$W/SP25; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  chmod 755 "$D/out/private"
+  "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+  mode=$(python3 -I -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$D/out/private")
+  ok=0; [[ $RC == 0 && $mode == 0o700 ]] && ok=1
+  record SP25 $ok "rc=$RC private/ is $mode"
+fi
+
+# SP26: one pico-lean at a time on an output directory. While another process holds
+# the directory's lock, `aggregate` and `prove-leaf` are refused at once and change nothing;
+# two `prove-leaf` share it.
+if with SP26 stored; then
+  D=$W/SP26; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  if command -v flock >/dev/null; then
+    touch "$D/out/private/run.lock"
+    # Each holder ends by itself: the commands under it are refused, or take the lock, at once.
+    flock -x "$D/out/private/run.lock" sleep 4 & holder=$!
+    sleep 1
+    "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+    "$PL" aggregate "$D/out" >"$D/stdout2" 2>"$D/stderr2"; r2=$?
+    wait $holder
+    flock -s "$D/out/private/run.lock" sleep 4 & holder=$!
+    sleep 1
+    "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout3" 2>"$D/stderr3"; r3=$?
+    wait $holder
+    ok=0
+    [[ $RC == 1 && $r2 == 1 && $r3 == 0 ]] && grep -q 'another pico-lean is working on this output directory' "$D/stderr" &&
+      grep -q 'run.lock' "$D/stderr2" && ok=1
+    record SP26 $ok "held alone: prove-leaf rc=$RC, aggregate rc=$r2; shared: prove-leaf rc=$r3"
+  else
+    : >"$D/stdout"; : >"$D/stderr"
+    SKIPS=$((SKIPS + 1))
+    printf '%-10s %-5s %s\n' SP26 SKIP "no flock(1) to hold the lock with"
+  fi
+fi
+
+# SP27: a wrap goes with a split. With keys that do not exist, --groth16 with --split always is
+# refused for the keys, before the export, and not for the split.
+if with SP27 stored; then
+  D=$W/SP27; rm -rf "$D"; mkdir -p "$D"
+  (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean --out "$D/out" \
+    --split always --groth16 --keys "$D/keys") >"$D/stdout" 2>"$D/stderr"; RC=$?
+  ok=0
+  [[ $RC == 1 && ! -e $D/out/private/export.ndjson ]] &&
+    grep -q -- 'missing pk in --keys' "$D/stderr" &&
+    ! grep -q 'several parts' "$D/stderr" && ok=1
+  record SP27 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+fi
+
+# SP28: `aggregate` takes --gpu, as `prove` does, and has no --emulation-workers. On the stored
+# dry run --gpu gets as far as the build (without `cuda`) or the leaf proofs, which are missing.
+if with SP28 stored; then
+  D=$W/SP28; rm -rf "$D"; mkdir -p "$D"
+  "$PL" aggregate "$W/SP2/out" --gpu >"$D/stdout" 2>"$D/stderr"; r1=$?
+  "$PL" aggregate "$W/SP2/out" --emulation-workers 2 >/dev/null 2>&1; r2=$?
+  ok=0
+  [[ $r1 == 1 && $r2 == 2 ]] &&
+    grep -Eq -- '--gpu needs a pico-lean built with|has no proof yet' "$D/stderr" && ok=1
+  record SP28 $ok "aggregate --gpu rc=$r1 ($(grep -E '^error' "$D/stderr" | cut -c1-60)), --emulation-workers rc=$r2"
+fi
+
+# SP29: a repeated `prove` over the leaf proofs of an earlier
+# run is refused at its start: public/ keeps the proof it holds, and nothing is exported.
+if with SP29 stored replan; then
+  D=$W/SP29; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  echo "a leaf proof" >"$D/out/$L1/root.v3"; echo earlier >"$D/out/public/proof.bin"
+  rm -f "$D/out/private/export.ndjson"
+  (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean --out "$D/out" \
+    --execute-only) >"$D/stdout" 2>"$D/stderr"; RC=$?
+  ok=0
+  [[ $RC == 1 && -e $D/out/public/proof.bin && -e $D/out/$L1/root.v3 && ! -e $D/out/private/export.ndjson ]] &&
+    grep -q 'holds the proof of 1 leaf(s) from an earlier run' "$D/stderr" && grep -q 'prove-leaf' "$D/stderr" && ok=1
+  record SP29 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+fi
+
+# SP30: a leaf counted for another memory tier than the one this
+# machine proves at is not proved; --uncounted does not admit it; the refusal names counting
+# again. Counting again on this machine takes its tier.
+if with SP30 stored tier; then
+  D=$W/SP30; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
+  PICO_GPU_MEM=24gb "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout" 2>"$D/stderr"; r1=$?
+  at24=$(cat "$D/out/$L1/emulated.txt")
+  env -u PICO_GPU_MEM "$PL" prove-leaf "$D/out" --leaf 1 --uncounted >"$D/stdout2" 2>"$D/stderr2"; RC=$?
+  env -u PICO_GPU_MEM "$PL" prove-leaf "$D/out" --leaf 1 --execute-only >"$D/stdout3" 2>"$D/stderr3"; r3=$?
+  at32=$(cat "$D/out/$L1/emulated.txt")
+  ok=0
+  [[ $r1 == 0 && $at24 == *" gpu_mem=24 "* && $RC == 1 && ! -e $D/out/$L1/root.v3 && $r3 == 0 && $at32 == *" gpu_mem=32 "* ]] &&
+    grep -q 'counted for cards of the 24 GB tier' "$D/stderr2" && grep -q -- '--leaf 1 --execute-only' "$D/stderr2" &&
+    ! grep -E '^error' "$D/stderr2" | grep -q -- '--uncounted' && ! grep -q 'keygen' "$D/stderr2" && ok=1
+  record SP30 $ok "counted for 24 GB rc=$r1; proved at 32 GB rc=$RC $(grep -E '^error' "$D/stderr2" | cut -c1-60); counted again rc=$r3"
+fi
+
+# SP31: a plan on an output directory that holds an earlier one leaves nothing of it, and is
+# not made over a leaf proof: that run is refused and removes nothing.
+split SP31 "$Q" $QT --split always --split-cycles 1000000; r1=$RC
+# The leaf directories of the plan that is there, and how many they are.
+plan() { (cd "$D/out/private/split" 2>/dev/null && ls -d leaf-* 2>/dev/null | tr '\n' ' '); }
+leaves() { set -- $(plan); echo $#; }
+again() { # <suffix of the output files> <prove args...>: one more `prove` on the same directory
+  local to=$1; shift
+  (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+      --out "$D/out" --execute-only "$@") >"$D/stdout$to" 2>"$D/stderr$to"
+}
+first=$(plan); n1=$(leaves)
+again 2 --split always; r2=$?
+second=$(plan); n2=$(leaves)
+proved=$D/out/private/split/${second%% *}/root.v3
+echo "a leaf proof" >"$proved"
+again 3 --split always --split-cycles 1000000; r3=$?
+ok=0
+[[ $r1 == 0 && $r2 == 0 && $n1 == 2 && $n2 == 1 && $first != *"$second"* && $r3 == 1 &&
+   $(plan) == "$second" && -s $proved ]] &&
+  grep -q 'holds the proof of 1 leaf(s) from an earlier run' "$D/stderr3" && ok=1
+record SP31 $ok "leaves planned: $n1, then $n2; over a leaf proof rc=$r3, leaves left: $(leaves)"
+
+# SP32: without --split the tool chooses, and a small proof is one run: no leaf, the single
+# run's statement, and the line that states the choice with its figures.
+D=$W/SP32; rm -rf "$D"; mkdir -p "$D"
+auto() { # <prove args...>: `prove` without --split on the small example; sets RC
+  (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+      --out "$D/out" "$@") >"$D/stdout" 2>"$D/stderr"; RC=$?
+}
+auto --execute-only
+ok=0
+[[ $RC == 0 && ! -e $D/out/private/split && ! -e $D/out/private/emulated.txt ]] &&
+  same_statement "$D" "$Q" $QT &&
+  grep -qE '^choice: one run, on the estimate: even the high end .* \([0-9.]+% to [0-9.]+% of the limit\); guest heap [0-9]+ of [0-9]+ MiB$' "$D/stderr" &&
+  grep -q '^global rows of this run: not counted (even the high end' "$D/stderr" && ok=1
+record SP32 $ok "rc=$RC $(grep -E '^choice' "$D/stderr" | cut -c1-90)"
+
+# SP33: the same command on a proof that does not fit one run makes several parts by itself.
+# The limit of one proof is moved for the choice alone (`--fault one-run-rows:`), so that even
+# the low end of the small example's estimate is over it: leaves, the split's statement, the
+# choice and its case, and no count of the single run.
+D=$W/SP33; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only --fault one-run-rows:1 --split-cycles 1000000
+ok=0
+[[ $RC == 0 && $(leaves_of "$D") == 2 && ! -e $D/out/private/emulated.txt ]] &&
+  same_statement "$D" "$Q" $QT split &&
+  grep -q '^choice: several parts, on the estimate: even the low end of the estimate of one run.s global rows is over the limit' "$D/stderr" && ok=1
+record SP33 $ok "rc=$RC leaves=$(leaves_of "$D") $(grep -E '^choice' "$D/stderr" | cut -c1-70)"
+
+# SP34: --checker both has no leaf program. With even the low end of its estimate over the
+# limit it is not refused on the estimate: its guest is counted, and the refusal names the
+# count, before anything is proved or committed, with the way that exists.
+D=$W/SP34; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only --checker both --fault one-run-rows:1
+ok=0
+[[ $RC == 1 && ! -e $D/out/public/committed.bin && ! -e $D/out/private/split &&
+   -s $D/out/private/emulated.txt ]] &&
+  grep -qE '^error: one run does not hold this proof: .* its count in the emulator (is [0-9]+ units|passed the 1 units)' "$D/stderr" &&
+  grep -q 'there is no leaf program for the second checker' "$D/stderr" && ok=1
+record SP34 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+
+# SP35 to SP42: where the estimate does not decide whether one run holds the proof, the
+# single-run guest is run once in the emulator and its count decides. The estimate's band is
+# given for the test (`--fault one-run-band:`), from one unit to far over the limit, so that
+# the small example stands in the middle whatever the model's constants are; the limit is moved
+# to the count itself and to one unit under it. Where a split is excluded (`--split never`:
+# SP39, SP36 and SP38, SP41; `--checker both`: SP42, SP40, SP34) each of the three cases of the
+# estimate is held: within, in the middle, and with its low end over the limit.
+BAND=(--fault one-run-band:1:1000000000)
+counted_rows() { sed -n 's/.* rows=\([0-9]*\) .*/\1/p' "$1/out/private/emulated.txt" 2>/dev/null; }
+
+# SP35: the count is within the limit: one run, chosen by count. The count is kept with what
+# it was taken on, the dry run gives the exact figure, and the guest is not run a second time.
+D=$W/SP35; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only "${BAND[@]}"
+N=$(counted_rows "$D")
+ok=0
+[[ $RC == 0 && -n $N && ! -e $D/out/private/split ]] && same_statement "$D" "$Q" $QT &&
+  grep -qE "^cycles=[0-9]+ chunks=[0-9]+ rows=$N gpu_mem=(24|32) chunk_log2=2[23] input=[0-9a-f]{64} program=[0-9a-f]{64}\$" "$D/out/private/emulated.txt" &&
+  grep -q '^the estimate does not decide whether one run holds' "$D/stderr" &&
+  grep -q "^choice: one run, by count: .* its count in the emulator is $N units" "$D/stderr" &&
+  grep -q "^global rows of this run: $N units" "$D/stderr" &&
+  ! grep -q '^executing the guest' "$D/stderr" && ok=1
+# What a dry run prints and writes is all there, from the run that counted, and is what the
+# plain dry run of SP32 printed and wrote: cycles and chunks, the committed bytes, whether they
+# match the challenge's, and the statement.
+P=$W/SP32
+[[ $ok == 1 ]] && ok=0 &&
+  grep -qE '^executed: [0-9]+ cycle\(s\) in [0-9]+ chunk\(s\)$' "$D/stderr" &&
+  [[ $(grep '^executed: ' "$D/stderr") == "$(grep '^executed: ' "$P/stderr")" ]] &&
+  grep -q "^executed: the guest committed a statement for .*; matches the challenge's: true$" "$D/stdout" &&
+  [[ $(cat "$D/stdout") == "$(cat "$P/stdout")" ]] &&
+  cmp -s "$D/out/public/committed.bin" "$P/out/public/committed.bin" &&
+  cmp -s "$D/out/public/statement.json" "$P/out/public/statement.json" &&
+  [[ $(LC_ALL=C ls -A1 "$D/out/public") == $'committed.bin\nstatement.json' ]] && ok=1
+record SP35 $ok "rc=$RC rows=$N $(grep -E '^choice' "$D/stderr" | cut -c1-40); $(grep '^executed: ' "$D/stderr")"
+
+# SP36: at the limit the count still fits, with --split never too.
+D=$W/SP36; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only "${BAND[@]}" --fault "one-run-rows:$N" --split never
+ok=0
+[[ $RC == 0 && $(counted_rows "$D") == "$N" && ! -e $D/out/private/split ]] &&
+  same_statement "$D" "$Q" $QT &&
+  grep -q "^one run holds this proof: .* its count in the emulator is $N units, 100% of the $N units one proof holds" "$D/stderr" && ok=1
+record SP36 $ok "rc=$RC rows=$(counted_rows "$D") at a limit of $N"
+
+# SP37: one unit under the count, the default makes several parts, by count.
+D=$W/SP37; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only "${BAND[@]}" --fault "one-run-rows:$((N - 1))" --split-cycles 1000000
+ok=0
+[[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT split &&
+  grep -q "^choice: several parts, by count: .* its count in the emulator is $N units" "$D/stderr" && ok=1
+record SP37 $ok "rc=$RC leaves=$(leaves_of "$D") $(grep -E '^choice' "$D/stderr" | cut -c1-40)"
+
+# SP38: the same with --split never is refused before anything is proved or committed, with
+# the figure and the way out.
+D=$W/SP38; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only "${BAND[@]}" --fault "one-run-rows:$((N - 1))" --split never
+ok=0
+[[ $RC == 1 && ! -e $D/out/public/committed.bin && ! -e $D/out/private/split ]] &&
+  grep -q "^error: one run does not hold this proof: .* its count in the emulator is $N units" "$D/stderr" &&
+  grep -q 'with --split auto, the proof is made in several parts. Nothing was proved' "$D/stderr" && ok=1
+record SP38 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-60)"
+
+# SP39: --split never where even the high end of the estimate is within the limit: one run on
+# the estimate, no count. On the larger example, whose chunks SP41 compares with.
+D=$W/SP39; rm -rf "$D"; mkdir -p "$D"
+never_s() { # <prove args...>: `prove --split never --execute-only` on the larger example; sets RC
+  (cd "$S" && "$PL" prove MyProof.lean --theorem $ST --challenge Challenge.lean \
+      --out "$D/out" --split never --execute-only "$@") >"$D/stdout" 2>"$D/stderr"; RC=$?
+}
+never_s
+KS=$(sed -n 's/^executed: [0-9]* cycle(s) in \([0-9]*\) chunk(s)$/\1/p' "$D/stderr")
+ok=0
+[[ $RC == 0 && -n $KS && $KS -gt 3 && ! -e $D/out/private/emulated.txt ]] &&
+  same_statement "$D" "$S" $ST &&
+  grep -q '^global rows of this run: not counted (even the high end' "$D/stderr" &&
+  ! grep -q '^choice: ' "$D/stderr" && ok=1
+record SP39 $ok "rc=$RC chunks=$KS"
+
+# SP41: --split never where even the low end of the estimate is over the limit is not refused
+# on the estimate. The run is counted, the count stops once it has passed the limit (here after
+# a few of the run's chunks), and the refusal names the counted figure and the way out.
+D=$W/SP41; rm -rf "$D"; mkdir -p "$D"
+never_s --fault one-run-rows:1
+K=$(sed -n 's/.* chunks=\([0-9]*\) .*/\1/p' "$D/out/private/emulated.txt" 2>/dev/null)
+ok=0
+[[ $RC == 1 && -n $K && $K -lt $KS && ! -e $D/out/public/committed.bin && ! -e $D/out/private/split ]] &&
+  grep -q ' stopped_over=1$' "$D/out/private/emulated.txt" &&
+  grep -qE "^error: one run does not hold this proof: .* its count in the emulator passed the 1 units one proof holds: [0-9]+ units after $K chunk\(s\), where the count was stopped" "$D/stderr" &&
+  grep -q 'with --split auto, the proof is made in several parts. Nothing was proved' "$D/stderr" && ok=1
+record SP41 $ok "rc=$RC stopped after $K of $KS chunks $(grep -E '^error' "$D/stderr" | cut -c1-40)"
+
+# SP42: --checker both where even the high end of its estimate is within the limit: one run on
+# the estimate, no count.
+D=$W/SP42; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only --checker both
+ok=0
+[[ $RC == 0 && ! -e $D/out/private/emulated.txt && -s $D/out/public/committed.bin ]] &&
+  grep -q '^global rows of this run: not counted (even the high end' "$D/stderr" && ok=1
+record SP42 $ok "rc=$RC $(grep -E '^global rows' "$D/stderr" | cut -c1-50)"
+
+# SP40: --checker both is counted with its own guest, and refused one unit under its count:
+# it has no way to several parts.
+D=$W/SP40; rm -rf "$D"; mkdir -p "$D/first"
+(cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+    --out "$D/first/out" --execute-only --checker both "${BAND[@]}") >"$D/first/stdout" 2>"$D/first/stderr"; r1=$?
+NB=$(counted_rows "$D/first")
+auto --execute-only --checker both "${BAND[@]}" --fault "one-run-rows:$((NB - 1))"
+ok=0
+[[ $r1 == 0 && -n $NB && $NB != "$N" && $RC == 1 && ! -e $D/out/public/committed.bin ]] &&
+  ! cmp -s <(sed 's/.* program=//' "$D/first/out/private/emulated.txt") <(sed 's/.* program=//' "$W/SP35/out/private/emulated.txt") &&
+  grep -q "^error: one run does not hold this proof: .* its count in the emulator is $NB units" "$D/stderr" &&
+  grep -q 'there is no leaf program for the second checker' "$D/stderr" && ok=1
+record SP40 $ok "counted rc=$r1 rows=$NB (default guest $N); one unit under: rc=$RC"
+
+# SP43 and SP44: a declaration whose own check needs more than the guest's whole heap
+# (`Features.have_rfl_big`). No cut helps there, so it is refused as that: by the default at
+# once, without a check in several parts, and by `--split always` in the profile, which stops
+# at the declaration and does not run to the precheck's timeout. The refusal does not name the
+# declaration: a private file does. (Here it is the theorem itself, whose name the command
+# gives and the build line repeats.)
+F=$W/Features; rm -rf "$F"; cp -r "$HERE/fixtures/lean/Features" "$F"
+alone() { # <id> <prove args...>: `prove --execute-only` of that theorem; sets RC and SECS
+  D=$W/$1; rm -rf "$D"; mkdir -p "$D"; shift
+  local t0=$SECONDS
+  (cd "$F" && "$PL" prove MyProof.lean --theorem Features.have_rfl_big --challenge Challenge.lean \
+      --out "$D/out" --execute-only --precheck-timeout 600 "$@") >"$D/stdout" 2>"$D/stderr"; RC=$?
+  SECS=$((SECONDS - t0))
+}
+ALONE='^error: the guest would run out of heap on one declaration alone: its check needs at least [0-9]+ MiB of guest heap by itself, and the guest has [0-9]+ MiB\. Making the proof in several parts does not help'
+unnamed() { ! grep -E '^(error|The declaration)' "$D/stderr" | grep -q 'have_rfl_big'; }
+alone SP43
+ok=0
+[[ $RC == 1 && ! -e $D/out/private/split && ! -e $D/out/public/committed.bin ]] &&
+  grep -qE "$ALONE" "$D/stderr" && ! grep -q '^choice: ' "$D/stderr" &&
+  grep -q 'have_rfl_big' "$D/out/private/refused-declaration.log" && unnamed && ok=1
+record SP43 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
+alone SP44 --split always
+ok=0
+[[ $RC == 1 && $SECS -lt 600 && ! -e $D/out/public/committed.bin ]] &&
+  grep -qE "$ALONE" "$D/stderr" &&
+  grep -q 'the declaration is named in .*failure.log (private)' "$D/stderr" &&
+  grep -q 'have_rfl_big' "$D/out/private/split/failure.log" && unnamed &&
+  ! grep -q 'timed out' "$D/stderr" && ok=1
+record SP44 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
+
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""
 for d in "$W"/SP*; do clean "$d" || leaks="$leaks $(basename "$d")"; done
 ok=0; [[ -z $leaks ]] && ok=1
 record SP8 $ok "terminal output${leaks:+ leaks in$leaks}"
 
-echo "---- $FAILS failed"
+echo "---- $FAILS failed$([[ $SKIPS == 0 ]] || echo ", $SKIPS skipped")"
 [[ $FAILS == 0 ]]

@@ -110,7 +110,7 @@ fn each_elf_is_built_with_overflow_checks() {
             from("pico_lean_statement")
         );
         match guest {
-            Guest::Single | Guest::Leaf => assert!(from("nanoda_lib") > 0),
+            Guest::Single | Guest::Both | Guest::Leaf => assert!(from("nanoda_lib") > 0),
             Guest::Agg => assert!(from("pico_lean_statement") > 0),
         }
     }
@@ -128,7 +128,14 @@ fn each_elf_has_the_layout_of_the_linker_script() {
         assert_eq!(symbol("_stack_top"), 0x7800_0000, "{}", guest.file_name());
         // The heap starts where the image ends, which is how `pico-lean` sizes a guest's heap.
         assert_eq!(heap_start, text.image_end().next_multiple_of(16));
-        assert!(heap_start < 0x40_0000);
+        // An image of a few MiB: below 4 for the programs with one checker, below 5 for the
+        // guest that holds both.
+        let most = if guest == Guest::Both {
+            0x50_0000
+        } else {
+            0x40_0000
+        };
+        assert!(heap_start < most, "{}: {heap_start:#x}", guest.file_name());
         eprintln!(
             "{}: heap {heap_start:#x} to {heap_end:#x}, {} MiB",
             guest.file_name(),

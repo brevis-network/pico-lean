@@ -53,6 +53,22 @@ impl Program {
         }
     }
 
+    /// What to say where this program is not built in. Only the single-run guest can be given
+    /// with `--elf`; the commands that use the other two have no such flag.
+    fn not_embedded(self) -> String {
+        let missing = format!(
+            "this pico-lean was built without the guest ELF guest/elf/{}",
+            self.file_name()
+        );
+        match self {
+            Program::Single => format!("{missing}; pass --elf"),
+            Program::Leaf | Program::Agg => format!(
+                "{missing}: a proof in several parts needs a pico-lean built with the leaf and \
+                 aggregator ELFs of guest/elf/ in place"
+            ),
+        }
+    }
+
     /// The ELF embedded at build time (`pico-lean/build.rs`, one cfg per file).
     pub fn embedded_elf(self) -> Result<&'static [u8]> {
         let elf: Option<&'static [u8]> = match self {
@@ -87,12 +103,7 @@ impl Program {
                 }
             }
         };
-        elf.ok_or_else(|| {
-            anyhow::anyhow!(
-                "this pico-lean was built without the guest ELF guest/elf/{}; pass --elf",
-                self.file_name()
-            )
-        })
+        elf.ok_or_else(|| anyhow::anyhow!(self.not_embedded()))
     }
 }
 
@@ -106,6 +117,15 @@ impl Program {
 ))]
 mod agg_source {
     include!("../../guest/agg/src/leaf_id.rs");
+}
+
+/// The program id of the embedded aggregator, if this build has one: the id a verifier of a
+/// proof made in several parts pins. Computing an id takes seconds, so it is computed once, and
+/// only on paths that have already failed.
+pub fn aggregator_vkey() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| Program::Agg.embedded_elf().and_then(vkey_of_elf).ok())
+        .as_deref()
 }
 
 /// The same id in the wrap circuit's / on-chain `vkey_hash` spelling (`ProgramId::vkey_hash`):
@@ -189,7 +209,18 @@ mod tests {
             ]
         );
         assert_eq!(v["committed_hex"], hex::encode(s.encode()));
-        assert_eq!(v["format_version"], 1);
+        assert_eq!(v["format_version"], 2);
+    }
+
+    #[test]
+    fn only_the_single_run_guest_is_offered_elf() {
+        let single = Program::Single.not_embedded();
+        assert!(single.ends_with("; pass --elf"), "{single}");
+        for program in [Program::Leaf, Program::Agg] {
+            let other = program.not_embedded();
+            assert!(other.contains(program.file_name()), "{other}");
+            assert!(!other.contains("--elf"), "{other}");
+        }
     }
 
     #[test]
@@ -240,6 +271,18 @@ mod tests {
     }
 
     /// The eight words of a printed id.
+    /// Without the guest ELFs the tests of the program ids below are not compiled. This one
+    /// then shows as ignored, with the reason, so that a run without them cannot be taken for
+    /// a run with them.
+    #[test]
+    #[cfg(not(all(
+        pico_lean_embedded_elf,
+        pico_lean_embedded_elf_leaf,
+        pico_lean_embedded_elf_agg
+    )))]
+    #[ignore = "built without the guest ELFs: the tests of the program ids are not compiled"]
+    fn the_program_id_tests_need_the_guest_elfs() {}
+
     #[cfg(all(
         pico_lean_embedded_elf,
         pico_lean_embedded_elf_leaf,

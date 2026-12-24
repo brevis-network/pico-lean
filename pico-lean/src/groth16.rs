@@ -1,5 +1,7 @@
 //! Optional gnark backend. Only the final proof crosses from private staging to public/.
 //! Verification constructs its own inputs.json and never mounts the prover's directory.
+//!
+//! The PLONK wrap (plonk.rs) runs the same backend through the `pub(crate)` items here.
 
 use std::{
     env,
@@ -31,19 +33,72 @@ pub struct Plan {
     setup: bool,
 }
 
-// Two Pico revisions can have the same guest id but different recursion whitelists.
-// Fail before proving. gnark still checks the actual circuit against the manifest.
-fn check_setup_root(keys: &Path) -> Result<()> {
+// Two Pico revisions can have the same guest id but different recursion whitelists, and a key
+// directory is for one proof system (`system`: "Groth16" or "PLONK"; a manifest that names none
+// is a Groth16 one). Fail before proving. gnark still checks the actual circuit against the
+// manifest.
+pub(crate) fn check_setup_root(keys: &Path, system: &str) -> Result<()> {
     #[derive(serde::Deserialize)]
     struct Manifest {
         vk_root: [u32; 8],
+        proof_system: Option<String>,
     }
-    let manifest: Manifest =
-        serde_json::from_reader(fs::File::open(keys.join("manifest.json"))?)
-            .context("invalid Groth16 manifest.json (expected an eight-word vk_root)")?;
+    let manifest: Manifest = serde_json::from_reader(fs::File::open(keys.join("manifest.json"))?)
+        .with_context(|| {
+        format!("invalid {system} manifest.json (expected an eight-word vk_root)")
+    })?;
+    let found = manifest.proof_system.as_deref().unwrap_or("groth16");
+    ensure!(
+        found.eq_ignore_ascii_case(system),
+        "the keys in --keys were set up for {found}, not for {system}"
+    );
     ensure!(
         manifest.vk_root == pico_verifier::hash::digest_to_u32s(&pico_verifier::shipped_vk_root()),
-        "Groth16 keys target a different Pico whitelist. Use --keys for this Pico revision"
+        "{system} keys target a different Pico whitelist. Use --keys for this Pico revision"
+    );
+    Ok(())
+}
+
+/// The key directory of a wrap: with `setup` a new one, created only at the point of use, else
+/// one that holds a key set. Never inside public/.
+pub(crate) fn resolve_keys(keys: &Path, setup: bool, public: &Path, hint: &str) -> Result<PathBuf> {
+    let keys = if setup {
+        ensure!(
+            !keys.try_exists()?,
+            "--setup requires a new --keys directory"
+        );
+        let name = keys.file_name().context("invalid --keys directory")?;
+        let parent = keys.parent().unwrap_or(Path::new(""));
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        parent
+            .canonicalize()
+            .context("the parent of --keys must exist")?
+            .join(name)
+    } else {
+        for name in ["pk", "vk", "ccs", "manifest.json"] {
+            ensure!(
+                keys.join(name).is_file(),
+                "missing {name} in --keys ({hint})"
+            );
+        }
+        keys.canonicalize()?
+    };
+    ensure!(
+        !keys.starts_with(public.canonicalize()?),
+        "--keys must be outside public/"
+    );
+    Ok(keys)
+}
+
+/// A wrap releases its proof into a public/ that holds nothing else yet.
+pub(crate) fn require_clean_public(public: &Path, flag: &str) -> Result<()> {
+    ensure!(
+        fs::read_dir(public)?.next().is_none(),
+        "use a clean output directory for {flag}"
     );
     Ok(())
 }
@@ -52,47 +107,18 @@ impl Options {
     /// Refuse configuration errors before doing any expensive work. --setup creates its
     /// directory exclusively at the point of use, even if another prover raced this check.
     pub fn prepare(self, public: &Path) -> Result<Plan> {
-        let keys = if self.setup {
-            ensure!(
-                !self.keys.try_exists()?,
-                "--setup requires a new --keys directory"
-            );
-            let name = self.keys.file_name().context("invalid --keys directory")?;
-            let parent = self.keys.parent().unwrap_or(Path::new(""));
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            parent
-                .canonicalize()
-                .context("the parent of --keys must exist")?
-                .join(name)
-        } else {
-            for name in ["pk", "vk", "ccs", "manifest.json"] {
-                ensure!(
-                    self.keys.join(name).is_file(),
-                    "missing {name} in --keys (use --setup only for tests)"
-                );
-            }
-            self.keys.canonicalize()?
-        };
-        ensure!(
-            !keys.starts_with(public.canonicalize()?),
-            "--keys must be outside public/"
-        );
+        let keys = resolve_keys(&self.keys, self.setup, public, "use --setup only for tests")?;
         if !self.setup {
-            check_setup_root(&keys)?;
+            check_setup_root(&keys, "Groth16")?;
         }
-        ensure!(
-            fs::read_dir(public)?.next().is_none(),
-            "use a clean output directory for --groth16"
-        );
+        require_clean_public(public, "--groth16")?;
         if self.setup {
             eprintln!("WARNING: --setup generates local test keys. A verifier must never trust a prover's setup.");
         }
+        let runner = Runner::from_env()?;
+        runner.require_mountable_work(public)?;
         Ok(Plan {
-            runner: Runner::from_env()?,
+            runner,
             keys,
             setup: self.setup,
         })
@@ -108,7 +134,7 @@ impl Plan {
         committed: &[u8],
     ) -> Result<Vec<u8>> {
         let tmp = tempfile::Builder::new()
-            .prefix("wrap-")
+            .prefix(crate::layout::WRAP_STAGING)
             .tempdir_in(&out.private)?;
         let work = tmp.path().canonicalize()?;
         bundle.write_to(&work)?;
@@ -183,13 +209,32 @@ pub fn verify(
     Runner::from_env()?.verify(&vk, proof, vkey, committed)
 }
 
-enum Runner {
+pub(crate) enum Runner {
     Binary(PathBuf),
     Docker(String),
 }
 
+/// What a PLONK run may reach besides the work and key directories.
+#[derive(Default)]
+pub(crate) struct Extra<'a> {
+    /// The SRS directory of a setup, read-only.
+    pub srs: Option<&'a Path>,
+    /// The network: only for building the Ignition SRS, which downloads public transcripts and
+    /// sees no private data.
+    pub network: bool,
+}
+
+/// How one proof system's verify run differs from the other's.
+pub(crate) struct VerifyAs<'a> {
+    /// "Groth16" or "PLONK", for messages.
+    pub name: &'a str,
+    /// The arguments that select the system and its options.
+    pub args: &'a [&'a str],
+    pub proof_file: &'a str,
+}
+
 impl Runner {
-    fn from_env() -> Result<Self> {
+    pub(crate) fn from_env() -> Result<Self> {
         Self::select(
             env::var_os("PICO_GNARK_BIN"),
             env::var_os("PICO_GNARK_IMAGE"),
@@ -236,7 +281,7 @@ impl Runner {
                 }
                 let source = source.filter(|s| s.join("gnark").is_dir()).with_context(|| {
                     format!(
-                        "--groth16 needs pico-gnark: none on PATH, and the Pico source this pico-lean was built from is {}. \
+                        "--groth16 and --plonk need pico-gnark: none on PATH, and the Pico source this pico-lean was built from is {}. \
                          Set PICO_GNARK_BIN (path to pico-gnark) or PICO_GNARK_IMAGE (trusted Docker image)",
                         source.map_or("unknown".into(), |s| format!("missing ({})", s.display()))
                     )
@@ -246,10 +291,32 @@ impl Runner {
         }
     }
 
-    /// Use relative work files in both backends. Mount only the private scratch directory
-    /// and, for proving, the setup directory (read-only unless creating test keys).
     fn command(&self, work: &Path, keys: Option<(&Path, bool)>) -> Result<(Command, PathBuf)> {
-        let (mut cmd, key_dir) = match self {
+        let (cmd, key_dir, _) = self.command_with(work, keys, &Extra::default())?;
+        Ok((cmd, key_dir))
+    }
+
+    /// Under Docker a wrap mounts its work directory, which is made in private/ beside
+    /// `public`: refuse now a path Docker would refuse to mount after the proof.
+    pub(crate) fn require_mountable_work(&self, public: &Path) -> Result<()> {
+        if let Self::Docker(_) = self {
+            let private = crate::layout::private_beside(&public.canonicalize()?);
+            volume(&private, "/work", false)
+                .context("--out cannot be mounted into the gnark container")?;
+        }
+        Ok(())
+    }
+
+    /// Use relative work files in both backends. Mount only the private scratch directory
+    /// and, for proving, the setup directory (read-only unless creating test keys) and what
+    /// `extra` names. Returns the command and where the run sees the key and SRS directories.
+    pub(crate) fn command_with(
+        &self,
+        work: &Path,
+        keys: Option<(&Path, bool)>,
+        extra: &Extra,
+    ) -> Result<(Command, PathBuf, PathBuf)> {
+        let (mut cmd, key_dir, srs_dir) = match self {
             Self::Binary(bin) => {
                 let mut cmd = Command::new(bin);
                 cmd.current_dir(work);
@@ -263,32 +330,62 @@ impl Runner {
                 let old = env::var_os(var).unwrap_or_default();
                 let old = env::split_paths(&old).filter(|d| !d.as_os_str().is_empty());
                 cmd.env(var, env::join_paths(dirs.chain(old))?);
-                (cmd, keys.map(|(dir, _)| dir.to_owned()).unwrap_or_default())
+                (
+                    cmd,
+                    keys.map(|(dir, _)| dir.to_owned()).unwrap_or_default(),
+                    extra.srs.map(Path::to_owned).unwrap_or_default(),
+                )
             }
             Self::Docker(image) => {
                 let owner = work.metadata()?;
                 let mut cmd = Command::new("docker");
-                cmd.args(["run", "--rm", "--pull=never", "--network=none", "--user"])
+                cmd.args(["run", "--rm", "--pull=never"]);
+                if !extra.network {
+                    cmd.arg("--network=none");
+                }
+                cmd.arg("--user")
                     .arg(format!("{}:{}", owner.uid(), owner.gid()))
                     .args(["--workdir", "/work", "--volume"])
                     .arg(volume(work, "/work", false)?);
                 if let Some((dir, setup)) = keys {
                     cmd.arg("--volume").arg(volume(dir, "/keys", !setup)?);
                 }
+                if let Some(dir) = extra.srs {
+                    cmd.arg("--volume").arg(volume(dir, "/srs", true)?);
+                }
                 cmd.arg(image);
-                (cmd, PathBuf::from("/keys"))
+                (cmd, PathBuf::from("/keys"), PathBuf::from("/srs"))
             }
         };
         cmd.stdin(Stdio::null())
             .env_remove("PICO_GNARK_ALLOW_UNPINNED_SETUP");
-        Ok((cmd, key_dir))
+        Ok((cmd, key_dir, srs_dir))
     }
 
     fn verify(&self, vk: &Path, proof: &[u8], vkey: &str, committed: &[u8]) -> Result<(), Failure> {
+        let groth16 = VerifyAs {
+            name: "Groth16",
+            args: &[],
+            proof_file: GROTH16_PROOF,
+        };
+        self.verify_as(&groth16, vk, proof, vkey, committed)
+    }
+
+    /// `pico-gnark -cmd verify` in a scratch directory, on a copy of the trusted key, the proof,
+    /// and inputs computed here.
+    pub(crate) fn verify_as(
+        &self,
+        system: &VerifyAs,
+        vk: &Path,
+        proof: &[u8],
+        vkey: &str,
+        committed: &[u8],
+    ) -> Result<(), Failure> {
         let scratch = crate::public::scratch_dir()?;
         let dir = scratch.path().canonicalize()?;
-        fs::copy(vk, dir.join("vk")).context("reading the trusted Groth16 verifying key")?;
-        fs::write(dir.join(GROTH16_PROOF), proof)?;
+        fs::copy(vk, dir.join("vk"))
+            .with_context(|| format!("reading the trusted {} verifying key", system.name))?;
+        fs::write(dir.join(system.proof_file), proof)?;
         let inputs = serde_json::json!({
             "riscvVKey": vkey_hash_bn254(vkey)?,
             "publicValues": format!("0x{}", hex::encode(committed)),
@@ -296,13 +393,14 @@ impl Runner {
         fs::write(dir.join("inputs.json"), serde_json::to_vec(&inputs)?)?;
         let (mut cmd, _) = self.command(&dir, None)?;
         let output = cmd
+            .args(system.args)
             .args([
                 "-cmd",
                 "verify",
                 "-vk",
                 "vk",
                 "-proof",
-                GROTH16_PROOF,
+                system.proof_file,
                 "-inputs",
                 "inputs.json",
             ])
@@ -319,8 +417,9 @@ impl Runner {
 /// What a `pico-gnark -cmd verify` run means for the verifier. The CLI prints "proof verified" on
 /// success; a failed verify is one line "failed to koalabear: fail to verify: <error>" and exit 1.
 /// Only an error about the proof itself (its encoding, its public inputs, the pairing check) rejects the
-/// proof (exit 4); a key or inputs file it cannot read, or a backend that did not run (Docker's
-/// 125-127, a missing binary, a crash), means it could not verify (exit 1).
+/// proof (exit 4); a key or inputs file it cannot read, a PLONK verifying key it does not take (its
+/// errors start with "the verifying key "), or a backend that did not run (Docker's 125-127, a
+/// missing binary, a crash), means it could not verify (exit 1).
 fn verify_outcome(code: Option<i32>, stdout: &str, stderr: &str) -> Result<(), Failure> {
     const PREFIX: &str = "failed to koalabear: fail to verify: ";
     if code == Some(0) && stdout.lines().any(|l| l.trim() == "proof verified") {
@@ -331,6 +430,7 @@ fn verify_outcome(code: Option<i32>, stdout: &str, stderr: &str) -> Result<(), F
         (Some(1), Some(e))
             if ![
                 "failed to read the verifying key",
+                "the verifying key ",
                 "failed to read the inputs",
                 "verify needs -inputs",
             ]
@@ -354,13 +454,14 @@ fn verify_outcome(code: Option<i32>, stdout: &str, stderr: &str) -> Result<(), F
     }
 }
 
-/// The line that says why the backend did not run: Docker's "docker: ..." error (its last line is
-/// only a usage hint), else the last line.
-fn stderr_hint(stderr: &str) -> String {
+/// The line that says why the backend did not run: Docker's "docker: ..." error or Go's complaint
+/// about a flag this pico-gnark does not have (their last lines are only usage text), else the
+/// last line.
+pub(crate) fn stderr_hint(stderr: &str) -> String {
     let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
     let line = lines
         .clone()
-        .find(|l| l.starts_with("docker: "))
+        .find(|l| l.starts_with("docker: ") || l.starts_with("flag provided but not defined"))
         .or_else(|| lines.next_back());
     line.map(|l| format!(": {}", clip(l))).unwrap_or_default()
 }
@@ -374,7 +475,7 @@ fn clip(line: &str) -> String {
         .collect()
 }
 
-fn volume(path: &Path, guest: &str, read_only: bool) -> Result<String> {
+pub(crate) fn volume(path: &Path, guest: &str, read_only: bool) -> Result<String> {
     let path = path.to_str().context("Docker requires UTF-8 paths")?;
     ensure!(!path.contains(':'), "Docker volume path contains a colon");
     Ok(format!(
@@ -394,14 +495,66 @@ mod tests {
         let mut root = pico_verifier::hash::digest_to_u32s(&pico_verifier::shipped_vk_root());
         let manifest = |vk_root| serde_json::json!({"vk_root": vk_root, "nb_public_inputs": 2});
         fs::write(&path, manifest(root).to_string()).unwrap();
-        check_setup_root(tmp.path()).unwrap();
+        check_setup_root(tmp.path(), "Groth16").unwrap();
         root[0] ^= 1;
         fs::write(&path, manifest(root).to_string()).unwrap();
-        assert!(check_setup_root(tmp.path()).is_err());
+        assert!(check_setup_root(tmp.path(), "Groth16").is_err());
         for bad in ["{}", r#"{"vk_root":[1]}"#, "invalid"] {
             fs::write(&path, bad).unwrap();
-            assert!(check_setup_root(tmp.path()).is_err());
+            assert!(check_setup_root(tmp.path(), "Groth16").is_err());
         }
+    }
+
+    // The refusals of `prepare` on reuse, reached through `prepare` itself: keys for another
+    // whitelist, keys of the other proof system, a key file missing, a public/ that is not
+    // empty. The backend is looked for last, so none is needed here.
+    #[test]
+    fn reused_keys_are_checked_before_anything_is_proved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = Layout::new(&tmp.path().join("out"));
+        out.create().unwrap();
+        let keys = tmp.path().join("keys");
+        fs::create_dir(&keys).unwrap();
+        let prepare = || {
+            Options {
+                keys: keys.clone(),
+                setup: false,
+            }
+            .prepare(&out.public)
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
+            .unwrap_err()
+        };
+        let root = pico_verifier::hash::digest_to_u32s(&pico_verifier::shipped_vk_root());
+        let mut other = root;
+        other[0] ^= 1;
+        assert!(prepare().contains("missing pk in --keys"), "{}", prepare());
+        for name in ["pk", "vk", "ccs"] {
+            fs::write(keys.join(name), "x").unwrap();
+        }
+        assert!(prepare().contains("missing manifest.json"), "{}", prepare());
+        let manifest = keys.join("manifest.json");
+        fs::write(&manifest, serde_json::json!({"vk_root": other}).to_string()).unwrap();
+        assert!(
+            prepare().contains("different Pico whitelist"),
+            "{}",
+            prepare()
+        );
+        let plonk = serde_json::json!({"vk_root": root, "proof_system": "plonk"});
+        fs::write(&manifest, plonk.to_string()).unwrap();
+        assert!(
+            prepare().contains("set up for plonk, not for Groth16"),
+            "{}",
+            prepare()
+        );
+        // Keys that would do, and a public/ that already holds something.
+        fs::write(&manifest, serde_json::json!({"vk_root": root}).to_string()).unwrap();
+        fs::write(out.public("stray"), "x").unwrap();
+        assert!(
+            prepare().contains("clean output directory for --groth16"),
+            "{}",
+            prepare()
+        );
     }
 
     #[test]
@@ -470,6 +623,11 @@ mod tests {
             "failed to koalabear: fail to verify: field 6: \"0x0af1-0x030e\" is not a 0x-prefixed 32-byte word\n",
             // A proof for another program.
             "failed to koalabear: fail to verify: the proof file's public input 0 (the program vkey) is not the one computed from the inputs\n",
+            // PLONK: other public inputs or a changed proof, a file of another length, and a
+            // Groth16 proof file.
+            "failed to koalabear: fail to verify: algebraic relation does not hold\n",
+            "failed to koalabear: fail to verify: the proof file does not have the shape of a proof for this verifying key\n",
+            "failed to koalabear: fail to verify: not a PLONK proof file\n",
         ] {
             assert_eq!(code(Some(1), out), 4, "{out}");
         }
@@ -483,6 +641,20 @@ mod tests {
                 Some(1),
                 "failed to koalabear: fail to verify: failed to read the inputs: no such file\n",
             ),
+            // PLONK: a Groth16 key, a test key without the acknowledgement, a key of a circuit
+            // with other public inputs. The verifier's own key, not the proof.
+            (
+                Some(1),
+                "failed to koalabear: fail to verify: failed to read the verifying key: vk is not a PLONK key file of the kind expected here\n",
+            ),
+            (
+                Some(1),
+                "failed to koalabear: fail to verify: the verifying key was made from the unsafe test SRS, for which anyone can forge proofs: refused unless test keys are explicitly accepted\n",
+            ),
+            (
+                Some(1),
+                "failed to koalabear: fail to verify: the verifying key is for a circuit with 3 public inputs, and 2 were given\n",
+            ),
             (Some(125), "docker: Error response from daemon\n"),
             (Some(127), ""),
             (Some(2), "failed to koalabear: fail to verify: proof rejected\n"),
@@ -491,6 +663,19 @@ mod tests {
         ] {
             assert_eq!(code(c, out), 1, "{c:?} {out}");
         }
+    }
+
+    #[test]
+    fn a_backend_without_a_flag_says_which() {
+        // Go's flag package, for a pico-gnark that predates a flag: the complaint, then usage.
+        let stderr = "flag provided but not defined: -system\nUsage of pico-gnark:\n  -ccs string\n    \tpath of ccs (default \"./data/vm_ccs\")\n";
+        let err = verify_outcome(Some(2), "", stderr).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            err.to_string()
+                .ends_with("(exit code 2): flag provided but not defined: -system"),
+            "{err}"
+        );
     }
 
     fn executable(path: &Path) -> PathBuf {
@@ -635,5 +820,51 @@ mod tests {
         }
         let (cmd, _) = runner.command(tmp.path(), None).unwrap();
         assert_eq!(cmd.get_args().filter(|arg| *arg == "--volume").count(), 1);
+
+        // What a PLONK run adds: the SRS directory read-only, and the network only when asked.
+        let extra = Extra {
+            srs: Some(Path::new("/srs-dir")),
+            network: false,
+        };
+        let (cmd, _, srs) = runner
+            .command_with(tmp.path(), Some((Path::new("/trusted"), true)), &extra)
+            .unwrap();
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(srs, Path::new("/srs"));
+        assert!(args.contains(&"/srs-dir:/srs:ro") && args.contains(&"--network=none"));
+        assert_eq!(args.last(), Some(&"local/pico-gnark"));
+        let online = Extra {
+            srs: None,
+            network: true,
+        };
+        let (cmd, _, _) = runner.command_with(tmp.path(), None, &online).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(!args.iter().any(|a| a.starts_with("--network")), "{args:?}");
+        assert!(args.contains(&"--pull=never"));
+        assert_eq!(cmd.get_args().filter(|arg| *arg == "--volume").count(), 1);
+    }
+
+    // Docker cannot mount a path with a colon. The work directory of a wrap is under --out, so
+    // such an --out is refused when the run is prepared, not after the Pico proof.
+    #[test]
+    fn an_out_that_docker_cannot_mount_is_refused_before_the_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docker = Runner::Docker("local/pico-gnark".into());
+        let binary = Runner::Binary(PathBuf::from("/opt/gnark/pico-gnark"));
+        let plain = Layout::new(&tmp.path().join("run"));
+        plain.create().unwrap();
+        docker.require_mountable_work(&plain.public).unwrap();
+        let colon = Layout::new(&tmp.path().join("run:1"));
+        colon.create().unwrap();
+        let err = format!(
+            "{:#}",
+            docker.require_mountable_work(&colon.public).unwrap_err()
+        );
+        assert!(
+            err.contains("--out cannot be mounted") && err.contains("colon"),
+            "{err}"
+        );
+        // A binary mounts nothing.
+        binary.require_mountable_work(&colon.public).unwrap();
     }
 }

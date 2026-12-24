@@ -24,8 +24,9 @@ pub const DEFAULT_LEAF_HEAP_PERCENT: u64 = 85;
 /// Guest cycles of a run, from what its native check does: per byte and per request the checks
 /// make of the allocator once type checking has started, and per byte of the binary export the
 /// run loads (reading, decoding and hashing it, and checking its witness). Fitted on the guest
-/// runs of 58 leaves of one large proof (2.6 G to 8.5 G cycles each); see
-/// [`PREDICTION_SPREAD_PERCENT`].
+/// runs of 58 leaves of one large proof (2.6 G to 8.5 G cycles each), on the checker before
+/// its rewrite. They are to be fitted again: on the proofs measured so far the present guests
+/// run fewer cycles than these constants predict.
 pub const CYCLES_PER_CHECK_BYTE: f64 = 3.57;
 pub const CYCLES_PER_CHECK_REQUEST: f64 = 1_329.0;
 pub const CYCLES_PER_EXPORT_BYTE: f64 = 1_225.0;
@@ -36,7 +37,9 @@ pub const CHECK_HEAP_FACTOR: f64 = 1.10;
 /// Fitted on 58 measured leaves of one large proof.
 pub const LOAD_HEAP_PER_EXPORT_BYTE: f64 = 15.0;
 pub const LOAD_HEAP_PER_DECLARATION: f64 = 8_500.0;
-/// How far the guest's true cycles have been from the predicted ones, in percent, over the
+/// How far the guest's true cycles were from the predicted ones on the checker the model was
+/// fitted to, in percent: what the test of the fit's own data holds. It says nothing of the
+/// present checker, and nothing is decided or printed from it. Over the
 /// runs above five million cycles that were measured in the emulator and whose work is not
 /// mostly arithmetic on large numerals: the 58 leaves of the fit, 73 other leaves of the same
 /// proof, that proof in one run (280 G cycles), and 20 single runs of other proofs (9 M to
@@ -44,6 +47,7 @@ pub const LOAD_HEAP_PER_DECLARATION: f64 = 8_500.0;
 /// million cycles have taken up to 19% more. Where the kernel computes with large numerals
 /// the prediction is further off, in both directions: multiplying numbers of 100,000 bytes
 /// took 32% more, and adding or xoring them took less than half.
+#[cfg(test)]
 pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-10, 13);
 /// The aggregator's run, measured on the aggregator guest: a fixed part, per leaf (one claim,
 /// which the SDK folds into the chain digest in software), and per entry of the lists it walks
@@ -189,8 +193,9 @@ pub struct Table {
     pub units: Vec<Unit>,
     /// The private units in checked order, as indices into `units`.
     pub private: Vec<u32>,
-    /// Units every leaf loads whatever it checks (the kernel's special names), when leaves
-    /// load everything their units reach.
+    /// Units every leaf loads whatever it checks: those that hold one of the kernel's special
+    /// names. The checker takes these names from the export's table of names, without a
+    /// lookup, so a leaf has to hold what the unsplit export holds of them.
     pub always: Vec<u32>,
     pub terms: Terms,
     /// Estimated bytes every export begins with, whatever it holds.
@@ -200,8 +205,8 @@ pub struct Table {
     pub byte_scale: f64,
     /// How a leaf is filled. Off: with the interface of every unit its own units reach,
     /// transitively. On: with the interface of the units its checks look up
-    /// ([`Unit::lookups`]) and no others; a declaration nothing looks up costs its leaf loading,
-    /// hashing and a Merkle proof for nothing.
+    /// ([`Unit::lookups`]) and of the units of `always`, and no others; a declaration nothing
+    /// looks up costs its leaf loading, hashing and a Merkle proof for nothing.
     pub by_lookups: bool,
     /// The unit that holds the target, and the units the target's statement reaches. The leaf
     /// that establishes the target is given them whatever its checks look up: the statement
@@ -263,7 +268,9 @@ pub struct Budgets {
     pub cycles: u64,
     /// Estimated guest heap of a leaf, in bytes. The same holds for a unit alone.
     pub heap: u64,
-    /// The leaf guest's whole heap: a unit estimated over it alone cannot be checked in any cut.
+    /// The leaf guest's whole heap. No leaf is filled past it. A unit estimated over it alone
+    /// gets a leaf all the same: the estimate has run a fifth too high, and the leaf's check
+    /// under the allocator model is what tells whether the unit fits.
     pub heap_alone: u64,
     /// Pico's limit on the global row count of one run. Nothing is refused on an estimate of
     /// it: whether one unit alone fits is what its run in the emulator tells.
@@ -278,8 +285,14 @@ pub struct Budgets {
 impl Budgets {
     /// The global rows a leaf is filled to: the limit less the margin.
     pub fn row_fill(&self) -> u64 {
-        self.row_limit - self.row_limit / 100 * self.row_margin_percent.min(100)
+        less_margin(self.row_limit, self.row_margin_percent)
     }
+}
+
+/// `row_limit` less a margin of `percent` of it: what the high end of an estimate is held to
+/// where the estimate alone decides, for a leaf that is filled and for a run that is not counted.
+pub fn less_margin(row_limit: u64, percent: u64) -> u64 {
+    row_limit - row_limit / 100 * percent.min(100)
 }
 
 /// The estimated cost of one leaf.
@@ -309,53 +322,18 @@ pub struct Leaf {
     pub estimate: LeafEstimate,
 }
 
-/// Which limit a unit exceeds alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Limit {
-    Heap,
-}
-
 /// Why no cut exists.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refusal {
-    /// The unit at `position` is over a limit in a leaf of its own, so no cut helps.
-    UnitTooLarge {
-        position: usize,
-        /// Private.
-        name: String,
-        limit: Limit,
-        /// The estimate and the limit, in bytes.
-        needs: u64,
-        allowed: u64,
-    },
     /// The export has no private unit.
     NothingToCut,
 }
 
 impl Refusal {
-    /// The refusal for the terminal: no private name in it.
+    /// The refusal for the terminal.
     pub fn public_message(&self) -> String {
         match self {
-            Refusal::UnitTooLarge {
-                limit: Limit::Heap,
-                needs,
-                allowed,
-                ..
-            } => format!(
-                "one private declaration alone would take about {} MiB of guest heap, more than \
-                 the {} MiB a leaf has: no cut helps",
-                needs.div_ceil(1 << 20),
-                allowed >> 20
-            ),
             Refusal::NothingToCut => "the export has no private declaration to check".to_string(),
-        }
-    }
-
-    /// The private name the refusal is about, for the private log.
-    pub fn private_name(&self) -> Option<&str> {
-        match self {
-            Refusal::UnitTooLarge { name, .. } => Some(name),
-            Refusal::NothingToCut => None,
         }
     }
 }
@@ -469,10 +447,9 @@ impl<'t> Walk<'t> {
             fixed: u64::from(self.t.header_bytes),
             ..Load::default()
         };
-        if !by_lookups {
-            for &u in &self.t.always {
-                self.load(&mut load, u, true);
-            }
+        // By lookups a special unit comes alone, by its interface; else with all it reaches.
+        for &u in &self.t.always {
+            self.load(&mut load, u, !by_lookups);
         }
         load
     }
@@ -567,12 +544,6 @@ pub fn within(e: &LeafEstimate, b: &Budgets) -> bool {
     e.rows.high <= b.row_fill() && e.heap <= b.heap.min(b.heap_alone) && e.cycles <= b.cycles
 }
 
-/// The limit a leaf of one unit is over, if any: only what no cut changes. The row limit is
-/// not among them: the estimate of a unit's rows is no bound, in either direction.
-fn over_alone(e: &LeafEstimate, b: &Budgets) -> Option<(Limit, u64, u64)> {
-    (e.heap > b.heap_alone).then_some((Limit::Heap, e.heap, b.heap_alone))
-}
-
 /// Cut the private units into consecutive leaves.
 ///
 /// The rule: walk the units in checked order with a current leaf. A unit joins the leaf if the
@@ -581,8 +552,9 @@ fn over_alone(e: &LeafEstimate, b: &Budgets) -> Option<(Limit, u64, u64)> {
 /// estimate counts what the leaf loads (its own units, and the interface of every public and
 /// assumed unit it is given) as well as what it checks. Otherwise the leaf closes before the
 /// unit. A cut falls only between units. A unit that is over a budget alone gets a leaf of its
-/// own, unless it is over the whole heap, which is a refusal. Whether a unit alone is over the
-/// row limit is not decided here: its leaf's run in the emulator counts its rows.
+/// own. Whether such a unit can be proved at all is not decided here, on an estimate: the
+/// leaf's check under the allocator model tells whether it fits the guest's heap, and its run
+/// in the emulator counts its rows.
 ///
 /// Every unit is in exactly one leaf, a leaf of two or more units is within the budgets, and the
 /// same table and budgets give the same cut.
@@ -607,17 +579,6 @@ pub fn cut(t: &Table, m: &CostModel, b: &Budgets) -> Result<Vec<Leaf>, Refusal> 
             load = walk.begin(t.by_lookups);
             walk.establish(&mut load, unit, t.by_lookups);
             estimate = load.estimate(t, m, b);
-        }
-        if p == start {
-            if let Some((limit, needs, allowed)) = over_alone(&estimate, b) {
-                return Err(Refusal::UnitTooLarge {
-                    position: p,
-                    name: t.units[unit as usize].name.clone(),
-                    limit,
-                    needs,
-                    allowed,
-                });
-            }
         }
         closed = Some(estimate);
     }
@@ -699,12 +660,24 @@ pub fn aggregator_estimate(leaves: u64, entries: u64) -> AggEstimate {
     }
 }
 
+/// What a listing of leaves is made of, beside their figures.
+#[derive(Clone, Copy, Debug)]
+pub struct Listed<'a> {
+    /// How many units each leaf holds, in the order of the leaves.
+    pub units: &'a [usize],
+    /// Whether the leaves' guests have run in the emulator. Their exact global rows are printed
+    /// with those runs, so the listing gives no estimate of them and no leaf is over a budget
+    /// for its rows.
+    pub counted: bool,
+}
+
 /// The plan as the terminal shows it: one line per leaf with its estimated cycles, chunks, heap
 /// and global rows, then the aggregator and the total. No name and no count of declarations:
 /// both are private.
 pub fn describe(
     title: &str,
     leaves: &[LeafEstimate],
+    listed: Listed<'_>,
     agg: &AggEstimate,
     b: &Budgets,
 ) -> Vec<String> {
@@ -722,26 +695,44 @@ pub fn describe(
         b.heap >> 20
     )];
     for (i, e) in leaves.iter().enumerate() {
-        let alone = if within(e, b) {
+        // A leaf of one unit can be over a budget alone. One of several is over only by what
+        // was measured of it after the plan was made.
+        let alone = listed.units.get(i).is_none_or(|&units| units == 1);
+        let fits = if listed.counted {
+            e.heap <= b.heap.min(b.heap_alone) && e.cycles <= b.cycles
+        } else {
+            within(e, b)
+        };
+        let over = if fits {
             ""
-        } else if e.rows.high > b.row_limit {
+        } else if !alone {
+            " (over the plan's budget)"
+        } else if e.rows.high > b.row_limit && !listed.counted {
             " (one declaration, over the budget alone: only its run in the emulator tells \
              whether its global rows fit one proof)"
         } else {
             " (one declaration, over the budget alone)"
         };
+        let rows = if listed.counted {
+            String::new()
+        } else {
+            format!(
+                ", global rows estimated at {} of the limit",
+                e.rows.of_limit(b.row_limit)
+            )
+        };
         out.push(format!(
-            "  leaf {}: about {} cycles ({} of it loading), {} chunk(s), guest heap {} MiB, \
-             global rows estimated at {} of the limit{alone}",
+            "  leaf {}: about {} cycles ({} of it loading), {} chunk(s), guest heap {} MiB\
+             {rows}{over}",
             i + 1,
             millions(e.cycles),
             millions(e.loading),
             e.cycles.div_ceil(cycles_per_chunk(b.chunk_log2)).max(1),
             e.heap.div_ceil(1 << 20),
-            e.rows.of_limit(b.row_limit),
         ));
     }
-    // No count of entries: it is the number of private declarations, established plus assumed.
+    // The number of list entries is not printed: with one leaf it is the number of private
+    // declarations. It is in the plan's file.
     out.push(format!(
         "  aggregator: about {} cycles; its proof takes about {} more per leaf on a CPU host",
         millions(agg.cycles),
@@ -755,11 +746,14 @@ pub fn describe(
         millions(total),
         millions(loading)
     ));
-    out.push(format!(
-        "  cycles are predicted from the native check: guest runs have taken from {}% fewer to \
-         {}% more, and further off where the kernel computes with large numerals",
-        -PREDICTION_SPREAD_PERCENT.0, PREDICTION_SPREAD_PERCENT.1
-    ));
+    // No figure: the constants are of the earlier checker, and how far the present guests
+    // are from them is not measured widely enough to print.
+    out.push(
+        "  cycles are predicted from the native check, with constants measured on an earlier \
+         version of the checker: the present guests have run fewer on the proofs measured so \
+         far, and the emulator's count is what decides"
+            .to_string(),
+    );
     out
 }
 
@@ -832,6 +826,15 @@ pub(crate) mod tests {
             row_limit: u64::MAX,
             row_margin_percent: 0,
             chunk_log2: 23,
+        }
+    }
+
+    /// A listing of a plan whose leaves hold one unit each.
+    fn planned(leaves: &[LeafEstimate]) -> Listed<'static> {
+        const ONE: [usize; 64] = [1; 64];
+        Listed {
+            units: &ONE[..leaves.len()],
+            counted: false,
         }
     }
 
@@ -1143,8 +1146,9 @@ pub(crate) mod tests {
             (3, 1)
         );
         assert_eq!(by_reach[1].estimate.export_bytes, 200 + 4 * 110);
-        // The check of unit 4 looked up unit 2 only: its leaf is given neither 0 nor 1, which
-        // unit 2 reaches, nor unit 3, which unit 4 names and never looks up.
+        // The check of unit 4 looked up unit 2 only: its leaf is given unit 2, and unit 0, the
+        // special unit every leaf is given. It is given neither unit 1, which unit 2 reaches,
+        // nor unit 3, which unit 4 names and never looks up.
         t.by_lookups = true;
         t.units[4].lookups = vec![2];
         let by_lookups = leaves_at(&t, &m, &b, &[1]);
@@ -1153,12 +1157,19 @@ pub(crate) mod tests {
                 by_lookups[1].estimate.public,
                 by_lookups[1].estimate.assumed
             ),
-            (1, 0)
+            (2, 0)
         );
-        assert_eq!(by_lookups[1].estimate.export_bytes, 200 + 110);
-        // The first leaf looked nothing up, and is not given the unit every leaf was given.
-        assert_eq!(by_lookups[0].estimate.export_bytes, 200);
-        assert_eq!(by_lookups[0].estimate.public, 0);
+        assert_eq!(by_lookups[1].estimate.export_bytes, 200 + 2 * 110);
+        // The first leaf looked nothing up, and is given the special unit all the same. A
+        // special unit comes alone: nothing of what it reaches comes with it.
+        assert_eq!(by_lookups[0].estimate.export_bytes, 200 + 110);
+        assert_eq!(by_lookups[0].estimate.public, 1);
+        t.always = vec![1];
+        let reaching = leaves_at(&t, &m, &b, &[1]);
+        assert_eq!(reaching[0].estimate.public, 1);
+        assert_eq!(reaching[0].estimate.export_bytes, 200 + 110);
+        // Without a special unit, for what follows.
+        t.always.clear();
         // A unit of the same leaf that is looked up is there already, whole.
         t.units[4].lookups = vec![2, 3];
         assert_eq!(leaves_at(&t, &m, &b, &[])[0].estimate.assumed, 0);
@@ -1203,32 +1214,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_unit_over_the_whole_heap_alone_is_refused_by_name_and_none_over_the_row_estimate() {
+    fn nothing_is_refused_on_an_estimate_of_heap_or_rows() {
         let t = table(&[(true, 500, 0, 90, &[]), (true, 500, 9000, 90, &[])]);
         let m = unit_model();
+        // Heap: the second unit is estimated at 9200 bytes alone, over the whole heap. It gets
+        // a leaf of its own, marked in the plan; its native check decides.
         let mut b = budgets(u64::MAX, u64::MAX);
         b.heap_alone = 9199;
-        let refusal = cut(&t, &m, &b).unwrap_err();
-        match &refusal {
-            Refusal::UnitTooLarge {
-                position,
-                name,
-                limit,
-                needs,
-                allowed,
-                ..
-            } => assert_eq!(
-                (*position, name.as_str(), *limit, *needs, *allowed),
-                (1, "u1", Limit::Heap, 9200, 9199)
-            ),
-            other => panic!("{other:?}"),
-        }
-        // The name is for the private log; the terminal's message does not carry it.
-        assert_eq!(refusal.private_name(), Some("u1"));
-        assert!(!refusal.public_message().contains("u1"));
-        // One byte more of heap and the unit has a leaf of its own.
+        let leaves = cut(&t, &m, &b).unwrap();
+        assert_eq!(ranges(&leaves), [0..1, 1..2]);
+        assert_eq!(leaves[1].estimate.heap, 9200);
+        assert!(within(&leaves[0].estimate, &b) && !within(&leaves[1].estimate, &b));
+        let estimates: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
+        let lines = describe(
+            "split plan",
+            &estimates,
+            planned(&estimates),
+            &aggregator_estimate(2, 2),
+            &b,
+        );
+        assert!(lines[2].contains("over the budget alone"), "{}", lines[2]);
+        assert!(!lines[1].contains("over the budget alone"), "{}", lines[1]);
+        // With one byte more of heap the unit is within it alone, and no longer marked.
         b.heap_alone = 9200;
-        assert_eq!(ranges(&cut(&t, &m, &b).unwrap()), [0..1, 1..2]);
+        let leaves = cut(&t, &m, &b).unwrap();
+        assert_eq!(ranges(&leaves), [0..1, 1..2]);
+        assert!(within(&leaves[1].estimate, &b));
 
         // Rows: this model gives one unit of rows per cycle, and a unit alone costs 700 cycles.
         // An estimate over the row limit refuses nothing: the unit gets a leaf of its own, and
@@ -1238,7 +1249,13 @@ pub(crate) mod tests {
         let leaves = cut(&t, &m, &b).unwrap();
         assert_eq!(ranges(&leaves), [0..1, 1..2]);
         let estimates: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
-        let lines = describe("split plan", &estimates, &aggregator_estimate(2, 2), &b);
+        let lines = describe(
+            "split plan",
+            &estimates,
+            planned(&estimates),
+            &aggregator_estimate(2, 2),
+            &b,
+        );
         assert!(
             lines[1].ends_with(
                 "only its run in the emulator tells whether its global rows fit one proof)"
@@ -1356,7 +1373,7 @@ pub(crate) mod tests {
             agg.cycles,
             AGG_CYCLES_BASE + 2 * AGG_CYCLES_PER_LEAF + 2 * AGG_CYCLES_PER_ENTRY
         );
-        let lines = describe("split plan", &estimates, &agg, &b);
+        let lines = describe("split plan", &estimates, planned(&estimates), &agg, &b);
         assert_eq!(lines.len(), 6);
         assert_eq!(
             lines[0],
@@ -1369,7 +1386,13 @@ pub(crate) mod tests {
             row_margin_percent: 5,
             ..b
         };
-        let title = &describe("split plan", &estimates, &agg, &unbounded)[0];
+        let title = &describe(
+            "split plan",
+            &estimates,
+            planned(&estimates),
+            &agg,
+            &unbounded,
+        )[0];
         assert!(
             title.ends_with("reaches 95% of the limit, or 1024 MiB of heap"),
             "{title}"
@@ -1384,18 +1407,26 @@ pub(crate) mod tests {
             row_limit: estimates[0].rows.high - 1,
             ..b
         };
-        let lines = describe("split plan", &estimates, &agg, &tight);
+        let lines = describe("split plan", &estimates, planned(&estimates), &agg, &tight);
         assert!(lines[1].ends_with("fit one proof)"), "{}", lines[1]);
         assert!(
             lines[1].contains("global rows estimated at"),
             "{}",
             lines[1]
         );
-        let lines = describe("split plan", &estimates, &agg, &b);
+        let lines = describe("split plan", &estimates, planned(&estimates), &agg, &b);
         assert!(!lines[2].contains("over the budget"), "{}", lines[2]);
         assert!(lines[1].contains("0.0M of it loading"), "{}", lines[1]);
+        // The aggregator's line gives no count of list entries: with one leaf that is the
+        // number of private declarations.
         assert!(
-            lines[3].contains("aggregator: about") && !lines[3].contains("entries"),
+            lines[3].starts_with("  aggregator: about ") && !lines[3].contains("entries"),
+            "{}",
+            lines[3]
+        );
+        let cycles = crate::prove::millions(agg.cycles);
+        assert!(
+            lines[3].contains(&format!("about {cycles} cycles;")),
             "{}",
             lines[3]
         );
@@ -1404,7 +1435,73 @@ pub(crate) mod tests {
             "{}",
             lines[4]
         );
-        assert!(lines[5].contains("10% fewer to 13% more"), "{}", lines[5]);
+        // No figure of how far the prediction is off: none is known for this checker.
+        assert!(
+            lines[5].contains("constants measured on an earlier version of the checker")
+                && !lines[5].contains('%'),
+            "{}",
+            lines[5]
+        );
         assert!(lines.iter().all(|l| !l.contains("u0") && !l.contains("u1")));
+
+        // A leaf of several units that is over the budget is not "one declaration": it was
+        // within the budget when it was planned, and measured over it.
+        let listed = |units: &'static [usize], counted| Listed { units, counted };
+        let lines = describe("split plan", &estimates, listed(&[3, 1], false), &agg, &b);
+        assert!(
+            lines[1].ends_with("of the limit (over the plan's budget)"),
+            "{}",
+            lines[1]
+        );
+        let lines = describe(
+            "split plan",
+            &estimates,
+            listed(&[3, 1], false),
+            &agg,
+            &tight,
+        );
+        assert!(
+            lines[1].ends_with("(over the plan's budget)"),
+            "{}",
+            lines[1]
+        );
+        // Once the guests have run in the emulator the listing estimates no rows, sends
+        // nobody to the emulator, and counts no leaf over a budget for its rows.
+        let lines = describe(
+            "split plan",
+            &estimates,
+            listed(&[1, 1], true),
+            &agg,
+            &tight,
+        );
+        assert!(
+            lines[1].ends_with("MiB (one declaration, over the budget alone)"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[2].ends_with("MiB"), "{}", lines[2]);
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("rows") || l.contains("split plan")));
+        let rows_only = Budgets {
+            cycles: u64::MAX,
+            ..tight
+        };
+        let lines = describe(
+            "split plan",
+            &estimates,
+            listed(&[1, 1], true),
+            &agg,
+            &rows_only,
+        );
+        assert!(lines[1].ends_with("MiB"), "{}", lines[1]);
+        let lines = describe(
+            "split plan",
+            &estimates,
+            listed(&[1, 1], false),
+            &agg,
+            &rows_only,
+        );
+        assert!(lines[1].ends_with("fit one proof)"), "{}", lines[1]);
     }
 }

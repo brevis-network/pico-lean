@@ -229,6 +229,10 @@ fn decode_lookups(bytes: &[u8], rows: &[Row]) -> Result<Vec<Vec<u32>>> {
 /// Run [`profile_in_process`] in a child on the unsplit guest input and read its rows from
 /// `out`. The child is stopped after `limit`. Its stderr, which can name private declarations,
 /// goes to `log` only.
+///
+/// `heap`: the heap of the guest that checks a leaf, 0 for none. The profile has no limit on
+/// the run, but a declaration whose own check moves the model's pointer by more than that heap
+/// ends it at once, with the error [`precheck::OneDeclarationOverHeap`]: no leaf could hold it.
 pub fn run(
     export: &Path,
     request: &Path,
@@ -236,14 +240,16 @@ pub fn run(
     out: &Path,
     log: &Path,
     limit: Duration,
+    heap: u64,
 ) -> Result<Profile> {
     let mut child = Command::new(std::env::current_exe()?);
     child
         .arg("__profile")
         .args([export, request, witness, out])
+        .arg(heap.to_string())
         .stdin(std::process::Stdio::null())
         .stderr(std::fs::File::create(log)?);
-    let Some((status, _)) =
+    let Some((status, stdout)) =
         precheck::output_within(&mut child, limit).context("cannot run the profile")?
     else {
         bail!(
@@ -253,6 +259,10 @@ pub fn run(
             log.display()
         );
     };
+    if status.code() == Some(heapsim::EXIT_ONE_DECLARATION_OVER_HEAP) {
+        let at = precheck::Progress::read(&precheck::Progress::path_for(out));
+        return Err(precheck::OneDeclarationOverHeap::read(&stdout, heap, at).into());
+    }
     if !status.success() {
         return Err(anyhow::Error::new(precheck::Rejected {
             status,
@@ -267,7 +277,14 @@ pub fn run(
 /// under the allocator model without a limit, measured around each private declaration; the
 /// profile goes to `out`, the lookups of every check beside it. So a proof the leaves would
 /// refuse is refused here, before anything is cut.
-pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &Path) -> Result<()> {
+pub fn profile_in_process(
+    export: &Path,
+    request: &Path,
+    witness: &Path,
+    out: &Path,
+    heap: u64,
+) -> Result<()> {
+    precheck::end_with_parent();
     // One witness entry per declaration name, and at most one row per private name. Counted, and
     // the rows and the recorder reserved, before the model starts.
     let (public, private) = {
@@ -283,7 +300,8 @@ pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &P
         let (mut loaded, mut ready, mut before) =
             (Mark::default(), Mark::default(), Mark::default());
         let mut written = Ok(());
-        heapsim::start(0);
+        // No limit on the run; one whole heap for each declaration's own check.
+        heapsim::start_with(0, heap);
         heapsim::track_stack(STACK);
         let export = std::fs::read(export)?;
         let request = stmt::decode_request(&std::fs::read(request)?)?;
@@ -299,8 +317,10 @@ pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &P
                         // What was looked up before this check is not this check's.
                         Lookups::take(|_| {});
                         before = now;
+                        heapsim::enter_check();
                     }
                     CheckEvent::After(index) => {
+                        heapsim::leave_check();
                         Lookups::take(|found| {
                             let record = write_lookups(&lookups_file, index as u32, found);
                             if written.is_ok() {

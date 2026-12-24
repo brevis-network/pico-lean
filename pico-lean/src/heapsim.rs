@@ -6,6 +6,16 @@
 //! lists, a large list, a bump pointer that only moves up) to find how far the guest's bump
 //! pointer would move. Past the guest's heap the child stops at once, as the guest would.
 //! Everywhere else the model is off, and costs one relaxed load per request.
+//!
+//! One case is told apart from "the run does not fit": the check of one declaration that by
+//! itself needs more than the guest's whole heap. No cut of the proof helps there, since every
+//! part has the same heap. The model measures it: it notes where the bump pointer stood when a
+//! declaration's check began, and when the run passes the guest's heap during that check it
+//! lets the check go on, to see whether the pointer moves by a whole heap from that mark. That
+//! movement is a lower bound of what the declaration needs in a run of its own, which starts
+//! with no freed blocks to reuse and has its input to load as well. The child's memory is
+//! bounded: it stops, at the latest, one guest heap past the mark, and a request of more than
+//! 1 MiB that would cross that line is refused before the host serves it.
 
 #[cfg(not(feature = "jemalloc"))]
 use std::alloc::System as HostAllocator;
@@ -19,6 +29,31 @@ use tikv_jemallocator::Jemalloc as HostAllocator;
 
 /// The precheck child's exit code when the model runs out of guest heap.
 pub const EXIT_OUT_OF_HEAP: i32 = 75;
+
+/// The exit code of a check child when the check of one declaration alone needs more than the
+/// guest's whole heap. The child prints [`ALONE_LINE`] with the figures first.
+pub const EXIT_ONE_DECLARATION_OVER_HEAP: i32 = 76;
+
+/// How the line starts that a child prints on its standard output before it ends with
+/// [`EXIT_ONE_DECLARATION_OVER_HEAP`]: `one-declaration moved=<bytes> asked=<bytes>
+/// heap=<bytes>`. `moved` is how far the declaration's check had moved the bump pointer, `asked`
+/// the request that would have crossed a whole heap from where the check began.
+pub const ALONE_LINE: &str = "one-declaration";
+
+/// [`Model::check_start`] while no declaration is in check.
+const NOT_IN_CHECK: u64 = u64::MAX;
+
+/// What the model makes of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The guest would serve it.
+    Served,
+    /// The guest's heap does not hold the run so far.
+    OutOfHeap,
+    /// The check of the declaration in hand had moved the bump pointer by `moved` bytes when it
+    /// asked for `asked` more, across a whole guest heap from where it began.
+    OneDeclaration { moved: u64, asked: u64 },
+}
 
 // pico-sdk `heap.rs`: block sizes of 8..=1024 by 8, then four an octave up to 1 MiB.
 const GRANULE: usize = 8;
@@ -100,6 +135,14 @@ struct Model {
     /// lowest address a request came from since the last [`mark`]. `(0, 0)`: not tracked.
     stack: (usize, usize),
     stack_low: usize,
+    /// The guest's whole heap, for the test of one declaration alone; 0: no such test.
+    alone: u64,
+    /// The bump pointer when the check of the declaration now in check began; [`NOT_IN_CHECK`]
+    /// between declarations.
+    check_start: u64,
+    /// The pointer was let past `limit` for the check in hand: the run as a whole is over the
+    /// guest's heap, and ends as that when the check returns.
+    past_limit: bool,
 }
 
 impl Model {
@@ -119,7 +162,149 @@ impl Model {
             live_peak: 0,
             stack: (0, 0),
             stack_low: usize::MAX,
+            alone: 0,
+            check_start: NOT_IN_CHECK,
+            past_limit: false,
         }
+    }
+
+    /// Whether a declaration is in check and its own movement is being held to a whole heap.
+    fn tests_alone(&self) -> bool {
+        self.alone != 0 && self.check_start != NOT_IN_CHECK
+    }
+
+    /// The highest the bump pointer may go for the request in hand: the guest's heap, or for a
+    /// check that was let past it (and where there is no limit) one whole heap from where the
+    /// check began. `u64::MAX`: no bound.
+    fn ceiling(&self) -> u64 {
+        if self.limit != 0 && !self.past_limit {
+            self.limit
+        } else if self.tests_alone() {
+            self.check_start.saturating_add(self.alone)
+        } else {
+            u64::MAX
+        }
+    }
+
+    /// A declaration's check begins: its own movement is counted from here.
+    fn enter_check(&mut self) {
+        self.check_start = self.bump;
+    }
+
+    /// The check in hand has returned. A check that was let past the guest's heap stayed
+    /// within a whole heap of its own: the run is over the heap as a whole, and a cut can help.
+    fn leave_check(&mut self) -> Verdict {
+        self.check_start = NOT_IN_CHECK;
+        if self.past_limit {
+            Verdict::OutOfHeap
+        } else {
+            Verdict::Served
+        }
+    }
+
+    /// What a request of `asked` bytes that the model could not serve under its ceiling means.
+    /// `None`: the run has just passed the guest's heap inside a declaration's check, which is
+    /// let go on up to a whole heap of its own; the request is to be tried again.
+    fn refusal(&mut self, asked: usize) -> Option<Verdict> {
+        if !self.tests_alone() {
+            return Some(Verdict::OutOfHeap);
+        }
+        if self.limit != 0 && !self.past_limit {
+            self.past_limit = true;
+            return None;
+        }
+        Some(Verdict::OneDeclaration {
+            moved: self.bump - self.check_start,
+            asked: asked as u64,
+        })
+    }
+
+    /// [`Self::alloc`], with what a refusal means.
+    fn serve(&mut self, size: usize, align: usize, host: usize) -> Verdict {
+        loop {
+            if self.alloc(size, align, host) {
+                return Verdict::Served;
+            }
+            if let Some(verdict) = self.refusal(size) {
+                return verdict;
+            }
+        }
+    }
+
+    /// [`Self::realloc`], with what a refusal means.
+    fn serve_realloc(
+        &mut self,
+        old: usize,
+        old_host: usize,
+        new: usize,
+        align: usize,
+        new_host: usize,
+    ) -> Verdict {
+        loop {
+            if self.realloc(old, old_host, new, align, new_host) {
+                return Verdict::Served;
+            }
+            if let Some(verdict) = self.refusal(new) {
+                return verdict;
+            }
+        }
+    }
+
+    /// Whether a request of more than [`MEDIUM_MAX`] bytes is past everything the model could
+    /// give it: no large free block holds it, and `grow` bytes of new memory at the bump
+    /// pointer would cross the last line there is (the guest's heap, or a whole heap from where
+    /// the check in hand began). Asked before the host serves the request, so that one enormous
+    /// request cannot make the child allocate far past that line.
+    fn beyond_all(&self, len: usize, grow: usize, align: usize) -> Option<Verdict> {
+        let line = if self.tests_alone() {
+            self.check_start.saturating_add(self.alone)
+        } else if self.limit != 0 {
+            self.limit
+        } else {
+            return None;
+        };
+        if self.large[..self.large_len].iter().any(|&l| l >= len) {
+            return None;
+        }
+        let start = self.bump.next_multiple_of(align.max(GRANULE) as u64);
+        if start.saturating_add(grow as u64) <= line {
+            return None;
+        }
+        Some(if self.tests_alone() {
+            Verdict::OneDeclaration {
+                moved: self.bump - self.check_start,
+                asked: grow as u64,
+            }
+        } else {
+            Verdict::OutOfHeap
+        })
+    }
+
+    /// [`Self::beyond_all`] for a new block of `size` bytes.
+    fn alloc_beyond_all(&self, size: usize, align: usize) -> Option<Verdict> {
+        if size <= MEDIUM_MAX {
+            return None;
+        }
+        let len = block_size(size);
+        self.beyond_all(len, len, align)
+    }
+
+    /// [`Self::beyond_all`] for a block of `old` bytes at `old_host` that is to hold `new`: the
+    /// last block handed out grows in place, and needs only the difference.
+    fn realloc_beyond_all(
+        &self,
+        old: usize,
+        old_host: usize,
+        new: usize,
+        align: usize,
+    ) -> Option<Verdict> {
+        let (old_len, new_len) = (block_size(old), block_size(new));
+        if new <= MEDIUM_MAX || new_len <= old_len {
+            return None;
+        }
+        let in_place = self.last == old_host && self.last_end == self.bump;
+        let grow = if in_place { new_len - old_len } else { new_len };
+        self.beyond_all(new_len, grow, if in_place { 1 } else { align })
     }
 
     /// Count a request of `size` bytes (`freed` of them given back by a realloc), made by code
@@ -140,7 +325,7 @@ impl Model {
     fn take_new(&mut self, len: usize, align: usize, host: usize) -> bool {
         let start = self.bump.next_multiple_of(align.max(GRANULE) as u64);
         let end = start + len as u64;
-        if self.limit != 0 && end > self.limit {
+        if end > self.ceiling() {
             return false;
         }
         self.bump = end;
@@ -236,7 +421,7 @@ impl Model {
         }
         if self.last == old_host && self.last_end == self.bump {
             let end = self.bump + (new_len - old_len) as u64;
-            if self.limit == 0 || end <= self.limit {
+            if end <= self.ceiling() {
                 self.bump = end;
                 self.last = new_host;
                 self.last_end = end;
@@ -288,6 +473,83 @@ fn out_of_heap(limit: u64) -> ! {
     }
 }
 
+/// End the child on a verdict other than `Served`. `limit` and `alone` are the model's.
+fn conclude(verdict: Verdict, limit: u64, alone: u64) {
+    match verdict {
+        Verdict::Served => {}
+        Verdict::OutOfHeap => out_of_heap(limit),
+        Verdict::OneDeclaration { moved, asked } => one_declaration_over(moved, asked, alone),
+    }
+}
+
+/// A line built on the stack: nothing here may allocate.
+struct Line {
+    buf: [u8; 200],
+    len: usize,
+}
+
+impl Line {
+    fn new() -> Self {
+        Line {
+            buf: [0; 200],
+            len: 0,
+        }
+    }
+
+    fn text(mut self, text: &[u8]) -> Self {
+        let n = text.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&text[..n]);
+        self.len += n;
+        self
+    }
+
+    fn number(self, mut n: u64) -> Self {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        self.text(&digits[i..])
+    }
+
+    fn write_to(&self, fd: i32) {
+        // SAFETY: a plain write of this line's own bytes.
+        unsafe {
+            libc::write(fd, self.buf.as_ptr().cast(), self.len);
+        }
+    }
+}
+
+fn one_declaration_over(moved: u64, asked: u64, alone: u64) -> ! {
+    // For the log, and the figures for the parent.
+    Line::new()
+        .text(b"precheck: the check of one declaration moved the guest heap model's pointer by ")
+        .number(moved)
+        .text(b" bytes and asked for ")
+        .number(asked)
+        .text(b" more: alone it is past the guest's whole heap (")
+        .number(alone)
+        .text(b" bytes)\n")
+        .write_to(2);
+    Line::new()
+        .text(ALONE_LINE.as_bytes())
+        .text(b" moved=")
+        .number(moved)
+        .text(b" asked=")
+        .number(asked)
+        .text(b" heap=")
+        .number(alone)
+        .text(b"\n")
+        .write_to(1);
+    // SAFETY: exit; nothing here allocates.
+    unsafe { libc::_exit(EXIT_ONE_DECLARATION_OVER_HEAP) }
+}
+
 /// The out-of-heap message, built on the stack.
 fn format_no_alloc(limit: u64) -> [u8; 96] {
     let mut buf = [b' '; 96];
@@ -322,38 +584,20 @@ pub struct GuestHeapModel;
 unsafe impl GlobalAlloc for GuestHeapModel {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        refuse_beyond_all(layout);
         let p = HostAllocator.alloc(layout);
         if ON.load(Ordering::Relaxed) && !p.is_null() {
-            let sp = stack_pointer();
-            let (ok, limit) = with_model(|m| {
-                m.requested(layout.size(), 0, sp);
-                (
-                    !m.on || m.alloc(layout.size(), layout.align(), p as usize),
-                    m.limit,
-                )
-            });
-            if !ok {
-                out_of_heap(limit);
-            }
+            served(layout, p);
         }
         p
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        refuse_beyond_all(layout);
         let p = HostAllocator.alloc_zeroed(layout);
         if ON.load(Ordering::Relaxed) && !p.is_null() {
-            let sp = stack_pointer();
-            let (ok, limit) = with_model(|m| {
-                m.requested(layout.size(), 0, sp);
-                (
-                    !m.on || m.alloc(layout.size(), layout.align(), p as usize),
-                    m.limit,
-                )
-            });
-            if !ok {
-                out_of_heap(limit);
-            }
+            served(layout, p);
         }
         p
     }
@@ -373,29 +617,76 @@ unsafe impl GlobalAlloc for GuestHeapModel {
 
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) && new_size > MEDIUM_MAX {
+            let (verdict, limit, alone) = with_model(|m| {
+                let verdict = if m.on {
+                    m.realloc_beyond_all(layout.size(), p as usize, new_size, layout.align())
+                } else {
+                    None
+                };
+                (verdict, m.limit, m.alone)
+            });
+            if let Some(verdict) = verdict {
+                conclude(verdict, limit, alone);
+            }
+        }
         let q = HostAllocator.realloc(p, layout, new_size);
         if ON.load(Ordering::Relaxed) && !q.is_null() {
             let sp = stack_pointer();
-            let (ok, limit) = with_model(|m| {
+            let (verdict, limit, alone) = with_model(|m| {
                 m.requested(new_size, layout.size(), sp);
-                (
-                    !m.on
-                        || m.realloc(
-                            layout.size(),
-                            p as usize,
-                            new_size,
-                            layout.align(),
-                            q as usize,
-                        ),
-                    m.limit,
-                )
+                let verdict = if m.on {
+                    m.serve_realloc(
+                        layout.size(),
+                        p as usize,
+                        new_size,
+                        layout.align(),
+                        q as usize,
+                    )
+                } else {
+                    Verdict::Served
+                };
+                (verdict, m.limit, m.alone)
             });
-            if !ok {
-                out_of_heap(limit);
-            }
+            conclude(verdict, limit, alone);
         }
         q
     }
+}
+
+/// Before the host is asked for a large block: end the child if the model could not give it
+/// in any case ([`Model::beyond_all`]).
+#[inline]
+fn refuse_beyond_all(layout: Layout) {
+    if ON.load(Ordering::Relaxed) && layout.size() > MEDIUM_MAX {
+        let (verdict, limit, alone) = with_model(|m| {
+            let verdict = if m.on {
+                m.alloc_beyond_all(layout.size(), layout.align())
+            } else {
+                None
+            };
+            (verdict, m.limit, m.alone)
+        });
+        if let Some(verdict) = verdict {
+            conclude(verdict, limit, alone);
+        }
+    }
+}
+
+/// The host served a new block at `p`: count the request and replay it through the model.
+#[inline]
+fn served(layout: Layout, p: *mut u8) {
+    let sp = stack_pointer();
+    let (verdict, limit, alone) = with_model(|m| {
+        m.requested(layout.size(), 0, sp);
+        let verdict = if m.on {
+            m.serve(layout.size(), layout.align(), p as usize)
+        } else {
+            Verdict::Served
+        };
+        (verdict, m.limit, m.alone)
+    });
+    conclude(verdict, limit, alone);
 }
 
 /// An address in the caller's stack frame: how deep the stack is where a request is made.
@@ -455,11 +746,31 @@ pub fn track_stack(size: usize) {
 
 /// Start the model with a guest heap of `limit` bytes (0: no limit). Call once, in the child.
 pub fn start(limit: u64) {
+    start_with(limit, 0);
+}
+
+/// [`start`], with the test of one declaration alone: between [`enter_check`] and
+/// [`leave_check`] a check that moves the bump pointer by more than `alone` bytes, the guest's
+/// whole heap, ends the child with [`EXIT_ONE_DECLARATION_OVER_HEAP`] (0: no such test).
+pub fn start_with(limit: u64, alone: u64) {
     with_model(|m| {
         m.on = true;
         m.limit = limit;
+        m.alone = alone;
     });
     ON.store(true, Ordering::Relaxed);
+}
+
+/// The check of a declaration begins. Allocates nothing.
+pub fn enter_check() {
+    with_model(|m| m.enter_check());
+}
+
+/// The check of a declaration has returned. Ends the child with [`EXIT_OUT_OF_HEAP`] if the run
+/// passed the guest's heap during it: over as a whole, not by this declaration alone.
+pub fn leave_check() {
+    let (verdict, limit, alone) = with_model(|m| (m.leave_check(), m.limit, m.alone));
+    conclude(verdict, limit, alone);
 }
 
 /// Stop the model and return what it counted. Requests after this are not modelled.
@@ -651,5 +962,172 @@ mod tests {
             bad[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
             assert!(guest_heap_bytes(&bad).is_err());
         }
+    }
+
+    /// A model with a guest heap of `heap` bytes that tests one declaration alone against it.
+    fn tested(heap: u64) -> Model {
+        let mut m = Model::new();
+        m.limit = heap;
+        m.alone = heap;
+        m
+    }
+
+    #[test]
+    fn a_check_just_under_a_whole_heap_of_its_own_is_over_only_as_a_run() {
+        let mut m = tested(8192);
+        // Before any check: 4 KiB, as loading the input takes.
+        assert_eq!(m.serve(4096, 8, 1), Verdict::Served);
+        m.enter_check();
+        // The check passes the guest's heap, and is let go on: its own movement is what counts.
+        assert_eq!(m.serve(4096, 8, 2), Verdict::Served);
+        assert!(!m.past_limit);
+        assert_eq!(m.serve(2048, 8, 3), Verdict::Served);
+        assert!(m.past_limit);
+        // Up to exactly one whole heap of its own.
+        assert_eq!(m.serve(2048, 8, 4), Verdict::Served);
+        assert_eq!(m.bump - m.check_start, 8192);
+        // It returns: the run is over the heap as a whole, which a cut can help.
+        assert_eq!(m.leave_check(), Verdict::OutOfHeap);
+    }
+
+    #[test]
+    fn a_check_that_moves_the_pointer_by_more_than_a_whole_heap_is_over_alone() {
+        let mut m = tested(8192);
+        assert_eq!(m.serve(4096, 8, 1), Verdict::Served);
+        m.enter_check();
+        assert_eq!(m.serve(4096, 8, 2), Verdict::Served);
+        assert_eq!(m.serve(4096, 8, 3), Verdict::Served);
+        // One block more than a whole heap from where the check began.
+        assert_eq!(
+            m.serve(8, 8, 4),
+            Verdict::OneDeclaration {
+                moved: 8192,
+                asked: 8
+            }
+        );
+        // The same from the heap's start, where the two lines are one.
+        let mut m = tested(8192);
+        m.enter_check();
+        assert_eq!(m.serve(8192, 8, 1), Verdict::Served);
+        assert_eq!(
+            m.serve(8, 8, 2),
+            Verdict::OneDeclaration {
+                moved: 8192,
+                asked: 8
+            }
+        );
+    }
+
+    #[test]
+    fn two_checks_that_are_over_the_heap_only_together_are_not_over_alone() {
+        let mut m = tested(8192);
+        m.enter_check();
+        assert_eq!(m.serve(6144, 8, 1), Verdict::Served);
+        assert_eq!(m.leave_check(), Verdict::Served);
+        m.enter_check();
+        // The second passes the guest's heap, with 6 KiB of its own: the run is over, not it.
+        assert_eq!(m.serve(6144, 8, 2), Verdict::Served);
+        assert!(m.past_limit);
+        assert_eq!(m.leave_check(), Verdict::OutOfHeap);
+        // Outside any check there is nothing to tell apart: the run is over at the heap.
+        let mut m = tested(8192);
+        assert_eq!(m.serve(8192, 8, 1), Verdict::Served);
+        assert_eq!(m.serve(8, 8, 2), Verdict::OutOfHeap);
+        // Without the test the model is what it was: a check does not go past the heap.
+        let mut m = Model::new();
+        m.limit = 8192;
+        m.enter_check();
+        assert_eq!(m.serve(8192, 8, 1), Verdict::Served);
+        assert_eq!(m.serve(8, 8, 2), Verdict::OutOfHeap);
+    }
+
+    #[test]
+    fn what_a_check_frees_and_takes_again_is_not_its_movement() {
+        let mut m = tested(8192);
+        m.enter_check();
+        // Sixteen times the heap is requested, and never more than a quarter of it is held.
+        for host in 1..=64 {
+            assert_eq!(m.serve(2048, 8, host), Verdict::Served);
+            m.dealloc(2048, host);
+        }
+        assert_eq!(m.bump, 2048);
+        assert_eq!(m.leave_check(), Verdict::Served);
+        // At the guest's heap the model first splits what is free, as before: a check that
+        // fits so is not let past the heap.
+        let mut m = tested(4096);
+        assert_eq!(m.serve(2048, 8, 1), Verdict::Served);
+        assert_eq!(m.serve(2048, 8, 2), Verdict::Served);
+        m.dealloc(2048, 2);
+        m.enter_check();
+        assert_eq!(m.serve(8, 8, 3), Verdict::Served);
+        assert!(!m.past_limit);
+        assert_eq!(m.bump, 4096);
+    }
+
+    #[test]
+    fn a_profile_has_no_heap_for_the_run_and_a_whole_heap_for_each_check() {
+        // No limit on the run, as in a split's profile.
+        let mut m = Model::new();
+        m.alone = 8192;
+        for host in 1..=3 {
+            m.enter_check();
+            assert_eq!(m.serve(8192, 8, host), Verdict::Served);
+            assert_eq!(m.leave_check(), Verdict::Served);
+        }
+        assert_eq!(m.bump, 3 * 8192);
+        m.enter_check();
+        assert_eq!(m.serve(8192, 8, 4), Verdict::Served);
+        assert_eq!(
+            m.serve(8, 8, 5),
+            Verdict::OneDeclaration {
+                moved: 8192,
+                asked: 8
+            }
+        );
+    }
+
+    #[test]
+    fn a_large_request_that_no_line_holds_is_refused_before_it_is_served() {
+        let big = 4 * MEDIUM_MAX;
+        // Inside a check: across a whole heap of its own.
+        let mut m = tested(2 * big as u64);
+        m.enter_check();
+        assert_eq!(m.alloc_beyond_all(big, 8), None);
+        assert_eq!(m.serve(big, 8, 1), Verdict::Served);
+        assert_eq!(m.alloc_beyond_all(big, 8), None);
+        assert_eq!(
+            m.alloc_beyond_all(big + 8, 8),
+            Some(Verdict::OneDeclaration {
+                moved: big as u64,
+                asked: big as u64 + 8
+            })
+        );
+        // The last block grows in place, and needs only the difference.
+        assert_eq!(m.realloc_beyond_all(big, 1, 2 * big, 8), None);
+        assert!(m.realloc_beyond_all(big, 1, 2 * big + 8, 8).is_some());
+        // Another block has to move, and needs the whole of its new length.
+        assert!(m.realloc_beyond_all(big, 7, big + 8, 8).is_some());
+        // A large free block that holds the request serves it.
+        m.dealloc(big, 1);
+        assert_eq!(m.alloc_beyond_all(big, 8), None);
+        // Outside a check: across the guest's heap. Small requests are never asked about.
+        let m = tested(big as u64);
+        assert_eq!(m.alloc_beyond_all(big + 8, 8), Some(Verdict::OutOfHeap));
+        assert_eq!(m.alloc_beyond_all(MEDIUM_MAX, 8), None);
+        // No line at all: nothing is refused.
+        assert_eq!(Model::new().alloc_beyond_all(usize::MAX / 2, 8), None);
+    }
+
+    #[test]
+    fn a_line_is_built_without_the_allocator() {
+        let line = Line::new()
+            .text(b"moved=")
+            .number(0)
+            .text(b" asked=")
+            .number(u64::MAX);
+        assert_eq!(&line.buf[..line.len], b"moved=0 asked=18446744073709551615");
+        // A line that does not fit is cut, not overrun.
+        let long = Line::new().text(&[b'x'; 150]).text(&[b'y'; 150]);
+        assert_eq!(long.len, 200);
     }
 }

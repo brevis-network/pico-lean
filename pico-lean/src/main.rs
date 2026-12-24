@@ -3,24 +3,22 @@
 //! without the Lean proof leaving the prover's machine. The default COMPRESS proof is not
 //! zero-knowledge. See README.md.
 
-mod aggtree;
 mod checker;
 mod cutter;
+mod exclusive;
 mod gnark_build;
 mod groth16;
 mod heapsim;
 mod layout;
 mod leaf;
 mod lean;
+mod onerun;
+mod plonk;
 mod precheck;
 mod pretty;
 mod profile;
 mod prove;
 mod public;
-// The whole file of the precheck's estimate and count of the global rows, which is a change of
-// its own: what this build does not call yet (the count a proof publishes, the note for a
-// refusal) is called where that change lands.
-#[allow(dead_code)]
 mod rows;
 mod safety;
 mod split;
@@ -30,10 +28,11 @@ mod table;
 mod verify;
 mod vkey;
 mod witness;
+mod wrap;
 
 use std::{path::PathBuf, process::ExitCode};
 
-use anyhow::Result;
+use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::checker::Checker;
@@ -45,7 +44,7 @@ static ALLOC: heapsim::GuestHeapModel = heapsim::GuestHeapModel;
 #[command(
     name = "pico-lean",
     version,
-    about = "Prove and verify Lean 4 theorems with Pico (COMPRESS by default, optional Groth16)"
+    about = "Prove and verify Lean 4 theorems with Pico (COMPRESS by default, optional Groth16 or PLONK)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -63,8 +62,8 @@ struct CheckerArg {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Check natively, then prove to COMPRESS (default, not zero-knowledge) or Groth16. Writes
-    /// <out>/public (hand to the verifier) and <out>/private (never share).
+    /// Check natively, then prove to COMPRESS (default, not zero-knowledge), Groth16 or PLONK.
+    /// Writes <out>/public (hand to the verifier) and <out>/private (never share).
     Prove {
         /// The Lean file holding the proof (inside a lake project).
         #[arg(required_unless_present = "export")]
@@ -91,17 +90,10 @@ enum Cmd {
         #[command(flatten)]
         env_args: public::EnvArgs,
         /// Testing: precheck and execute the guest, no proof; writes public/committed.bin.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["groth16", "plonk"])]
         execute_only: bool,
-        /// Prove through Pico wrap and run gnark (PICO_GNARK_BIN or PICO_GNARK_IMAGE).
-        #[arg(long, requires = "keys", conflicts_with = "execute_only")]
-        groth16: bool,
-        /// Groth16 setup directory. Supply existing keys or use --setup for local tests.
-        #[arg(long, requires = "groth16", value_name = "DIR")]
-        keys: Option<PathBuf>,
-        /// Generate test-only keys in a new --keys directory. Never use for production.
-        #[arg(long, requires = "groth16")]
-        setup: bool,
+        #[command(flatten)]
+        wrap: WrapFlags,
         /// Testing: use this export as the private export instead of building the file.
         #[arg(long, value_name = "NDJSON")]
         export: Option<PathBuf>,
@@ -114,8 +106,8 @@ enum Cmd {
         /// Run the guest even when the precheck estimates it would run out of heap.
         #[arg(long)]
         ignore_heap_estimate: bool,
-        /// Check, and prove, in several parts, to one proof: `auto` when one run would not fit,
-        /// `never` (one run or nothing), or `always` (testing). With --execute-only the parts
+        /// Check, and prove, in several parts, to one proof: `auto` when one run would not fit
+        /// (the default), `never` (one run or nothing), or `always` (testing). With --execute-only the parts
         /// are checked natively and stored, for `prove-leaf` and `aggregate`.
         #[arg(long, value_enum, value_name = "WHEN", conflicts_with = "checker")]
         split: Option<prove::SplitMode>,
@@ -165,12 +157,15 @@ enum Cmd {
         how: HowToProve,
     },
     /// Make the proof of a proof made in several parts from the leaf proofs stored in <OUT>:
-    /// proves the aggregator over them and writes <OUT>/public.
+    /// proves the aggregator over them and writes <OUT>/public. With --groth16 or --plonk the
+    /// aggregator's proof is wrapped, as `prove` wraps the proof it makes.
     Aggregate {
         /// The --out directory of the `prove --split` run.
         out: PathBuf,
         #[command(flatten)]
-        how: HowToProve,
+        how: HowToAggregate,
+        #[command(flatten)]
+        wrap: WrapFlags,
     },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
     Verify {
@@ -193,6 +188,16 @@ enum Cmd {
         /// Trusted Groth16 verifying key obtained independently of the proof directory.
         #[arg(long, requires = "groth16", value_name = "FILE")]
         groth16_vk: Option<PathBuf>,
+        /// Require a PLONK proof. Never fall back to COMPRESS or Groth16.
+        #[arg(long, requires = "plonk_vk", conflicts_with = "groth16")]
+        plonk: bool,
+        /// Trusted PLONK verifying key obtained independently of the proof directory.
+        #[arg(long, requires = "plonk", value_name = "FILE")]
+        plonk_vk: Option<PathBuf>,
+        /// Accept a verifying key made from the unsafe test SRS. Tests only: anyone can forge
+        /// proofs for such a key.
+        #[arg(long, requires = "plonk")]
+        plonk_test_keys: bool,
         #[command(flatten)]
         checker_arg: CheckerArg,
         #[command(flatten)]
@@ -238,6 +243,15 @@ enum Cmd {
     },
     /// Decode a committed.bin into PublicStatement JSON.
     Decode { committed: PathBuf },
+    /// Make the SRS directory a PLONK `--setup` reads, with the gnark backend `--plonk` runs: the
+    /// AZTEC Ignition SRS (downloads 2.3 GB of the ceremony's transcripts and checks them).
+    PlonkSrs {
+        dir: PathBuf,
+        /// Make the unsafe test SRS instead, without network. Its secret is public: anyone can
+        /// forge proofs for keys made from it.
+        #[arg(long)]
+        unsafe_test: bool,
+    },
     #[command(name = "__precheck", hide = true)]
     Precheck {
         export: PathBuf,
@@ -262,6 +276,8 @@ enum Cmd {
         request: PathBuf,
         witness: PathBuf,
         out: PathBuf,
+        /// The heap of the guest that checks a leaf, in bytes; 0 for none.
+        heap: u64,
     },
     #[command(name = "__leaf-precheck", hide = true)]
     LeafPrecheck {
@@ -274,6 +290,22 @@ enum Cmd {
         dir: PathBuf,
         chunk_log2: u8,
         counters: std::num::NonZeroUsize,
+    },
+    /// The single-run guest in the emulator, for its exact count of global rows. The salt is
+    /// read from standard input.
+    #[command(name = "__run-emulate", hide = true)]
+    RunEmulate {
+        request: PathBuf,
+        export: PathBuf,
+        witness: PathBuf,
+        chunk_log2: u8,
+        counters: std::num::NonZeroUsize,
+        #[arg(value_enum)]
+        checker: Checker,
+        /// Units of global rows after which the run is stopped.
+        stop_over: u64,
+        /// The guest's ELF, where it is not the checker's embedded one.
+        elf: Option<PathBuf>,
     },
 }
 
@@ -293,7 +325,8 @@ struct HowToProve {
     /// Emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
     #[arg(long, value_name = "N")]
     emulation_workers: Option<std::num::NonZeroUsize>,
-    /// Instructions per chunk, as a power of two: 23 or 22 [default: from RAM].
+    /// Instructions per chunk, as a power of two: 23 or 22 [default: the size the split was
+    /// planned at, which is the size its leaves were counted at].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
     chunk_size_log2: Option<u8>,
     /// Testing (`test-faults` builds only): give the aggregator other leaf proofs than it
@@ -316,6 +349,86 @@ impl HowToProve {
     }
 }
 
+/// The optional gnark wrap of the proof a command makes: `prove`'s, and `aggregate`'s for a
+/// proof made in several parts. One set of flags for both.
+#[derive(clap::Args, Debug)]
+struct WrapFlags {
+    /// Prove through Pico wrap and run gnark (PICO_GNARK_BIN or PICO_GNARK_IMAGE).
+    #[arg(long, group = "wrap", requires = "keys")]
+    groth16: bool,
+    /// The same with PLONK in place of Groth16, under keys computed from a public SRS.
+    #[arg(long, group = "wrap", requires = "keys", conflicts_with = "groth16")]
+    plonk: bool,
+    /// Key directory of the chosen wrap. Supply existing keys, or make them with --setup.
+    #[arg(long, requires = "wrap", value_name = "DIR")]
+    keys: Option<PathBuf>,
+    /// Make the keys in a new --keys directory. Groth16: test-only keys, never for
+    /// production. PLONK: computed from --srs.
+    #[arg(long, requires = "wrap")]
+    setup: bool,
+    /// PLONK --setup: the SRS directory, made by `pico-lean plonk-srs`.
+    #[arg(
+        long,
+        requires_all = ["plonk", "setup"],
+        conflicts_with = "groth16",
+        required_if_eq_all = [("plonk", "true"), ("setup", "true")],
+        value_name = "DIR"
+    )]
+    srs: Option<PathBuf>,
+}
+
+impl WrapFlags {
+    /// The wrap these flags ask for, if any. `execute_only`: the command makes no proof.
+    fn options(self, execute_only: bool) -> Result<Option<wrap::Options>> {
+        wrap_options(
+            self.groth16,
+            self.plonk,
+            self.keys,
+            self.setup,
+            self.srs,
+            execute_only,
+        )
+    }
+}
+
+/// How `aggregate` proves: the settings of `prove-leaf` that do something for it. There is no
+/// `--emulation-workers`, because its guest runs for a moment on one thread.
+#[derive(clap::Args, Debug)]
+struct HowToAggregate {
+    /// Prove on the GPU (needs a build with `--features cuda`).
+    #[arg(long)]
+    gpu: bool,
+    /// Recursion proofs in flight at once; lower means less peak memory
+    /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM].
+    #[arg(long, value_name = "N")]
+    concurrency: Option<std::num::NonZeroUsize>,
+    /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
+    #[arg(long, value_name = "N")]
+    threads: Option<std::num::NonZeroUsize>,
+    /// Instructions per chunk, as a power of two: 23 or 22. The aggregator's run is one chunk
+    /// at either.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
+    chunk_size_log2: Option<u8>,
+    /// Testing (`test-faults` builds only): give the aggregator other leaf proofs than it
+    /// claims, or leave out host-side checks, `<kind>:<arg>`.
+    #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
+    faults: Vec<String>,
+}
+
+impl HowToAggregate {
+    fn stored(self, out: PathBuf) -> prove::StoredArgs {
+        prove::StoredArgs {
+            out,
+            gpu: self.gpu,
+            concurrency: self.concurrency,
+            threads: self.threads,
+            emulation_workers: None,
+            chunk_size_log2: self.chunk_size_log2,
+            faults: self.faults,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     safety::raise_open_file_limit();
@@ -325,6 +438,17 @@ fn main() -> ExitCode {
 /// Runs a command and maps the outcome to the process exit code: `verify` has its own codes
 /// (see [`verify::Failure`]), every other failure is 1.
 fn run(cmd: Cmd) -> ExitCode {
+    // One pico-lean at a time works on an output directory: held until the command ends.
+    let lock = match &cmd {
+        Cmd::Prove { out, .. } => exclusive::for_command(out, false, true),
+        Cmd::Aggregate { out, .. } => exclusive::for_command(out, false, false),
+        Cmd::ProveLeaf { out, .. } => exclusive::for_command(out, true, false),
+        _ => Ok(None),
+    };
+    let _lock = match lock {
+        Ok(lock) => lock,
+        Err(e) => return failure(e),
+    };
     let r = match cmd {
         Cmd::Verify {
             public_dir,
@@ -332,17 +456,24 @@ fn run(cmd: Cmd) -> ExitCode {
             theorem,
             project,
             vkeys,
-            groth16: _,
+            groth16,
             groth16_vk,
+            plonk,
+            plonk_vk,
+            plonk_test_keys,
             checker_arg,
             env_args,
         } => {
+            let wrap = match wrap_trust(groth16, groth16_vk, plonk, plonk_vk, plonk_test_keys) {
+                Ok(w) => w,
+                Err(e) => return failure(e),
+            };
             return verify_cmd(verify::VerifyArgs {
                 public_dir,
                 challenge,
                 project,
                 vkeys,
-                groth16_vk,
+                wrap,
                 theorem,
                 checker: checker_arg.checker,
                 env_args,
@@ -359,9 +490,7 @@ fn run(cmd: Cmd) -> ExitCode {
             checker_arg,
             env_args,
             execute_only,
-            groth16: _,
-            keys,
-            setup,
+            wrap,
             export,
             skip_precheck,
             precheck_timeout,
@@ -374,30 +503,32 @@ fn run(cmd: Cmd) -> ExitCode {
             threads,
             emulation_workers,
             chunk_size_log2,
-        } => prove::run(prove::ProveArgs {
-            concurrency,
-            threads,
-            emulation_workers,
-            chunk_size_log2,
-            file,
-            theorem,
-            challenge,
-            project,
-            out,
-            gpu,
-            elf,
-            checker: checker_arg.checker,
-            env_args,
-            execute_only,
-            groth16: keys.map(|keys| groth16::Options { keys, setup }),
-            export,
-            skip_precheck,
-            precheck_timeout,
-            ignore_heap_estimate,
-            split,
-            split_cycles,
-            split_heap_mib,
-            faults,
+        } => wrap.options(execute_only).and_then(|wrap| {
+            prove::run(prove::ProveArgs {
+                concurrency,
+                threads,
+                emulation_workers,
+                chunk_size_log2,
+                file,
+                theorem,
+                challenge,
+                project,
+                out,
+                gpu,
+                elf,
+                checker: checker_arg.checker,
+                env_args,
+                execute_only,
+                wrap,
+                export,
+                skip_precheck,
+                precheck_timeout,
+                ignore_heap_estimate,
+                split,
+                split_cycles,
+                split_heap_mib,
+                faults,
+            })
         }),
         Cmd::ProveLeaf {
             out,
@@ -406,7 +537,9 @@ fn run(cmd: Cmd) -> ExitCode {
             uncounted,
             how,
         } => prove::prove_leaves_cmd(how.stored(out), &leaves, execute_only, uncounted),
-        Cmd::Aggregate { out, how } => prove::aggregate_cmd(how.stored(out)),
+        Cmd::Aggregate { out, how, wrap } => wrap
+            .options(false)
+            .and_then(|wrap| prove::aggregate_cmd(how.stored(out), wrap)),
         Cmd::Statement {
             challenge,
             theorem,
@@ -476,6 +609,7 @@ fn run(cmd: Cmd) -> ExitCode {
             let b = std::fs::read(&committed)?;
             print_statement(&stmt::PublicStatement::decode(&b)?)
         })(),
+        Cmd::PlonkSrs { dir, unsafe_test } => plonk::build_srs(&dir, unsafe_test),
         Cmd::Precheck {
             export,
             request,
@@ -501,18 +635,97 @@ fn run(cmd: Cmd) -> ExitCode {
             request,
             witness,
             out,
-        } => profile::profile_in_process(&export, &request, &witness, &out),
+            heap,
+        } => profile::profile_in_process(&export, &request, &witness, &out, heap),
         Cmd::LeafPrecheck { dir, heap_limit } => leaf::check_in_process(&dir, heap_limit),
         Cmd::LeafEmulate {
             dir,
             chunk_log2,
             counters,
         } => leaf::emulate_in_process(&dir, chunk_log2, counters),
+        Cmd::RunEmulate {
+            request,
+            export,
+            witness,
+            chunk_log2,
+            counters,
+            checker,
+            stop_over,
+            elf,
+        } => onerun::emulate_in_process(
+            [&request, &export, &witness],
+            chunk_log2,
+            counters,
+            checker,
+            stop_over,
+            elf.as_deref(),
+        ),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => failure(e),
     }
+}
+
+/// The prover's wrap choice, decided from every flag that bears on it; any other combination is
+/// refused. The clap attributes give the usual mistakes a usage message, but they are not relied
+/// on: clap waives a `requires` whose target conflicts with a flag that is present.
+fn wrap_options(
+    groth16: bool,
+    plonk: bool,
+    keys: Option<PathBuf>,
+    setup: bool,
+    srs: Option<PathBuf>,
+    execute_only: bool,
+) -> Result<Option<wrap::Options>> {
+    let system = match (groth16, plonk) {
+        (false, false) => {
+            ensure!(
+                keys.is_none() && !setup && srs.is_none(),
+                "--keys, --setup and --srs belong to --groth16 or --plonk"
+            );
+            return Ok(None);
+        }
+        (true, false) => wrap::System::Groth16,
+        (false, true) => wrap::System::Plonk,
+        (true, true) => bail!("give --groth16 or --plonk, not both"),
+    };
+    ensure!(!execute_only, "--execute-only makes no proof to wrap");
+    let keys = keys.context("--groth16 and --plonk need --keys")?;
+    ensure!(
+        srs.is_some() == (system == wrap::System::Plonk && setup),
+        "--srs is the input of a PLONK --setup: give it with --plonk --setup, and only there"
+    );
+    Ok(Some(match system {
+        wrap::System::Groth16 => wrap::Options::Groth16(groth16::Options { keys, setup }),
+        wrap::System::Plonk => wrap::Options::Plonk(plonk::Options { keys, setup, srs }),
+    }))
+}
+
+/// The verifier's wrap choice, decided from all five flags: a system's flag and its trusted key
+/// go together, and any other combination is refused. Falling back to COMPRESS on a mix would
+/// print VERIFIED for a check the verifier did not ask for, and clap does not exclude the mixes:
+/// it waives a `requires` whose target conflicts with a flag that is present, so
+/// `--groth16 --groth16-vk G --plonk-vk P` parses.
+fn wrap_trust(
+    groth16: bool,
+    groth16_vk: Option<PathBuf>,
+    plonk: bool,
+    plonk_vk: Option<PathBuf>,
+    plonk_test_keys: bool,
+) -> Result<Option<wrap::Trust>> {
+    Ok(
+        match (groth16, groth16_vk, plonk, plonk_vk, plonk_test_keys) {
+            (false, None, false, None, false) => None,
+            (true, Some(vk), false, None, false) => Some(wrap::Trust::Groth16(vk)),
+            (false, None, true, Some(vk), test_keys) => {
+                Some(wrap::Trust::Plonk(plonk::Trust { vk, test_keys }))
+            }
+            _ => bail!(
+            "give either --groth16 --groth16-vk FILE or --plonk --plonk-vk FILE [--plonk-test-keys]"
+        ),
+        },
+    )
 }
 
 fn failure(e: anyhow::Error) -> ExitCode {
@@ -530,6 +743,12 @@ fn print_statement(s: &stmt::PublicStatement) -> Result<()> {
 
 fn verify_cmd(args: verify::VerifyArgs) -> ExitCode {
     let checker = args.checker;
+    if matches!(&args.wrap, Some(wrap::Trust::Plonk(trust)) if trust.test_keys) {
+        eprintln!(
+            "warning: --plonk-test-keys: a verifying key made from the unsafe test SRS is accepted, \
+             and anyone can forge proofs for such a key"
+        );
+    }
     match verify::run(args) {
         Ok(v) => {
             println!("theorem {} : {}", v.statement.target, v.target_type);
@@ -768,6 +987,207 @@ mod tests {
         assert!(verify(&["--groth16-vk", "trusted/vk"]).is_err());
     }
 
+    /// Every subset of `flags` (each a flag with its value, if it takes one), as arguments.
+    fn subsets<'a>(flags: &[&'a [&'a str]]) -> Vec<Vec<&'a str>> {
+        (0..1u32 << flags.len())
+            .map(|mask| {
+                flags
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .flat_map(|(_, f)| f.iter().copied())
+                    .collect()
+            })
+            .collect()
+    }
+
+    // Over all 32 combinations of the verifier's five wrap flags, four are accepted, and each
+    // checks what its flags say. In particular no mix of the two systems falls back to COMPRESS.
+    #[test]
+    fn the_verifier_checks_what_its_flags_ask_for_or_nothing() {
+        let flags: [&[&str]; 5] = [
+            &["--groth16"],
+            &["--groth16-vk", "g"],
+            &["--plonk"],
+            &["--plonk-vk", "p"],
+            &["--plonk-test-keys"],
+        ];
+        let mut accepted = Vec::new();
+        for opts in subsets(&flags) {
+            let args = [
+                &[
+                    "verify",
+                    "public",
+                    "--theorem",
+                    "T",
+                    "--challenge",
+                    "C.lean",
+                    "--vkey",
+                    ID,
+                ][..],
+                &opts,
+            ]
+            .concat();
+            let Ok(c) = parse(&args) else { continue };
+            let Cmd::Verify {
+                groth16,
+                groth16_vk,
+                plonk,
+                plonk_vk,
+                plonk_test_keys,
+                ..
+            } = c.cmd
+            else {
+                panic!()
+            };
+            let Ok(trust) = wrap_trust(groth16, groth16_vk, plonk, plonk_vk, plonk_test_keys)
+            else {
+                continue;
+            };
+            let chosen = match trust {
+                None => "COMPRESS".to_string(),
+                Some(wrap::Trust::Groth16(vk)) => format!("Groth16 under {}", vk.display()),
+                Some(wrap::Trust::Plonk(t)) => {
+                    format!("PLONK under {}, test keys {}", t.vk.display(), t.test_keys)
+                }
+            };
+            accepted.push((opts.join(" "), chosen));
+        }
+        let expected = [
+            ("", "COMPRESS"),
+            ("--groth16 --groth16-vk g", "Groth16 under g"),
+            ("--plonk --plonk-vk p", "PLONK under p, test keys false"),
+            (
+                "--plonk --plonk-vk p --plonk-test-keys",
+                "PLONK under p, test keys true",
+            ),
+        ]
+        .map(|(flags, chosen)| (flags.to_string(), chosen.to_string()));
+        assert_eq!(accepted, expected);
+
+        // What clap lets through is refused by the choice itself, never read as COMPRESS:
+        // both keys with one mode flag, and the test-key flag beside Groth16.
+        let (g, p) = (|| Some(PathBuf::from("g")), || Some(PathBuf::from("p")));
+        assert!(parse(&[
+            "verify",
+            "public",
+            "--theorem",
+            "T",
+            "--challenge",
+            "C.lean",
+            "--vkey",
+            ID,
+            "--groth16",
+            "--groth16-vk",
+            "g",
+            "--plonk-vk",
+            "p"
+        ])
+        .is_ok());
+        assert!(wrap_trust(true, g(), false, p(), false).is_err());
+        assert!(wrap_trust(false, g(), true, p(), false).is_err());
+        assert!(wrap_trust(true, g(), false, None, true).is_err());
+        assert!(wrap_trust(false, None, false, None, true).is_err());
+        assert!(wrap_trust(true, None, false, None, false).is_err());
+        assert!(wrap_trust(false, None, true, None, false).is_err());
+    }
+
+    /// `aggregate` takes the wrap of the proof it makes by the flags `prove` takes it by.
+    #[test]
+    fn aggregate_takes_the_wrap_flags_of_prove() {
+        let wrap = |opts: &[&str]| {
+            let c = parse(&[&["aggregate", "out"][..], opts].concat()).ok()?;
+            let Cmd::Aggregate { wrap, .. } = c.cmd else {
+                panic!()
+            };
+            wrap.options(false).ok()
+        };
+        assert!(matches!(wrap(&[]), Some(None)));
+        assert!(matches!(
+            wrap(&["--groth16", "--keys", "k"]),
+            Some(Some(wrap::Options::Groth16(_)))
+        ));
+        assert!(matches!(
+            wrap(&["--plonk", "--keys", "k", "--setup", "--srs", "s"]),
+            Some(Some(wrap::Options::Plonk(_)))
+        ));
+        let refused: [&[&str]; 5] = [
+            &["--groth16"],
+            &["--keys", "k"],
+            &["--groth16", "--plonk", "--keys", "k"],
+            &["--plonk", "--keys", "k", "--setup"],
+            &["--groth16", "--keys", "k", "--srs", "s"],
+        ];
+        for opts in refused {
+            assert!(wrap(opts).is_none(), "{opts:?}");
+        }
+    }
+
+    // The same for the prover's six flags: of the 64 combinations, six are accepted.
+    #[test]
+    fn the_prover_wraps_as_its_flags_ask_or_not_at_all() {
+        let flags: [&[&str]; 6] = [
+            &["--groth16"],
+            &["--plonk"],
+            &["--keys", "k"],
+            &["--setup"],
+            &["--srs", "s"],
+            &["--execute-only"],
+        ];
+        let mut accepted = Vec::new();
+        for opts in subsets(&flags) {
+            let args = [
+                &["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"][..],
+                &opts,
+            ]
+            .concat();
+            let Ok(c) = parse(&args) else { continue };
+            let Cmd::Prove {
+                wrap, execute_only, ..
+            } = c.cmd
+            else {
+                panic!()
+            };
+            let Ok(wrap) = wrap.options(execute_only) else {
+                continue;
+            };
+            let chosen = match wrap {
+                None if execute_only => "execute only".to_string(),
+                None => "COMPRESS".to_string(),
+                Some(wrap::Options::Groth16(o)) => format!("Groth16, setup {}", o.setup),
+                Some(wrap::Options::Plonk(o)) => {
+                    format!("PLONK, setup {}, srs {}", o.setup, o.srs.is_some())
+                }
+            };
+            accepted.push((opts.join(" "), chosen));
+        }
+        let expected = [
+            ("", "COMPRESS"),
+            ("--groth16 --keys k", "Groth16, setup false"),
+            ("--plonk --keys k", "PLONK, setup false, srs false"),
+            ("--groth16 --keys k --setup", "Groth16, setup true"),
+            (
+                "--plonk --keys k --setup --srs s",
+                "PLONK, setup true, srs true",
+            ),
+            ("--execute-only", "execute only"),
+        ]
+        .map(|(flags, chosen)| (flags.to_string(), chosen.to_string()));
+        assert_eq!(accepted, expected);
+
+        // Whatever clap lets through, the choice itself refuses a mix.
+        let k = || Some(PathBuf::from("k"));
+        let s = || Some(PathBuf::from("s"));
+        assert!(wrap_options(true, true, k(), false, None, false).is_err());
+        assert!(wrap_options(false, false, k(), false, None, false).is_err());
+        assert!(wrap_options(false, false, None, true, None, false).is_err());
+        assert!(wrap_options(true, false, None, false, None, false).is_err());
+        assert!(wrap_options(true, false, k(), true, s(), false).is_err());
+        assert!(wrap_options(false, true, k(), true, None, false).is_err());
+        assert!(wrap_options(false, true, k(), false, s(), false).is_err());
+        assert!(wrap_options(false, true, k(), false, None, true).is_err());
+    }
+
     #[test]
     fn verify_needs_vkey_challenge_file_and_theorem() {
         let ok = [
@@ -823,6 +1243,42 @@ mod tests {
         assert!(parse(&["vkey", "--program", "leaf", "--elf", "g.elf"]).is_err());
         assert!(parse(&["vkey", "--program", "leaf", "--checker", "both"]).is_err());
         parse(&["decode", "committed.bin"]).unwrap();
+        let c = parse(&["plonk-srs", "srs"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::PlonkSrs {
+                unsafe_test: false,
+                ..
+            }
+        ));
+        let c = parse(&["plonk-srs", "srs", "--unsafe-test"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::PlonkSrs {
+                unsafe_test: true,
+                ..
+            }
+        ));
+        assert!(parse(&["plonk-srs"]).is_err());
         assert!(parse(&["statement", "C.lean"]).is_err());
+    }
+
+    #[test]
+    fn aggregate_offers_only_the_settings_it_uses() {
+        parse(&["aggregate", "out"]).unwrap();
+        let settings = [
+            "--threads",
+            "8",
+            "--concurrency",
+            "2",
+            "--chunk-size-log2",
+            "22",
+        ];
+        parse(&[&["aggregate", "out"], &settings[..]].concat()).unwrap();
+        parse(&["aggregate", "out", "--gpu"]).unwrap();
+        // No replay workers to set for a run of a moment.
+        assert!(parse(&["aggregate", "out", "--emulation-workers", "2"]).is_err());
+        // `prove-leaf` has both.
+        parse(&["prove-leaf", "out", "--gpu", "--emulation-workers", "2"]).unwrap();
     }
 }

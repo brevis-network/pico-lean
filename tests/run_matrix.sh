@@ -292,6 +292,32 @@ if want N25 fast; then
   leak_check N25 "$d"
 fi
 
+# ---- public/ holds only what the run wrote (N27) ---------------------------------------------------
+# a: a file of the prover's own in public/ stops the run at its start. b: a file that the
+# Challenge's build writes there (an #eval in a copy of T1's Challenge) stops it at its end: the
+# run's own files are there, the other file is named, and nothing says to hand the directory over
+# or to send it (the run made no proof).
+if want N27 fast; then
+  d=$W/N27a; rm -rf "$d"; mkdir -p "$d/out/public"; echo mine >"$d/out/public/notes.txt"
+  (cd "$T1" && "$PL" prove ${CK[@]+"${CK[@]}"} "$T1/MyProof.lean" --theorem $A1 --challenge Challenge.lean \
+      --project "$T1" --out "$d/out" --execute-only) >"$d/stdout" 2>"$d/stderr"; rc=$?
+  if [[ $rc != 0 ]] && grep -q 'notes.txt.*empty --out' "$d/stderr" \
+      && [[ $(ls -A "$d/out/public") == notes.txt && ! -e $d/out/private/export.ndjson ]]; then obs=REFUSED; else obs=RAN; fi
+  record N27a REFUSED "$obs" "rc=$rc"
+  d=$W/N27b; rm -rf "$d"; mkdir -p "$d/proj"
+  cp "$T1"/{lean-toolchain,MyProof.lean} "$d/proj/"
+  sed 's/^roots = .*/roots = ["MyProof", "Challenge"]/; /^  *"/d' "$T1/lakefile.toml" >"$d/proj/lakefile.toml"
+  { cat "$T1/Challenge.lean"; printf '\n#eval IO.FS.writeFile "%s" "x"\n' "$d/out/public/built.txt"; } >"$d/proj/Challenge.lean"
+  (cd "$d/proj" && "$PL" prove ${CK[@]+"${CK[@]}"} "$d/proj/MyProof.lean" --theorem $A1 --challenge Challenge.lean \
+      --project "$d/proj" --out "$d/out" --execute-only) >"$d/stdout" 2>"$d/stderr"; rc=$?
+  if [[ $rc == 0 ]] || grep -q 'hand to the verifier' "$d/stdout" "$d/stderr"; then obs=RAN
+  elif [[ ! -f $d/out/public/built.txt ]]; then obs=NOFILE   # the build did not write: the case tested nothing
+  elif grep -q '"built.txt".*committed.bin, statement.json.*complete and unchanged; it made no proof' "$d/stderr" \
+      && ! grep -q 'send the directory' "$d/stderr" && [[ -f $d/out/public/committed.bin ]]; then obs=REFUSED
+  else obs=ERR; fi
+  record N27b REFUSED "$obs" "rc=$rc $(grep -E '^error' "$d/stderr" | tail -1 | cut -c1-140)"
+fi
+
 # ---- slow tier: full prove + verify, then file tampering ------------------------------------------
 VK=
 mem_gate() { # wait until MemAvailable > MIN_AVAIL_GB (default 250) before a COMPRESS prove

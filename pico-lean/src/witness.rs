@@ -1,8 +1,11 @@
-//! Test-only corruption of the guest input (the honest split is `pubenv::prune_for_guest` in the
-//! statement crate).
+//! Test-only faults, so that a negative case reaches the layer it is meant for instead of
+//! stopping at the host (the honest split is `pubenv::prune_for_guest` in the statement crate).
+//! Three kinds: the input of a guest is corrupted, or cut where the test says; the leaf proofs
+//! an aggregator is given are exchanged, replaced or left out; and checks of the host are left
+//! out, pico-lean's own and those of Pico's machines, so that a wrong proof reaches the
+//! circuits.
 
-/// Test-only corruptions of the guest input, so negative cases reach the guest instead of stopping
-/// at the host. Compiled only with the `test-faults` feature.
+/// The faults a test can ask for with `--fault`. Compiled only with the `test-faults` feature.
 #[cfg(feature = "test-faults")]
 pub mod faults {
     use anyhow::{bail, Context, Result};
@@ -66,6 +69,33 @@ pub mod faults {
             .map(Some)
     }
 
+    /// `one-run-rows:<units>`: choose between one run and several parts as if the limit of
+    /// global rows of one proof were this many units, so that a small proof takes several
+    /// parts by the tool's own choice.
+    pub fn one_run_rows(faults: &[String]) -> Result<Option<u64>> {
+        let Some(units) = faults.iter().find_map(|f| f.strip_prefix("one-run-rows:")) else {
+            return Ok(None);
+        };
+        let units = units
+            .parse()
+            .with_context(|| format!("one-run-rows: `{units}`"))?;
+        Ok(Some(units))
+    }
+
+    /// `one-run-band:<low>:<high>`: take this band, in units, for the estimate of the global
+    /// rows of one run, so that a small proof stands where the estimate cannot tell and its
+    /// run is counted.
+    pub fn one_run_band(faults: &[String]) -> Result<Option<crate::rows::Estimate>> {
+        let Some(band) = faults.iter().find_map(|f| f.strip_prefix("one-run-band:")) else {
+            return Ok(None);
+        };
+        let ends = band
+            .split_once(':')
+            .and_then(|(low, high)| Some((low.parse().ok()?, high.parse().ok()?)));
+        let (low, high) = ends.with_context(|| format!("one-run-band: `{band}`"))?;
+        Ok(Some(crate::rows::Estimate { low, high }))
+    }
+
     // `split-whole-reach:` (no argument): give every leaf all the declarations its units reach,
     // not only those its checks look up. Read where the split is set up (`prove.rs`).
 
@@ -104,25 +134,14 @@ pub mod faults {
     }
 
     /// `split-unchecked:own` leaves out pico-lean's own comparison of the aggregator's claims
-    /// with the leaf proofs, so that a wrong leaf proof reaches Pico; `split-unchecked:pico`
-    /// also leaves out the host-side checks of Pico's machines, so that it reaches the circuits;
-    /// `split-chain:guest` gives the aggregator's leaves the digest the guest committed, not the
-    /// one the deferred nodes end on.
-    pub fn unchecked(faults: &[String]) -> Result<crate::aggtree::Unchecked> {
-        let mut out = crate::aggtree::Unchecked::default();
+    /// with the leaf proofs, so that a wrong leaf proof reaches Pico.
+    pub fn unchecked(faults: &[String]) -> Result<crate::splitprove::Unchecked> {
+        let mut out = crate::splitprove::Unchecked::default();
         for fault in faults {
             match fault.as_str() {
                 "split-unchecked:own" => out.own = true,
-                "split-unchecked:pico" => {
-                    out.own = true;
-                    out.pico_host = true;
-                }
-                "split-chain:guest" => out.leaves_carry_guest_digest = true,
-                other
-                    if other.starts_with("split-unchecked:")
-                        || other.starts_with("split-chain:") =>
-                {
-                    bail!("unknown fault `{other}`")
+                other if other.starts_with("split-unchecked:") => {
+                    bail!("unknown fault `{other}`: only `split-unchecked:own` exists")
                 }
                 _ => {}
             }
@@ -239,10 +258,10 @@ pub mod faults {
             // applied before/instead of pruning, or to the expected statement
             "forge-env" | "force-private" | "force-public" | "raw-export" | "no-expect" => {}
             // applied to the split of the proof into leaves
-            "split-at" | "leaf-witness-flip" | "split-whole-reach" => {}
+            "split-at" | "leaf-witness-flip" | "split-whole-reach" | "one-run-rows"
+            | "one-run-band" => {}
             // applied to the proofs of a split
-            "leaf-root" | "leaf-roots-swap" | "leaf-root-drop" | "split-unchecked"
-            | "split-chain" => {}
+            "leaf-root" | "leaf-roots-swap" | "leaf-root-drop" | "split-unchecked" => {}
             "env-root" => req.public_env_root = crate::public::decode32(arg)?,
             "whitelist-add" => {
                 let mut extra = stmt::axiom_whitelist_from(export, &[arg])?;

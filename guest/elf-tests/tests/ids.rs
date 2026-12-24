@@ -20,9 +20,9 @@ fn the_aggregator_source_holds_the_id_of_the_committed_leaf() {
     assert!(leaf_id_is_canonical(&LEAF_ID));
 }
 
-/// The three programs are three programs.
+/// The four programs are four programs: no two have the same id.
 #[test]
-fn the_three_ids_differ() {
+fn the_four_ids_differ() {
     let ids: Vec<[u32; 8]> = Guest::ALL.iter().map(|g| program_id(&g.elf())).collect();
     for (guest, id) in Guest::ALL.iter().zip(&ids) {
         eprintln!(
@@ -32,5 +32,15 @@ fn the_three_ids_differ() {
             hex::encode(sha256(&guest.elf()))
         );
     }
-    assert!(ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]);
+    for (i, a) in ids.iter().enumerate() {
+        for (j, b) in ids.iter().enumerate().skip(i + 1) {
+            assert_ne!(
+                a,
+                b,
+                "{} and {}",
+                Guest::ALL[i].file_name(),
+                Guest::ALL[j].file_name()
+            );
+        }
+    }
 }

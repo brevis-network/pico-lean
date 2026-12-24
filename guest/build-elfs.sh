@@ -64,10 +64,10 @@ if $check; then
   echo "the four ELFs, the leaf id and the lock file are the committed ones"
 fi
 
-# The tests of the single-run, leaf and aggregator ELFs (the second guest has its own, in
-# guest/conron). Two of them are the condition for an aggregator id to be used: each
-# ELF commits and halts only through the SDK's halt (so a run that commits its output has also
-# committed a digest of its claims), and the digest the aggregator ELF commits in the emulator
-# is the fold of the leaf ELF's own runs (so that digest holds the claims).
+# The tests of the four ELFs (guest/elf-tests). Two of them are the condition for an aggregator
+# id to be used: each ELF commits and halts only through the SDK's halt (so a run that commits
+# its output has also committed a digest of its claims), and the digest the aggregator ELF
+# commits in the emulator is the fold of the leaf ELF's own runs (so that digest holds the
+# claims).
 (cd .. && cargo test --release -p pico-lean-elf-tests)
-echo "the tests of the three ELFs pass"
+echo "the tests of the four ELFs pass"

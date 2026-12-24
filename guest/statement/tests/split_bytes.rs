@@ -42,7 +42,7 @@ const AGG_REQUEST: &str =
      222222222222222222222222222222220101000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\
      b2b2b2b2b2b2b2b2b25a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 const STATEMENT: &str =
-    "01000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a105000000332e312e\
+    "02000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a105000000332e312e\
      300b000000507269762e646f75626c65b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\
      b2b2b2b2c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4\
      d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
@@ -145,7 +145,7 @@ fn the_aggregator_request_is_the_documented_bytes() {
 }
 
 /// The claim of a leaf is the hash of the documented record, built from the documented context
-/// and commitments; and the statement is the documented version-1 layout.
+/// and commitments; and the statement is the documented version-2 layout.
 #[test]
 fn the_aggregator_claims_and_commits_the_documented_bytes() {
     let programs = [LeafProgram {

@@ -1,13 +1,15 @@
-//! A proof checked in several parts, natively: every leaf's check, then the aggregator's walk
-//! over the leaves' lists.
+//! A proof checked in several parts: every leaf's check, natively and then by its guest in the
+//! emulator, and the aggregator's walk over the leaves' lists.
 //!
 //! This is the precheck of a split proof. The leaves are the cutter's; each is built from the
-//! unsplit guest export and run through the leaf check, the code the leaf guest runs. A leaf
-//! that does not fit is cut again. Then the aggregator's function, the code the aggregator guest
+//! unsplit guest export and run through the leaf check, the code the leaf guest runs, and then
+//! through the leaf guest itself in the emulator, which counts its global rows. A leaf that
+//! does not fit is cut again. Then the aggregator's function, the code the aggregator guest
 //! runs, walks the leaves' lists.
 //!
-//! Where the proofs are made later: each leaf's input goes to the leaf guest (`LeafInput::
-//! elements`), its committed bytes must be the record its native run returned, and the
+//! Where the proofs are made later, nothing is built again: a leaf's four input vectors are
+//! the files its check left in its directory (a second build would draw another salt and
+//! match no record), its committed bytes must be the record stored beside them, and the
 //! aggregator guest is given `Checked::request`.
 
 use std::{
@@ -124,9 +126,9 @@ impl From<anyhow::Error> for Failure {
 /// The table of leaf programs the native aggregator walk is given.
 ///
 /// In the aggregator guest this is a constant of its source: the leaf ELF's program id beside
-/// the split checker's identity. No leaf ELF exists on this path, and natively nothing compares
-/// the id with a program, so it is zeros here; the checker identity is the real one, which makes
-/// the native statement the one the aggregator guest will commit.
+/// the split checker's identity. Natively nothing compares the id with a program, so it is
+/// zeros here; the checker identity is the real one, which makes the native statement the one
+/// the aggregator guest will commit.
 pub fn native_programs() -> [LeafProgram; 1] {
     [LeafProgram {
         leaf_id: [0; 8],
@@ -173,15 +175,19 @@ struct Ran {
 }
 
 /// The name keys of the declarations the leaf of `units` is given beside its own: those of the
-/// units its checks looked up in the profile run and, in the leaf that establishes the target,
-/// of the units the target's statement reaches. `None` when leaves are given everything their
-/// units reach.
+/// units its checks looked up in the profile run, of the units that hold a kernel-special name
+/// (the checker reads those names from the export without a lookup) and, in the leaf that
+/// establishes the target, of the units the target's statement reaches. `None` when leaves are
+/// given everything their units reach.
 pub fn wanted(job: &Job<'_>, units: &Range<usize>) -> Option<HashSet<Vec<u8>>> {
     let t = job.table;
     if !t.by_lookups {
         return None;
     }
     let mut wanted = HashSet::new();
+    for &special in &t.always {
+        wanted.extend(job.keys[special as usize].iter().cloned());
+    }
     for &unit in &t.private[units.clone()] {
         let statement = t.target.as_ref().filter(|(target, _)| *target == unit);
         let statement = statement.map_or(&[][..], |(_, reached)| reached);
@@ -207,15 +213,21 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
     let mut outcome = runner.run(units, &input)?;
     // The leaf's check on its reduced input is the gate: the guest will run the same check on
     // the same bytes. The reduced input holds every declaration each of the leaf's checks
-    // looked up in the profile run, so each check performs the computation it performed there
-    // and passes. Should one be refused all the same, the leaf is tried with everything its
-    // units reach, and the run says so.
+    // looked up in the profile run, and every kernel-special declaration the unsplit export
+    // holds, so each check starts from what it started from there, performs the same
+    // computation and passes. Should one be refused all the same, the leaf is tried with
+    // everything its units reach, and the run says so.
     let mut whole_reach = false;
     if wanted.is_some() && matches!(outcome, Outcome::Refused { .. }) {
         let whole = build(None)?;
-        let again = runner.run(units, &whole)?;
-        if matches!(again, Outcome::Accepted { .. }) {
-            (input, outcome, whole_reach) = (whole, again, true);
+        match runner.run(units, &whole)? {
+            again @ Outcome::Accepted { .. } => {
+                (input, outcome, whole_reach) = (whole, again, true);
+            }
+            // The larger input does not fit the leaf guest's heap. That is not a refusal of
+            // the proof: the leaf is cut in two, and each half is tried reduced first.
+            again @ Outcome::OutOfHeap { .. } => (input, outcome) = (whole, again),
+            _ => {}
         }
     }
     let at = match &outcome {
@@ -247,19 +259,34 @@ fn run_one(job: &Job<'_>, runner: &dyn Runner, units: &Range<usize>) -> Result<R
     })
 }
 
-/// Run the leaves at `pending`, `job.jobs` at a time; results in the order of `pending`.
+/// The most leaves that are prepared and checked at once, whatever `Job::jobs` asks for.
+/// Preparing a leaf's input parses the unsplit export, and holds about six times its size:
+/// 2.3 GiB a leaf on a proof whose export is 384 MB.
+pub const MOST_LEAVES_AT_ONCE: usize = 8;
+
+/// Run the leaves at `pending`, `job.jobs` at a time and never more than
+/// [`MOST_LEAVES_AT_ONCE`]; results in the order of `pending`. Once
+/// a leaf has ended the run (an error, a refusal or a crash), no further leaf is started: a
+/// leaf's check and its emulation can take minutes each, and the run fails either way. A leaf
+/// that was not started has no result.
 fn run_pending(
     job: &Job<'_>,
     runner: &dyn Runner,
     slots: &[Slot],
     pending: &[usize],
-) -> Vec<Result<Ran, Failure>> {
+) -> Vec<Option<Result<Ran, Failure>>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let next = Mutex::new(0);
+    let over = AtomicBool::new(false);
     let results: Vec<Mutex<Option<Result<Ran, Failure>>>> =
         pending.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
-        for _ in 0..job.jobs.clamp(1, pending.len().max(1)) {
+        let at_once = job.jobs.min(MOST_LEAVES_AT_ONCE);
+        for _ in 0..at_once.clamp(1, pending.len().max(1)) {
             scope.spawn(|| loop {
+                if over.load(Ordering::Relaxed) {
+                    break;
+                }
                 let k = {
                     let mut next = next.lock().unwrap();
                     *next += 1;
@@ -267,13 +294,23 @@ fn run_pending(
                 };
                 let Some(&slot) = pending.get(k) else { break };
                 let ran = run_one(job, runner, &slots[slot].units);
+                let ends_the_run = match &ran {
+                    Ok(ran) => matches!(
+                        ran.outcome,
+                        Outcome::Refused { .. } | Outcome::Crashed { .. }
+                    ),
+                    Err(_) => true,
+                };
+                if ends_the_run {
+                    over.store(true, Ordering::Relaxed);
+                }
                 *results[k].lock().unwrap() = Some(ran);
             });
         }
     });
     results
         .into_iter()
-        .map(|r| r.into_inner().unwrap().expect("every pending leaf was run"))
+        .map(|r| r.into_inner().unwrap())
         .collect()
 }
 
@@ -325,6 +362,9 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
         // From the last leaf to the first, so that cutting one in two moves no leaf that is
         // still to be looked at.
         for (&i, result) in pending.iter().zip(ran).rev() {
+            // A leaf that was not started: another one has ended the run, and its result
+            // comes up in this loop.
+            let Some(result) = result else { continue };
             let Ran {
                 outcome,
                 export_bytes,
@@ -471,11 +511,11 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
 }
 
 impl Checked {
-    /// The leaves, counted from 1, whose check did not pass on the input reduced to what their
-    /// checks looked up in the profile run, and passed with everything their units reach. None
-    /// is expected: a check that finds every declaration it found in the profile run performs
-    /// the same computation. One that turns up is a difference between the profile run and the
-    /// leaf check that the argument does not know of.
+    /// The leaves, counted from 1, whose check did not pass on the reduced input and passed
+    /// with everything their units reach. None is expected: a check that finds every
+    /// declaration it found in the profile run, in an export with the same special names,
+    /// performs the same computation. One that turns up costs its leaf the reduction and
+    /// nothing else: the proof is checked on the larger input.
     pub fn refused_when_reduced(&self) -> Vec<usize> {
         let fell_back = |(i, l): (usize, &LeafDone)| l.whole_reach.then_some(i + 1);
         self.leaves
@@ -485,8 +525,7 @@ impl Checked {
             .collect()
     }
 
-    /// For the terminal: how the leaves' inputs were reduced, and loudly if a reduced leaf was
-    /// refused.
+    /// For the terminal: how many of the leaves' inputs were reduced, and which were not.
     pub fn reduction_summary(&self) -> String {
         let n = self.leaves.len();
         let refused = self.refused_when_reduced();
@@ -500,10 +539,11 @@ impl Checked {
         } else {
             let which: Vec<String> = refused.iter().map(|i| i.to_string()).collect();
             format!(
-                "WARNING: {} of {n} leaf(s) REFUSED WHEN REDUCED to what their checks looked up \
-                 in the profile run (leaf {}), and accepted with everything their declarations \
-                 reach. The proof is checked, but this is not expected: a check that finds the \
-                 declarations it found in the single run does what it did there. Please report it",
+                "{} of {n} leaf input(s) reduced to what their checks look up; {} refused when \
+                 reduced (leaf {}) and checked with everything their declarations reach \
+                 instead. The proof is checked all the same: such a leaf only loads more than \
+                 it needs",
+                n - refused.len(),
                 refused.len(),
                 which.join(", ")
             )
@@ -607,6 +647,7 @@ impl Checked {
                         "cycles": c.cycles,
                         "chunks": c.chunks,
                         "global_rows": c.rows,
+                        "gpu_mem": crate::leaf::tier_gb(c.tier),
                     })),
                     "measured": l.measured.map(|m| serde_json::json!({
                         "export_bytes": m.export_bytes,
@@ -676,61 +717,71 @@ pub struct RunArgs<'a> {
 /// host's.
 const DEEP_STACK: u64 = 4 << 20;
 
-/// The proof of a leaf of an earlier run stored under `dir`, if any: the first leaf directory
-/// that holds one.
-fn earlier_leaf_proof(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(anyhow::Error::from(e).context(format!("cannot read `{}`", dir.display())))
-        }
+/// Fail if a leaf under `dir` (`private/split/` of an output directory) already has its proof.
+/// Planning a split clears `dir`, and a leaf proof is hours of work: whoever is about to plan,
+/// or to do anything that ends in planning, asks here first. The error names the two ways on.
+pub fn refuse_over_leaf_proofs(dir: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let leaves = match std::fs::read_dir(dir) {
+        Ok(leaves) => leaves,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read `{}`", dir.display())),
     };
-    for entry in entries {
-        let proof = entry?.path().join(crate::splitprove::ROOT);
-        if proof.is_file() {
-            return Ok(Some(proof));
+    let proved = leaves
+        .filter_map(Result::ok)
+        .filter(|leaf| leaf.file_name().to_string_lossy().starts_with("leaf-"))
+        .filter(|leaf| leaf.path().join(crate::splitprove::ROOT).is_file())
+        .count();
+    // `dir` is `<OUT>/private/split`.
+    let out = dir.parent().and_then(Path::parent);
+    let out = out.filter(|out| !out.as_os_str().is_empty());
+    let out = out.map_or("<OUT>".to_string(), |out| out.display().to_string());
+    anyhow::ensure!(
+        proved == 0,
+        "`{}` holds the proof of {proved} leaf(s) from an earlier run, and planning the split \
+         again would delete them. Nothing was changed. `pico-lean prove-leaf {out}{}` goes on \
+         with the leaves not yet proved. To plan again, give another --out or remove `{}`",
+        dir.display(),
+        crate::prove::gpu_flag(),
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Empty `dir` for a new plan: nothing of an earlier split is reused, since its leaves were cut
+/// for another proof or budget. Refused while a leaf there has its proof.
+fn clear(dir: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    refuse_over_leaf_proofs(dir)?;
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("cannot clear `{}`", dir.display()))
         }
+        _ => {}
     }
-    Ok(None)
+    crate::leaf::private_dir(dir).with_context(|| format!("cannot create `{}`", dir.display()))
+}
+
+/// For the terminal, before the leaves are checked: how many there are and how many are in
+/// work at once, which is what [`run_pending`] allows and not what was asked for.
+fn checks_line(leaves: usize, jobs: usize, emulated: bool, dir: &Path) -> String {
+    format!(
+        "native check of {leaves} leaf run(s), {} at a time{}; details in {} (private)",
+        jobs.clamp(1, MOST_LEAVES_AT_ONCE),
+        if emulated {
+            ", then each leaf's guest in the emulator for its exact global rows"
+        } else {
+            ""
+        },
+        dir.display()
+    )
 }
 
 /// The split precheck of `pico-lean prove`: profile the unsplit check, cut, check every leaf
 /// and the aggregator natively, and require the expected statement. The plan and the progress go
 /// to stderr without a private name; what names declarations goes to files under `a.dir`.
 pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
-    use anyhow::{bail, ensure, Context};
-
-    use crate::prove::millions;
-    // Nothing of an earlier split is reused: its leaves were cut for another proof or budget.
-    // But a leaf proof already made is not deleted without a word: it took a run of the prover.
-    if let Some(proof) = earlier_leaf_proof(a.dir)? {
-        let out = a.dir.ancestors().nth(2).unwrap_or(a.dir);
-        bail!(
-            "`{}` holds a leaf proof of an earlier run ({}), which `prove` would delete with the \
-             whole stored split. To go on with that split, run `pico-lean prove-leaf {out}` and \
-             `pico-lean aggregate {out}`; to start again, pass another --out or delete the \
-             directory",
-            a.dir.display(),
-            proof.display(),
-            out = out.display()
-        );
-    }
-    match std::fs::remove_dir_all(a.dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("cannot clear `{}`", a.dir.display()))
-        }
-        _ => {}
-    }
-    std::fs::create_dir_all(a.dir)
-        .with_context(|| format!("cannot create `{}`", a.dir.display()))?;
-    let private_log = |name: &str, text: &str| -> PathBuf {
-        let path = a.dir.join(name);
-        // Best effort: the error that follows names the path either way.
-        let _ = std::fs::write(&path, format!("{text}\n"));
-        path
-    };
-
+    clear(a.dir)?;
     eprintln!("native check with a profile of every private declaration (nanoda, same checker as the guest)");
     let profile = crate::profile::run(
         a.export_bin,
@@ -739,7 +790,61 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         &a.dir.join("profile.txt"),
         &a.dir.join("profile.log"),
         a.limit,
-    )?;
+        if a.enforce_heap { a.guest_heap } else { 0 },
+    )
+    .map_err(|e| one_declaration_over_heap(e, a))?;
+    let children = crate::leaf::Children {
+        exe: std::env::current_exe()?,
+        root: a.dir.to_path_buf(),
+        heap_limit: if a.enforce_heap { a.guest_heap } else { 0 },
+        limit: a.limit,
+        corrupt: a.corrupt_leaf,
+    };
+    run_profiled(a, &profile, &children)
+}
+
+/// The profile's stop at a declaration whose own check needs more than a leaf's whole heap, as
+/// the split check reports a failure: the message without a name, and the declaration named in
+/// `failure.log` (private). Any other error comes back as it is.
+fn one_declaration_over_heap(e: anyhow::Error, a: &RunArgs<'_>) -> anyhow::Error {
+    let Some(alone) = e.downcast_ref::<crate::precheck::OneDeclarationOverHeap>() else {
+        return e;
+    };
+    let name = alone
+        .at
+        .and_then(|index| crate::leaf::declaration_name(a.guest_export, index));
+    let Some(name) = name else {
+        return e;
+    };
+    let log = a.dir.join("failure.log");
+    match std::fs::write(&log, format!("the declaration: {name}\n")) {
+        Ok(()) => anyhow::anyhow!(
+            "{e}; the declaration is named in {} (private)",
+            log.display()
+        ),
+        Err(_) => e,
+    }
+}
+
+/// [`run`] from the profile of the unsplit check on, with `runner` to check a leaf. The
+/// statement is held to the Challenge's twice: the one the unsplit check returned, before
+/// anything is cut, and the one the aggregator commits over the leaves, before anything of
+/// the split is stored. Neither stands for the other: the first is of one run of the checker,
+/// the second of the leaves that will be proved.
+fn run_profiled(
+    a: &RunArgs<'_>,
+    profile: &crate::profile::Profile,
+    runner: &dyn Runner,
+) -> anyhow::Result<Checked> {
+    use anyhow::{bail, ensure};
+
+    use crate::prove::millions;
+    let private_log = |name: &str, text: &str| -> PathBuf {
+        let path = a.dir.join(name);
+        // Best effort: the error that follows names the path either way.
+        let _ = std::fs::write(&path, format!("{text}\n"));
+        path
+    };
     ensure!(
         profile.statement == a.expected.encode(),
         "the native check accepted the proof, but for a different statement than the \
@@ -753,7 +858,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
                 a.guest_export,
                 a.binary_len,
                 private,
-                &profile,
+                profile,
                 &a.request.target,
                 a.by_lookups,
             )
@@ -809,43 +914,28 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         }
         None => match cutter::cut(&built.table, &built.model, &budgets) {
             Ok(leaves) => leaves,
-            Err(refusal) => {
-                let name = refusal.private_name().unwrap_or("none");
-                let log = private_log("refusal.log", &format!("the declaration: {name}"));
-                bail!(
-                    "this proof cannot be split: {}. Its name is in {} (private). Nothing was \
-                     proved",
-                    refusal.public_message(),
-                    log.display()
-                );
-            }
+            Err(refusal) => bail!(
+                "this proof cannot be split: {}. Nothing was proved",
+                refusal.public_message()
+            ),
         },
     };
     let planned: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
     let entries: u64 = planned.iter().map(|e| e.established + e.assumed).sum();
     let agg = cutter::aggregator_estimate(planned.len() as u64, entries);
-    for line in cutter::describe("split plan", &planned, &agg, &budgets) {
+    let units: Vec<usize> = leaves.iter().map(|l| l.units.len()).collect();
+    let listed = cutter::Listed {
+        units: &units,
+        counted: false,
+    };
+    for line in cutter::describe("split plan", &planned, listed, &agg, &budgets) {
         eprintln!("{line}");
     }
 
     eprintln!(
-        "native check of {} leaf run(s), {} at a time{}; details in {} (private)",
-        planned.len(),
-        a.jobs,
-        if a.counter.is_some() {
-            ", then each leaf's guest in the emulator for its exact global rows"
-        } else {
-            ""
-        },
-        a.dir.display()
+        "{}",
+        checks_line(planned.len(), a.jobs, a.counter.is_some(), a.dir)
     );
-    let children = crate::leaf::Children {
-        exe: std::env::current_exe()?,
-        root: a.dir.to_path_buf(),
-        heap_limit: if a.enforce_heap { a.guest_heap } else { 0 },
-        limit: a.limit,
-        corrupt: a.corrupt_leaf,
-    };
     let job = Job {
         guest_export: a.guest_export,
         tree: a.tree,
@@ -857,7 +947,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         jobs: a.jobs,
         counter: a.counter,
     };
-    let checked = check(&job, leaves, &children).map_err(|f| match f.private {
+    let checked = check(&job, leaves, runner).map_err(|f| match f.private {
         Some(private) => {
             let log = private_log("failure.log", &private);
             anyhow::anyhow!(
@@ -892,9 +982,15 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
     for line in checked.emulated_lines(budgets.row_limit) {
         eprintln!("{line}");
     }
+    let units: Vec<usize> = checked.leaves.iter().map(|l| l.units.len()).collect();
+    let listed = cutter::Listed {
+        units: &units,
+        counted: checked.leaves.iter().all(|l| l.counted.is_some()),
+    };
     for line in cutter::describe(
         "split as checked natively",
         &checked.costs(),
+        listed,
         &checked.aggregator(),
         &budgets,
     ) {
@@ -971,6 +1067,12 @@ pub fn load(dir: &Path, chunk_log2: u8) -> anyhow::Result<Checked> {
                 cycles: e["cycles"].as_u64().unwrap_or(0),
                 chunks: e["chunks"].as_u64().unwrap_or(0) as u32,
                 rows: e["global_rows"].as_u64().unwrap_or(0),
+                // A plan written before the field is of the 32 GB tier, as its counts are.
+                tier: e
+                    .get("gpu_mem")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(crate::leaf::tier_of_gb)
+                    .unwrap_or(pico_vm::emulator::riscv::record::GpuMemoryTier::Tier32GB),
             }),
             checked,
             whole_reach: entry["refused_when_reduced"].as_bool().unwrap_or(false),

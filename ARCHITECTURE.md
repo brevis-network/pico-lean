@@ -32,10 +32,10 @@ flowchart LR
     PE -. "must match" .-> P6
     P3["prune_for_guest<br/>pruned export + witness"] --> P4["native precheck<br/>(same check_export, child process)"]
     P4 --> P5["Pico guest<br/>check_export → commit PublicStatement"]
-    P5 --> P6["Pico prover<br/>COMPRESS (default) or Groth16 wrap"]
+    P5 --> P6["Pico prover<br/>COMPRESS (default), Groth16 or PLONK wrap"]
   end
   subgraph Verifier["Verifier machine (pico-lean verify)"]
-    V1["verify proof<br/>COMPRESS: vkey pin + verify_compress<br/>Groth16: gnark verify"] --> V3
+    V1["verify proof<br/>COMPRESS: vkey pin + verify_compress<br/>Groth16, PLONK: gnark verify"] --> V3
     V2["own Challenge.lean export<br/>+ own public env root<br/>→ PublicStatement::expected"] --> V3["committed bytes ==<br/>expected.encode() ?"]
   end
   P6 -- "public/: proof + committed.bin" --> V1
@@ -61,10 +61,10 @@ prover.
 | `guest/both/` | The second guest program, a member of the guest workspace: the same 20 lines, calling `check_export_binary_both`. |
 | `guest/conron/` | `pico-lean-conron`: con-ron driven the tool's way (`driver.rs`), a reader of the binary export for it (`frontend.rs`), and the check of the second guest. Shared by that guest and the host. |
 | `con-ron-core` (not in the tree) | A git dependency of `guest/conron`, pinned to commit `204009c` of [con-ron](https://github.com/leanprover/con-ron) and used unmodified. |
-| `guest/elf-tests/` | Tests of the single-run, leaf and aggregator ELFs: their ids, how they halt, and runs in Pico's emulator against the native checks. |
+| `guest/elf-tests/` | Tests of the prebuilt ELFs: their ids, how they halt, and runs in Pico's emulator against the native checks. |
 | `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. Those listed in `proofs.tsv` also ship a proof in `proof/public/`, made by `regen-proofs.sh`. |
 | `env-roots/` | The recorded public-environment roots of the examples (`roots.json`) and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
-| `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 test, Lean fixtures and export generators. |
+| `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 and PLONK tests, Lean fixtures and export generators. |
 | `bench/` | Phase-by-phase measurement of one sample ([`bench/README.md`](bench/README.md)). |
 
 This repository is one Cargo workspace (`pico-lean`, `guest/statement`, `guest/conron` and
@@ -75,13 +75,20 @@ This repository is one Cargo workspace (`pico-lean`, `guest/statement`, `guest/c
 
 | Command | Who runs it | What it does |
 |---|---|---|
-| `prove` | prover | The whole host pipeline below. `--execute-only` stops after one guest run without proving. |
+| `prove` | prover | The whole host pipeline below. `--execute-only` proves nothing: it stops after one run of the guest or, for a proof in several parts, after the checks and every leaf's run in the emulator. |
+| `prove-leaf` | prover | Proves the leaves of a stored split that have no proof yet; with `--execute-only` it runs them in the emulator and counts their global rows (`splitprove::prove_leaves`, `count_leaves`). |
+| `aggregate` | prover | Proves the aggregator over the stored leaf proofs and writes `public/` (`splitprove::aggregate`); with `--groth16` or `--plonk`, wrapped as `prove` wraps. |
 | `verify` | verifier | Checks a `public/` directory against the verifier's own Challenge (below). |
 | `statement` | either | Prints the `PublicStatement` a correct proof commits (`public::expectation`). |
 | `env-root` | either | Prints the public-environment root (`public::public_env`). |
-| `vkey` | either | Prints the guest program id of an ELF (`vkey::vkey_of_elf`). |
+| `vkey` | either | Prints the guest program id of an ELF (`vkey::vkey_of_elf`): the single-run guest's, or with `--program leaf` or `agg` that of the leaf or the aggregator. |
 | `decode` | either | Decodes `committed.bin` to JSON. |
+| `plonk-srs` | either | Makes the SRS directory a PLONK `--setup` reads, with the gnark backend (`plonk::build_srs`). |
 | `__precheck` | internal | Hidden. The child process the precheck runs in (`precheck::check_in_process`). |
+| `__unsealed` | internal | Hidden. The child that checks a refused proof once more with every checked theorem left a theorem, to say whether the advice on a private theorem's body applies (`precheck::unsealed_in_process`). |
+| `__profile` | internal | Hidden. The child of the profile run (`profile::profile_in_process`). |
+| `__leaf-precheck` | internal | Hidden. The child that checks one leaf under the heap model (`leaf::check_in_process`). |
+| `__leaf-emulate` | internal | Hidden. The child that runs one leaf's guest in the emulator and counts its global rows (`leaf::emulate_in_process`). |
 
 `prove`, `verify`, `statement` and `vkey` take `--checker nanoda|both` (`checker::Checker`, default
 `nanoda`). It selects the embedded ELF, the check the precheck runs, and the `checker_id` of the
@@ -115,7 +122,13 @@ expected statement.
    and the witness in a fixed layout (see [Guest input](#guest-input)), written to `private/`.
    **Native precheck** (`precheck::run`). Runs the guest's `check_export_binary` natively on those
    exact bytes in a child process (nanoda can panic or exit on bad input), with a model of the guest's allocator
-   (`heapsim`) that stops the child with exit 75 if the guest would run out of heap. A child still
+   (`heapsim`) that stops the child with exit 75 if the guest would run out of heap. The model
+   also notes where its bump pointer stood when the check of a declaration began: when the run
+   passes the heap inside a check, that check goes on, and if it moves the pointer by a whole
+   heap from its mark the child ends with exit 76 instead. That is one declaration which no
+   run could hold, whatever the cut: a measurement and a lower bound, refused at once in every
+   mode (`precheck::OneDeclarationOverHeap`), with the declaration named in a private file.
+   The profile of a split, which has no limit on the run, makes the same test. A child still
    running at `--precheck-timeout` (default 30 minutes) is killed and `prove` fails. It must
    produce exactly the expected statement. Its output is a cycle and chunk estimate (from the bytes the
    check allocates and the size of the binary export). It is only a
@@ -127,15 +140,47 @@ expected statement.
    they seal a checked theorem exactly when the guests do: never in the single run, and in a
    leaf by a constant of that crate (`LEAF_SEALS_CHECKED_THEOREMS`), part of the split
    checker's identity; the host has no copy of it.
+   **The rows of one run** (`prove::OneRunRows`). The precheck's figures give a band for the
+   run's global rows (`rows::Model`; for the guest of `--checker both` the default guest's
+   band times `SECOND_GUEST_ROWS_FACTOR`, a placeholder until that guest is measured). Even
+   its high end within the limit less the margin a leaf is filled to
+   (`cutter::ROW_MARGIN_PERCENT`): one run. Even its low end over the limit: several parts,
+   where the proof can be made so. Otherwise, and always where it cannot (`--split never`,
+   `--checker both`), the single-run guest is run in Pico's emulator in a child
+   (`onerun::Emulator`, the hidden command `__run-emulate`, `rows::execute`), at the chunk
+   size and for the GPU memory tier the run would be proved with, and its count decides: one
+   run within the limit, several parts or a refusal over it. Nothing is refused on an
+   estimate. The count stops once it has passed the limit. The salt is handed to the child on
+   its standard input and written nowhere. The count is kept as `private/emulated.txt` with
+   the digest of the four input vectors, that of the guest ELF, the chunk size and the tier,
+   and before a proof in one run is made on it, it is read back and held to what is proved
+   (`onerun::held`); for cards of the other tier the run is counted again. A dry run that
+   counted takes its cycles, chunks and committed bytes from the counting run.
 7. **Prove** with a fresh 32-byte salt from the OS RNG, in Pico whitelist mode
    (`Prover::builder(..).shipped_whitelist()`). Default: `prove_to(.., Phase::Compress)`, then a
-   self-check with `pico_verifier::verify_compress`. With `--groth16`: `prove_evm`, then gnark
-   (`groth16::Plan::prove`) and a self-check of the proof file. Either way the committed bytes
-   must equal the expected statement before anything is written to `public/`.
+   self-check with `pico_verifier::verify_compress`. With `--groth16` or `--plonk`: `prove_evm`,
+   then gnark (`wrap::Plan::prove`) and a self-check of the proof file. Either way the committed
+   bytes must equal the expected statement before anything is written to `public/`. Before a
+   PLONK wrap the backend is asked whether its prover makes zero-knowledge proofs
+   (`plonk::require_plonk`), when the run is prepared and again just before gnark is given the
+   witness.
+8. **Check what is handed over** (`prove::release`, `Layout::require_exactly`): one last step
+   for a proof made in one run and for the aggregator's.
+   `public/` was empty when the run began (`Layout::require_empty_public`), each file was created
+   there, never written into an existing one (`Layout::write_public`), and it must now hold
+   exactly those files, with the bytes the run wrote. Building the Challenge runs its code on
+   the prover's machine in between, and that code can write files; whatever is in `public/` is
+   what the prover sends. The check runs once: a program left running can still write after it.
+   `aggregate` starts on `public/` in its own way (`prove::start_on_public`): in a directory
+   that holds a stored split it removes the files an earlier run of this tool left, whichever
+   they are, and the staging of a killed wrap, and then requires `public/` to be empty. What
+   refuses the command from its flags, such as `--gpu` in the wrong build, comes before that.
 
-**In several parts** (`--split`, `split::run`). When one run of the guest does not fit (the
-precheck ends over the guest's heap, or the estimate of the run's global rows reaches past the
-limit of one proof), step 6's precheck is replaced by these, all native and all untrusted:
+**In several parts** (`split::run`). When one run of the guest does not fit (the precheck ends
+over the guest's heap, or the run's global rows are over the limit of one proof, by the
+estimate's low end or by the count), or with `--split always`, the proof goes through these
+steps before anything is proved. None of
+them is trusted. All are native, except that every leaf's guest is also run in Pico's emulator:
 
 - *Profile* (`profile.rs`). The unsplit check once more in a child, without a heap limit and on
   a deep stack. Through the observer the statement crate gives host builds
@@ -161,65 +206,119 @@ limit of one proof), step 6's precheck is replaced by these, all native and all 
   own units whole and the interface of every public and assumed unit it is given. Cycles are
   predicted from the bytes of the leaf's export and from the bytes and requests its checks
   made of the allocator in the profile run (`CostModel`), and the rows from the cycles
-  (`rows.rs`). A unit over a budget alone gets a leaf of its own; one over the whole heap, or
-  whose rows are over the limit even at the low end of the estimate, is refused.
+  (`rows.rs`). A unit over a budget alone gets a leaf of its own, and so does one estimated
+  over the guest's whole heap or over the row limit: no estimate refuses anything, and the
+  cutter refuses only an export without a private declaration.
 - *Leaves* (`leaf.rs`). For each leaf, `pubenv::prune_for_leaf_keeping` writes its export and
   `LeafWitness`: the leaf's own units whole, and of the other units only those its checks
-  looked up in the profile run, plus, in the leaf that establishes the target, those the
-  target's statement reaches. `check_leaf`, the code the leaf guest runs, is run on exactly
+  looked up in the profile run, the kernel-special units the unsplit export holds
+  (`KERNEL_NAMES`) and, in the leaf that establishes the target, those the target's statement
+  reaches. `check_leaf`, the code the leaf guest runs, is run on exactly
   the leaf's four input vectors in a child under the heap model. It returns the leaf's
-  173-byte record and the two lists the record commits to. A leaf over the heap or measured
-  over the row limit is cut in two. A leaf whose check is refused ends the run
-  (`split::check`): a checked theorem is an axiom from then on in every leaf, so no other cut
-  would pass. The single run does not seal, so a proof refused only for this reason passes in
-  one run, which the advice says.
+  173-byte record and the two lists the record commits to. Then the leaf guest itself is run
+  in Pico's emulator on the same four vectors, in a child (`leaf::Emulated`, `rows::execute`):
+  it must commit that record, and the shapes of the run's chunks give the leaf's exact count
+  of global rows, kept in the leaf's directory (`emulated.txt`) with what it holds for: the
+  digest of the four vectors, that of the leaf ELF, the chunk size, and the GPU memory tier
+  (Pico cuts the records of some precompiles by the memory of the cards, so a count is of one
+  tier; the child is started with `PICO_GPU_MEM` set to the tier it is to count for). The
+  emulator hands its records on one at a time, so a run holds a few of them whatever its
+  length. A leaf that runs out of heap in its check, or whose count is over the row limit, is
+  cut in two, and the halves are checked again; one declaration over either alone ends the
+  run, with its name in `private/split/failure.log`. In a build without the guest ELFs no
+  leaf is emulated: a leaf whose estimate is over the row limit is then cut while it can be,
+  and none is refused. A leaf whose check is refused ends the run (`split::check`): a checked
+  theorem is an axiom from then on in every leaf, so no other cut would pass. The single run
+  does not seal, so a proof refused only for this reason passes in one run, which the advice
+  says. Once a leaf has ended the run, no further leaf is started.
 
   What a leaf is given is the prover's choice of input, as the whole export is. It cannot make
   a false statement accepted: the guest binds every declaration it is given, and one that is
   absent is at most a constant the checker never opens. It can change which proofs are
   accepted, but only for inputs this tool does not write. The tool's leaves agree with a
-  sealed single run because a check that finds in its leaf every declaration it found in that
-  run, and none it did not, performs the same computation; the tests follow every leaf of
-  every cut of the fixtures and examples with the recorder and require the same lookups and
-  the same outcome, declaration by declaration. The leaf's own check on the reduced input is
-  the gate before any proof. Should it refuse, the leaf is run once more with everything its
-  units reach, and the run counts such leaves and warns (`Checked::refused_when_reduced`):
-  none is expected. What could make a guest run differ from the native check of the same
-  bytes is what could make it differ from today's precheck: the stack and heap limits, and
-  the build.
+  sealed single run because a check depends on two things, and both are the same in the leaf.
+  One is the declarations it looks up: it finds in its leaf every declaration it found in
+  that run, and none it did not. The other is which special names the export holds: nanoda
+  fills a cache of about thirty names (`KERNEL_NAMES`), through which it reads literals and
+  reduces arithmetic, from the export's table of names, without a lookup the recorder could
+  see. So every leaf is given the kernel-special units of the unsplit export, by their
+  interface, used or not. Not covered is a special name that the unsplit export holds only
+  inside other names or terms, with no declaration: there the leaf's own check, below, is
+  what decides. The tests follow every leaf of every cut of the fixtures and examples with
+  the recorder and require the same lookups and the same outcome, declaration by declaration,
+  and one fixture (`split/Str`) proves three facts about string literals whose checks look
+  none of those names up. The leaf's own check on the reduced input is the gate before any
+  proof. Should it refuse, the leaf is run once more with everything its units reach:
+  accepted so, it is counted and reported (`Checked::refused_when_reduced`), and if that
+  larger input is over the heap the leaf is cut in two like any other. None is expected. What
+  could make a guest run differ from the native check of the same bytes is what could make it
+  differ from the precheck of a single run: the stack and heap limits, and the build.
 - *Aggregator* (`split::aggregate`). `aggregate`, the code the aggregator guest runs, walks the
   leaves' lists. Its claims are compared with the SHA-256 of the records the leaf runs returned,
   which stands natively for Pico checking each claim against a leaf proof, and its statement
   with the expected one.
 
-`split::run` ends with the checked split (`Checked`: every leaf's input is rebuilt by
-`LeafInput::build`, the aggregator's input is `Checked::request`). Files, all under
-`private/split/`: `profile.txt`, `plan.json` (the cut, estimates and measurements),
-`agg-request.bin`, `statement.bin` (the statement the aggregator must commit, held to the
-Challenge's when the split was checked), and per leaf a directory `leaf-<first>-<end>/` with
-its four input vectors (`salt.bin`, `request.bin`, `export.bin`, `witness.bin`), `record.bin`,
-`lists.bin` and `precheck.log`.
+`split::run` ends with the checked split (`Checked`: every leaf's record, lists and count, and
+the aggregator's input, `Checked::request`). A leaf's four input vectors are not built again
+when it is proved: they are read from its directory, because building them draws a new salt,
+and the record would no longer be the one the aggregator claims. Files, all under
+`private/split/`: `profile.txt`, `profile.txt.lookups` (what every check looked up) and
+`profile.log`; `plan.json` (the cut, estimates, measurements and counts); `agg-request.bin`;
+`statement.bin` (the statement the aggregator must commit, held to the Challenge's when the
+split was checked); `failure.log`, if a split check failed, with the declaration it failed at;
+and per leaf a directory `leaf-<first>-<end>/` with its four input vectors (`salt.bin`,
+`request.bin`, `export.bin`, `witness.bin`), `record.bin`, `lists.bin`, `precheck.log`,
+`progress` (the declaration its check has reached), `emulated.txt` (the count and what it
+holds for) and `emulate.log`. Proving adds to a leaf's directory `root.v3` (its proof),
+`prove.log` and, while the leaf is being proved, the lock `root.lock`; and to
+`private/split/` the files `stages.tsv` and `agg-prove.log`, and `agg-refused.log` if the
+aggregator's function refuses its input. `private/run.lock` is the lock of the output
+directory.
 
 **The proofs of a split** (`splitprove.rs`). `split::load` reads a stored split back, so the two
 steps also run as commands of their own (`prove-leaf`, `aggregate`).
 
+One `pico-lean` at a time works on an output directory (`exclusive.rs`). `prove` and
+`aggregate` hold `private/run.lock` alone; `prove-leaf` shares it with other `prove-leaf` runs
+and holds the `root.lock` of the leaf it is proving alone, so a leaf another run is proving is
+skipped. The locks are the operating system's: they go with the process, and the files stay.
+On a file system without locks a run warns and goes on. A leaf's proof is written whole or
+not at all, under a temporary name first. Planning a split clears `private/split/`, so
+`prove` first asks `split::refuse_over_leaf_proofs`, before `public/` is emptied and before
+the export: no plan is made over a leaf proof.
+
 - *Leaves* (`prove_leaves`, `prove_leaf`). The leaf program, whitelist mode, on the four stored
   vectors, with Pico's SDK to its complete combine root; the committed bytes must be the record
   of the native check. The root is kept as `leaf-<first>-<end>/root.v3` (the SDK's v3 envelope).
-  A leaf whose directory holds a root that verifies with its record is not proved again.
+  A leaf whose directory holds a root that verifies with its record is not proved again, and
+  the last line of `prove-leaf` counts the leaves whose file verifies so, not the files. A
+  leaf is proved only with a count taken on its input, by this leaf program, at this chunk
+  size and for this prover's memory tier, and within the limit (`leaf::count_before_proving`).
+  A planning run takes the tier from `PICO_GPU_MEM`, else 32 GB; a `cuda` build that proves
+  takes it from its cards, and makes its prover first, because that is what reads them.
 - *Aggregator* (`aggregate`, `prove_aggregator`). The roots are read back from their files.
   Before anything is proved, the claims the aggregator's function returns natively are held
   against each root: the leaf program's id (from the embedded leaf ELF), the SHA-256 of the
   record, completeness, no claim of its own, the shipped whitelist root, and verification under
-  the leaf program's identity. Then the aggregator guest is proved with one deferred node per
-  leaf root at the head of its tree, combined and compressed (`aggtree.rs`, from `pico-vm`'s
-  machines, because the pinned SDK has no entry point for a guest that claims other proofs).
-  The digest of the claims the guest commits must be the one the roots rebuild, before and
-  after proving; the committed bytes must be the native statement; the bundle must name the
-  embedded aggregator; and `pico_verifier::verify_compress` must accept the three files before
-  they are written to `public/`.
+  the leaf program's identity (`check_leaf_roots`: it needs no prover, and names the leaf's
+  file). Then the aggregator is proved through Pico's SDK. Each stored root is made a
+  sub-proof (`Prover::verify_sub_proof_v3`): verified under the shipped whitelist and bound by
+  hash to its leaf's record. `prove_to_with_sub_proofs` runs the guest and refuses, before
+  anything is proved, claims that are not the sub-proofs given: fewer, more, in another order,
+  of another program or of another record; this tool's message names the leaf
+  (`splitprove::explain`). The SDK proves the run with one deferred node per sub-proof, to
+  COMPRESS. With `--groth16` or `--plonk` it is `prove_evm_with_sub_proofs` instead, to the
+  bundle gnark wraps: the wrap circuit is the one of a single run (it is the same for every
+  program and pins the whitelist root), its two public inputs are the aggregator's program id
+  and the digest of its committed bytes, and so the keys of one setup serve both kinds of
+  proof. Every build proves the aggregator, a `cuda` build on its cards (`--gpu`). The
+  committed bytes must be the native statement; the bundle must name the embedded aggregator;
+  and the same last step as a single run's (`prove::release`) checks the proof as a verifier
+  will before its files are written to `public/`.
 
-`private/split/stages.tsv` records the seconds and the peak resident memory of every stage.
+`private/split/stages.tsv` records the seconds of every stage, and the peak resident memory of
+every stage this process runs itself: a leaf's run in the emulator is a child process and has
+`-` there.
 
 Output that can quote private source never reaches the terminal: the private `lake build` log, the
 export and pruning errors (`prove::private_error`), the precheck child's stderr, the guest's
@@ -268,7 +367,10 @@ binary form, and the `PublicWitness`. `check_export_binary` then:
    type-checks every private declaration with nanoda, in export order. A checked private
    theorem stays a theorem, so a later proof may unfold its proof; a leaf of a proof made in
    several parts seals it instead (`LEAF_SEALS_CHECKED_THEOREMS`, part of the split checker's
-   identity `checker_id_split`; the README lists this among the limits of `--split`).
+   identity `checker_id_split`; the README lists this among the limits of `--split`). The two
+   checks so differ in both directions: a proof that needs the unfolding passes here and is
+   refused by a leaf, and a check that fails only where the proof is unfolded is refused here
+   and passes in a leaf (`guest/statement/tests/split_cuts.rs` holds a fixture of each).
 
 Any failure panics, so the run exits non-zero and no proof exists. On success the guest commits
 `PublicStatement::encode()`. The salt is read and never committed: it only makes the execution
@@ -369,16 +471,24 @@ guest 17, and the one difference is of that kind.
 ### Verifier (`verify::run`)
 
 1. **Check the proof.**
-   - COMPRESS: read `bundle.bin`, require its `vm_vk` digest to equal `--vkey` (exit 3; an undecodable bundle is exit 4), then
+   - COMPRESS: read `bundle.bin`, require its `vm_vk` digest to equal one of the `--vkey` values (exit 3; an undecodable bundle is exit 4), then
      `pico_verifier::verify_compress(bundle, proof.bin, committed.bin)` (exit 4).
-   - Groth16 (`groth16::verify`): the verifying key must come from outside `public/`. The verifier
-     builds gnark's public inputs itself, the program id in BN254 form
-     (`vkey::vkey_hash_bn254(--vkey)`) and `committed.bin`, and runs `pico-gnark -cmd verify`. A
-     proof gnark rejects, including one for another program id, is exit 4. One case is told
-     apart (`verify::verify_groth16`): when `--vkey` is the id of one of this build's guests, a
-     rejected proof that verifies under the id of the other one is exit 3, as in the COMPRESS
-     path.
-   - Either way the proof is now valid for the program `--vkey` names. If that program committed
+   - Groth16 or PLONK (`wrap::Trust::verify`, to `groth16::verify` or `plonk::verify`): the
+     verifying key must come from outside `public/`. The verifier builds gnark's public inputs
+     itself, the program id in BN254 form (`vkey::vkey_hash_bn254(--vkey)`) and `committed.bin`,
+     and runs `pico-gnark -cmd verify`. A proof gnark rejects, including one for another program
+     id, is exit 4; a key the backend does not take (unreadable, the other system's, or a PLONK
+     key made from the test SRS without `--plonk-test-keys`) is exit 1. Nothing in the proof
+     file is trusted to say which program it is of, so the proof is checked under each `--vkey`
+     given, sorted and each once (`verify::verify_wrapped`, `under_one_id`): the id is a public
+     input, so the proof verifies under one of them at most, and that one is the program it is
+     of, as the id the bundle names is for COMPRESS. A proof that verifies under none is exit
+     4, with every id tried named. One case is told apart: when a `--vkey` is the id of one of
+     this build's programs (the two guests and the aggregator), a rejected proof that verifies
+     under the id of another of them is exit 3, as in the COMPRESS path. The wrap is chosen
+     from all the flags that bear on it (`wrap_trust` in `main.rs`): a mix of the two systems'
+     flags is refused, never read as a request for the COMPRESS check.
+   - Either way the proof is now valid for one of the programs `--vkey` names. If that program committed
      the checker id of this build's other checker, `--vkey` and `--checker` name different
      guests, and `verify` stops with exit 1 (`verify::refuse_contradictory_arguments`).
 2. **Rebuild the expected statement** (`public::expectation`): build and export **its own**
@@ -415,8 +525,8 @@ trailing bytes. Integers are little-endian, strings are a `u32` length followed 
 
 | Field | Bytes | Meaning |
 |---|---|---|
-| `format_version` | u32 | `FORMAT_VERSION`, currently 1 |
-| `checker_id` | 32 | SHA-256 of `"pico-lean/checker/v1\0"`, the nanoda commit, the patch name and `GUEST_VERSION` (`checker_id()`); for the second guest, `checker_id_both()` |
+| `format_version` | u32 | `FORMAT_VERSION`, currently 2 (version 1 ended in a 32-byte verifier challenge and is refused) |
+| `checker_id` | 32 | for a proof made in one run, SHA-256 of `"pico-lean/checker/v1\0"`, then the nanoda commit and the patch name, each followed by a zero byte, then `GUEST_VERSION` (`checker_id()`); for the second guest, `checker_id_both()`. For a proof made in several parts, SHA-256 of `"pico-lean/checker/split/v1\0"`, then the nanoda commit, the patch name and `SPLIT_VERSION`, each followed by a zero byte, then one byte that says whether a leaf seals the theorems it has checked (`checker_id_split()`; see [Changing the guest](#changing-the-guest)) |
 | `lean_export_format` | string | always `"3.1.0"`, a constant, not the prover's claim |
 | `target` | string | the theorem's full name |
 | `statement_digest` | 32 | digest of the theorem's type and of every unit that type reaches (`Analysis::statement`) |
@@ -447,12 +557,14 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 
 | File | Mode | Content |
 |---|---|---|
-| `public/committed.bin` | both | the committed `PublicStatement` bytes |
+| `public/committed.bin` | all | the committed `PublicStatement` bytes |
 | `public/proof.bin` | COMPRESS | the COMPRESS proof (`export_compress_v5`) |
 | `public/bundle.bin` | COMPRESS | the verifying-key bundle; its `vm_vk` is the program id |
 | `public/proof.data` | Groth16 | the gnark proof |
-| `public/statement.json` | both | informational JSON; never read by `verify` |
-| `private/*` | both | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700) |
+| `public/proof.plonk` | PLONK | the gnark proof (610 bytes) |
+| `public/statement.json` | all | informational JSON; never read by `verify` |
+| `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700; `prove-leaf` and `aggregate` set the mode again, and `private/split/` and each leaf's directory are made with it) |
+| `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
 
 ## What is public, what is private
 
@@ -463,10 +575,69 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | the guest program id | the exports in `private/`, the guest input |
 | the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | the salt (never written to disk; a leaf's salt is, under `private/split/`) |
 | | logs, which can quote private source |
-| | for a split: the cut, the exact number of private declarations, every leaf's record and lists |
+| | for a split: the cut, the exact number of private declarations (the proof shows roughly how many: the README's "Scale"), every leaf's record and lists |
 
 COMPRESS is not zero-knowledge: its public values reveal the chunk count and other size
-information. See the README's "Security and limitations" for what leaks.
+information. The two wraps expose two public inputs, the guest id and a digest of
+`committed.bin`, and a proof file of one size: the sizes COMPRESS reveals are private witness
+there. Neither hides that a proof exists, or how long it took. See the README's "Security and
+limitations" for what leaks.
+
+### Why the PLONK proof reveals nothing of the witness
+
+This is the basis of the zero-knowledge claim for `--plonk`. File and function names are those
+of gnark v0.14.0 and gnark-crypto v0.19.0, the versions `pico-gnark` is built with.
+
+*Claim.* For given public inputs, every witness gives the same distribution of `proof.plonk`,
+up to a statistical error below 2^-220. The file then says nothing about the private Lean
+proof beyond the public statement.
+
+*Setting.* n = 2^25 is the domain size, ω a generator of the n-th roots of unity, τ the secret
+of the SRS. A commitment to a polynomial p is [p(τ)]. The argument hands the reader p(τ) itself,
+and τ: that only makes the reader stronger, and it is why nothing below rests on BN254 or on
+how the SRS was made.
+
+1. *What the proof holds* (`Proof` in gnark's `backend/plonk/bn254/prove.go`): commitments to
+   the wires l, r, o, to the permutation polynomial z, to three parts h1, h2, h3 of the
+   quotient, and to the range checker's committed values d; the values at a point ζ of l, r, o
+   and of public circuit polynomials; z(ωζ); the value at ζ of the linearized polynomial; two
+   opening proofs.
+2. *What is redundant.* The verifier recomputes the linearized polynomial's value (`Verify` in
+   `verify.go`), and with τ known each opening proof is a quotient of values already listed. So
+   everything is a public function of twelve scalars: l, r, o at τ and at ζ; z at τ and at ωζ;
+   d, h1, h2, h3 at τ.
+3. *Where the randomness is* (all in `prove.go`). l, r and o each get a random polynomial of
+   two coefficients times Xⁿ − 1, and z one of three (`initBlindingPolynomials`,
+   `commitToPolyAndBlinding`). d gets two random entries in rows the circuit does not read
+   (`bsb22Hint`). With the statistical zero-knowledge option, two more random values are moved
+   between the parts of the quotient (`newInstance`, `h1`, `h2`, `h3`). (The two entries of d
+   enter everything below only through d(τ), so they count as one random value.)
+4. *The twelve scalars are uniform and independent, whatever the witness*, in the order the
+   prover fixes them. d(τ) is shifted by a random multiple of a Lagrange value that is not
+   zero. l(τ), r(τ), o(τ) are each shifted by a random value times τⁿ − 1. z(τ) and z(ωτ) are
+   uniform by two of z's three coefficients, and the whole quotient h(τ) is a public function
+   of the values so far plus a nonzero multiple of z(ωτ), so it is uniform too. h1(τ) and h2(τ)
+   are shifted by the two extra random values, and h3(τ), which makes the three add up to
+   h(τ), is then uniform as well. ζ is a hash of what came before; l, r, o and z each have one
+   random coefficient left, so l(ζ), r(ζ), o(ζ) and z(ωζ) are uniform given everything else. A
+   simulator that knows τ can therefore draw the twelve scalars at random and compute the rest.
+5. *Why the option is needed.* Without it h1(τ) and h2(τ) have no randomness of their own:
+   twelve scalars would rest on ten random values. `pico-gnark` passes the option on its one
+   PLONK proving call, its tests fail if that call loses the option or a second call appears,
+   and pico-lean refuses a backend that does not report it, asking again just before the
+   backend is given the witness.
+
+*Conditions.* The random values come from the operating system (`fr.Element.SetRandom` reads
+`crypto/rand`). τⁿ ≠ 1, or the blinding would vanish; `pico-gnark` refuses such an SRS. The
+circuit makes one commitment, and the 610-byte length of the proof is that of exactly one. The
+proving key holds the points of that SRS: keys made by someone else are held to the hashes in
+the README. The error bound covers ζ, τ or a hash value falling on one of a few times n
+exceptional points, with SHA-256 behaving as a random function.
+
+*Not covered.* The time taken, the module list and that a proof exists; the files, memory and
+swap of the prover's own machine; other users of that machine; and the `pico-gnark` binary
+itself, which is trusted to be what its source says.
+
 
 ## Trust assumptions
 
@@ -475,13 +646,21 @@ What a verifier relies on when it accepts:
 - **The guest program id** (`--vkey`). It names the exact guest ELF: nanoda at `7aa17cf` with the
   vendored patch, the `pico-lean-statement` crate, and `guest/src/main.rs`. Take it from a trusted
   source or from your own build of the guest, never from the prover. The second guest has its own
-  id, which also covers `guest/both`, `guest/conron` and con-ron-core at `204009c`.
+  id, which also covers `guest/both`, `guest/conron` and con-ron-core at `204009c`. For a proof
+  made in several parts it is the aggregator's id. That id names the aggregator ELF and, through
+  it, the leaf ELF: the aggregator claims leaf proofs under one leaf id only, which is compiled
+  into it (`guest/agg/src/leaf_id.rs`).
 - **Pico.** Its prover and verifier are sound, and the verifier's shipped recursion whitelist
   matches the prover's Pico revision (otherwise exit 4).
 - **For Groth16, the verifying key.** Whoever runs setup can forge proofs; `--setup` keys are for
   tests only. The key must come from a setup you trust, independently of the proof.
-- **For Groth16, the gnark backend it runs:** `PICO_GNARK_BIN` or `PICO_GNARK_IMAGE` if set, else
-  a `pico-gnark` on `PATH`, else one built from the Pico source pico-lean was built against.
+- **For Groth16 and PLONK, the gnark backend it runs:** `PICO_GNARK_BIN` or `PICO_GNARK_IMAGE` if
+  set, else a `pico-gnark` on `PATH`, else one built from the Pico source pico-lean was built
+  against.
+- **For PLONK, the SRS and the verifying key.** The key is computed from the wrap circuit and the
+  SRS of the AZTEC Ignition ceremony, so a verifier can recompute it; a proof is as sound as that
+  ceremony (one honest participant among 176) and gnark's PLONK. A key made from the unsafe test
+  SRS is accepted only with `--plonk-test-keys`, and anyone can forge proofs for it.
 - **The verifier's own Lean side.** Its toolchain and `leanexport` produce the Challenge export and
   the public environment from which the expected statement is computed.
 - **The public environment.** Its declarations are loaded without kernel checking, and their
@@ -658,19 +837,22 @@ recorded one.
 | `pico-lean/src/profile.rs` | the profile child: the unsplit check measured per private declaration |
 | `pico-lean/src/table.rs` | the cutter's table from the guest export and a profile |
 | `pico-lean/src/cutter.rs` | cutting the private units into leaves under budgets (pure), the plan as printed |
-| `pico-lean/src/leaf.rs` | a leaf's input, and the native run of its check (child or in-process) |
+| `pico-lean/src/leaf.rs` | a leaf's input, the native run of its check and the run of its guest in the emulator (each a child), the count kept with a leaf and what admits the leaf for proving |
 | `pico-lean/src/split.rs` | the split check: leaves, re-cuts, the aggregator's walk; `--split` on the command line; a stored split read back |
 | `pico-lean/src/splitprove.rs` | the proofs of a split: a leaf to its root, the checks of stored leaf proofs against the aggregator's claims, the aggregator; `prove-leaf`, `aggregate` |
-| `pico-lean/src/aggtree.rs` | the proof of a guest that claims other proofs, from `pico-vm`'s machines: deferred nodes, combine, compress |
-| `pico-lean/src/rows.rs` | Pico's limit on global rows and an estimate of a run's count |
+| `pico-lean/src/onerun.rs` | the count of a single run's global rows in the emulator (a child), the count kept with the run and what makes it the count of what is proved |
+| `pico-lean/src/exclusive.rs` | one `pico-lean` at a time on an output directory: the lock of a run and of a leaf, and a leaf's proof written whole |
+| `pico-lean/src/rows.rs` | Pico's limit on global rows, an estimate of a run's count, and the exact count from a run in the emulator |
 | `pico-lean/src/heapsim.rs` | global allocator that models the guest heap in the precheck child |
-| `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 verify |
+| `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 prove and verify; what the PLONK wrap shares is `pub(crate)` here |
+| `pico-lean/src/plonk.rs` | the PLONK wrap: SRS directory, test keys, the backend's capability check, prove and verify |
+| `pico-lean/src/wrap.rs` | the choice between the two wraps for `prove` and `verify` (`System`, `Options`, `Plan`, `Trust`) |
 | `pico-lean/src/gnark_build.rs` | default `pico-gnark`: from `PATH`, or built once from the linked Pico source and cached |
 | `pico-lean/src/vkey.rs` | program id from an ELF or a bundle, BN254 form, statement JSON |
 | `pico-lean/src/layout.rs` | the `public/` and `private/` directories |
 | `pico-lean/src/safety.rs` | refused debug variables, stdout/stderr redirect, open-file limit |
 | `pico-lean/src/pretty.rs` | pretty-print the target's type from the verifier's export |
-| `pico-lean/src/witness.rs` | test-only guest-input corruptions (`test-faults` feature) |
+| `pico-lean/src/witness.rs` | test-only faults (`test-faults` feature): guest-input corruptions, other leaf proofs than the aggregator claims, host-side checks left out |
 | `pico-lean/src/stmt.rs` | re-export of the statement crate, hex helper |
 | `pico-lean/src/checker.rs` | `--checker`: which embedded ELF, which native check, which `checker_id` |
 | `guest/statement/src/lib.rs` | constants (`checker_id`, axioms, kernel names), I/O types, `PublicStatement` |
@@ -808,10 +990,13 @@ gives only the second guest a new id leaves them valid.
 
 ## Tests
 
-- **Unit tests:** `cargo test` at the repository root runs the CLI's tests and the statement crate's
+- **Unit tests:** `cargo test` at the repository root runs the CLI's tests, the statement crate's
   tests (`guest/statement/src/tests.rs` and `guest/statement/tests/`, whose `upstream/` directory holds
-  reproducers of nanoda upstream issues). One CLI test checks every shipped example proof against
-  the program id the README states and against the recorded digest of its example's inputs.
+  reproducers of nanoda upstream issues) and the tests of the prebuilt ELFs (`guest/elf-tests`,
+  which run the guests in the emulator: give `--release`). One CLI test checks every shipped
+  example proof against the program id the README states and against the recorded digest of its
+  example's inputs. A test that needs generated exports or a proved split is ignored by default
+  and says what it needs (the matrix, "Split proofs").
 - **The second checker:** `cargo test` also runs `guest/conron/tests/both.rs`. Of the twelve
   inductive blocks of `guest/statement/tests/upstream` that Lean's kernel refuses, con-ron
   refuses nine for the block itself, among them the five that the vendored nanoda alone
@@ -828,10 +1013,21 @@ gives only the second guest a new id leaves them valid.
   `pico-lean` built with `--features test-faults` (below). `PL_CHECKER=both` runs the same cases,
   except EP, against the second guest.
 - **Accepted proofs, per checker:** `tests/run_features.sh` (dry runs only).
-- **Split proofs:** `tests/run_split.sh` drives `prove --split always --execute-only` on the two
-  small examples (natively; needs the `test-faults` build); the rules are in the CLI's unit tests
-  (`split::tests`, `cutter::tests`). See "Split proofs" in the matrix.
+- **Split proofs:** `tests/run_split.sh` drives `prove --execute-only` with and without
+  `--split`, `prove-leaf --execute-only` and the refusals of `prove-leaf` and `aggregate` on the
+  two small examples (natively and with the guests in the emulator, no proof; needs the
+  `test-faults` build; run it with `NO_SKIP=1`). `tests/run_split_prove.sh` makes real proofs of
+  `examples/quick` in two leaves and gives the aggregator wrong leaf proofs (a build with
+  `test-faults`; about 45 minutes on a 64-thread CPU host, or on the cards of a `cuda` build
+  with `PROVE="--gpu"`); its last case
+  runs the unit tests that need real leaf proofs (`PICO_LEAN_PROVED_SPLIT`). The rules are in
+  the CLI's unit tests (`split::tests`, `cutter::tests`, `leaf::tests`, `onerun::tests`). See
+  "Split proofs" in the matrix.
 - **Groth16:** `tests/run_groth16.sh` (slow; builds `pico-gnark` unless a backend is set).
+- **PLONK:** `tests/run_plonk.sh` (slow; the same backend; makes the unsafe test SRS and keys
+  from it). With the default guest both also prove `quick` in two leaves and wrap the
+  aggregator's proof under the same keys, and hold what a verifier who gives both program ids
+  accepts and refuses.
 - **Recorded roots:** `python3 env-roots/check.py` recomputes every root in
   `env-roots/roots.json` from a clean copy of its project. It needs a `pico-lean` installed from
   this checkout, elan and network access, and takes about 14 minutes and 9 GB of disk (`--core`:
@@ -842,7 +1038,8 @@ gives only the second guest a new id leaves them valid.
 ### Test faults
 
 A `pico-lean` built with `--features test-faults` accepts `prove --fault <kind>:<arg>`
-(repeatable), so a negative case can reach the guest instead of being refused by the host. Without
+(repeatable), so a negative case can reach the guest instead of being refused by the host;
+`prove-leaf` and `aggregate` take the kinds that concern leaf proofs. Without
 the feature, `--fault` is hidden and refused. The kinds (`witness.rs`):
 
 | Kind | Effect |
@@ -856,8 +1053,11 @@ the feature, `--fault` is hidden and refused. The kinds (`witness.rs`):
 | `dup-member:<name>` | duplicate a public entry |
 | `forge-env:<ndjson>` | build a consistent forged public environment (the real leaves with their own flags, plus every declaration of the given export marked axiom-clean) before pruning |
 | `force-private:<name>` / `force-public:<name>` | skip pruning and host policy; send the whole export with the named declarations forced private (empty proof) or public (real path) |
+| `raw-export:<ndjson>` | as `force-private` / `force-public`, but the guest gets that file's records unpruned and unparsed, only encoded to its binary form; the witness still comes from `--export` |
+| `no-expect:` | the target need not be in the Challenge: `prove` skips the expected statement and reports what the guest committed (`--execute-only --skip-precheck` only) |
 | `precheck-hang:` | make the precheck child echo its input to its log and never return, to exercise `--precheck-timeout` |
 | `split-at:<p>,<q>,...` | check the proof in several parts with a new leaf at each of these positions of the private units, whatever the budgets say |
+| `split-whole-reach:` | give every leaf all the declarations its units reach, not only those its checks look up |
 | `leaf-witness-flip:<p>` | flip a byte of the witness of the leaf that starts at position `p`, after the host built it |
 | `leaf-root:<n>=<file>`, `leaf-roots-swap:<n>,<m>`, `leaf-root-drop:<n>` | give the aggregator this file as the proof of leaf `n`, two leaf proofs exchanged, or one left out |
 | `split-unchecked:own`, `split-unchecked:pico` | leave out pico-lean's comparison of the aggregator's claims with the leaf proofs, so that a wrong leaf proof reaches Pico; with `pico`, Pico's host-side checks too, so that it reaches the circuits |

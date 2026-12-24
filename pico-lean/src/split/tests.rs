@@ -5,7 +5,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use super::*;
@@ -118,20 +118,19 @@ impl Case {
         }
     }
 
-    /// The same case with its leaves given only what their checks look up: the unsplit check
-    /// is run once with the checker's recorder, as the profile run does, and the table built
-    /// from the lookups of every check. Nothing else of a profile is measured.
-    fn by_lookups(mut self) -> Self {
+    /// What the profile run gives of this case, made in this process: the statement, and per
+    /// checked declaration the declarations its check looked up. Nothing else is measured.
+    fn profile(&self) -> Profile {
         use crate::profile::Row;
         let binary = stmt::encode_export(&self.guest_export).unwrap();
         let declarations = self.witness.public.len() + self.witness.private.len();
-        let profile = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name(QUIET.into())
                 .stack_size(256 << 20)
                 .spawn_scoped(scope, || {
                     let mut profile = Profile::default();
-                    Lookups::new(declarations).record(|| {
+                    let statement = Lookups::new(declarations).record(|| {
                         stmt::check_export_binary_sealed_observed(
                             &self.request,
                             &binary,
@@ -150,17 +149,25 @@ impl Case {
                         )
                         .unwrap()
                     });
+                    profile.statement = statement.encode();
                     profile
                 })
                 .unwrap()
                 .join()
                 .unwrap()
-        });
+        })
+    }
+
+    /// The same case with its leaves given only what their checks look up: the unsplit check
+    /// is run once with the checker's recorder, as the profile run does, and the table built
+    /// from the lookups of every check.
+    fn by_lookups(mut self) -> Self {
+        let binary = stmt::encode_export(&self.guest_export).unwrap();
         self.built = table::build(
             &self.guest_export,
             binary.len() as u64,
             private_units(&self.guest_export, &self.tree).unwrap(),
-            &profile,
+            &self.profile(),
             &self.request.target,
             true,
         )
@@ -234,10 +241,26 @@ fn tracked(dir: &str, file: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// An export `tests/scripts/gen_exports.sh` wrote, when `PICO_LEAN_EXPORTS` names their directory.
-fn generated(file: &str) -> Option<Vec<u8>> {
-    let dir = PathBuf::from(std::env::var_os("PICO_LEAN_EXPORTS")?);
-    Some(std::fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}")))
+/// The directory `tests/scripts/gen_exports.sh` wrote its exports to, which
+/// `PICO_LEAN_EXPORTS` names. `None`, with a line that says what is missing, when it names
+/// none: the tests that read an export are ignored unless asked for, so that a run without
+/// the exports does not count them as passed, and asked for without the directory they end
+/// here.
+fn exports() -> Option<PathBuf> {
+    let Some(dir) = std::env::var_os("PICO_LEAN_EXPORTS") else {
+        eprintln!(
+            "not run: PICO_LEAN_EXPORTS has to name the directory tests/scripts/gen_exports.sh \
+             wrote its exports to"
+        );
+        return None;
+    };
+    Some(PathBuf::from(dir))
+}
+
+/// An export of that directory. One that is missing there fails the test.
+fn generated(exports: &Path, file: &str) -> Vec<u8> {
+    let path = exports.join(file);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 /// The cuts the tests try on `n` units: none, every way of cutting into two leaves, one unit a
@@ -433,7 +456,11 @@ fn every_cut_of_the_tracked_fixtures_gives_the_split_statement() {
 /// The examples and the test projects, from their generated exports: the proof's export with
 /// everything outside the project's namespace public.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS, the exports tests/scripts/gen_exports.sh writes"]
 fn every_cut_of_the_examples_and_test_projects_gives_the_split_statement() {
+    let Some(exports) = exports() else {
+        return;
+    };
     let cases = [
         ("EX-quick-MyProof.ndjson", "Quick", "Quick.eq_chain"),
         (
@@ -450,11 +477,7 @@ fn every_cut_of_the_examples_and_test_projects_gives_the_split_statement() {
     ];
     let mut tried = 0;
     for (file, namespace, target) in cases {
-        let Some(export) = generated(file) else {
-            eprintln!("skipped: set PICO_LEAN_EXPORTS to the generated exports");
-            return;
-        };
-        let case = Case::new(&export, &[namespace], target);
+        let case = Case::new(&generated(&exports, file), &[namespace], target);
         let n = every_cut_agrees(file, &case);
         eprintln!("{file}: {} private units, {n} splits agree", case.units());
         tried += n;
@@ -611,26 +634,6 @@ fn leaves_given_only_what_their_checks_look_up_give_the_split_statement() {
         let case = Case::all_private(&tracked("upstream", file), target).by_lookups();
         both(file, &case);
     }
-    for (file, namespace, target) in [
-        ("EX-quick-MyProof.ndjson", "Quick", "Quick.eq_chain"),
-        (
-            "EX-sum-list-reverse-MyProof.ndjson",
-            "Bar",
-            "Bar.sumList_reverse",
-        ),
-        ("T1-solution.ndjson", "Foo", "Foo.my_add_comm"),
-        ("T1-posinductives.ndjson", "Foo", "Foo.my_add_comm"),
-        ("T1-privinductive.ndjson", "Foo", "Foo.my_add_comm"),
-        ("T2-solution.ndjson", "Bar", "Bar.sumList_reverse"),
-        ("T2dup-solution.ndjson", "Bar", "Bar.sumList_reverse"),
-    ] {
-        let Some(export) = generated(file) else {
-            eprintln!("generated exports skipped: set PICO_LEAN_EXPORTS");
-            break;
-        };
-        let case = Case::new(&export, &[namespace], target).by_lookups();
-        both(file, &case);
-    }
     eprintln!(
         "{tried} splits with leaves given only what their checks look up; {followed} leaves \
          followed declaration by declaration"
@@ -653,6 +656,77 @@ fn leaves_given_only_what_their_checks_look_up_give_the_split_statement() {
         assert!(!leaf.whole_reach);
     }
     assert_eq!(by_lookups.statement, by_reach.statement);
+}
+
+/// The same for the examples and the test projects, from their generated exports.
+#[test]
+#[ignore = "needs PICO_LEAN_EXPORTS, the exports tests/scripts/gen_exports.sh writes"]
+fn leaves_of_the_examples_given_only_what_their_checks_look_up_give_the_unsplit_statement() {
+    let Some(exports) = exports() else {
+        return;
+    };
+    let (mut tried, mut followed) = (0, 0);
+    for (file, namespace, target) in [
+        ("EX-quick-MyProof.ndjson", "Quick", "Quick.eq_chain"),
+        (
+            "EX-sum-list-reverse-MyProof.ndjson",
+            "Bar",
+            "Bar.sumList_reverse",
+        ),
+        ("T1-solution.ndjson", "Foo", "Foo.my_add_comm"),
+        ("T1-posinductives.ndjson", "Foo", "Foo.my_add_comm"),
+        ("T1-privinductive.ndjson", "Foo", "Foo.my_add_comm"),
+        ("T2-solution.ndjson", "Bar", "Bar.sumList_reverse"),
+        ("T2dup-solution.ndjson", "Bar", "Bar.sumList_reverse"),
+    ] {
+        let case = Case::new(&generated(&exports, file), &[namespace], target).by_lookups();
+        tried += every_cut_agrees(file, &case);
+        followed += reduced_leaves_check_as_the_unsplit_run(file, &case);
+    }
+    eprintln!(
+        "{tried} splits with leaves given only what their checks look up; {followed} leaves \
+         followed declaration by declaration"
+    );
+    assert!(tried > 7 && followed > tried);
+}
+
+#[test]
+fn a_reduced_leaf_holds_the_special_names_the_checker_reads_without_a_lookup() {
+    // To the checker `""` is `String.ofList []` only while `Char.ofNat` and `List.cons` are
+    // names of the export, and it looks neither up for the empty string. A leaf reduced to
+    // its checks' lookups alone would lack them and refuse these proofs.
+    let case = Case::new(&tracked("split", "Str"), &["Priv"], "Priv.target").by_lookups();
+    assert_eq!(case.units(), 3);
+    let (whole, accepted) = case.trace();
+    assert!(accepted);
+    let looked_up = |name: &str| whole.passed.iter().any(|(_, found)| found.contains(name));
+    assert!(looked_up("String.ofList"));
+    assert!(!looked_up("Char.ofNat") && !looked_up("List.cons"));
+    // Every leaf of every cut holds both declarations all the same, and of what they reach
+    // nothing it was not asked for: `Char.ofNat` is defined through `Char.ofNatAux`.
+    for cuts in cuts_of(case.units()) {
+        let mut bounds = vec![0];
+        bounds.extend(&cuts);
+        bounds.push(case.units());
+        for w in bounds.windows(2) {
+            let wanted = wanted(&case.job(), &(w[0]..w[1])).unwrap();
+            let input = LeafInput::build(
+                &case.guest_export,
+                &case.tree,
+                &case.request,
+                w[0]..w[1],
+                Some(&wanted),
+            )
+            .unwrap();
+            let names = names_of(&input.export_ndjson);
+            let holds = |name: &str| names.iter().any(|n| n == name);
+            assert!(holds("Char.ofNat") && holds("List.cons"), "leaf {w:?}");
+            assert!(!holds("Char.ofNatAux"), "leaf {w:?}");
+        }
+    }
+    // So every reduced leaf passes, and checks each declaration as the unsplit run does.
+    assert_eq!(every_cut_agrees("Str", &case), 4);
+    assert!(reduced_leaves_check_as_the_unsplit_run("Str", &case) > 4);
 }
 
 #[test]
@@ -731,16 +805,16 @@ fn a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_
         "the reduced leaf was not refused"
     );
     // The split notices and gives that leaf its whole reach; the other leaf stays reduced. The
-    // run counts the leaf and says so loudly: with the tool's own table this does not happen.
+    // run counts the leaf and names it: with the tool's own table this does not happen.
     let split = case.split(&[cut], &InProcess).unwrap();
     assert_eq!(split.statement.encode(), want);
     assert!(!split.leaves[0].whole_reach && split.leaves[1].whole_reach);
     assert_eq!(split.refused_when_reduced(), [2]);
-    let summary = split.reduction_summary();
-    assert!(
-        summary.starts_with("WARNING: 1 of 2 leaf(s) REFUSED WHEN REDUCED")
-            && summary.contains("(leaf 2)"),
-        "{summary}"
+    assert_eq!(
+        split.reduction_summary(),
+        "1 of 2 leaf input(s) reduced to what their checks look up; 1 refused when reduced \
+         (leaf 2) and checked with everything their declarations reach instead. The proof is \
+         checked all the same: such a leaf only loads more than it needs"
     );
     let plan = split.plan_json();
     assert_eq!(plan["leaves_refused_when_reduced"], 1);
@@ -756,6 +830,272 @@ fn a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_
         "2 of 2 leaf input(s) reduced to what their checks look up; 0 refused when reduced"
     );
     assert_eq!(split.plan_json()["leaves_refused_when_reduced"], 0);
+}
+
+/// Runs a leaf's check, but lets an input that holds everything its units reach run out of
+/// heap when the leaf has more than `most` units.
+struct WholeOverHeap<'a> {
+    case: &'a Case,
+    most: usize,
+}
+
+impl Runner for WholeOverHeap<'_> {
+    fn run(&self, units: &Range<usize>, input: &LeafInput) -> anyhow::Result<Outcome> {
+        let c = self.case;
+        let whole = LeafInput::build(&c.guest_export, &c.tree, &c.request, units.clone(), None)?;
+        if units.len() > self.most && input.export.len() == whole.export.len() {
+            return Ok(Outcome::OutOfHeap { at: None });
+        }
+        InProcess.run(units, input)
+    }
+}
+
+#[test]
+fn a_leaf_whose_whole_reach_is_over_the_heap_is_cut_and_not_refused() {
+    // Every reduced input lacks what its checks need (the table has forgotten the lookups),
+    // so every leaf is refused when reduced and tried with its whole reach. With its whole
+    // reach a leaf of more than two units is over the heap.
+    let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target").by_lookups();
+    let want = case.split_statement().unwrap();
+    for unit in &mut case.built.table.units {
+        unit.lookups.clear();
+    }
+    let runner = WholeOverHeap {
+        case: &case,
+        most: 2,
+    };
+    // The proof is not refused: the one leaf is cut until every part fits, and each part is
+    // checked with its whole reach.
+    let split = case.split(&[], &runner).unwrap();
+    assert_eq!(split.statement.encode(), want);
+    assert!(split.leaves.len() >= case.units().div_ceil(2));
+    assert!(split.leaves.iter().all(|l| l.units.len() <= 2));
+    assert!(split
+        .notes
+        .iter()
+        .all(|note| note.contains("ran out of guest heap")));
+    assert!(!split.notes.is_empty());
+    // A leaf that holds one unit and nothing else needs no fallback.
+    let fell_back = split.refused_when_reduced();
+    assert!(!fell_back.is_empty());
+    for (i, leaf) in split.leaves.iter().enumerate() {
+        assert!(
+            leaf.units.len() == 1 || fell_back.contains(&(i + 1)),
+            "leaf {i}"
+        );
+    }
+}
+
+#[test]
+fn a_plan_is_not_made_over_leaf_proofs() {
+    let out = std::env::temp_dir().join(format!("pico-lean-replan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let dir = out.join("private/split");
+    // No directory, an empty one, and leaves that were checked but not proved: cleared.
+    refuse_over_leaf_proofs(&dir).unwrap();
+    clear(&dir).unwrap();
+    let leaf = dir.join("leaf-000000-000002");
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(leaf.join("record.bin"), b"r").unwrap();
+    // A proof file that belongs to no leaf does not count.
+    std::fs::write(dir.join(crate::splitprove::ROOT), b"p").unwrap();
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    std::fs::write(dir.join("other").join(crate::splitprove::ROOT), b"p").unwrap();
+    refuse_over_leaf_proofs(&dir).unwrap();
+    clear(&dir).unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // The new directory is its owner's alone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    // One leaf with its proof: refused, with the two ways on, and nothing is removed.
+    for name in ["leaf-000000-000002", "leaf-000002-000005"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let proof = dir.join("leaf-000002-000005").join(crate::splitprove::ROOT);
+    std::fs::write(&proof, b"p").unwrap();
+    for refused in [refuse_over_leaf_proofs(&dir), clear(&dir)] {
+        let message = refused.unwrap_err().to_string();
+        assert!(message.contains("the proof of 1 leaf(s)"), "{message}");
+        assert!(
+            message.contains(&format!("`pico-lean prove-leaf {}`", out.display())),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("give another --out or remove `{}`", dir.display())),
+            "{message}"
+        );
+    }
+    assert!(proof.is_file() && dir.join("leaf-000000-000002").is_dir());
+    // Removing the directory is how one starts over.
+    std::fs::remove_dir_all(&dir).unwrap();
+    clear(&dir).unwrap();
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
+/// Runs every leaf's check, and keeps the most leaves it was running at one time.
+#[derive(Default)]
+struct Watches {
+    running: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+impl Runner for Watches {
+    fn run(&self, units: &Range<usize>, input: &LeafInput) -> anyhow::Result<Outcome> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.running.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        // Long enough for every thread there is to have taken a leaf.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let outcome = InProcess.run(units, input);
+        self.running.fetch_sub(1, SeqCst);
+        outcome
+    }
+}
+
+#[test]
+fn leaves_are_prepared_a_bounded_number_at_a_time() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let want = case.split_statement().unwrap();
+    let all: Vec<usize> = (1..case.units()).collect();
+    assert!(case.units() > 2 * MOST_LEAVES_AT_ONCE);
+    let most = |jobs: usize| {
+        let leaves = cutter::leaves_at(&case.built.table, &case.built.model, &case.budgets, &all);
+        let (job, runner) = (Job { jobs, ..case.job() }, Watches::default());
+        let split = check(&job, leaves, &runner).unwrap();
+        assert_eq!(split.statement.encode(), want);
+        runner.most.into_inner()
+    };
+    // As many as asked for, up to the bound: 64 threads do not prepare 64 leaves at once.
+    assert_eq!(most(1), 1);
+    assert_eq!(most(3), 3);
+    assert_eq!(most(64), MOST_LEAVES_AT_ONCE);
+    // And the terminal is told the number that are in work, not the number asked for.
+    let line = |jobs| checks_line(46, jobs, true, Path::new("out/private/split"));
+    assert!(
+        line(64).contains("46 leaf run(s), 8 at a time, then"),
+        "{}",
+        line(64)
+    );
+    assert!(
+        line(3).contains("46 leaf run(s), 3 at a time, then"),
+        "{}",
+        line(3)
+    );
+}
+
+/// Refuses every leaf, and counts the leaves it was given.
+struct RefusesAll(std::sync::atomic::AtomicUsize);
+
+impl Runner for RefusesAll {
+    fn run(&self, _units: &Range<usize>, _input: &LeafInput) -> anyhow::Result<Outcome> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Outcome::Refused {
+            at: None,
+            why: "refused".into(),
+        })
+    }
+}
+
+#[test]
+fn no_leaf_is_started_after_one_has_ended_the_run() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let all: Vec<usize> = (1..case.units()).collect();
+    let leaves = cutter::leaves_at(&case.built.table, &case.built.model, &case.budgets, &all);
+    assert!(leaves.len() > 4);
+    // One leaf at a time: the first is refused, and the others are never run.
+    let job = Job {
+        jobs: 1,
+        ..case.job()
+    };
+    let runner = RefusesAll(Default::default());
+    let refused = check(&job, leaves, &runner).unwrap_err();
+    assert!(
+        refused.public.contains("the check of leaf 1 of"),
+        "{}",
+        refused.public
+    );
+    assert_eq!(runner.0.into_inner(), 1);
+}
+
+#[test]
+fn a_split_run_holds_the_statement_to_the_challenges_twice() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let profile = case.profile();
+    let expected = stmt::PublicStatement::decode(&profile.statement).unwrap();
+    assert_eq!(profile.statement, case.unsplit().unwrap());
+    let binary_len = stmt::encode_export(&case.guest_export).unwrap().len() as u64;
+    let tmp = tempfile::tempdir().unwrap();
+    // A run from the profile on, cut in two, the leaves checked in this process.
+    let run = |name: &str, expected: &PublicStatement, profile: &Profile, runner: &dyn Runner| {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = RunArgs {
+            dir: &dir,
+            export_bin: Path::new("unused"),
+            request_bin: Path::new("unused"),
+            witness_bin: Path::new("unused"),
+            guest_export: &case.guest_export,
+            binary_len,
+            tree: &case.tree,
+            request: &case.request,
+            expected,
+            guest_heap: 1 << 31,
+            enforce_heap: false,
+            cycles: None,
+            heap_mib: None,
+            chunk_log2: 23,
+            limit: std::time::Duration::from_secs(60),
+            jobs: 2,
+            by_lookups: true,
+            counter: None,
+            cuts: Some(vec![case.units() / 2]),
+            corrupt_leaf: None,
+        };
+        let stored = |file: &str| dir.join(file).is_file();
+        let result = run_profiled(&args, profile, runner);
+        (
+            result,
+            stored(PLAN) || stored(STATEMENT) || stored(AGG_REQUEST),
+        )
+    };
+    // The honest run: accepted with the Challenge's statement, and stored.
+    let (accepted, stored) = run("honest", &expected, &profile, &InProcess);
+    assert_eq!(
+        accepted.unwrap().statement,
+        expected.clone().with_split_checker()
+    );
+    assert!(stored);
+    // The Challenge states something else than the proof proves. The unsplit check's
+    // statement is not the Challenge's: refused before any leaf is checked.
+    let mut other = expected.clone();
+    other.statement_digest[0] ^= 1;
+    let watched = Watches::default();
+    let (refused, stored) = run("other", &other, &profile, &watched);
+    let message = refused.unwrap_err().to_string();
+    assert!(
+        message.starts_with("the native check accepted the proof, but for a different statement"),
+        "{message}"
+    );
+    assert_eq!(watched.most.into_inner(), 0);
+    assert!(!stored);
+    // Had that first comparison been satisfied (here by a profile that claims the other
+    // statement), the leaves and the aggregator, which commit the proof's own statement, are
+    // held to the Challenge's as well, and nothing of the split is stored.
+    let claimed = Profile {
+        statement: other.encode(),
+        ..profile.clone()
+    };
+    let (refused, stored) = run("claimed", &other, &claimed, &InProcess);
+    let message = refused.unwrap_err().to_string();
+    assert!(
+        message.starts_with("the leaves and the aggregator accept the proof, but for a different"),
+        "{message}"
+    );
+    assert!(!stored);
 }
 
 /// Changes a leaf's input before its check runs: what a dishonest host would send.
@@ -910,6 +1250,23 @@ impl Runner for HeapFor {
 }
 
 #[test]
+fn a_declaration_estimated_over_the_heap_is_run_and_not_refused() {
+    // Every unit is estimated over the leaf guest's whole heap. An estimate refuses nothing:
+    // each unit gets a leaf of its own, and the leaves' checks, which pass, decide.
+    let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let want = case.split_statement().unwrap();
+    (case.budgets.heap, case.budgets.heap_alone) = (1, 1);
+    let leaves = cutter::cut(&case.built.table, &case.built.model, &case.budgets).unwrap();
+    assert_eq!(leaves.len(), case.units());
+    assert!(leaves
+        .iter()
+        .all(|l| l.estimate.heap > case.budgets.heap_alone));
+    let split = check(&case.job(), leaves, &InProcess).unwrap();
+    assert_eq!(split.statement.encode(), want);
+    assert_eq!(split.leaves.len(), case.units());
+}
+
+#[test]
 fn a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused() {
     let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
     let want = case.split_statement().unwrap();
@@ -1010,6 +1367,7 @@ impl Counter for Counts {
             cycles: 1_000_000,
             chunks: 1,
             rows: 1_000 * units.len() as u64,
+            tier: pico_vm::emulator::riscv::record::GpuMemoryTier::Tier24GB,
         })
     }
 }
@@ -1081,6 +1439,8 @@ fn the_emulators_count_decides_a_cut_and_a_refusal() {
     assert!(lines.iter().all(|line| !line.contains("Priv")));
     let plan = split.plan_json();
     assert_eq!(plan["leaves"][0]["emulated"]["global_rows"], 1_000 * first);
+    // With the memory tier the count was taken for.
+    assert_eq!(plan["leaves"][0]["emulated"]["gpu_mem"], 24);
     // One unit alone over the limit: refused on the count, with its name in the private part.
     case.budgets.row_limit = 999;
     let refused = split_with(&case, &Counts(Mutex::new(Vec::new()))).unwrap_err();
@@ -1147,11 +1507,16 @@ fn a_leaf_whose_guest_disagrees_with_its_native_check_ends_the_run() {
 ///   `PICO_LEAN_PLAN_EMULATE=<counters>` the leaf guest is run in the emulator on each input,
 ///   for its true cycles and its exact global row count.
 #[test]
-#[ignore = "needs PICO_LEAN_PLAN_DIR"]
+#[ignore = "a tool, not a test: it plans the input in PICO_LEAN_PLAN_DIR"]
 fn plan_of_a_profiled_input() {
     use crate::prove::millions;
     let var = |name: &str| std::env::var(name).ok();
-    let dir = PathBuf::from(var("PICO_LEAN_PLAN_DIR").expect("PICO_LEAN_PLAN_DIR"));
+    // Run with the other ignored tests, there is nothing to plan and nothing to hold.
+    let Some(dir) = var("PICO_LEAN_PLAN_DIR") else {
+        eprintln!("nothing planned: PICO_LEAN_PLAN_DIR is not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
     let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     let guest_export = read("guest-export.ndjson");
     let binary_len = std::fs::metadata(dir.join("guest-export.bin"))
@@ -1233,13 +1598,7 @@ fn plan_of_a_profiled_input() {
         millions(m.loading(binary_len))
     );
     let leaves = match var("PICO_LEAN_PLAN_CUTS") {
-        None => cutter::cut(t, m, &b).unwrap_or_else(|r| {
-            panic!(
-                "{}; the declaration: {:?}",
-                r.public_message(),
-                r.private_name()
-            )
-        }),
+        None => cutter::cut(t, m, &b).unwrap_or_else(|r| panic!("{}", r.public_message())),
         Some(file) => {
             // A leaf starts at the unit that holds the declaration index named first.
             let position = |declaration: usize| built.position_of[&a.names[declaration]];
@@ -1255,7 +1614,12 @@ fn plan_of_a_profiled_input() {
     let estimates: Vec<LeafEstimate> = leaves.iter().map(|l| l.estimate).collect();
     let entries: u64 = estimates.iter().map(|e| e.established + e.assumed).sum();
     let agg = cutter::aggregator_estimate(estimates.len() as u64, entries);
-    for line in cutter::describe("split plan", &estimates, &agg, &b) {
+    let units: Vec<usize> = leaves.iter().map(|l| l.units.len()).collect();
+    let listed = cutter::Listed {
+        units: &units,
+        counted: false,
+    };
+    for line in cutter::describe("split plan", &estimates, listed, &agg, &b) {
         println!("{line}");
     }
     let sum = |f: fn(&LeafEstimate) -> u64| estimates.iter().map(f).sum::<u64>();
@@ -1404,6 +1768,7 @@ fn plan_of_a_profiled_input() {
                     &elements,
                     1 << b.chunk_log2,
                     counters.parse().unwrap(),
+                    None,
                 )
                 .unwrap();
                 format!(
@@ -1430,4 +1795,139 @@ fn plan_of_a_profiled_input() {
             );
         }
     }
+}
+
+// A stored split read back, and what admits a leaf for proving. No proof is made: every case
+// of the second test ends in a refusal before the leaf program's keys are generated.
+
+/// `split` under `dir` as `run` and the leaf checks leave it, with one byte vector per input
+/// file of a leaf (the tests below never run a leaf).
+fn store(case: &Case, split: &Checked, dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for leaf in &split.leaves {
+        let of_leaf = crate::leaf::leaf_dir(dir, &leaf.units);
+        std::fs::create_dir_all(&of_leaf).unwrap();
+        let lists = AggRequest::from_leaves(0, &case.request, std::slice::from_ref(&leaf.checked));
+        std::fs::write(of_leaf.join("record.bin"), leaf.checked.record.encode()).unwrap();
+        std::fs::write(of_leaf.join("lists.bin"), lists.encode()).unwrap();
+        for file in ["salt.bin", "request.bin", "export.bin", "witness.bin"] {
+            std::fs::write(of_leaf.join(file), file).unwrap();
+        }
+    }
+    std::fs::write(dir.join(AGG_REQUEST), split.request.encode()).unwrap();
+    std::fs::write(dir.join(STATEMENT), split.statement.encode()).unwrap();
+    std::fs::write(dir.join(PLAN), split.plan_json().to_string()).unwrap();
+}
+
+#[test]
+fn a_stored_split_reads_back_and_a_changed_one_is_refused() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let cut = case.units() / 2;
+    let split = case.split(&[cut], &InProcess).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("split");
+    let refusal = || load(&dir, 23).unwrap_err().to_string();
+
+    store(&case, &split, &dir);
+    let read = load(&dir, 23).unwrap();
+    assert_eq!(read.statement, split.statement);
+    assert_eq!(read.leaves.len(), 2);
+    for (a, b) in read.leaves.iter().zip(&split.leaves) {
+        assert_eq!((&a.units, &a.checked), (&b.units, &b.checked));
+    }
+
+    // The statement stored beside the split is another one.
+    let mut other = split.statement.clone();
+    other.statement_digest[0] ^= 1;
+    std::fs::write(dir.join(STATEMENT), other.encode()).unwrap();
+    assert!(refusal().contains("for another statement"), "{}", refusal());
+
+    // The plan has lost a leaf.
+    store(&case, &split, &dir);
+    let mut plan = split.plan_json();
+    plan["leaves"].as_array_mut().unwrap().pop();
+    std::fs::write(dir.join(PLAN), plan.to_string()).unwrap();
+    assert!(
+        refusal().contains("disagree on the number of leaves"),
+        "{}",
+        refusal()
+    );
+
+    // A record that is not the one its lists give: every byte of it but the ones the lists
+    // carry themselves is held by the aggregator's walk.
+    store(&case, &split, &dir);
+    let record = crate::leaf::leaf_dir(&dir, &split.leaves[0].units).join("record.bin");
+    let mut bytes = std::fs::read(&record).unwrap();
+    bytes[40] ^= 1;
+    std::fs::write(&record, bytes).unwrap();
+    assert!(
+        refusal().contains("does not hold together"),
+        "{}",
+        refusal()
+    );
+
+    // A split that is not there: the message says how to make one.
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(refusal().contains("no checked split here"), "{}", refusal());
+}
+
+#[test]
+fn a_leaf_is_not_proved_without_its_own_count_within_the_limit() {
+    use crate::{leaf, safety::Terminal, splitprove};
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let split = case.split(&[case.units() / 2], &InProcess).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("split");
+    store(&case, &split, &dir);
+    let of_leaf = leaf::leaf_dir(&dir, &split.leaves[0].units);
+    let digest = {
+        let mut hasher = Sha256::new();
+        for element in leaf::read_input(&of_leaf).unwrap() {
+            hasher.update((element.len() as u64).to_le_bytes());
+            hasher.update(element);
+        }
+        hex::encode(hasher.finalize())
+    };
+    let count = |rows: u64, chunk_log2: u8, input: &str| {
+        let line = format!("cycles=1 chunks=1 rows={rows} chunk_log2={chunk_log2} input={input}\n");
+        std::fs::write(of_leaf.join(leaf::COUNT), line).unwrap();
+    };
+    let one = std::num::NonZeroUsize::MIN;
+    let refusal = |uncounted: bool| {
+        let settings = splitprove::Settings {
+            chunk_log2: 23,
+            concurrency: one,
+            emulation_workers: Some(one),
+            uncounted,
+            unchecked: Default::default(),
+        };
+        let term = Terminal::stderr().unwrap();
+        let e = splitprove::prove_leaves(&split, &dir, &settings, Some(&[1]), &term).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("leaf 1 of 2 is not proved"), "{text}");
+        text
+    };
+    // Never run in the emulator.
+    assert!(refusal(false).contains("has no count"));
+    // Over the limit, at another chunk size, on another input: refused, and `--uncounted`,
+    // which is for a leaf without a count, admits none of them.
+    for uncounted in [false, true] {
+        count(rows::LIMIT + 1, 23, &digest);
+        assert!(refusal(uncounted).contains("cannot be proved"));
+        count(1, 22, &digest);
+        assert!(refusal(uncounted).contains("another chunk size"));
+        count(1, 23, &"00".repeat(32));
+        assert!(refusal(uncounted).contains("another input"));
+    }
+    // A leaf that does not exist.
+    let settings = splitprove::Settings {
+        chunk_log2: 23,
+        concurrency: one,
+        emulation_workers: None,
+        uncounted: false,
+        unchecked: Default::default(),
+    };
+    let term = Terminal::stderr().unwrap();
+    let e = splitprove::prove_leaves(&split, &dir, &settings, Some(&[3]), &term).unwrap_err();
+    assert!(e.to_string().contains("there is no leaf 3"), "{e}");
 }
