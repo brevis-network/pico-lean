@@ -5,6 +5,12 @@
 Upstream https://github.com/ammkrn/nanoda_lib at `7aa17cf6d5aca6a298db935f5a317076db2d1e25` (0.4.33),
 copied without `.git`, `target/` and `test_resources/`.
 
+The copy differs from upstream in six ways. `NANODA_PATCH` in the statement crate, which enters
+the checker ids, names four of them, in this order: `pub-inductive-fields-v1` (the first below),
+`binary-export-v2` (the second), `block-types-are-not-containers-v1` (the third) and
+`iterative-compact-dag-v1` (the fourth). The fifth is not in a guest, and the sixth changes no
+result; neither has a name there.
+
 One change, in `src/env.rs`: the fields of `InductiveData` are `pub` instead of `pub(crate)`
 (`info`, `is_recursive`, `is_nested`, `num_params`, `num_indices`, `all_ind_names`,
 `all_ctor_names`). The statement crate hashes them into a public inductive block's digest, so a
@@ -38,15 +44,48 @@ meets a block type that is not applied to the block's parameters, and refuses. T
 only make nanoda refuse more. The guest's staging rule refuses these blocks before nanoda sees
 them; this removes the cause as well.
 
-A fourth change is for host builds only and is not in the guest: `src/lookup.rs` (new, behind
+A fourth change, the largest, rewrites how the checker walks its terms and how it stores them
+(`iterative-compact-dag-v1`). Against upstream, `src/tc.rs` has 2,318 lines added and 1,017
+removed, `src/expr.rs` 948 and 331, `src/level.rs` 330 and 136.
+
+- *No recursion in the type checker.* `infer`, `whnf`, `def_eq` and the functions they call in
+  `src/tc.rs` are entry points of one loop, `TypeChecker::eval`, over a `Vec` of `TcFrame` values
+  on the heap (`eval_stack`). A call pushes a frame; a function that waits for the result of
+  another leaves a continuation frame and takes the result as a `TcRet`. What the recursive
+  functions kept in their locals is written out as state types (`InferAppState`, `InferPiState`,
+  `InferLambdaState`, `InferProjState`, `DefEqBinderState`, `DefEqBodyState`, `LazyDeltaState`,
+  `WhnfRecState`). So the depth of a term no longer decides the depth of the native stack in
+  these functions.
+- *Explicit stacks elsewhere.* Instantiation, abstraction and universe substitution in
+  `src/expr.rs` (`inst_aux`, `abstr_aux`, `abstr_aux_levels`, `subst_aux`), the level functions
+  of `src/level.rs` (`simplify`, `subst_level`, `is_never_zero`, `collect_params_aux` and two
+  more) and two traversals of `src/inductive.rs` walk a `Vec` in place of the native stack.
+- *Smaller expressions.* An `Expr` no longer stores its 64-bit hash; it is 20 bytes, which a
+  compile-time assertion in `src/expr.rs` holds. A projection's index is a `u32`, the flags of a
+  `let` are one byte (`SubExprFlags`), and a node records whether it mentions a universe
+  parameter (`has_univ_params`).
+- *Tables.* The hash-consing sets are `InternSet` (`src/util.rs`), a `Vec` of the values with a
+  `hashbrown::HashTable<u32>` of their indices, in place of `indexmap::IndexSet`; the crate
+  gains the dependencies `hashbrown` and `equivalent`. The parser can create the tables of a
+  `LeanDag` at given capacities (`DagCapacities`). `UniqueHasher` multiplies the index it is
+  given by an odd constant.
+
+The rules of the check are meant to be upstream's: the change is in how terms are walked and
+stored. Nothing in this file shows that the rewritten checker accepts exactly what upstream
+accepts; that rests on the tests, and it is the checker the ids name.
+
+A fifth change is for host builds only and is not in the guest: `src/lookup.rs` (new, behind
 the feature `lookups`, which the statement crate's `host` feature turns on) records which
 declarations a check looks up, and `Env::get_old_declar` in `src/env.rs` tells it, in a statement
 that the guest's build compiles out. It is added at the end of an existing line, and the module's
 declaration at the end of `src/lib.rs`, so no line of the guest's code moves. The host uses it to
 give a leaf of a split proof only the declarations its checks look up.
 
-A fifth change is to cost only: `src/util.rs` empties the per-call tables of `ExprCache` with
-`reset_scratch_map` and `reset_scratch_set`, which drop a table that its last use left mostly empty
-instead of clearing it. `clear` rewrites every control byte, and in the guest each 64 KiB of that is
-8,192 rows of the memory-copy chip: after one large term, some 130 small calls to `inst` filled a
-chunk. No result changes.
+A sixth change is to cost only. `src/expr.rs` empties five per-call tables of `ExprCache`
+(`inst_cache`, `subst_cache`, `abstr_cache`, `abstr_cache_levels`, `alpha_eq_visited`) with
+`reset_scratch_map` and `reset_scratch_set` of `src/util.rs`. These replace a table by a new,
+empty one when its capacity is above 1,024 and it is less than one eighth full, and clear it
+otherwise. `clear` rewrites one control byte for every bucket, whatever the table holds, and in
+the guest each 64 KiB of that is 8,192 rows of the memory-copy chip: after one large term had
+grown a table, every small call paid for its full size. No result changes: each of these tables
+is a cache of one call and is empty at the start of the next either way.
