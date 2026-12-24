@@ -75,8 +75,9 @@ higher on the one-chunk `quick`. The knobs:
   headroom). For `prove-leaf` and `aggregate` the default is the size the split was planned at.
 - `--threads N` (or `RAYON_NUM_THREADS`): prover worker threads [default: all cores]. Little
   effect on peak memory. Each worker has a stack of 16 MiB, which `pico-lean` sets itself:
-  `RUST_MIN_STACK` does not change it. The variable still sets the stack of the other threads
-  of the process, those Pico starts itself among them.
+  `RUST_MIN_STACK` raises it when it names more bytes than that, and never lowers it. The
+  variable still sets the stack of the other threads of the process, those Pico starts itself
+  among them.
 - `--emulation-workers N`: emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
 
 When RAM is below the peak for the chosen settings, `prove` warns that the run will swap.
