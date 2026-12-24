@@ -17,17 +17,17 @@ path = "src/main.rs"
 # Include embed/wrap for --groth16 and --plonk. Only those modes invoke the external gnark CLI.
 # Pico by git revision: the same commit the guest builds against (guest/Cargo.toml), so the
 # whitelist root this binary proves and verifies under is that commit's.
-pico-prover = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false, features = ["multi-field-transcript"] }
-pico-verifier = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590" }
+pico-prover = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false, features = ["multi-field-transcript"] }
+pico-verifier = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213" }
 pico-lean-statement = { path = "../guest/statement" }
 # The second checker of `--checker both`, as its guest runs it.
 pico-lean-conron = { path = "../guest/conron" }
 # Same build as pico-prover's, for `riscv_vm_vk_for_elf` (the guest id without proving keygen).
-pico-vm = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false, features = ["rayon", "strict"] }
+pico-vm = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false, features = ["rayon", "strict"] }
 # Same build as pico-vm's (no feature of its own): the RISC-V machine's parameters, which
 # Pico's count of a chunk's cross-chunk rows takes (`rows.rs`), and the field and engine traits
 # of the checks on a leaf's root (`splitprove.rs`).
-pico-mle-core = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false }
+pico-mle-core = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false }
 
 anyhow = "1.0.100"
 clap = { version = "4.5.13", features = ["derive"] }
