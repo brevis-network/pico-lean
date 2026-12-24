@@ -446,13 +446,6 @@ impl Stages {
     }
 }
 
-/// Write a private file whole or not at all: an interrupted run leaves no cut-off proof behind.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("cannot write `{}`", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot write `{}`", path.display()))
-}
-
 /// The proof kept in a leaf's directory, if it is this leaf's: a root of the leaf program that
 /// verifies with exactly this leaf's record. `Ok(None)`: no file. `Err`: a file that is not.
 fn stored_root(path: &Path, bundle: &[u8], record: &[u8]) -> Result<Option<Vec<u8>>, String> {
@@ -583,6 +576,15 @@ pub fn prove_leaves(
         let leaf_dir = leaf::leaf_dir(dir, &done.units);
         let path = leaf_dir.join(ROOT);
         let record = done.checked.record.encode();
+        // One run at a time on a leaf: another `prove-leaf` on this directory may be proving
+        // it now, and would be proved over.
+        let Some(_proving) = crate::exclusive::leaf_lock(&leaf_dir)? else {
+            term.line(&format!(
+                "leaf {n} of {parts}: another pico-lean is proving it (it holds {}); skipped",
+                leaf_dir.join(crate::exclusive::LEAF_LOCK).display()
+            ));
+            continue;
+        };
         match stored_root(&path, &bundle, &record) {
             Ok(Some(_)) => {
                 term.line(&format!(
@@ -661,7 +663,7 @@ pub fn prove_leaves(
             proof.committed == record,
             "leaf {n} committed another record than its native check returned"
         );
-        write_private(&path, &proof.root_envelope)?;
+        crate::exclusive::write_whole(&path, &proof.root_envelope)?;
         term.line(&format!(
             "leaf {n} of {parts}: proved in {seconds:.0} s{}; kept in {}",
             proof

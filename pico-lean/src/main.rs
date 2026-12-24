@@ -6,6 +6,7 @@
 mod aggtree;
 mod checker;
 mod cutter;
+mod exclusive;
 mod gnark_build;
 mod groth16;
 mod heapsim;
@@ -326,6 +327,17 @@ fn main() -> ExitCode {
 /// Runs a command and maps the outcome to the process exit code: `verify` has its own codes
 /// (see [`verify::Failure`]), every other failure is 1.
 fn run(cmd: Cmd) -> ExitCode {
+    // One pico-lean at a time works on an output directory: held until the command ends.
+    let lock = match &cmd {
+        Cmd::Prove { out, .. } => exclusive::for_command(out, false, true),
+        Cmd::Aggregate { out, .. } => exclusive::for_command(out, false, false),
+        Cmd::ProveLeaf { out, .. } => exclusive::for_command(out, true, false),
+        _ => Ok(None),
+    };
+    let _lock = match lock {
+        Ok(lock) => lock,
+        Err(e) => return failure(e),
+    };
     let r = match cmd {
         Cmd::Verify {
             public_dir,
