@@ -311,8 +311,9 @@ fn verify_compress(dir: &Path, accepted: &[String], committed: &[u8]) -> Result<
     Ok(found_vkey)
 }
 
-/// The program id is a public input of a Groth16 or PLONK proof, and the proof file names no
-/// program. So the proof is checked under each id the verifier accepts: it can verify under one
+/// The program id is a public input of a Groth16 or PLONK proof, and nothing in the proof file
+/// is trusted to say which program it is of (a Groth16 file carries a copy of the id's hash; a
+/// PLONK file carries none). So the proof is checked under each id the verifier accepts: it can verify under one
 /// of them only, and that one is the program the proof is of, as the id `bundle.bin` names is
 /// for a COMPRESS proof. What the committed bytes must then say is decided in one place for
 /// both ([`run`]). Returns the id the proof verified under.
@@ -849,8 +850,9 @@ mod tests {
         }
     }
 
-    /// A wrapped proof names no program, so it is checked under each id given: the answer is
-    /// the id it verifies under, whatever the order of the ids and however often one is given.
+    /// A wrapped proof is not trusted to name its program, so it is checked under each id
+    /// given: the answer is the id it verifies under, whatever the order of the ids and however
+    /// often one is given.
     #[test]
     fn a_wrapped_proof_is_checked_under_each_id_given() {
         use std::cell::RefCell;

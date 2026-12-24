@@ -302,8 +302,9 @@ fn reason_in_private_log(e: anyhow::Error, log: &Path) -> anyhow::Error {
 /// committed the record whose SHA-256 the aggregator claims, and it verifies under the leaf
 /// program's identity and the shipped whitelist. Milliseconds per leaf.
 ///
-/// Pico would refuse each of these too, but late and without naming anything: a claim that no
-/// node backs shows as a root that fails to verify, after the whole tree is proved.
+/// Pico's SDK refuses each of these too, before anything is proved ([`explain`]). This
+/// comparison comes first because it needs no prover: it answers before the aggregator's keys
+/// are made, and names the leaf's file.
 pub fn check_leaf_roots(claims: &[Claim], roots: &[ProofWithVk]) -> Result<(), LeafMismatch> {
     let general = |why: String| LeafMismatch { leaf: None, why };
     if claims.len() != roots.len() {

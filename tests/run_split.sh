@@ -317,7 +317,8 @@ if with SP23 stored; then
   record SP23 $ok "rc=$RC $(grep -oE 'chunk size [^,]*' "$D/stderr"); with the flag rc=$r2 $(grep -oE 'chunk size [^,]*' "$D/stderr2")"
 fi
 
-# SP24: a refused `aggregate` leaves no proof of an earlier run in public/, and a
+# SP24: a refused `aggregate` leaves no file of an earlier run in public/ (the proof, and the
+# statement's two files with it: `aggregate` starts on public/ as `prove` does), and a
 # directory without a stored split is left as it is.
 if with SP24 stored; then
   D=$W/SP24; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
@@ -330,8 +331,8 @@ PY
   mkdir -p "$D/none/public"; echo earlier >"$D/none/public/proof.bin"
   "$PL" aggregate "$D/none" >"$D/stdout2" 2>"$D/stderr2"; r2=$?
   ok=0
-  [[ $RC == 1 && ! -e $D/out/public/proof.bin && ! -e $D/out/public/bundle.bin &&
-     -e $D/out/public/committed.bin && $r2 == 1 && -e $D/none/public/proof.bin ]] && ok=1
+  [[ $RC == 1 && -d $D/out/public && -z $(ls -A "$D/out/public") &&
+     $r2 == 1 && -e $D/none/public/proof.bin ]] && ok=1
   record SP24 $ok "refused rc=$RC, earlier proof $([[ -e $D/out/public/proof.bin ]] && echo left || echo gone); no split rc=$r2"
 fi
 

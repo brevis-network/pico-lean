@@ -73,7 +73,8 @@ grep -Fq "the proof verifies under the id of this build's \`--checker $checker\`
     || { cat "$tmp/result" >&2; exit 1; }
 expect 1 "${verify_other[@]}" "${inputs[@]}" "${trust[@]}"
 grep -Fq -- '--vkey and --checker disagree' "$tmp/result" || { cat "$tmp/result" >&2; exit 1; }
-# The proof file names no program: it is checked under each id given, and accepted under its own.
+# The proof file is not trusted to name its program: it is checked under each id given, and
+# accepted under its own.
 expect 0 "${verify[@]}" "${inputs[@]}" --vkey "$other_vk" "${trust[@]}"
 because "program id of the proof: $vk"
 

@@ -698,7 +698,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             how.announce(true);
             let system = wrap.as_ref().map(wrap::Plan::system);
             warn_of_plonk_memory(system, how.mem_gib);
-            eprintln!("{}", proving_plan(parts, &dir, &a.out, system));
+            eprintln!("{}", proving_plan(parts, &dir, &a.out, system, a.gpu));
             let term = safety::Terminal::stderr()?;
             let settings = how.split(unchecked);
             splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
@@ -724,9 +724,10 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             .count();
         eprintln!(
             "the aggregator guest was not executed. To prove this split as it is stored: \
-             `pico-lean prove-leaf {out_dir}` (all leaves, or --leaf N for one), then \
-             `pico-lean aggregate {out_dir}`",
-            out_dir = a.out.display()
+             `pico-lean prove-leaf {out_dir}{gpu}` (all leaves, or --leaf N for one), then \
+             `pico-lean aggregate {out_dir}{gpu}`",
+            out_dir = a.out.display(),
+            gpu = if a.gpu { " --gpu" } else { "" }
         );
         println!(
             "checked in {parts} leaf run(s) and an aggregator run, natively ({} refused when \
@@ -910,7 +911,13 @@ fn several_parts(reason: &str) -> String {
 /// What `prove` says before it proves a split: what it will make, where the leaf proofs are
 /// kept, and how to go on after a stop. `wrap`: the gnark wrap asked for, which `aggregate`
 /// has to be asked for again.
-fn proving_plan(parts: usize, dir: &Path, out: &Path, wrap: Option<wrap::System>) -> String {
+fn proving_plan(
+    parts: usize,
+    dir: &Path,
+    out: &Path,
+    wrap: Option<wrap::System>,
+    gpu: bool,
+) -> String {
     let (wrapped, again) = match wrap {
         Some(system) => (
             format!(", which gnark wraps ({})", system.name()),
@@ -918,11 +925,13 @@ fn proving_plan(parts: usize, dir: &Path, out: &Path, wrap: Option<wrap::System>
         ),
         None => Default::default(),
     };
+    // A `cuda` build proves only with --gpu: a command without it would be refused.
+    let gpu = if gpu { " --gpu" } else { "" };
     format!(
         "proving {parts} leaf proof(s), then the aggregator's over them{wrapped}. Each leaf's \
          proof is kept under {} (private, like the Lean proof: never share it). If this run \
-         stops, `pico-lean prove-leaf {out}` goes on with the leaves not yet proved, and \
-         `pico-lean aggregate {out}{again}` makes the proof from them",
+         stops, `pico-lean prove-leaf {out}{gpu}` goes on with the leaves not yet proved, and \
+         `pico-lean aggregate {out}{gpu}{again}` makes the proof from them",
         dir.display(),
         out = out.display()
     )
@@ -1069,6 +1078,11 @@ impl StoredArgs {
     /// The checked split stored under `<out>/private/split`, and how to prove.
     fn open(&self) -> Result<(Layout, PathBuf, split::Checked, How)> {
         setup(self.threads, self.gpu)?;
+        self.load()
+    }
+
+    /// [`Self::open`] after `setup`, for a command that has something to do between the two.
+    fn load(&self) -> Result<(Layout, PathBuf, split::Checked, How)> {
         let how = How::resolve(
             self.concurrency,
             self.emulation_workers,
@@ -1137,8 +1151,9 @@ pub fn prove_leaves_cmd(
         dir.display(),
         if proved == parts {
             format!(
-                ": `pico-lean aggregate {}` makes the proof",
-                a.out.display()
+                ": `pico-lean aggregate {}{}` makes the proof",
+                a.out.display(),
+                if a.gpu { " --gpu" } else { "" }
             )
         } else {
             String::new()
@@ -1153,9 +1168,12 @@ pub fn prove_leaves_cmd(
 /// `wrap`: the gnark wrap of the aggregator's proof, as `prove` takes it for the proof it makes.
 pub fn aggregate_cmd(a: StoredArgs, wrap: Option<wrap::Options>) -> Result<()> {
     let (root_faults, unchecked) = split_faults(&a.faults)?;
-    // Before the stored split is read, which is the first thing that can refuse this run.
+    // What refuses the run from its flags and environment alone, such as a `cuda` build
+    // without --gpu, comes first: such a run touches nothing.
+    setup(a.threads, a.gpu)?;
+    // Then `public/`, before the stored split is read, which can refuse this run.
     start_on_public(&Layout::new(&a.out))?;
-    let (mut out, dir, checked, how) = a.open()?;
+    let (mut out, dir, checked, how) = a.load()?;
     // The keys and the gnark backend, before anything is proved.
     let wrap = wrap
         .map(|options| options.prepare(&out.public))
@@ -1620,8 +1638,27 @@ mod tests {
     #[test]
     fn the_plan_of_a_split_names_the_two_commands_that_go_on() {
         use std::path::Path;
-        let plan =
-            |wrap| super::proving_plan(3, Path::new("out/private/split"), Path::new("out"), wrap);
+        let plan_for = |wrap, gpu| {
+            super::proving_plan(
+                3,
+                Path::new("out/private/split"),
+                Path::new("out"),
+                wrap,
+                gpu,
+            )
+        };
+        // A run on the GPU names the commands as it was started itself: a `cuda` build
+        // refuses them without --gpu.
+        let on_gpu = plan_for(Some(crate::wrap::System::Plonk), true);
+        assert!(
+            on_gpu.contains("`pico-lean prove-leaf out --gpu` goes on"),
+            "{on_gpu}"
+        );
+        assert!(
+            on_gpu.contains("`pico-lean aggregate out --gpu --plonk --keys <DIR>` makes"),
+            "{on_gpu}"
+        );
+        let plan = |wrap| plan_for(wrap, false);
         // A wrap is of the aggregator's proof, and `aggregate` has to be asked for it again.
         for (system, flag) in [
             (crate::wrap::System::Groth16, "--groth16"),
@@ -1649,7 +1686,10 @@ mod tests {
             plan.contains("`pico-lean aggregate out` makes the proof"),
             "{plan}"
         );
-        assert!(!plan.contains("cuda") && !plan.contains("GPU"), "{plan}");
+        assert!(
+            !plan.contains("cuda") && !plan.contains("GPU") && !plan.contains("--gpu"),
+            "{plan}"
+        );
     }
 
     #[test]
@@ -2130,6 +2170,18 @@ mod tests {
             "{e:#}"
         );
         assert_eq!(files(&out), ["notes.txt"]);
+        // Refused from its flags (here --gpu in a build without `cuda`, or its absence in one
+        // with it): before `public/` is looked at, which keeps the earlier run's files.
+        let out = earlier("flags");
+        std::fs::create_dir_all(out.private("split")).unwrap();
+        std::fs::write(out.private("split").join(crate::split::PLAN), b"{}").unwrap();
+        let wrong_flag = super::StoredArgs {
+            gpu: !cfg!(feature = "cuda"),
+            ..args(&tmp.path().join("flags"))
+        };
+        let e = super::aggregate_cmd(wrong_flag, None).unwrap_err();
+        assert!(format!("{e:#}").contains("--gpu"), "{e:#}");
+        assert_eq!(files(&out).len(), PUBLIC_FILES.len());
         // No stored split: refused, and nothing is touched.
         let out = earlier("unsplit");
         let e = super::aggregate_cmd(args(&tmp.path().join("unsplit")), None).unwrap_err();
