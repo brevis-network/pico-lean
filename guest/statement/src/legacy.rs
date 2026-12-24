@@ -1,14 +1,17 @@
 //! The single check as it was written before the shared steps of `checker.rs`, kept as a
 //! reference. On every fixture export, under several public environments, targets, whitelists
-//! and witnesses (honest and tampered), the reference, the default guest's check
-//! ([`check_export_binary`](crate::check_export_binary)) and the check in steps
-//! (`check_unsplit`) must do the same thing: return the same statement, return the same error,
-//! or panic with the same message.
+//! and witnesses (honest and tampered), the reference, the check of a decoded witness
+//! ([`check_export_binary`](crate::check_export_binary)), the check in steps (`check_unsplit`)
+//! and the check the default guest calls, which reads the witness as bytes
+//! ([`check_parsed_export_raw_witness`](crate::check_parsed_export_raw_witness)), must do the
+//! same thing: return the same statement, return the same error, or panic with the same message.
 //!
 //! The same cases are given to the leaf check and the aggregator as a split into one leaf that
 //! assumes nothing: it must commit the same bytes where the single check commits, and refuse
 //! everything the single check refuses, except where sealing a checked theorem changes the
-//! verdict, on the fixtures made to show it.
+//! verdict, on the fixtures made to show it. The check the leaf guest calls
+//! ([`check_parsed_leaf_raw_witness`](crate::check_parsed_leaf_raw_witness)) must do on each of
+//! them what [`check_leaf`](crate::check_leaf) does.
 //!
 //! The exports are the ones committed under `tests/`, and, when the variables are set, every
 //! export in `PICO_LEAN_EXPORTS` (written by `tests/scripts/gen_exports.sh`) and
@@ -26,8 +29,8 @@ use crate::{
     checker::check_block_staging,
     checker_id,
     merkle::{verify_membership, verify_non_membership, EnvLeaf, PublicEnvTree},
-    AxiomSpec, DetMap, DetSet, Error, GuestRequest, PublicStatement, PublicWitness, FORMAT_VERSION,
-    KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED,
+    AxiomSpec, DetMap, DetSet, Error, GuestRequest, LeafWitness, PublicStatement, PublicWitness,
+    FORMAT_VERSION, KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED,
 };
 
 /// `check_export_binary` as of the commit before the division into steps. One thing was
@@ -199,6 +202,11 @@ pub(crate) fn quiet_panics() {
 pub(crate) fn run_check(
     f: impl FnOnce() -> Result<PublicStatement, Error> + Send + 'static,
 ) -> Outcome {
+    run_to_bytes(move || f().map(|statement| statement.encode()))
+}
+
+/// [`run_check`] for a check that ends in the bytes to commit.
+fn run_to_bytes(f: impl FnOnce() -> Result<Vec<u8>, Error> + Send + 'static) -> Outcome {
     quiet_panics();
     let thread = std::thread::Builder::new()
         .name(QUIET.into())
@@ -206,7 +214,7 @@ pub(crate) fn run_check(
         .spawn(f)
         .unwrap();
     match thread.join() {
-        Ok(Ok(s)) => Outcome::Committed(s.encode()),
+        Ok(Ok(bytes)) => Outcome::Committed(bytes),
         Ok(Err(e)) => Outcome::Refused(e),
         Err(panic) => Outcome::Panicked(
             panic
@@ -411,20 +419,25 @@ fn cases(a: &Analysis, large: bool) -> Vec<(GuestRequest, PublicWitness)> {
     out
 }
 
-/// The same input as a split into one leaf: every private declaration established, none
-/// assumed; then the aggregator over that one leaf.
+/// The witness of a split into one leaf: every private declaration established, none assumed.
+fn one_leaf_witness(witness: &PublicWitness) -> LeafWitness {
+    LeafWitness {
+        leaf_count: witness.leaf_count,
+        public: witness.public.clone(),
+        assumed: Vec::new(),
+        established: witness.private.clone(),
+    }
+}
+
+const LEAF_SALT: [u8; 32] = [9; 32];
+
+/// The same input as a split into one leaf; then the aggregator over that one leaf.
 fn one_leaf(
     request: &GuestRequest,
     export_bin: &[u8],
     witness: &PublicWitness,
 ) -> Result<PublicStatement, Error> {
-    let witness = crate::LeafWitness {
-        leaf_count: witness.leaf_count,
-        public: witness.public.clone(),
-        assumed: Vec::new(),
-        established: witness.private.clone(),
-    };
-    let leaf = crate::check_leaf(request, export_bin, &witness, &[9; 32])?;
+    let leaf = crate::check_leaf(request, export_bin, &one_leaf_witness(witness), &LEAF_SALT)?;
     let programs = [crate::LeafProgram {
         leaf_id: [1; 8],
         checker_id: crate::checker_id_split(),
@@ -526,13 +539,34 @@ fn compare_on(path: &std::path::Path) -> [usize; 5] {
         let (r2, b2, w2) = (req.clone(), bin.clone(), w.clone());
         let (r3, b3, w3) = (req.clone(), bin.clone(), w.clone());
         let (r4, b4, w4) = (req.clone(), bin.clone(), w.clone());
+        let (r5, b5, w5) = (req.clone(), bin.clone(), w.clone());
+        let (r6, b6, w6) = (req.clone(), bin.clone(), w.clone());
+        let (r7, b7, w7) = (req.clone(), bin.clone(), w.clone());
         // The check in steps, with a checked theorem left a theorem, is the old check.
         let old = run_check(move || check_export_binary_reference(&req, &bin, &w));
         let steps = run_check(move || crate::checker::check_unsplit(&r2, &b2, &w2, false, |_| {}));
         assert_eq!(old, steps, "{name}");
-        // So is the default guest's check, which does not seal.
-        let guest = run_check(move || crate::check_export_binary(&r3, &b3, &w3));
-        assert_eq!(old, guest, "{name}");
+        // So is the check of a decoded witness.
+        let decoded = run_check(move || crate::check_export_binary(&r3, &b3, &w3));
+        assert_eq!(old, decoded, "{name}");
+        // So is the check the default guest calls, which reads the witness as bytes.
+        let guest = run_check(move || {
+            let (ef, format) = parse_export_binary(&b5)?;
+            crate::check_parsed_export_raw_witness(&r5, ef, &format, crate::encode_witness(&w5))
+        });
+        assert_eq!(old, guest, "{name}: the single-run guest's check");
+        // The check the leaf guest calls does what `check_leaf` does.
+        let (w6, w7) = (one_leaf_witness(&w6), one_leaf_witness(&w7));
+        let decoded = run_to_bytes(move || {
+            crate::check_leaf(&r6, &b6, &w6, &LEAF_SALT).map(|leaf| leaf.record.encode().to_vec())
+        });
+        let guest = run_to_bytes(move || {
+            let (ef, format) = parse_export_binary(&b7)?;
+            let witness = crate::encode_leaf_witness(&w7);
+            crate::check_parsed_leaf_raw_witness(&r7, ef, &format, witness, &LEAF_SALT)
+                .map(|record| record.encode().to_vec())
+        });
+        assert_eq!(decoded, guest, "{name}: the leaf guest's check");
         // One leaf seals a checked theorem. That changes the verdict on a proof that unfolds
         // a private theorem's proof, in the two known ways, and on nothing else: every other
         // case ends as the single check did.
@@ -586,9 +620,9 @@ fn compare_on(path: &std::path::Path) -> [usize; 5] {
     counts
 }
 
-/// The division into steps changed nothing the check does, the default guest's check does the
-/// same, and sealing in a leaf changes the verdict only on the fixtures made to show it
-/// ([`SEALING_CHANGES`]).
+/// The division into steps changed nothing the check does, the checks the guests call do the
+/// same on the witness as bytes, and sealing in a leaf changes the verdict only on the fixtures
+/// made to show it ([`SEALING_CHANGES`]).
 #[test]
 fn the_check_in_steps_does_what_the_check_did() {
     let files = fixture_exports();

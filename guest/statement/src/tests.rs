@@ -1630,3 +1630,198 @@ fn aggregate_raw_matches_decode_and_aggregate_on_valid_and_invalid_inputs() {
     empty_est.leaves[0].established.clear();
     check_parity(&programs, &empty_est.encode());
 }
+
+/// The Merkle checks the guests call, which read a proof from the witness bytes, against the
+/// checks of a decoded proof.
+mod raw_merkle {
+    use super::*;
+    use crate::merkle::{
+        verify_membership, verify_membership_raw, verify_non_membership_raw_cached, NeighborCache,
+        NeighborProof, NonMembershipProof, RawNeighbor, MAX_LEAVES,
+    };
+
+    /// A tree of `n` leaves whose keys are the bytes 1, 3, 5, ...: the even bytes are absent.
+    fn odd_tree(n: u8) -> PublicEnvTree {
+        let leaf = |i: u8| EnvLeaf {
+            name: i.to_string(),
+            key: vec![2 * i + 1],
+            digest: [i; 32],
+            axioms_ok: !i.is_multiple_of(3),
+        };
+        PublicEnvTree::new((0..n).map(leaf).collect()).unwrap()
+    }
+
+    /// The claimed leaf counts: the tree's own, its neighbours, and counts no tree has.
+    fn leaf_counts(n: u64) -> impl Iterator<Item = u64> {
+        let mut counts = vec![
+            n,
+            n + 1,
+            n.wrapping_sub(1),
+            0,
+            1,
+            16,
+            MAX_LEAVES + 1,
+            u64::MAX,
+        ];
+        counts.sort();
+        counts.dedup();
+        counts.into_iter()
+    }
+
+    /// A neighbour as the witness holds it, with its bytes there after the presence flag.
+    struct Neighbor {
+        decoded: NeighborProof,
+        bytes: Vec<u8>,
+    }
+
+    impl Neighbor {
+        fn new(decoded: NeighborProof) -> Self {
+            let mut bytes = Vec::new();
+            crate::wire::neighbor(&mut bytes, &Some(decoded.clone()));
+            bytes.remove(0);
+            Self { decoded, bytes }
+        }
+
+        fn raw(&self) -> (RawNeighbor<'_>, &[u8]) {
+            let siblings_count = self.decoded.proof.siblings.len();
+            let siblings = self.bytes.len() - 32 * siblings_count;
+            let raw = RawNeighbor {
+                key: &self.decoded.key,
+                digest: &self.decoded.digest,
+                axioms_ok: self.decoded.axioms_ok,
+                index: self.decoded.proof.index,
+                siblings_count,
+                siblings_bytes: &self.bytes[siblings..],
+            };
+            (raw, &self.bytes)
+        }
+    }
+
+    /// No neighbour, and every leaf of the tree as one: as it is, and with one part changed.
+    fn neighbors(tree: &PublicEnvTree) -> Vec<Option<Neighbor>> {
+        let mut out = vec![None];
+        for leaf in tree.leaves() {
+            let honest = NeighborProof {
+                key: leaf.key.clone(),
+                digest: leaf.digest,
+                axioms_ok: leaf.axioms_ok,
+                proof: tree.membership(&leaf.key).unwrap(),
+            };
+            let mut with = |change: &dyn Fn(&mut NeighborProof)| {
+                let mut changed = honest.clone();
+                change(&mut changed);
+                out.push(Some(Neighbor::new(changed)));
+            };
+            with(&|_| {});
+            for bit in 0..4 {
+                with(&|n| n.proof.index ^= 1 << bit);
+            }
+            with(&|n| n.key[0] -= 1);
+            with(&|n| n.key.push(0));
+            with(&|n| n.digest[31] ^= 1);
+            with(&|n| n.axioms_ok = !n.axioms_ok);
+            with(&|n| n.proof.siblings.push([0; 32]));
+            with(&|n| {
+                n.proof.siblings.pop();
+            });
+            with(&|n| {
+                if let Some(sibling) = n.proof.siblings.last_mut() {
+                    sibling[0] ^= 1;
+                }
+            });
+        }
+        out
+    }
+
+    /// Every pair of neighbours, honest or changed or absent, for every key and leaf count. The
+    /// check of the bytes, with an empty cache and with the cache all the proofs before it went
+    /// through, accepts what the check of the decoded proof accepts: a proof under the tree's
+    /// own leaf count, for a key the tree does not hold, and one for each such key.
+    #[test]
+    fn non_membership_from_bytes_is_the_decoded_check() {
+        for n in 0..=5u8 {
+            let tree = odd_tree(n);
+            let root = tree.root();
+            let neighbors = neighbors(&tree);
+            let pairs = || {
+                neighbors
+                    .iter()
+                    .flat_map(|l| neighbors.iter().map(move |r| (l, r)))
+            };
+            let mut proved = std::collections::BTreeSet::new();
+            for leaf_count in leaf_counts(n.into()) {
+                let mut cache = NeighborCache::new();
+                for (left, right) in pairs() {
+                    let decoded = NonMembershipProof {
+                        left: left.as_ref().map(|n| n.decoded.clone()),
+                        right: right.as_ref().map(|n| n.decoded.clone()),
+                    };
+                    let left = left.as_ref().map(Neighbor::raw);
+                    let right = right.as_ref().map(Neighbor::raw);
+                    for key in (0..=2 * n).map(|key| [key]) {
+                        let want = verify_non_membership(&root, leaf_count, &key, &decoded);
+                        for cache in [&mut NeighborCache::new(), &mut cache] {
+                            let raw = verify_non_membership_raw_cached(
+                                &root, leaf_count, &key, left, right, cache,
+                            );
+                            assert_eq!(raw, want);
+                        }
+                        if want {
+                            assert_eq!(leaf_count, u64::from(n));
+                            proved.insert(key[0]);
+                        }
+                    }
+                }
+            }
+            assert!(proved.into_iter().eq((0..=2 * n).step_by(2)));
+        }
+    }
+
+    /// The path of every leaf under every claimed index, leaf count and axiom flag, and with a
+    /// sibling more or less: the check of the bytes and the check of the decoded path accept the
+    /// leaf's own path under its own index, flag and leaf count, and nothing else.
+    #[test]
+    fn membership_from_bytes_is_the_decoded_check() {
+        for n in 1..=9u8 {
+            let tree = odd_tree(n);
+            for (at, leaf) in tree.leaves().iter().enumerate() {
+                let honest = tree.membership(&leaf.key).unwrap();
+                let (mut longer, mut shorter) = (honest.clone(), honest.clone());
+                longer.siblings.push([0; 32]);
+                shorter.siblings.pop();
+                for (leaf_count, index, axioms_ok) in leaf_counts(n.into())
+                    .flat_map(|c| (0..20).flat_map(move |i| [(c, i, true), (c, i, false)]))
+                {
+                    for path in [&honest, &longer, &shorter] {
+                        let mut path = path.clone();
+                        path.index = index;
+                        let raw = verify_membership_raw(
+                            &tree.root(),
+                            leaf_count,
+                            &leaf.key,
+                            &leaf.digest,
+                            axioms_ok,
+                            index,
+                            path.siblings.len(),
+                            &path.siblings.concat(),
+                        );
+                        let decoded = verify_membership(
+                            &tree.root(),
+                            leaf_count,
+                            &leaf.key,
+                            &leaf.digest,
+                            axioms_ok,
+                            &path,
+                        );
+                        assert_eq!(raw, decoded);
+                        let own = leaf_count == u64::from(n)
+                            && index == at as u64
+                            && axioms_ok == leaf.axioms_ok
+                            && path.siblings == honest.siblings;
+                        assert_eq!(raw, own);
+                    }
+                }
+            }
+        }
+    }
+}

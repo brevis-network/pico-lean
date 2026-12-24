@@ -22,9 +22,11 @@ split-work/
 split-prove-work/
 
 # Lean exports are generated (tests/scripts/gen_exports.sh); only the upstream regression inputs,
-# the second checker's fixtures and the fixtures of the split tests are tracked
+# the second checker's fixtures, the fixtures of the split tests and the hand-written exports are
+# tracked
 *.ndjson
 !/guest/statement/tests/upstream/*.ndjson
 !/guest/conron/tests/fixtures/*.ndjson
 !/guest/statement/tests/split/*.ndjson
+!/guest/statement/tests/raw/*.ndjson
 SHA256SUMS
