@@ -554,18 +554,14 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                     !a.execute_only,
                     wrap.as_ref().map(wrap::Plan::system),
                 );
-                // The rows are estimated with the default guest's figures. The guest with both
-                // checkers does more work on the same proof, so for it they are a lower bound.
-                let band = rows::NANODA_GUEST.estimate(
-                    predicted_cycles(&estimate, export_bytes),
-                    estimate.heap_peak,
-                    chunk_log2,
-                );
+                let band = band_of(a.checker, &estimate, export_bytes, chunk_log2);
                 #[cfg(feature = "test-faults")]
                 let band = crate::witness::faults::one_run_band(&a.faults)?.unwrap_or(band);
                 // Counted for the chunk size and the memory tier the run would be proved with.
                 let tier = planning_tier();
-                let rows = OneRunRows::settle(band, choice_limit, || {
+                // Where a split is excluded nothing is refused on an estimate: the count
+                // decides there even when the low end of the band is over the limit.
+                let rows = OneRunRows::settle(band, choice_limit, one_run_only.is_none(), || {
                     let log = private.join(onerun::LOG);
                     eprintln!("{}", counting(band, choice_limit, chunk_log2, tier, &log));
                     let run = onerun::Run {
@@ -575,10 +571,14 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                         tier,
                     };
                     let count = emulator.count(&run, choice_limit)?;
-                    let figures = count.counted;
+                    let figures = (count.counted, count.complete);
                     counted = Some(count);
                     Ok(figures)
                 })?;
+                // Kept only as the run that will be proved or was the dry run.
+                if !rows.fits(choice_limit) {
+                    counted = None;
+                }
                 let said = rows.said(band, choice_limit);
                 match one_run_only {
                     None => {
@@ -603,7 +603,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                         }
                     }
                 }
-                if counted.is_none() {
+                if rows == OneRunRows::WithinByEstimate {
                     uncounted = said;
                 }
             }
@@ -838,6 +838,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                     crate::leaf::tier_gb(counted),
                     crate::leaf::tier_gb(proving)
                 );
+                // Stopped once over the limit: its figure is then over it, and refused below.
                 emulator.count(&run, choice_limit)?.counted
             }
             Err(other) => bail!("{other}. Nothing was proved"),
@@ -845,11 +846,10 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         ensure!(
             held.rows <= choice_limit,
             "one run does not hold this proof on this machine's cards: counted for the {gb} \
-             GB tier it takes {} units of global rows, {} of the limit of one proof. Set \
-             PICO_GPU_MEM={gb}gb and run again, so that the choice is made for these cards. \
-             Nothing was proved",
+             GB tier, its global rows come to {} units or more, over the {choice_limit} units \
+             one proof holds. Set PICO_GPU_MEM={gb}gb and run again, so that the choice is \
+             made for these cards. Nothing was proved",
             held.rows,
-            rows::percent(held.rows, choice_limit),
             gb = crate::leaf::tier_gb(held.tier)
         );
     }
@@ -1356,29 +1356,41 @@ enum OneRunRows {
     /// Even the high end of the estimate is within the limit less the margin a leaf is filled
     /// to: one run holds the proof. Not counted.
     WithinByEstimate,
-    /// Even the low end of the estimate is over the limit: one run does not hold the proof.
-    /// Not counted.
+    /// Even the low end of the estimate is over the limit: taken as over, without a count, where
+    /// the proof can be made in several parts instead. A split that was not needed costs time;
+    /// it refuses nothing.
     OverByEstimate,
-    /// Neither end decides: the count of the run in the emulator.
+    /// The estimate does not decide: the count of the run in the emulator, to the run's end.
     Counted(crate::leaf::Counted),
+    /// The same for a run whose count passed the limit and was stopped there: what was counted
+    /// until then.
+    Stopped(crate::leaf::Counted),
 }
 
 impl OneRunRows {
-    /// The case `band` stands in against `limit`; `count` runs the guest in the emulator, and
-    /// is called in the middle case alone.
+    /// The case `band` stands in against `limit`. `count` runs the guest in the emulator and
+    /// says whether the run went to its end; it is called where the estimate does not decide.
+    ///
+    /// `splittable`: whether the proof can be made in several parts instead. Where it cannot
+    /// (`--split never`, `--checker both`), a band whose low end is over the limit is counted
+    /// too: nothing is refused on an estimate.
     fn settle(
         band: rows::Estimate,
         limit: u64,
-        count: impl FnOnce() -> Result<crate::leaf::Counted>,
+        splittable: bool,
+        count: impl FnOnce() -> Result<(crate::leaf::Counted, bool)>,
     ) -> Result<Self> {
         // The high end is held to the limit less the margin, the low end to the limit itself.
         let fill = crate::cutter::less_margin(limit, crate::cutter::ROW_MARGIN_PERCENT);
-        Ok(if band.outlook(limit) == rows::Outlook::Over {
-            Self::OverByEstimate
-        } else if band.outlook(fill) == rows::Outlook::Fits {
+        Ok(if band.outlook(fill) == rows::Outlook::Fits {
             Self::WithinByEstimate
+        } else if splittable && band.outlook(limit) == rows::Outlook::Over {
+            Self::OverByEstimate
         } else {
-            Self::Counted(count()?)
+            match count()? {
+                (counted, true) => Self::Counted(counted),
+                (counted, false) => Self::Stopped(counted),
+            }
         })
     }
 
@@ -1386,7 +1398,7 @@ impl OneRunRows {
     fn fits(&self, limit: u64) -> bool {
         match self {
             Self::WithinByEstimate => true,
-            Self::OverByEstimate => false,
+            Self::OverByEstimate | Self::Stopped(_) => false,
             Self::Counted(counted) => counted.rows <= limit,
         }
     }
@@ -1405,13 +1417,46 @@ impl OneRunRows {
                  of one proof ({estimate} of the limit)"
             ),
             Self::Counted(counted) => format!(
-                "the estimate of one run's global rows could not tell ({estimate} of the \
+                "the estimate of one run's global rows does not decide ({estimate} of the \
                  limit), and its count in the emulator is {} units, {} of the {limit} units \
                  one proof holds",
                 counted.rows,
                 rows::percent(counted.rows, limit)
             ),
+            Self::Stopped(counted) => format!(
+                "the estimate of one run's global rows does not decide ({estimate} of the \
+                 limit), and its count in the emulator passed the {limit} units one proof \
+                 holds: {} units after {} chunk(s), where the count was stopped",
+                counted.rows, counted.chunks
+            ),
         }
+    }
+}
+
+/// How many times the default guest's global rows the guest of `--checker both` is allowed, on
+/// both ends of the band. A placeholder until that guest's runs are measured: it runs con-ron
+/// and then the whole check of the default guest, about twice the work, and no band is fitted
+/// for it yet. Safely high, so that a run of it anywhere near the limit is counted.
+const SECOND_GUEST_ROWS_FACTOR: u64 = 3;
+
+/// The band of the estimate of the global rows of one run of the guest of `checker`.
+fn band_of(
+    checker: Checker,
+    estimate: &precheck::Estimate,
+    export_bytes: u64,
+    chunk_log2: u8,
+) -> rows::Estimate {
+    let band = rows::NANODA_GUEST.estimate(
+        predicted_cycles(estimate, export_bytes),
+        estimate.heap_peak,
+        chunk_log2,
+    );
+    match checker {
+        Checker::Nanoda => band,
+        Checker::Both => rows::Estimate {
+            low: band.low * SECOND_GUEST_ROWS_FACTOR,
+            high: band.high * SECOND_GUEST_ROWS_FACTOR,
+        },
     }
 }
 
@@ -1424,7 +1469,7 @@ fn choice_line(rows: &OneRunRows, band: rows::Estimate, limit: u64, heap: &str) 
         "several parts"
     };
     let by = match rows {
-        OneRunRows::Counted(_) => "by count",
+        OneRunRows::Counted(_) | OneRunRows::Stopped(_) => "by count",
         _ => "on the estimate",
     };
     format!("choice: {choice}, {by}: {}; {heap}", rows.said(band, limit))
@@ -1439,10 +1484,11 @@ fn counting(
     log: &Path,
 ) -> String {
     format!(
-        "the estimate cannot tell whether one run holds this proof's global rows ({} of the \
-         limit of one proof): running the guest once in the emulator to count them, at chunks \
-         of 2^{chunk_log2} instructions for GPU cards of the {} GB tier. Counting takes several \
-         times as long as a dry run; the guest's output goes to {} (private)",
+        "the estimate does not decide whether one run holds this proof's global rows ({} of \
+         the limit of one proof): running the guest once in the emulator to count them, at \
+         chunks of 2^{chunk_log2} instructions for GPU cards of the {} GB tier. Counting takes \
+         several times as long as a dry run, and stops once the count has passed the limit; \
+         the guest's output goes to {} (private)",
         band.of_limit(limit),
         crate::leaf::tier_gb(tier),
         log.display()
@@ -1641,7 +1687,7 @@ mod tests {
     /// between the count, which alone is called for there.
     #[test]
     fn the_estimate_decides_at_either_end_and_the_count_in_between() {
-        use super::OneRunRows::{self, Counted, OverByEstimate, WithinByEstimate};
+        use super::OneRunRows::{self, Counted, OverByEstimate, Stopped, WithinByEstimate};
         use crate::{cutter, leaf, rows::Estimate};
         let limit = 100_000;
         let fill = cutter::less_margin(limit, cutter::ROW_MARGIN_PERCENT);
@@ -1652,16 +1698,18 @@ mod tests {
             rows,
             tier: super::GpuMemoryTier::Tier32GB,
         };
-        // The count is taken in the middle case, and nowhere else.
-        let settle = |low, high, rows: u64| {
+        // For a proof that can be made in several parts instead, the count is taken in the
+        // middle case and nowhere else.
+        let settle_for = |splittable, low, high, rows: u64, complete| {
             let mut calls = 0;
-            let case = OneRunRows::settle(Estimate { low, high }, limit, || {
+            let case = OneRunRows::settle(Estimate { low, high }, limit, splittable, || {
                 calls += 1;
-                Ok(counted(rows))
+                Ok((counted(rows), complete))
             })
             .unwrap();
             (case, calls)
         };
+        let settle = |low, high, rows| settle_for(true, low, high, rows, true);
         // The high end: within the limit less the margin up to it, counted from one unit over.
         assert_eq!(settle(10, fill, 1), (WithinByEstimate, 0));
         assert_eq!(settle(10, fill + 1, 1), (Counted(counted(1)), 1));
@@ -1670,11 +1718,32 @@ mod tests {
         // The low end: counted up to the limit, over from one unit more.
         assert_eq!(settle(limit, limit * 3, 1), (Counted(counted(1)), 1));
         assert_eq!(settle(limit + 1, limit * 3, 1), (OverByEstimate, 0));
+        // Where a split is excluded (`--split never`, `--checker both`), the first two cases
+        // are the same, and a low end over the limit is counted too: no estimate refuses.
+        assert_eq!(settle_for(false, 10, fill, 1, true), (WithinByEstimate, 0));
+        assert_eq!(
+            settle_for(false, 10, fill + 1, 1, true),
+            (Counted(counted(1)), 1)
+        );
+        assert_eq!(
+            settle_for(false, limit + 1, limit * 3, 7, true),
+            (Counted(counted(7)), 1)
+        );
+        // A count that was stopped over the limit is told apart from one that ended.
+        assert_eq!(
+            settle_for(false, limit + 1, limit * 3, limit + 9, false),
+            (Stopped(counted(limit + 9)), 1)
+        );
+        assert_eq!(
+            settle_for(true, 10, limit, limit + 9, false),
+            (Stopped(counted(limit + 9)), 1)
+        );
         // What each case comes to, and the count on both sides of the limit.
         assert!(WithinByEstimate.fits(limit));
         assert!(!OverByEstimate.fits(limit));
         assert!(Counted(counted(limit)).fits(limit));
         assert!(!Counted(counted(limit + 1)).fits(limit));
+        assert!(!Stopped(counted(limit + 1)).fits(limit));
         // A count that fails is the run's failure: no case is made up for it.
         let failed = OneRunRows::settle(
             Estimate {
@@ -1682,6 +1751,7 @@ mod tests {
                 high: limit,
             },
             limit,
+            true,
             || anyhow::bail!("the guest did not accept its input"),
         );
         assert!(failed.is_err());
@@ -1712,7 +1782,7 @@ mod tests {
     /// and the figures, with the exact count where the run was counted.
     #[test]
     fn the_choice_is_stated_with_its_case_and_its_figures() {
-        use super::OneRunRows::{Counted, OverByEstimate, WithinByEstimate};
+        use super::OneRunRows::{Counted, OverByEstimate, Stopped, WithinByEstimate};
         use crate::rows::Estimate;
         let band = Estimate {
             low: 400,
@@ -1720,14 +1790,25 @@ mod tests {
         };
         let heap = "guest heap 5 of 1909 MiB";
         let line = |rows, limit| super::choice_line(&rows, band, limit, heap);
-        let counted = |rows| {
-            Counted(crate::leaf::Counted {
-                cycles: 7,
-                chunks: 1,
-                rows,
-                tier: super::GpuMemoryTier::Tier32GB,
-            })
+        let figures = |rows| crate::leaf::Counted {
+            cycles: 7,
+            chunks: 2,
+            rows,
+            tier: super::GpuMemoryTier::Tier32GB,
         };
+        let counted = |rows| Counted(figures(rows));
+        let stopped = line(Stopped(figures(1300)), 1000);
+        assert!(
+            stopped.starts_with("choice: several parts, by count: "),
+            "{stopped}"
+        );
+        assert!(
+            stopped.contains(
+                "its count in the emulator passed the 1000 units one proof holds: 1300 units \
+                 after 2 chunk(s), where the count was stopped"
+            ),
+            "{stopped}"
+        );
         let within = line(WithinByEstimate, 2000);
         assert!(
             within.starts_with("choice: one run, on the estimate: even the high end"),
@@ -1758,9 +1839,38 @@ mod tests {
             "{does_not}"
         );
         assert!(
-            does_not.contains("could not tell (40.0% to 190% of the limit)")
+            does_not.contains("does not decide (40.0% to 190% of the limit)")
                 && does_not.contains("is 1001 units, 100% of the 1000 units one proof holds"),
             "{does_not}"
+        );
+    }
+
+    /// The guest of `--checker both` does about twice the work of the default guest, and has no
+    /// band of its own yet: its band is the default guest's times a factor that is safely over
+    /// that, on both ends, so that a run of it near the limit is counted and not passed on an
+    /// estimate that is not its own.
+    #[test]
+    fn the_second_guest_is_allowed_a_multiple_of_the_default_guests_rows() {
+        use crate::{checker::Checker, precheck::Estimate};
+        let estimate = Estimate {
+            heap_peak: 5 << 20,
+            bytes: 1_000_000_000,
+            ..Estimate::default()
+        };
+        let band = |checker| super::band_of(checker, &estimate, 1 << 20, 23);
+        let (one, both) = (band(Checker::Nanoda), band(Checker::Both));
+        assert!(one.low > 0 && one.low < one.high);
+        let factor = super::SECOND_GUEST_ROWS_FACTOR;
+        assert!(
+            factor > 2,
+            "twice the work is what the guest is known to do"
+        );
+        assert_eq!((both.low, both.high), (one.low * factor, one.high * factor));
+        // The default guest's band is the row module's, unchanged.
+        let cycles = super::predicted_cycles(&estimate, 1 << 20);
+        assert_eq!(
+            one,
+            crate::rows::NANODA_GUEST.estimate(cycles, estimate.heap_peak, 23)
         );
     }
 
