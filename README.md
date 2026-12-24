@@ -857,12 +857,12 @@ wrapped under the old keys does not verify under the new `vk`, nor the other way
 setup is deterministic, the verifier can make it: run one `--plonk --setup` proof (of `quick`,
 say) from their own SRS directory and use the `vk` it writes. For the pinned Pico's whitelist
 and the Ignition SRS, the three key files have these SHA-256, which `manifest.json` records
-(with `circuit_sha256` `85e705d7104e0064c945685515418b8e832bee10fb07d3889b689d950326a303`):
+(with `circuit_sha256` `01902e66194c3263ad536a28ea71b232c1259b9bd234691e44676ae23efea451`):
 
 ```
-vk   8f56c1a9cf5fd2274bde19f3988be9702ac69d31157e4f1d35030502a109c361
-pk   b4a432efc19208d685bf939d1c2c1af54b12b41ee6c2b35e71a419e4acab56d4
-ccs  e018b9650e58d9471a33c7685a5f7f970d280afbc700bd517c6dddee2d6ed9d6
+vk   a4b6057c0893effb143962869da3941dcf0d1c4a781d66a1fb7b3b1037728bdc
+pk   517113b2b1324909937764511f81dae02dbccd2f645ae55b8a4b625071e768f7
+ccs  0e70045852094f8418e347bae2fcbb84d879ef81fb46bf86d8fc1c98e650a67c
 ```
 
 A key directory taken from someone else is held to these, or made again. Keep `--vkey` (the
