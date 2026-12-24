@@ -391,13 +391,15 @@ Other commands:
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
 | `pico-lean plonk-srs DIR [--unsafe-test]` | gnark's progress, while it makes the SRS directory a PLONK `--setup` reads |
 
-The prover has two more, for a proof made in several parts (see
-[Proofs too large for one run](docs/large-proofs.md#proofs-too-large-for-one-run)):
+The prover has three more: two for a proof made in several parts (see
+[Proofs too large for one run](docs/large-proofs.md#proofs-too-large-for-one-run)), and one
+for a proof that `prove` refused (see [When `prove` stops](PROVING.md#6-when-prove-stops)):
 
 | Command | Does |
 |---|---|
 | `pico-lean prove-leaf out [--leaf N]... [--execute-only]` | proves, or only counts, the stored leaves |
 | `pico-lean aggregate out [--groth16 \| --plonk] [--keys DIR]` | makes the proof over the stored leaf proofs |
+| `pico-lean prompt out` | prints the prompt for a coding agent that the last refused `prove` wrote to `out/private/agent-prompt.txt`; private, like that directory |
 
 ## Security and limitations
 
