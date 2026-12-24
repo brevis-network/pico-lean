@@ -18,10 +18,6 @@ mod pretty;
 mod profile;
 mod prove;
 mod public;
-// The whole file of the precheck's estimate and count of the global rows, which is a change of
-// its own: what this build does not call yet (the count a proof publishes, the note for a
-// refusal) is called where that change lands.
-#[allow(dead_code)]
 mod rows;
 mod safety;
 mod split;
