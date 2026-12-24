@@ -38,7 +38,6 @@ use pico_vm::{
     },
     configs::stark_config::KoalaBearPoseidon2,
     emulator::{
-        opts::{EmulatorOpts, ReplayWorkers, SnapshotMainMode},
         recursion::public_values::RECURSION_PUBLIC_VALUES_COL_MAP,
         riscv::{public_values::PublicValues, record::EmulationRecord},
         stdin::EmulatorStdin,
@@ -60,7 +59,7 @@ use pico_vm::{
         recursion_params_with_128_bits_security,
     },
     primitives::{
-        consts::{DIGEST_SIZE, MAX_LOG_NUMBER_OF_CHUNKS, RISCV_NUM_PVS},
+        consts::{DIGEST_SIZE, RISCV_NUM_PVS},
         hash_deferred_proof,
     },
 };
@@ -253,12 +252,13 @@ fn run(input: &Input<'_>, stage: &mut dyn FnMut(&'static str, String)) -> Result
     for element in input.stdin {
         stdin.write_slice(element);
     }
-    // SDK (`emulate_program`): every option stated, the ladder fit on as in whitelist mode, and
-    // every record's digests made final.
+    // SDK (`emulate_program`): the emulator options of a whitelist-mode prover, which the crate
+    // keeps in one place and holds to the SDK's with a test (`rows::emulator_opts`), and every
+    // record's digests made final.
     let mut emulated = riscv::emulate_with_opts(
         Arc::clone(&program),
         &stdin.finalize(),
-        emulator_opts(input.chunk_size),
+        crate::rows::emulator_opts(input.chunk_size),
     )
     .map_err(|e| anyhow!("the guest did not run to a successful halt: {e}"))?;
     backfill_final_digests(&mut emulated.records);
@@ -474,21 +474,6 @@ fn ensure_listed<'a>(
         }
     }
     Ok(())
-}
-
-/// SDK `emulator_opts(chunk_size).with_ladder_fit(true)`: every option stated, so that no
-/// environment variable decides one.
-fn emulator_opts(chunk_size: u32) -> EmulatorOpts {
-    EmulatorOpts {
-        chunk_size,
-        chunk_batch_size: 1,
-        max_cycles: Some(u64::from(chunk_size) * (2u64 << MAX_LOG_NUMBER_OF_CHUNKS)),
-        cycle_tracker: false,
-        cost_estimator: false,
-        snapshot_main: SnapshotMainMode::Interpreter,
-        replay_workers: ReplayWorkers::Interpreter,
-        ladder_fit: true,
-    }
 }
 
 /// SDK `binding::backfill_final_digests`: the halt's two digests in every record that has them.
