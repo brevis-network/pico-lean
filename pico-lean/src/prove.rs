@@ -495,6 +495,20 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             );
         }
         let (reason, warning) = split_decision(mode, too_large);
+        if mode == SplitMode::Auto {
+            let export_bytes = elements[2].len() as u64;
+            eprintln!(
+                "{}",
+                choice_line(
+                    &outcome,
+                    heap,
+                    export_bytes,
+                    chunk_log2,
+                    rows::LIMIT,
+                    reason
+                )
+            );
+        }
         split_reason = reason;
         if let Some(warning) = warning {
             eprintln!("{warning}");
@@ -1227,6 +1241,44 @@ fn one_run_or_nothing(
     Ok(estimate)
 }
 
+/// The line that states what `auto` chose, why, and the figures the choice rests on: the heap
+/// of the check against the guest's, and the band of the estimate of the global rows against
+/// the limit of one proof.
+fn choice_line(
+    outcome: &precheck::Outcome,
+    heap: u64,
+    export_bytes: u64,
+    chunk_log2: u8,
+    row_limit: u64,
+    reason: Option<&str>,
+) -> String {
+    let figures = match outcome {
+        precheck::Outcome::OutOfHeap => format!(
+            "the check takes more than the {} MiB of the guest's heap",
+            heap >> 20
+        ),
+        precheck::Outcome::Passed(e) => {
+            let band = rows::NANODA_GUEST.estimate(
+                predicted_cycles(e, export_bytes),
+                e.heap_peak,
+                chunk_log2,
+            );
+            format!(
+                "guest heap {} of {} MiB; global rows estimated at {} to {} of the limit of one \
+                 proof",
+                e.heap_peak.div_ceil(1 << 20),
+                heap >> 20,
+                rows::percent(band.low, row_limit),
+                rows::percent(band.high, row_limit)
+            )
+        }
+    };
+    match reason {
+        None => format!("choice: one run ({figures})"),
+        Some(reason) => format!("choice: several parts, because {reason} ({figures})"),
+    }
+}
+
 /// Under `--split auto`: why the proof is checked in several parts, or `None` when one run of
 /// the guest fits: the check stays within the guest's heap, and even the high end of the
 /// estimate of its global rows is within the limit of one proof.
@@ -1432,6 +1484,40 @@ mod tests {
             assert!(!refusal.contains("--split auto"), "{refusal}");
             assert!(refusal.contains("no leaf program"), "{refusal}");
         }
+    }
+
+    /// The choice is stated in one line, with its reason and the figures it rests on.
+    #[test]
+    fn the_choice_is_stated_with_its_figures() {
+        use crate::precheck::{Estimate, Outcome};
+        let passed = Outcome::Passed(Estimate {
+            heap_peak: 5 << 20,
+            bytes: 1_000_000_000,
+            ..Estimate::default()
+        });
+        let limit = crate::rows::LIMIT;
+        let one = super::choice_line(&passed, 1909 << 20, 0, 23, limit, None);
+        assert!(
+            one.starts_with("choice: one run (guest heap 5 of 1909 MiB; "),
+            "{one}"
+        );
+        assert!(
+            one.contains("% to ") && one.ends_with("of the limit of one proof)"),
+            "{one}"
+        );
+        let reason = "the global rows of one run may not fit one proof";
+        let parts = super::choice_line(&passed, 1909 << 20, 0, 23, limit, Some(reason));
+        assert!(
+            parts.starts_with("choice: several parts, because the global rows"),
+            "{parts}"
+        );
+        assert!(parts.contains("guest heap 5 of 1909 MiB"), "{parts}");
+        let heap = "one run would not fit the guest's heap";
+        let over = super::choice_line(&Outcome::OutOfHeap, 1909 << 20, 0, 23, limit, Some(heap));
+        assert!(
+            over.contains("more than the 1909 MiB of the guest's heap"),
+            "{over}"
+        );
     }
 
     /// The budgets of a leaf are refused where no leaf is made: with `--split never` and with
