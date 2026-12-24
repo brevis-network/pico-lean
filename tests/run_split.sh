@@ -385,12 +385,16 @@ if with SP27 stored; then
   record SP27 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 fi
 
-# SP28: `aggregate` has no --gpu and no --emulation-workers.
+# SP28: `aggregate` takes --gpu, as `prove` does, and has no --emulation-workers. On the stored
+# dry run --gpu gets as far as the build (without `cuda`) or the leaf proofs, which are missing.
 if with SP28 stored; then
-  "$PL" aggregate "$W/SP2/out" --gpu >/dev/null 2>&1; r1=$?
+  D=$W/SP28; rm -rf "$D"; mkdir -p "$D"
+  "$PL" aggregate "$W/SP2/out" --gpu >/dev/null 2>"$D/stderr"; r1=$?
   "$PL" aggregate "$W/SP2/out" --emulation-workers 2 >/dev/null 2>&1; r2=$?
-  ok=0; [[ $r1 == 2 && $r2 == 2 ]] && ok=1
-  record SP28 $ok "aggregate --gpu rc=$r1, --emulation-workers rc=$r2"
+  ok=0
+  [[ $r1 == 1 && $r2 == 2 ]] &&
+    grep -Eq -- '--gpu needs a pico-lean built with|has no proof yet' "$D/stderr" && ok=1
+  record SP28 $ok "aggregate --gpu rc=$r1 ($(grep -E '^error' "$D/stderr" | cut -c1-60)), --emulation-workers rc=$r2"
 fi
 
 # SP29: a repeated `prove` over the leaf proofs of an earlier

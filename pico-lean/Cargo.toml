@@ -11,10 +11,9 @@ name = "pico-lean"
 path = "src/main.rs"
 
 [dependencies]
-# Before the Pico revision below is raised: the aggregator's proof is assembled from pico-vm's
-# machines in src/aggtree.rs, and no `cargo test` runs that tree. Run tests/run_split_prove.sh,
-# which does, with real proofs. What waits for the SDK to prove a run with sub-proofs itself is
-# marked SDK-ENTRY-POINT in src/.
+# The aggregator of a proof made in several parts is proved through the SDK's entry point for a
+# run with sub-proofs, which the Pico revision below has to have. No `cargo test` proves one:
+# run tests/run_split_prove.sh, which does, whenever the revision is raised.
 # Include embed/wrap for --groth16. Only that mode invokes the external gnark CLI.
 # Pico by git revision: the same commit the guest builds against (guest/Cargo.toml), so the
 # whitelist root this binary proves and verifies under is that commit's.
@@ -27,7 +26,7 @@ pico-lean-conron = { path = "../guest/conron" }
 pico-vm = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false, features = ["rayon", "strict"] }
 # Same build as pico-vm's (no feature of its own): the RISC-V machine's parameters, which
 # Pico's count of a chunk's cross-chunk rows takes (`rows.rs`), and the field and engine traits
-# of the aggregator's tree (`aggtree.rs`).
+# of the checks on a leaf's root (`splitprove.rs`).
 pico-mle-core = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false }
 
 anyhow = "1.0.100"

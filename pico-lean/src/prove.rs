@@ -8,13 +8,12 @@ use pico_prover::{Phase, Prover, Stdin};
 use pico_vm::emulator::riscv::record::{gpu_memory_tier_from_env, GpuMemoryTier};
 
 use crate::{
-    aggtree::Unchecked,
     checker::Checker,
     groth16, heapsim,
     layout::{self, Layout},
     lean::{self, Toolchain},
     precheck, public, rows, safety, split,
-    splitprove::{self, AggregatorProof, RootFaults},
+    splitprove::{self, AggregatorProof, RootFaults, Unchecked},
     stmt::{self, GuestRequest, PublicStatement},
     vkey::{statement_json, vkey_of_bundle, vkey_of_elf, Program},
 };
@@ -252,8 +251,6 @@ impl ProveArgs {
 }
 
 /// `--elf` and `--groth16` are for a proof made in one run.
-/// SDK-ENTRY-POINT: the refusal of `--groth16` goes when the SDK proves the aggregator, and
-/// with it wraps what it proved.
 fn not_with_a_split(elf: bool, groth16: bool) -> Result<()> {
     ensure!(
         !elf,
@@ -568,10 +565,6 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         not_with_a_split(elf_unused_by_a_split, wrap.is_some())
             .with_context(|| several_parts(reason))?;
         eprintln!("checking the proof in several parts: {reason}");
-        if cfg!(feature = "cuda") && !a.execute_only {
-            // Said now, before the hours of the leaves, and again when they are made.
-            eprintln!("{}", gpu_build_notice(&a.out));
-        }
         let expected = expected.as_ref().context("no expected statement")?;
         #[cfg(feature = "test-faults")]
         let (cuts, corrupt_leaf, by_lookups) = (
@@ -654,18 +647,10 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             let (root_faults, unchecked) = split_faults(&a.faults)?;
             let dir = out.private("split");
             how.announce(true);
-            eprintln!(
-                "{}",
-                proving_plan(parts, &dir, &a.out, cfg!(feature = "cuda"))
-            );
+            eprintln!("{}", proving_plan(parts, &dir, &a.out));
             let term = safety::Terminal::stderr()?;
             let settings = how.split(unchecked);
             splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
-            // Not a success in a GPU build: `public/` holds no proof, and a script that goes
-            // on after exit code 0 would hand on an empty directory.
-            // SDK-ENTRY-POINT: this stop goes when the SDK proves the aggregator, on the cards
-            // too.
-            aggregator_follows(cfg!(feature = "cuda"), parts, &out.public, &a.out)?;
             let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term)?;
             return finish_split(&out, &proof, expected, parts);
         }
@@ -808,61 +793,17 @@ fn several_parts(reason: &str) -> String {
     format!("this proof takes several parts ({reason}); --split never tries it in one run")
 }
 
-/// What a `cuda` build says as soon as a proof is known to take several parts: it will make
-/// the leaf proofs and stop.
-fn gpu_build_notice(out: &Path) -> String {
+/// What `prove` says before it proves a split: what it will make, where the leaf proofs are
+/// kept, and how to go on after a stop.
+fn proving_plan(parts: usize, dir: &Path, out: &Path) -> String {
     format!(
-        "note: this GPU build makes the leaf proofs only and then ends with an error. The \
-         proof itself is made afterwards, by {}",
-        aggregate_command(out, true)
-    )
-}
-
-/// The command that makes the proof from the stored leaf proofs, as the user of this build has
-/// to be told it: a build with `cuda` proves the leaves and not the aggregator.
-fn aggregate_command(out: &Path, cuda: bool) -> String {
-    let command = format!("`pico-lean aggregate {}`", out.display());
-    if cuda {
-        format!("{command} from a pico-lean built without `cuda`")
-    } else {
-        command
-    }
-}
-
-/// What `prove` says before it proves a split: what this build will make, where the leaf proofs
-/// are kept, and how to go on after a stop.
-fn proving_plan(parts: usize, dir: &Path, out: &Path, cuda: bool) -> String {
-    let what = if cuda {
-        format!(
-            "proving {parts} leaf proof(s). This GPU build makes the leaf proofs only, and ends \
-             with an error when they are made: the aggregator's proof over them, and with it \
-             the proof in public/, is made afterwards"
-        )
-    } else {
-        format!("proving {parts} leaf proof(s), then the aggregator's over them")
-    };
-    format!(
-        "{what}. Each leaf's proof is kept under {} (private, like the Lean proof: never share \
-         it). If this run stops, `pico-lean prove-leaf {}` goes on with the leaves not yet \
-         proved, and {} makes the proof from them",
+        "proving {parts} leaf proof(s), then the aggregator's over them. Each leaf's proof is \
+         kept under {} (private, like the Lean proof: never share it). If this run stops, \
+         `pico-lean prove-leaf {out}` goes on with the leaves not yet proved, and `pico-lean \
+         aggregate {out}` makes the proof from them",
         dir.display(),
-        out.display(),
-        aggregate_command(out, cuda)
+        out = out.display()
     )
-}
-
-/// Whether this build goes on to the aggregator once every leaf is proved. A `cuda` build does
-/// not, and for `prove` that is an error although the leaves are made: there is no proof in
-/// `public/` yet.
-fn aggregator_follows(cuda: bool, parts: usize, public: &Path, out: &Path) -> Result<()> {
-    ensure!(
-        !cuda,
-        "the {parts} leaf proof(s) are made and kept, but {} holds no proof yet: this GPU build \
-         does not make the aggregator's proof. Finish with {}",
-        public.display(),
-        aggregate_command(out, true)
-    );
-    Ok(())
 }
 
 /// A fresh proof made in several parts: checked as a verifier will check it, then written to
@@ -1009,8 +950,8 @@ pub fn prove_leaves_cmd(
         dir.display(),
         if proved == parts {
             format!(
-                ": {} makes the proof",
-                aggregate_command(&a.out, cfg!(feature = "cuda"))
+                ": `pico-lean aggregate {}` makes the proof",
+                a.out.display()
             )
         } else {
             String::new()
@@ -1022,7 +963,6 @@ pub fn prove_leaves_cmd(
 /// `pico-lean aggregate`: prove the aggregator of a checked split over the stored leaf proofs,
 /// and write `public/`.
 pub fn aggregate_cmd(a: StoredArgs) -> Result<()> {
-    splitprove::refuse_gpu_build()?;
     let (root_faults, unchecked) = split_faults(&a.faults)?;
     // Before the stored split is read, which is the first thing that can refuse this run.
     forget_earlier_proof(&Layout::new(&a.out))?;
@@ -1420,32 +1360,22 @@ fn write_statement_json(out: &Layout, s: &PublicStatement, vkey: Option<&str>) -
 
 #[cfg(test)]
 mod tests {
+    /// Every build proves a split to its end, and says before it starts how to go on after a
+    /// stop.
     #[test]
-    fn a_gpu_build_is_told_where_the_aggregator_is_proved() {
+    fn the_plan_of_a_split_names_the_two_commands_that_go_on() {
         use std::path::Path;
-        let (dir, out) = (Path::new("out/private/split"), Path::new("out"));
-        // A CPU build proves everything, and its lines name the one command.
-        let cpu = super::proving_plan(3, dir, out, false);
-        assert!(cpu.contains("then the aggregator's over them"), "{cpu}");
-        assert!(cpu.contains("`pico-lean prove-leaf out` goes on"), "{cpu}");
-        assert!(cpu.contains("and `pico-lean aggregate out` makes"), "{cpu}");
-        assert!(!cpu.contains("cuda") && !cpu.contains("GPU"), "{cpu}");
-        // A GPU build makes the leaf proofs only: it never promises the aggregator's proof,
-        // and never names `aggregate` without saying which build runs it.
-        let gpu = super::proving_plan(3, dir, out, true);
-        assert!(gpu.contains("makes the leaf proofs only"), "{gpu}");
-        assert!(!gpu.contains("then the aggregator's over them"), "{gpu}");
-        let command = super::aggregate_command(out, true);
-        assert!(command.ends_with("built without `cuda`"), "{command}");
-        assert!(gpu.contains(&command), "{gpu}");
-        // Its `prove` does not end in success: there is no proof to hand on.
-        let public = Path::new("out/public");
-        super::aggregator_follows(false, 3, public, out).unwrap();
-        let end = super::aggregator_follows(true, 3, public, out)
-            .unwrap_err()
-            .to_string();
-        assert!(end.contains("out/public holds no proof yet"), "{end}");
-        assert!(end.ends_with(&command), "{end}");
+        let plan = super::proving_plan(3, Path::new("out/private/split"), Path::new("out"));
+        assert!(plan.starts_with("proving 3 leaf proof(s), then the aggregator's over them"));
+        assert!(
+            plan.contains("`pico-lean prove-leaf out` goes on"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("`pico-lean aggregate out` makes the proof"),
+            "{plan}"
+        );
+        assert!(!plan.contains("cuda") && !plan.contains("GPU"), "{plan}");
     }
 
     #[test]
@@ -1548,8 +1478,8 @@ mod tests {
         );
     }
 
-    /// What is said when the precheck decides for several parts: the way to one run for an
-    /// option that needs one, and, in a `cuda` build, that the leaves are all it makes.
+    /// What is said when the precheck decides for several parts: the way to one run, for an
+    /// option that needs one.
     #[test]
     fn what_several_parts_mean_is_said_when_they_are_decided() {
         let refusal = super::several_parts("the global rows of one run may not fit one proof");
@@ -1558,9 +1488,6 @@ mod tests {
             refusal.ends_with("--split never tries it in one run"),
             "{refusal}"
         );
-        let notice = super::gpu_build_notice(std::path::Path::new("out"));
-        assert!(notice.contains("makes the leaf proofs only"), "{notice}");
-        assert!(notice.ends_with("`pico-lean aggregate out` from a pico-lean built without `cuda`"));
     }
 
     /// The budgets of a leaf are refused where no leaf is made: with `--split never` and with

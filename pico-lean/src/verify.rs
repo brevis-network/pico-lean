@@ -764,7 +764,7 @@ mod tests {
         let id = vkey_of_elf(agg).unwrap();
         let bundle = encode_vk_bundle_v3(
             &riscv_vm_vk_for_elf(agg).unwrap(),
-            &crate::aggtree::shipped_map().unwrap(),
+            &crate::splitprove::shipped_map().unwrap(),
         )
         .unwrap();
         let d = tempfile::tempdir().unwrap();

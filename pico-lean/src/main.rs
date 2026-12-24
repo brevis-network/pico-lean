@@ -3,7 +3,6 @@
 //! without the Lean proof leaving the prover's machine. The default COMPRESS proof is not
 //! zero-knowledge. See README.md.
 
-mod aggtree;
 mod checker;
 mod cutter;
 mod exclusive;
@@ -315,10 +314,12 @@ impl HowToProve {
 }
 
 /// How `aggregate` proves: the settings of `prove-leaf` that do something for it. There is no
-/// `--gpu`, because the aggregator is proved by a build without `cuda`, and no
 /// `--emulation-workers`, because its guest runs for a moment on one thread.
 #[derive(clap::Args, Debug)]
 struct HowToAggregate {
+    /// Prove on the GPU (needs a build with `--features cuda`).
+    #[arg(long)]
+    gpu: bool,
     /// Recursion proofs in flight at once; lower means less peak memory
     /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM].
     #[arg(long, value_name = "N")]
@@ -340,7 +341,7 @@ impl HowToAggregate {
     fn stored(self, out: PathBuf) -> prove::StoredArgs {
         prove::StoredArgs {
             out,
-            gpu: false,
+            gpu: self.gpu,
             concurrency: self.concurrency,
             threads: self.threads,
             emulation_workers: None,
@@ -883,8 +884,8 @@ mod tests {
             "22",
         ];
         parse(&[&["aggregate", "out"], &settings[..]].concat()).unwrap();
-        // Never proved on a card, and no replay workers to set for a run of a moment.
-        assert!(parse(&["aggregate", "out", "--gpu"]).is_err());
+        parse(&["aggregate", "out", "--gpu"]).unwrap();
+        // No replay workers to set for a run of a moment.
         assert!(parse(&["aggregate", "out", "--emulation-workers", "2"]).is_err());
         // `prove-leaf` has both.
         parse(&["prove-leaf", "out", "--gpu", "--emulation-workers", "2"]).unwrap();

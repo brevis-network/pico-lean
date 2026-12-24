@@ -7,8 +7,9 @@
 #
 # Each wrong leaf proof is given to `aggregate` twice: with pico-lean's own comparison of the
 # aggregator's claims with the leaf proofs (it must be refused at once, by leaf), and with that
-# comparison off (`--fault split-unchecked:own`), where the proof system has to refuse: the
-# aggregator's tree is proved and its root does not verify.
+# comparison off (`--fault split-unchecked:own`), where Pico's prover has to refuse: when it
+# takes the stored proof as a sub-proof, or when the guest's claims are not the sub-proofs it
+# was given. Nothing is proved in either case.
 #
 # Environment:
 #   PL     pico-lean built with `--features test-faults` and without `cuda`   (required)
@@ -155,7 +156,6 @@ refuse() {
   record "$id" $ok "rc=$RC in $((SECONDS - t0)) s: $(grep -E '^error' "$W/r/$id.stderr" | cut -c1-230)"
 }
 UNCHECKED=(--fault split-unchecked:own)
-ROOT='stopped at \[root verify\]'
 
 say "refusals with pico-lean's own checks: at once, by leaf"
 if [[ -n $OTHER ]]; then
@@ -168,22 +168,18 @@ refuse SR3 'leaf 1 of 2.*is the proof of leaf 2' --fault leaf-roots-swap:1,2
 refuse SR4 'claims 2 leaf proof\(s\) and 1 are given' --fault leaf-root-drop:2
 refuse SR5 'leaf 1 of 2.*committed another record' --fault "leaf-root:1=$C/$L1/root.v3"
 
-say "the same without them: the aggregator's tree is proved and its root must not verify"
+say "the same without them: Pico's prover must refuse, by leaf, before anything is proved"
 if [[ -n $OTHER ]]; then
-  refuse SR1:proved "$ROOT" --fault "leaf-root:1=$OTHER" "${UNCHECKED[@]}"
+  refuse SR1:pico 'proof given for leaf 1 is a proof of another program' \
+    --fault "leaf-root:1=$OTHER" "${UNCHECKED[@]}"
 else
-  skip SR1:proved "no OTHER_PROGRAM"
+  skip SR1:pico "no OTHER_PROGRAM"
 fi
-refuse SR2:proved "$ROOT" --fault "leaf-root:1=$B/$L1/root.v3" "${UNCHECKED[@]}"
-refuse SR3:proved "$ROOT" --fault leaf-roots-swap:1,2 "${UNCHECKED[@]}"
-refuse SR4:proved "$ROOT" --fault leaf-root-drop:2 "${UNCHECKED[@]}"
-refuse SR5:proved "$ROOT" --fault "leaf-root:1=$C/$L1/root.v3" "${UNCHECKED[@]}"
-# The other wrong way: the aggregator's own leaves carry the digest the guest committed. Pico's
-# host-side check of the seam refuses before the tree; with that check off too, the tree does.
-refuse SR6:seam 'stopped at \[combine tree\].*do not start the deferred chain' \
-  --fault leaf-roots-swap:1,2 "${UNCHECKED[@]}" --fault split-chain:guest
-refuse SR6:tree 'stopped at \[(combine tree|root verify)\]' \
-  --fault leaf-roots-swap:1,2 --fault split-unchecked:pico --fault split-chain:guest
+NOT_ITS_RECORD="proof given for leaf 1 is not a proof of that leaf's record"
+refuse SR2:pico "$NOT_ITS_RECORD" --fault "leaf-root:1=$B/$L1/root.v3" "${UNCHECKED[@]}"
+refuse SR3:pico "$NOT_ITS_RECORD" --fault leaf-roots-swap:1,2 "${UNCHECKED[@]}"
+refuse SR4:pico 'none of them is the proof of leaf 2' --fault leaf-root-drop:2 "${UNCHECKED[@]}"
+refuse SR5:pico "$NOT_ITS_RECORD" --fault "leaf-root:1=$C/$L1/root.v3" "${UNCHECKED[@]}"
 
 # SC: the control. With no fault the same command proves, and the proof verifies.
 say "SC: control"

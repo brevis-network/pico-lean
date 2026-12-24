@@ -22,20 +22,28 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
-use pico_mle_core::p3_field::PrimeField32;
-use pico_prover::{Prover, Stdin};
-use pico_verifier::envelope::decode_root_proof_v3;
+use pico_mle_core::p3_field::{PrimeCharacteristicRing, PrimeField32};
+use pico_prover::{ClaimMismatch, Phase, ProveError, Prover, Stdin};
+use pico_verifier::{
+    envelope::decode_root_proof_v3,
+    public_values::{committed_value_digest, recursion_public_values},
+};
 use pico_vm::{
-    emulator::riscv::record::{get_prover_hardware_config, GpuMemoryTier},
+    emulator::{
+        recursion::public_values::RECURSION_PUBLIC_VALUES_COL_MAP,
+        riscv::record::{get_prover_hardware_config, GpuMemoryTier},
+    },
     mle::machine::{
         convert::ProofWithVk,
         exe::RiscvVmVk,
+        recursion::Kb,
         vk_bundle::{encode_vk_bundle_v3, riscv_vm_vk_for_elf},
+        vk_map::MleVkMap,
     },
+    primitives::consts::DIGEST_SIZE,
 };
 
 use crate::{
-    aggtree::{self, RootFacts, Unchecked},
     leaf, rows,
     safety::{self, Terminal},
     split::Checked,
@@ -116,11 +124,62 @@ fn id_hex(id: &[u32; 8]) -> String {
     format!("0x{words}")
 }
 
+/// What a leaf root's public values say of the run it proves: what the aggregator's claim of
+/// it is held to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootFacts {
+    /// The program's id, as eight words.
+    pub program: [u32; 8],
+    /// SHA-256 of the bytes the run committed.
+    pub committed_digest: [u8; 32],
+    /// The digest of the proofs the run itself claimed: zero when it claimed none.
+    pub deferred_digest: [u32; 8],
+    pub vk_root: [u32; 8],
+    pub complete: bool,
+}
+
+/// Read [`RootFacts`] from a root. Nothing is verified here.
+pub fn root_facts(root: &ProofWithVk) -> Result<RootFacts> {
+    let col = RECURSION_PUBLIC_VALUES_COL_MAP;
+    let pvs = recursion_public_values(&root.0.public_values).map_err(|e| anyhow!("{e}"))?;
+    let words = |idx: &[usize; DIGEST_SIZE]| idx.map(|i| pvs[i].as_canonical_u32());
+    Ok(RootFacts {
+        program: words(&col.riscv_vk_digest),
+        committed_digest: committed_value_digest(pvs).map_err(|e| anyhow!("{e}"))?,
+        deferred_digest: words(&col.deferred_proofs_digest),
+        vk_root: words(&col.vk_root),
+        complete: pvs[col.flag_complete] == Kb::ONE,
+    })
+}
+
+/// The whitelist this build proves and verifies under. Loaded once per process.
+pub fn shipped_map() -> Result<std::sync::Arc<MleVkMap>> {
+    static MAP: OnceLock<std::sync::Arc<MleVkMap>> = OnceLock::new();
+    if let Some(map) = MAP.get() {
+        return Ok(std::sync::Arc::clone(map));
+    }
+    let map = MleVkMap::shipped().map_err(|e| anyhow!("the shipped whitelist: {e}"))?;
+    ensure!(
+        map.root() == pico_verifier::shipped_vk_root(),
+        "the prover's and the verifier's whitelist roots differ"
+    );
+    Ok(std::sync::Arc::clone(
+        MAP.get_or_init(|| std::sync::Arc::new(map)),
+    ))
+}
+
+/// Testing: this tool's own comparison of the aggregator's claims with the leaf proofs left
+/// out, so that a wrong leaf proof reaches Pico, which has to refuse it. Off outside the
+/// negative tests.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Unchecked {
+    pub own: bool,
+}
+
 /// The bundle a leaf root verifies under: the leaf program's identity and the shipped
 /// whitelist. Made from the embedded leaf ELF, never read from a file beside a proof.
 fn leaf_bundle() -> Result<Vec<u8>> {
-    encode_vk_bundle_v3(&vm_vk(Program::Leaf)?, &*aggtree::shipped_map()?)
-        .map_err(anyhow::Error::msg)
+    encode_vk_bundle_v3(&vm_vk(Program::Leaf)?, &*shipped_map()?).map_err(anyhow::Error::msg)
 }
 
 /// The leaf program ready to prove: its keys are made once for all leaves of an invocation.
@@ -264,7 +323,7 @@ pub fn check_leaf_roots(claims: &[Claim], roots: &[ProofWithVk]) -> Result<(), L
     for (i, (claim, root)) in claims.iter().zip(roots).enumerate() {
         let refuse = |why: String| LeafMismatch { leaf: Some(i), why };
         let facts: RootFacts =
-            aggtree::root_facts(root).map_err(|e| refuse(format!("not a root proof: {e:#}")))?;
+            root_facts(root).map_err(|e| refuse(format!("not a root proof: {e:#}")))?;
         if facts.program != claim.leaf_id {
             return Err(refuse(format!(
                 "it is a proof of another program ({}), not of the leaf program ({})",
@@ -324,79 +383,152 @@ fn decode_roots(leaf_roots: &[Vec<u8>]) -> Result<Vec<ProofWithVk>, LeafMismatch
         .collect()
 }
 
-/// Prove the aggregator: the aggregator guest on `request` (its one input vector), with one
-/// deferred node per claim over `leaf_roots`, the leaves' root envelopes in the order of the
-/// request's leaves, to COMPRESS.
+// The stages of the aggregator's proof, as they are named on the terminal.
+pub const KEYGEN: &str = "keygen";
+pub const SUB_PROOFS: &str = "leaf proofs taken as sub-proofs";
+pub const PROVE: &str = "prove";
+
+/// The aggregator program ready to prove, in whitelist mode as the leaves are.
+fn aggregator_prover(settings: &Settings) -> Result<Prover> {
+    let mut builder = Prover::builder(Program::Agg.embedded_elf()?)
+        .shipped_whitelist()
+        .chunk_size(1 << settings.chunk_log2)
+        .concurrency(settings.concurrency);
+    if let Some(n) = settings.emulation_workers {
+        builder = builder.emulation_workers(n);
+    }
+    let prover = builder
+        .build()
+        .map_err(|e| anyhow!("the aggregator program could not be set up: {e}"))?;
+    ensure!(
+        prover.program_id().as_words() == id_words(&vm_vk(Program::Agg)?),
+        "the prover and `pico-lean vkey --program agg` disagree on the aggregator's program id"
+    );
+    Ok(prover)
+}
+
+/// Pico's refusal of the aggregator's run in this tool's terms: which leaf, counted from 1.
+/// The SDK counts claims and sub-proofs from 0, the claims in the order of the request's leaves.
+fn explain(e: ProveError) -> anyhow::Error {
+    match e {
+        ProveError::SubProofRefused { index, reason } => anyhow!(
+            "Pico does not take the proof given for leaf {} as a sub-proof: {reason}",
+            index + 1
+        ),
+        ProveError::ClaimsMismatch { reason } => match reason {
+            ClaimMismatch::MissingSubProof {
+                claims,
+                sub_proofs,
+                index,
+                ..
+            } => anyhow!(
+                "the aggregator claims {claims} leaf proof(s) and {sub_proofs} are given: none \
+                 of them is the proof of leaf {}",
+                index + 1
+            ),
+            ClaimMismatch::ExtraSubProof {
+                claims,
+                sub_proofs,
+                index,
+            } => anyhow!(
+                "the aggregator claims {claims} leaf proof(s) and {sub_proofs} are given: the \
+                 one in place {} is the proof of no leaf it claims",
+                index + 1
+            ),
+            ClaimMismatch::WrongOrder { index } => anyhow!(
+                "the leaf proofs are in another order than the aggregator claims them: the \
+                 proof given for leaf {} is the first out of place",
+                index + 1
+            ),
+            ClaimMismatch::AnotherProgram {
+                claim, sub_proof, ..
+            } => anyhow!(
+                "the proof given for leaf {} is a proof of another program than the leaf \
+                 program, which the aggregator claims for leaf {}",
+                sub_proof + 1,
+                claim + 1
+            ),
+            ClaimMismatch::AnotherOutput {
+                claim, sub_proof, ..
+            } => anyhow!(
+                "the proof given for leaf {} committed another record than the aggregator \
+                 claims for leaf {}",
+                sub_proof + 1,
+                claim + 1
+            ),
+            other => anyhow!("the aggregator's claims are not the leaf proofs given: {other}"),
+        },
+        ProveError::SubProofsMissing { .. } => {
+            anyhow!("the aggregator claims leaf proofs and none was given")
+        }
+        other => anyhow!("the aggregator guest rejected its input or proving failed: {other}"),
+    }
+}
+
+/// Prove the aggregator: the aggregator guest on `request` (its one input vector), claiming the
+/// leaves' proofs, to COMPRESS. `leaf_roots` are the leaves' root envelopes in the order of the
+/// request's leaves, and `records` the bytes each leaf's run committed, in the same order.
 ///
-/// The pinned Pico SDK has no entry point for a run with sub-proofs, so the tree is built in
-/// `aggtree` from `pico-vm`'s machines.
+/// Pico's SDK proves a run together with the proofs its guest claims. Each stored root is first
+/// made a sub-proof: verified under the shipped whitelist, whatever program it is of, and bound
+/// to its leaf's record by hash. The SDK then runs the guest and refuses, before anything is
+/// proved, claims that are not the sub-proofs given. This file's own comparison
+/// ([`check_leaf_roots`]) stays in front of both: it needs no prover, so it refuses in
+/// milliseconds, and it names the leaf and the reason in this tool's words.
 ///
-/// SDK-ENTRY-POINT: when the SDK has one, the call of `aggtree::prove` below becomes that call
-/// (`request` as the guest's stdin, the COMPRESS phase), `aggtree.rs` goes, and the checks
-/// before and after it stay. Expect such an entry point to take each sub-proof as the SDK's own
-/// proof value, which is made from a root envelope together with the bytes its run committed.
-/// This function is given the envelopes only. A leaf's committed bytes are its record, which
-/// [`aggregate`] has from the checked split and would then pass down.
-///
-/// `stage` is told each stage of the proof as it starts.
+/// `stage` is told each stage as it starts.
 pub fn prove_aggregator(
     settings: &Settings,
     request: &[u8],
     leaf_roots: &[Vec<u8>],
+    records: &[Vec<u8>],
     stage: &mut dyn FnMut(&'static str, String),
 ) -> Result<AggregatorProof> {
-    refuse_gpu_build()?;
     let aggregated = native_claims(request)?;
-    let named = |m: LeafMismatch| match m.leaf {
-        Some(i) => anyhow!("the proof given for leaf {}: {}", i + 1, m.why),
-        None => anyhow!("{}", m.why),
-    };
-    let roots = decode_roots(leaf_roots).map_err(named)?;
     if !settings.unchecked.own {
+        let named = |m: LeafMismatch| match m.leaf {
+            Some(i) => anyhow!("the proof given for leaf {}: {}", i + 1, m.why),
+            None => anyhow!("{}", m.why),
+        };
+        let roots = decode_roots(leaf_roots).map_err(named)?;
         check_leaf_roots(&aggregated.claims, &roots).map_err(named)?;
     }
 
-    let output = aggtree::prove(
-        &aggtree::Input {
-            elf: Program::Agg.embedded_elf()?,
-            program: id_words(&vm_vk(Program::Agg)?),
-            stdin: &[request],
-            sub_proofs: &roots,
-            chunk_size: 1 << settings.chunk_log2,
-            concurrency: settings.concurrency,
-            unchecked: settings.unchecked,
-        },
-        stage,
-    )?;
+    stage(KEYGEN, String::new());
+    let mut prover = aggregator_prover(settings)?;
+    stage(SUB_PROOFS, format!("{} leaf proof(s)", leaf_roots.len()));
+    let mut sub_proofs = Vec::with_capacity(leaf_roots.len());
+    for (i, envelope) in leaf_roots.iter().enumerate() {
+        // The record of the leaf whose place the proof is given in: a proof of another record
+        // is not bound to it.
+        let record = records.get(i).cloned().unwrap_or_default();
+        let sub_proof = prover.verify_sub_proof_v3(envelope, record).map_err(|e| {
+            anyhow!(
+                "the proof given for leaf {} is not a proof of that leaf's record under this \
+                 build's whitelist: {e}",
+                i + 1
+            )
+        })?;
+        sub_proofs.push(sub_proof);
+    }
 
+    stage(PROVE, String::new());
+    let mut stdin = Stdin::new();
+    stdin.write_bytes(request);
+    let proof = prover
+        .prove_to_with_sub_proofs(stdin, Phase::Compress, &sub_proofs)
+        .map_err(explain)?;
+    let committed = proof.committed().as_bytes().to_vec();
     ensure!(
-        output.program == id_words(&vm_vk(Program::Agg)?),
-        "the proof is not of the embedded aggregator program"
-    );
-    ensure!(
-        output.committed == aggregated.statement.encode(),
+        committed == aggregated.statement.encode(),
         "the aggregator guest committed another statement than its function returns natively"
     );
+    let (envelope, _) = proof.export_compress_v5()?;
     Ok(AggregatorProof {
-        envelope: output.envelope,
-        vk_bundle: output.vk_bundle,
-        committed: output.committed,
+        envelope,
+        vk_bundle: prover.vk_bundle()?,
+        committed,
     })
-}
-
-/// The aggregator's tree is built for a CPU build. A `cuda` build of Pico proves the RISC-V
-/// chunks and compress on a card, which needs device set-up the SDK does inside its own
-/// `Prover` and this path does not have; nothing of it is tried here.
-///
-/// SDK-ENTRY-POINT: this refusal goes with `aggtree`.
-pub fn refuse_gpu_build() -> Result<()> {
-    ensure!(
-        !cfg!(feature = "cuda"),
-        "the aggregator's proof is made by a pico-lean built without `cuda`: run `pico-lean \
-         aggregate <OUT>` with a CPU build. The leaf proofs are files under <OUT>/private/split \
-         and are the same for both builds"
-    );
-    Ok(())
 }
 
 /// Testing: what is done to the leaf proofs between the leaves and the aggregator, so that the
@@ -831,7 +963,6 @@ pub fn aggregate(
     faults: &RootFaults,
     term: &Terminal,
 ) -> Result<AggregatorProof> {
-    refuse_gpu_build()?;
     let parts = checked.leaves.len();
     let mut stages = Stages::new(dir, "aggregator");
     let root_path = |i: usize| leaf::leaf_dir(dir, &checked.leaves[i].units).join(ROOT);
@@ -854,6 +985,11 @@ pub fn aggregate(
 
     // What the aggregator will claim against the leaf proofs it is about to be given.
     let request = checked.request.encode();
+    let records: Vec<Vec<u8>> = checked
+        .leaves
+        .iter()
+        .map(|done| done.checked.record.encode().to_vec())
+        .collect();
     if !settings.unchecked.own {
         stages.begin("claims against leaf proofs");
         let aggregated = native_claims(&request)
@@ -889,7 +1025,7 @@ pub fn aggregate(
     let log = dir.join(AGG_LOG);
     let proof = {
         let _quiet = safety::Redirect::to_file(&log)?;
-        prove_aggregator(settings, &request, &roots, &mut |name, detail| {
+        prove_aggregator(settings, &request, &roots, &records, &mut |name, detail| {
             stages.begin(format!("aggregator: {name}"));
             term.line(&match detail.is_empty() {
                 true => format!("aggregator: {name}"),
@@ -915,6 +1051,84 @@ pub fn aggregate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pico's refusals of the aggregator's run name the leaf, counted from 1 as everywhere in
+    /// this tool; the SDK counts claims and sub-proofs from 0.
+    #[test]
+    fn picos_refusals_name_the_leaf() {
+        let said = |reason| explain(ProveError::ClaimsMismatch { reason }).to_string();
+        let extra = said(ClaimMismatch::ExtraSubProof {
+            claims: 2,
+            sub_proofs: 3,
+            index: 2,
+        });
+        assert!(
+            extra.contains("claims 2 leaf proof(s) and 3 are given"),
+            "{extra}"
+        );
+        assert!(extra.contains("the one in place 3"), "{extra}");
+        let order = said(ClaimMismatch::WrongOrder { index: 0 });
+        assert!(order.contains("the proof given for leaf 1 is the first out of place"));
+        let output = said(ClaimMismatch::AnotherOutput {
+            claim: 1,
+            sub_proof: 0,
+            claimed: [1; 32],
+            committed: [2; 32],
+        });
+        assert!(
+            output.contains("the proof given for leaf 1 committed another record"),
+            "{output}"
+        );
+        assert!(output.ends_with("claims for leaf 2"), "{output}");
+        let none = explain(ProveError::SubProofsMissing { committed: [1; 8] }).to_string();
+        assert_eq!(none, "the aggregator claims leaf proofs and none was given");
+    }
+
+    /// With this file's comparison off, Pico's prover refuses the same wrong leaf proofs
+    /// itself, by leaf, before anything is proved: when it takes a stored proof as a sub-proof,
+    /// or when the guest's claims are not the sub-proofs given.
+    #[test]
+    #[ignore = "needs PICO_LEAN_PROVED_SPLIT"]
+    fn real_leaf_proofs_pico_refuses_what_the_aggregator_does_not_claim() {
+        let Some((_, checked, files)) = proved_split() else {
+            return;
+        };
+        let request = checked.request.encode();
+        let records: Vec<Vec<u8>> = checked
+            .leaves
+            .iter()
+            .map(|l| l.checked.record.encode().to_vec())
+            .collect();
+        let settings = Settings {
+            chunk_log2: 23,
+            concurrency: NonZeroUsize::MIN,
+            emulation_workers: None,
+            uncounted: false,
+            unchecked: Unchecked { own: true },
+        };
+        let refused = |roots: &[Vec<u8>]| {
+            prove_aggregator(&settings, &request, roots, &records, &mut |_, _| {})
+                .err()
+                .expect("refused")
+                .to_string()
+        };
+        // Exchanged: the first is not a proof of leaf 1's record.
+        let mut exchanged = files.clone();
+        exchanged.swap(0, 1);
+        let e = refused(&exchanged);
+        assert!(e.contains("the proof given for leaf 1 is not a proof of that leaf's record"));
+        // One left out: the guest claims a leaf that no sub-proof backs.
+        let mut fewer = files.clone();
+        fewer.pop();
+        let e = refused(&fewer);
+        assert!(
+            e.contains(&format!(
+                "none of them is the proof of leaf {}",
+                files.len()
+            )),
+            "{e}"
+        );
+    }
 
     #[test]
     fn a_named_leaf_must_exist() {
