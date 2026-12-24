@@ -39,9 +39,13 @@ By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` 
 
 > Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
 
-For the components, data formats and trust assumptions, see [ARCHITECTURE.md](ARCHITECTURE.md).
-To verify a proof, starting with the example proofs shipped in this repository, see
-[VERIFYING.md](VERIFYING.md).
+**Start here.**
+
+- To prove a theorem of your own, a large one included: [PROVING.md](PROVING.md), a guide in
+  seven steps.
+- To verify a proof, starting with the example proofs shipped in this repository:
+  [VERIFYING.md](VERIFYING.md).
+- For the components, data formats and trust assumptions: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## How it works
 
@@ -205,8 +209,8 @@ cd examples/quick
      --out out --execute-only
    ```
 
-   Expect "executed: 998497 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
-   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.7M cycles, 1 chunk(s)"
+   Expect "executed: 966984 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.4M cycles, 1 chunk(s)"
    and the line that states the choice, "choice: one run, on the estimate: ...".
 
 2. Full proof to COMPRESS (see Expected cost).
@@ -240,8 +244,8 @@ pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.
   --checker both --vkey "$(pico-lean vkey --checker both)"
 ```
 
-The first command is the dry run. Expect "executed: 3155239 cycle(s) in 1 chunk(s)" and "matches
-the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 8.7M
+The first command is the dry run. Expect "executed: 3127436 cycle(s) in 1 chunk(s)" and "matches
+the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 8.3M
 cycles, 2 chunk(s)".
 
 ## Examples
@@ -280,14 +284,14 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
-| `quick` | 1.00M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `sum-list-reverse` | 96.7M (12) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
-| `ethlib-nonce-reuse` | 510M (62) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
+| `quick` | 0.97M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 92.4M (12) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `ethlib-nonce-reuse` | 278M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
 see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
-guest build that ran more cycles on both examples, so they are upper bounds. The cycle counts of
-`ethlib-nonce-reuse`, here and below, are of an earlier guest build too.
+guest build that ran more cycles on these examples, so they are upper bounds: with the present
+guest, a CPU proof of `quick` took 2 min 53 s and 20 GiB on a 192-core server at concurrency 4.
 GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about
 85 GiB at concurrency 1. The `ethlib-nonce-reuse` GPU time includes about 2.5 minutes of first
 public-environment export and precheck.
@@ -297,12 +301,13 @@ before nanoda does:
 
 | Example | Default guest: cycles (2^23 chunks) | `--checker both`: cycles (2^23 chunks) |
 |---|---|---|
-| `quick` | 1.00M (1) | 3.16M (1) |
-| `sum-list-reverse` | 96.7M (12) | 162M (20) |
-| `ethlib-nonce-reuse` | 510M (62) | 668M (81) |
+| `quick` | 0.97M (1) | 3.13M (1) |
+| `sum-list-reverse` | 92.4M (12) | 158M (19) |
+| `ethlib-nonce-reuse` | 278M (34) | 438M (54) |
 
-Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` peaks at 42 GB,
-against 33 GB with the default guest.
+Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` took 3 min 12 s
+and peaks at 23 GiB, against 2 min 53 s and 20 GiB with the default guest (192-core server,
+concurrency 4).
 
 Verify times assume the public environment is cached. The first run for a project also builds that
 cache: under a minute and about 1 GB for Lean core only; a few minutes and about 5 GB for
@@ -358,9 +363,9 @@ itself, those five included, before the staging rule and nanoda run
 which con-ron requires, and it refuses them for that.
 
 **What it costs.** About 2M cycles of fixed cost, 2M more when the export has `Quot` records, then
-con-ron's check of each private declaration on top of nanoda's. That is 1.3 to 3.4 times the
+con-ron's check of each private declaration on top of nanoda's. That is 1.5 to 5 times the
 default guest's cycles, the higher figures for proofs of a few million cycles (see
-[Expected cost](#expected-cost)), and about 9 GB more memory on a one-chunk CPU proof. The second
+[Expected cost](#expected-cost)), and about 3 GiB more memory on a one-chunk CPU proof. The second
 ELF has three times the code of the first.
 
 **What it refuses.** Everything the default guest refuses, and every proof con-ron does not
@@ -380,6 +385,9 @@ default guest's, with one more condition: con-ron at `204009c` accepted every pr
 declaration. [ARCHITECTURE.md](ARCHITECTURE.md#the-second-guest) has the details.
 
 ## Prover
+
+[PROVING.md](PROVING.md) takes a theorem of your own through these steps one at a time; this
+section is the reference.
 
 Your proof lives in a lake project pinned to v4.36.0, next to the agreed challenge:
 
@@ -431,8 +439,7 @@ Steps, in order:
    by running the guest once in the emulator, which counts them exactly (the three cases are
    in [Proofs too large for one run](#proofs-too-large-for-one-run)). The
    cycle estimate is a guide and decides nothing by itself. It was fitted to the default guest
-   on an earlier version of the checker and is to be fitted again; for `--checker both` it is
-   the default guest's, and that guest does about twice the work. `--execute-only`
+   on an earlier version of the checker and is to be fitted again. `--execute-only`
    prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
    proved.
@@ -561,7 +568,8 @@ The options of `prove` for a proof in several parts:
     run if the count is within the limit, several parts if not.
 
   One line, `choice: ...`, says what was chosen, which case decided, and the figures: in the
-  third case, the exact count.
+  third case, the exact count. `--split never`,
+  `--split always` and `--checker both` print no such line.
 - `--split never`: one run or none. Nothing is refused on an estimate: wherever the estimate
   does not say that one run holds the proof, the run is counted, and a count over the limit
   ends `prove` before anything is proved, with the figure. `--checker both`, which has no leaf
@@ -613,21 +621,21 @@ $ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challen
 ...
 each leaf's guest is run in the emulator, for its exact count of global rows on GPU cards of the 32 GB tier (PICO_GPU_MEM=24gb counts for cards under 30 GiB): 8 at a time, 4 row counter(s) each
 ...
-estimate, in one run: guest heap 3 of 1909 MiB; about 131.3M cycles, 80.9M of it loading
+estimate, in one run: guest heap 3 of 1909 MiB; about 91.4M cycles, 80.9M of it loading
 split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the high end of its global rows reaches 95% of the limit, or 1622 MiB of heap, or 20.0M cycles
-  leaf 1: about 14.8M cycles (11.4M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.06% to 0.3% of the limit
-  leaf 2: about 65.2M cycles (44.1M of it loading), 9 chunk(s), guest heap 4 MiB, global rows estimated at 0.3% to 1.0% of the limit (one declaration, over the budget alone)
+  leaf 1: about 12.4M cycles (11.4M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.05% to 0.3% of the limit
+  leaf 2: about 48.0M cycles (44.1M of it loading), 7 chunk(s), guest heap 4 MiB, global rows estimated at 0.2% to 0.8% of the limit (one declaration, over the budget alone)
   ...
   aggregator: about 0.5M cycles; its proof takes about 10 s more per leaf on a CPU host
-  total: about 176.0M cycles, 125.1M of it the leaves loading their public and assumed declarations
+  total: about 136.0M cycles, 125.1M of it the leaves loading their public and assumed declarations
   cycles are predicted from the native check, with constants measured on an earlier version of the checker: the present guests have run fewer on the proofs measured so far, and the emulator's count is what decides
 ...
 5 of 5 leaf input(s) reduced to what their checks look up; 0 refused when reduced
 leaf guests run in the emulator (no proof): 5 of 5
-  leaf 1: 11.3M cycles in 2 chunk(s), global rows 3344 of 2076672 (0.2%)
-  leaf 2: 51.4M cycles in 7 chunk(s), global rows 12280 of 2076672 (0.6%)
+  leaf 1: 9.7M cycles in 2 chunk(s), global rows 3856 of 2076672 (0.2%)
+  leaf 2: 44.7M cycles in 6 chunk(s), global rows 10744 of 2076672 (0.5%)
   ...
-  the most global rows of a leaf: 0.6% of the limit; cycles from -35.3% to -22.2% against the prediction
+  the most global rows of a leaf: 0.5% of the limit; cycles from -33.6% to -8.5% against the prediction
 ...
 checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced; 5 leaf guest(s) run in the emulator): they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
 ```
@@ -664,12 +672,12 @@ the proof is checked as before. None is expected.
 
 Splitting costs cycles: every leaf loads the public declarations and the assumed ones it is
 given, and checks their Merkle proofs and digests again. On the example above, cut far finer than
-it needs, the five leaves take 134 M cycles against 97 M in one run. Measured on a proof of
-13,951 private declarations over Mathlib (`--split auto --execute-only` on a CPU host, 64
+it needs, the five leaves take 116 M cycles against 92 M in one run. Measured with an earlier build of this
+checker, on a proof of 13,951 private declarations over Mathlib (`--split auto --execute-only` on a CPU host, 64
 minutes, 23 GiB of host memory): 31 leaves, 222.7 G cycles counted in the emulator against an
 estimated 207.9 G in one run; the largest leaf 9.7 G cycles, the most chunks of a leaf 1,184. The
 same proof on the earlier, recursive checker took 176.1 G cycles in 32 leaves of at most 5.97 G
-(about 712 chunks): this version's checker costs about 26% more cycles per declaration, in one
+(about 712 chunks): that build's checker costs about 26% more cycles per declaration, in one
 run as in a split. The row estimate of step 2 was calibrated on that earlier checker and runs
 high on this one (leaves planned at 95% of the limit counted at most 66%), so leaves come out
 larger in cycles than planned; `--split-cycles 6000000000` keeps every leaf at about 750 chunks
@@ -957,7 +965,7 @@ set, whose shape the whitelist fixes, so a CPU proof with many chunks peaks at a
 (measured on a 25-chunk guest with an earlier guest build. The peak is set by the per-chunk working
 set, not the cycle count, so the figures still hold; a guest with fewer chunks than the concurrency
 peaks lower, e.g. `quick` is one chunk.) The table is for the default guest; the second guest
-peaks about 9 GB higher on the one-chunk `quick`. The knobs:
+peaks about 3 GiB higher on the one-chunk `quick`. The knobs:
 
 - `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. The default is the
   largest N up to 4 whose peak above, plus 10 GiB, fits in detected RAM: at 2^23, 1 below
@@ -1142,12 +1150,10 @@ COMPRESS, Groth16 or PLONK proof. Pico's raw RISC-V proofs do not check the exit
   or another Pico revision is rejected with exit 3 or 4.
 - Both sides must spell `--theorem` the same way: `foo.bar` and `«foo».bar` name the same theorem,
   but verification fails with exit 5.
-- A private `partial def` or `unsafe def` anywhere in the proof's closure makes the export rejected,
-  even for an honest proof.
 - Definitions the challenge declares itself (not imported) are bound by the statement digest and
   must elaborate identically on both sides. Put anything non-trivial in a module both sides import
-  (as `sum-list-reverse` does with `Defs.lean`): a recursive definition written in two files gets different
-  auxiliary names, and an honest proof is rejected.
+  (as `sum-list-reverse` does with `Defs.lean`): a definition written in two files can get different
+  names on the two sides (a `private` helper does), and an honest proof is then refused.
 - A proof is not bound to a verifier, a prover or a time: whoever holds `public/` can show it to
   anyone.
 - The guest has about 1.9 GiB of memory, and one proof has a bound on its global rows: a
