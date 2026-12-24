@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use pico_prover::EvmBundle;
 
 use crate::{
     groth16,
@@ -80,18 +79,19 @@ impl Plan {
         }
     }
 
-    /// Run gnark on the wrap bundle and return the proof file's bytes, already checked against
-    /// the inputs a verifier will use.
+    /// Run gnark on the wrap's input, the two files Pico wrote into `input`, and return the
+    /// proof file's bytes, already checked against the inputs a verifier will use. The files in
+    /// `input` are copied for the run and left as they are.
     pub fn prove(
         self,
-        bundle: EvmBundle,
+        input: &Path,
         out: &Layout,
         vkey: &str,
         committed: &[u8],
     ) -> Result<Vec<u8>> {
         match self {
-            Self::Groth16(plan) => plan.prove(bundle, out, vkey, committed),
-            Self::Plonk(plan) => plan.prove(bundle, out, vkey, committed),
+            Self::Groth16(plan) => plan.prove(input, out, vkey, committed),
+            Self::Plonk(plan) => plan.prove(input, out, vkey, committed),
         }
     }
 }

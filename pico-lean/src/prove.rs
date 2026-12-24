@@ -12,7 +12,7 @@ use pico_vm::emulator::riscv::record::{
 use crate::{
     advice::{self, Kind, RefusedAs},
     checker::Checker,
-    heapsim,
+    heapsim, kept,
     layout::{self, Layout},
     lean::{self, Toolchain},
     onerun, plonk, precheck, public, rows, safety, split,
@@ -122,16 +122,10 @@ fn default_concurrency(mem_gib: u64, chunk_log2: u8) -> usize {
 }
 
 /// What every proving command does first: refuse the debug switches that dump witness data,
-/// fix the thread pool, and hold `--gpu` to the build.
-fn setup(threads: Option<std::num::NonZeroUsize>, gpu: bool) -> Result<()> {
+/// and hold `--gpu` to the build. The thread pool is built before, where the command starts
+/// (`threads::build_global_pool`).
+fn setup(gpu: bool) -> Result<()> {
     safety::refuse_debug_env(std::env::vars_os()).refused_as(Kind::Usage)?;
-    // Before anything touches rayon, or the global pool is already fixed.
-    if let Some(n) = threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n.get())
-            .build_global()
-            .context("--threads: setting up the thread pool")?;
-    }
     check_gpu(gpu).refused_as(Kind::Usage)
 }
 
@@ -309,6 +303,44 @@ pub fn run(a: ProveArgs) -> Result<()> {
     prove(a).map_err(|e| advice::with_prompt(e, asked.as_ref()))
 }
 
+/// How far a new `prove` has come, for [`forget_the_earlier_run`].
+#[derive(Clone, Copy)]
+enum Reached {
+    /// Past the refusals that change nothing: those of its flags, and the one over leaf proofs
+    /// in the directory.
+    PastItsFlags,
+    /// The project, its toolchain and the files the run was given are found; nothing is built
+    /// yet.
+    TheProject,
+}
+
+/// What a new `prove` removes of an earlier run on its directory, and what it keeps: the one
+/// place that says it, in the order in which it happens.
+///
+/// 1. Once the run is past the refusals that change nothing ([`Reached::PastItsFlags`]): what
+///    an earlier refused run left for its user to act on, the prompt and the name of the
+///    declaration a check stopped at (`advice::forget`). They are worthless once a new run
+///    starts.
+/// 2. Once the project, its toolchain and the files the run was given are found, and before
+///    anything is built ([`Reached::TheProject`]): the split an earlier run stored, whatever
+///    this run comes to
+///    (`split::forget`). A stored split was checked for the project as it was then, and
+///    `prove-leaf` and `aggregate`, which work on what is stored, are to find the split of
+///    this run or none. Not earlier: a stored split can be most of an hour of counting, and a
+///    `prove` started in the wrong directory, or with a mistyped proof file, must not cost it.
+/// 3. A little later, where the output directories are made: the earlier run's public files
+///    (`Layout::create`).
+/// 4. Not at all: a finished proof that an earlier run made and could not release
+///    (`private/release`, `kept`). It stays until this run would start proving, and is
+///    released there if it is a proof of exactly what is asked then ([`release_kept`]). A run
+///    that is refused before that point leaves it as it is, and says nothing of it.
+fn forget_the_earlier_run(out: &Layout, reached: Reached) -> Result<()> {
+    match reached {
+        Reached::PastItsFlags => advice::forget(&out.private),
+        Reached::TheProject => split::forget(&out.private("split")),
+    }
+}
+
 /// What the flags of a `prove` rule out by themselves: said before anything is read, built or
 /// removed.
 fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
@@ -335,14 +367,13 @@ fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
 }
 
 fn prove(mut a: ProveArgs) -> Result<()> {
-    setup(a.threads, a.gpu)?;
+    setup(a.gpu)?;
     // From here on `a.split` is what decides, given or not.
     a.split = chosen_split(a.split, a.checker);
-    // A run that may plan a split would clear the leaf proofs an earlier run left here. Asked
-    // before `public/` is emptied and before the export, not where the plan starts.
-    if matches!(a.split, Some(SplitMode::Auto | SplitMode::Always)) {
-        split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
-    }
+    // Every `prove` that finds its project removes the split an earlier run stored here, with
+    // its leaf proofs (below). Asked before anything is changed, in every mode: a run that
+    // plans no split would remove them as well.
+    split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
     #[cfg(feature = "test-faults")]
     let no_expect = crate::witness::faults::no_expect(&a.faults);
     #[cfg(not(feature = "test-faults"))]
@@ -350,13 +381,22 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     check_flags(&a, no_expect).refused_as(Kind::Usage)?;
     let elf_unused_by_a_split = a.elf_unused_by_a_split();
     // This run looks at the proof: what an earlier refused run left for its user to act on
-    // is not this run's. Nothing of a stored split is touched.
-    advice::forget(&Layout::new(&a.out).private)?;
+    // is not this run's.
+    forget_the_earlier_run(&Layout::new(&a.out), Reached::PastItsFlags)?;
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
     let tc = Toolchain::locate(&project)?;
+    // The files this run was given are there: a mistyped path removes nothing of an earlier
+    // run, with `--project` as without it.
+    for given in a.file.iter().chain(&a.export).chain([&a.challenge]) {
+        given
+            .canonicalize()
+            .with_context(|| format!("`{}`", given.display()))?;
+    }
     let mut out = Layout::new(&a.out);
+    // The project is found: the split an earlier run stored goes, before anything is built.
+    forget_the_earlier_run(&out, Reached::TheProject)?;
     out.create()?;
     let wrap = a
         .wrap
@@ -756,6 +796,17 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             how.announce(true);
             let system = wrap.as_ref().map(wrap::Plan::system);
             warn_of_plonk_memory(system, how.mem_gib);
+            // What releases the aggregator's proof if this run cannot: a `prove` is refused
+            // over the leaf proofs it is about to make.
+            let again = Again::Aggregate(aggregate_again(&a.out, system, a.gpu));
+            let mut wrap = wrap;
+            // Where the proving would start: an aggregator's proof that an earlier run kept.
+            let of_the_split = expected.clone().with_split_checker();
+            let asked = Proved::InSeveralParts;
+            if let Some(vkey) = release_kept(&mut out, &of_the_split, asked, &mut wrap, &again)? {
+                split_lines(&out, &of_the_split, parts, &vkey);
+                return Ok(());
+            }
             eprintln!("{}", proving_plan(parts, &dir, &a.out, system, a.gpu));
             let term = safety::Terminal::stderr()?;
             let settings = how.split(unchecked);
@@ -764,7 +815,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             // proved as they are without one.
             let proof =
                 splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term, wrap)?;
-            return finish_split(&mut out, proof, expected, parts);
+            return finish_split(&mut out, proof, expected, parts, &again);
         }
         // `--execute-only`: every leaf's guest has run in the emulator where the leaf guest is
         // built in. The aggregator's guest is run where the proofs are made.
@@ -774,7 +825,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             layout::STATEMENT_JSON,
             statement_text(&checked.statement, None)?,
         )?;
-        out.require_exactly(false)?;
+        out.publish(false)?;
         let emulated = checked
             .leaves
             .iter()
@@ -866,7 +917,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         out.write_public(layout::COMMITTED, &committed_bytes)?;
         let found = PublicStatement::decode(&committed_bytes)?;
         out.write_public(layout::STATEMENT_JSON, statement_text(&found, None)?)?;
-        out.require_exactly(false)?;
+        out.publish(false)?;
         let matches = expected.map_or("no challenge statement".to_string(), |e| {
             (committed_bytes == e.encode()).to_string()
         });
@@ -877,6 +928,24 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         return Ok(());
     }
     let expected = expected.context("no expected statement")?;
+    let one_run_lines = |vkey: &str, out: &Layout| {
+        println!("proved `{}`", a.theorem);
+        println!("vkey: {vkey}");
+        println!("public env root: {}", stmt::hex32(&env.root));
+        println!(
+            "hand to the verifier: {} (never {})",
+            out.public.display(),
+            out.private.display()
+        );
+    };
+    // Where the proving would start: a proof of this statement by this guest that an earlier
+    // run made and could not release is released, and nothing is proved.
+    let mut wrap = wrap;
+    let asked = Proved::InOneRun(&elf);
+    if let Some(vkey) = release_kept(&mut out, &expected, asked, &mut wrap, &Again::SameCommand)? {
+        one_run_lines(&vkey, &out);
+        return Ok(());
+    }
 
     let phase = if wrap.is_some() { "wrap" } else { "compress" };
     eprintln!(
@@ -953,22 +1022,18 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         let committed = proof.committed();
         (Fresh::Compress(proof.export_compress_v5()?.0), committed)
     };
+    // On disk before anything else is done with it.
+    let (finished, wrap) =
+        kept::save(&out, fresh, &vk_bundle, committed.as_bytes()).map_err(not_kept)?;
     let vkey = release(
         &mut out,
-        fresh,
-        &vk_bundle,
-        committed.as_bytes(),
+        finished,
+        wrap,
         &expected,
-        Proved::InOneRun,
+        Proved::InOneRun(&elf),
+        &Again::SameCommand,
     )?;
-    println!("proved `{}`", a.theorem);
-    println!("vkey: {vkey}");
-    println!("public env root: {}", stmt::hex32(&env.root));
-    println!(
-        "hand to the verifier: {} (never {})",
-        out.public.display(),
-        out.private.display()
-    );
+    one_run_lines(&vkey, &out);
     Ok(())
 }
 
@@ -1008,7 +1073,8 @@ fn proving_plan(
     )
 }
 
-/// A fresh proof before it is released into `public/`: one run's and the aggregator's alike.
+/// A fresh proof as the prover returns it: one run's and the aggregator's alike. It is put on
+/// disk at once ([`kept::save`]) and released from there.
 pub(crate) enum Fresh {
     /// A COMPRESS envelope.
     Compress(Vec<u8>),
@@ -1016,91 +1082,325 @@ pub(crate) enum Fresh {
     Wrapped(Box<pico_prover::EvmBundle>, wrap::Plan),
 }
 
-/// Whose proof `release` is given.
+/// Whose proof `release` is given, and with it the program the proof has to be of.
 #[derive(Clone, Copy)]
-enum Proved {
-    /// The guest's, of a proof made in one run.
-    InOneRun,
-    /// The aggregator's, of a proof made in several parts.
+enum Proved<'a> {
+    /// The guest's, of a proof made in one run: the guest with this ELF.
+    InOneRun(&'a [u8]),
+    /// The aggregator's, of a proof made in several parts: the embedded aggregator.
     InSeveralParts,
 }
 
-/// The last step of every proving run: the fresh proof is held to the expected statement,
-/// wrapped by gnark where a wrap was asked for, checked as a verifier will check it, and written
-/// with its statement into `public/`, which must then hold exactly these files. Returns the
-/// program id a verifier pins.
+impl Proved<'_> {
+    /// The id of the program asked for. Computing the guest's takes seconds; the aggregator's
+    /// is computed once per process.
+    fn program_id(self) -> Result<String> {
+        match self {
+            Proved::InOneRun(elf) => vkey_of_elf(elf),
+            Proved::InSeveralParts => {
+                Program::Agg.embedded_elf()?;
+                let id = crate::vkey::aggregator_vkey();
+                Ok(id
+                    .context("the embedded aggregator has no program id")?
+                    .to_string())
+            }
+        }
+    }
+}
+
+/// What releases a kept proof, for the sentence that follows a failed release.
+enum Again {
+    /// The command that made the proof, run again.
+    SameCommand,
+    /// This command: for a `prove` that made the proof in several parts, which is itself
+    /// refused while the leaf proofs it made are stored.
+    Aggregate(String),
+}
+
+/// `pico-lean aggregate` as it releases the aggregator's proof a `prove` kept. `wrap`: the wrap
+/// asked for, which `aggregate` has to be asked for again.
+fn aggregate_again(out: &Path, wrap: Option<wrap::System>, gpu: bool) -> String {
+    format!(
+        "`pico-lean aggregate {}{}{}`",
+        out.display(),
+        if gpu { " --gpu" } else { "" },
+        wrap.map_or(String::new(), |system| format!(
+            " {} --keys <DIR>",
+            system.flag()
+        ))
+    )
+}
+
+/// The error of a release that failed once the proof existed: what failed, then where the proof
+/// is and what releases it. `kept`: where it is kept; `None` for a proof that could not be put
+/// on disk.
+fn after_the_proof(e: anyhow::Error, kept: Option<&Path>, again: &Again) -> anyhow::Error {
+    let Some(kept) = kept else {
+        return not_kept(e);
+    };
+    let again = match again {
+        Again::SameCommand => "the same command, run again,",
+        Again::Aggregate(command) => command.as_str(),
+    };
+    Kind::ProofKept.of(anyhow::anyhow!(
+        "{e:#}\nThe proof itself was made, and is kept in {} (private). Once the cause is \
+         removed, {again} releases it without proving again. To prove anew instead, remove \
+         that directory",
+        kept.display()
+    ))
+}
+
+/// The same for a proof that is on no disk.
+fn not_kept(e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{e:#}\nThe proof itself was made, but could not be kept on disk: it is lost with this \
+         run"
+    )
+}
+
+/// The checks whose failure is a verdict on the proof itself, so that the same bytes would
+/// fail them another time: the committed statement is the expected one, the aggregator's proof
+/// is of the embedded aggregator, and a COMPRESS proof verifies. Returns the program id a
+/// verifier pins.
 ///
-/// One function for a proof made in one run and for the aggregator's proof: what is handed
-/// over, and what is checked before it is, does not depend on how the proof was made.
-fn release(
-    out: &mut Layout,
-    fresh: Fresh,
-    vk_bundle: &[u8],
-    committed: &[u8],
+/// The bundle of a proof made in one run comes from the prover of the guest that was run, or,
+/// for a kept proof, was held to that guest's id when the proof was found
+/// ([`not_what_is_asked`]). The input of a wrap is not looked at here: gnark's proof from it is
+/// checked against the id and the committed bytes when it is made.
+fn verdict(
+    finished: &kept::Finished,
     expected: &PublicStatement,
     proved: Proved,
 ) -> Result<String> {
     let who = match proved {
-        Proved::InOneRun => "guest",
+        Proved::InOneRun(_) => "guest",
         Proved::InSeveralParts => "aggregator",
     };
     ensure!(
-        committed == expected.encode(),
+        finished.committed == expected.encode(),
         "the {who} committed a statement other than the challenge's; no public files written"
     );
-    let vkey = vkey_of_bundle(vk_bundle)?;
+    let vkey = vkey_of_bundle(&finished.vk_bundle)?;
     if let Proved::InSeveralParts = proved {
         // The id a verifier is told to pin is the embedded aggregator's.
         ensure!(
-            vkey == vkey_of_elf(Program::Agg.embedded_elf()?)?,
-            "the fresh proof names another program than the embedded aggregator; no public \
-             files written"
+            vkey == proved.program_id()?,
+            "the proof names another program than the embedded aggregator; no public files \
+             written"
         );
     }
-    match fresh {
-        Fresh::Wrapped(bundle, wrap) => {
-            let proof_file = wrap.system().proof_file();
-            // gnark's proof is checked there against the id and the committed bytes.
-            let data = wrap.prove(*bundle, out, &vkey, committed)?;
-            out.write_public(proof_file, data)?;
-        }
-        Fresh::Compress(envelope) => {
-            pico_verifier::verify_compress(vk_bundle, &envelope, committed)
-                .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
-            out.write_public(layout::PROOF, &envelope)?;
-            out.write_public(layout::BUNDLE, vk_bundle)?;
-        }
+    if let kept::Proof::Compress(envelope) = &finished.proof {
+        pico_verifier::verify_compress(&finished.vk_bundle, envelope, &finished.committed)
+            .map_err(|e| anyhow::anyhow!("the proof does not verify: {e}"))?;
     }
-    out.write_public(layout::COMMITTED, committed)?;
-    out.write_public(
-        layout::STATEMENT_JSON,
-        statement_text(expected, Some(&vkey))?,
-    )?;
-    // Code that is not this tool's may have run on this machine since public/ was found empty,
-    // such as the Challenge's when it was built: hand over only what this run wrote, as it
-    // wrote it. The proof was verified above, in either branch.
-    out.require_exactly(true)?;
     Ok(vkey)
 }
 
-/// A fresh proof made in several parts: released as one run's is, then the last lines of
-/// `prove`.
+/// The last step of every proving run: the finished proof is held to the expected statement
+/// and the program asked for, wrapped by gnark where a wrap was asked for, checked as a
+/// verifier will check it, and written with its statement into a `public/` that holds exactly
+/// these files. Returns the program id a verifier pins.
+///
+/// One function for a proof made in one run and for the aggregator's proof, for the run that
+/// made the proof and for a later run that found it kept: what is handed over, and what is
+/// checked before it is, does not depend on how or when the proof was made.
+///
+/// A failure of the checks on the proof itself removes what was kept of it: nothing would
+/// release it. Any other failure leaves it, and says where it is and what releases it.
+fn release(
+    out: &mut Layout,
+    finished: kept::Finished,
+    wrap: Option<wrap::Plan>,
+    expected: &PublicStatement,
+    proved: Proved,
+    again: &Again,
+) -> Result<String> {
+    let vkey = match verdict(&finished, expected, proved) {
+        Ok(vkey) => vkey,
+        Err(e) => {
+            kept::remove(out);
+            return Err(e);
+        }
+    };
+    match hand_over(out, &finished, wrap, &vkey, expected) {
+        Ok(()) => {
+            kept::remove(out);
+            Ok(vkey)
+        }
+        Err(e) => Err(after_the_proof(e, finished.kept.as_deref(), again)),
+    }
+}
+
+/// Write a proof that passed [`verdict`] into `public/`, with its statement: through gnark
+/// where it is the input of a wrap.
+fn hand_over(
+    out: &mut Layout,
+    finished: &kept::Finished,
+    wrap: Option<wrap::Plan>,
+    vkey: &str,
+    expected: &PublicStatement,
+) -> Result<()> {
+    #[cfg(feature = "test-faults")]
+    ensure!(
+        std::env::var_os(kept::FAIL_VAR).is_none(),
+        "test fault: the finished proof is not written into `{}`",
+        out.public.display()
+    );
+    match (&finished.proof, wrap) {
+        (kept::Proof::WrapInput(input), Some(wrap)) => {
+            let proof_file = wrap.system().proof_file();
+            // gnark's proof is checked there against the id and the committed bytes.
+            let data = wrap.prove(input, out, vkey, &finished.committed)?;
+            out.write_public(proof_file, data)?;
+        }
+        (kept::Proof::Compress(envelope), None) => {
+            out.write_public(layout::PROOF, envelope)?;
+            out.write_public(layout::BUNDLE, &finished.vk_bundle)?;
+        }
+        (proof, wrap) => bail!(
+            "{} cannot be released as {}",
+            proof.kind(),
+            match wrap {
+                Some(wrap) => format!("a {} wrap", wrap.system().name()),
+                None => "a COMPRESS proof".to_string(),
+            }
+        ),
+    }
+    out.write_public(layout::COMMITTED, &finished.committed)?;
+    out.write_public(
+        layout::STATEMENT_JSON,
+        statement_text(expected, Some(vkey))?,
+    )?;
+    // The files are in a directory of this run's own, which is now moved into place as
+    // `public/` and checked there: code that is not this tool's has run on this machine since
+    // the start, such as the Challenge's when it was built. The proof was verified above, or
+    // by gnark.
+    out.publish(true)
+}
+
+/// Where a run would start proving: the proof an earlier run made and kept, if it is a proof of
+/// exactly what is asked now, is released, and the run proves nothing. `Some`: it was, with the
+/// program id a verifier pins.
+///
+/// "Exactly what is asked now": the kind of proof this run releases (COMPRESS, or the input of
+/// a wrap, which serves either wrap), the statement expected now, the program asked for now,
+/// and for a COMPRESS proof that it verifies. Nothing kept is trusted for being there. What is
+/// kept and is not that is removed, with a line that says why, and the run proves as usual.
+/// One line says which of the two happened, so that nobody wonders why a run took seconds.
+fn release_kept(
+    out: &mut Layout,
+    expected: &PublicStatement,
+    proved: Proved,
+    wrap: &mut Option<wrap::Plan>,
+    again: &Again,
+) -> Result<Option<String>> {
+    let dir = out.private(kept::DIR);
+    let unusable = |out: &Layout, why: String| {
+        eprintln!(
+            "kept proof: what an earlier run kept in {} {why}; it is removed and the proof is \
+             made again",
+            dir.display()
+        );
+        kept::remove(out);
+    };
+    let finished = match kept::load(out) {
+        Ok(None) => return Ok(None),
+        Ok(Some(finished)) => finished,
+        Err(e) => {
+            unusable(
+                out,
+                format!("is not a proof as this pico-lean keeps one ({e:#})"),
+            );
+            return Ok(None);
+        }
+    };
+    let system = wrap.as_ref().map(wrap::Plan::system);
+    if let Some(why) = not_what_is_asked(&finished, expected, proved, system)? {
+        unusable(out, why);
+        return Ok(None);
+    }
+    eprintln!("{}", kept_line(&finished, &dir, system));
+    release(out, finished, wrap.take(), expected, proved, again).map(Some)
+}
+
+/// The line of a run that releases a kept proof instead of proving. `wrap`: the wrap this run
+/// is asked for. The input of a wrap serves either wrap, so the line names the one it was made
+/// for and the one it is given now.
+fn kept_line(finished: &kept::Finished, dir: &Path, wrap: Option<wrap::System>) -> String {
+    match (&finished.proof, wrap) {
+        (kept::Proof::WrapInput(_), Some(now)) => format!(
+            "kept proof: the input of a gnark wrap for this statement, made by an earlier run{}, \
+             is in {}; it is wrapped with {} and released without proving again",
+            finished
+                .wrap_asked
+                .as_ref()
+                .map_or(String::new(), |flag| format!(" with {flag}")),
+            dir.display(),
+            now.flag()
+        ),
+        _ => format!(
+            "kept proof: a proof of this statement made by an earlier run is in {}; it verifies \
+             and is released without proving again",
+            dir.display()
+        ),
+    }
+}
+
+/// Why a kept proof is not a proof of what is asked now; `None` if it is.
+fn not_what_is_asked(
+    finished: &kept::Finished,
+    expected: &PublicStatement,
+    proved: Proved,
+    wrap: Option<wrap::System>,
+) -> Result<Option<String>> {
+    if !finished.proof.serves(wrap) {
+        let asked = match wrap {
+            Some(system) => format!("a {} wrap", system.name()),
+            None => "a COMPRESS proof".to_string(),
+        };
+        return Ok(Some(format!(
+            "is {}, and this run is asked for {asked}",
+            finished.proof.kind()
+        )));
+    }
+    if finished.committed != expected.encode() {
+        return Ok(Some("is for another statement".into()));
+    }
+    // Computing the id asked for takes seconds: only for a proof of this statement.
+    if vkey_of_bundle(&finished.vk_bundle).ok() != Some(proved.program_id()?) {
+        return Ok(Some("is a proof of another program".into()));
+    }
+    if let kept::Proof::Compress(envelope) = &finished.proof {
+        let verified =
+            pico_verifier::verify_compress(&finished.vk_bundle, envelope, &finished.committed);
+        if let Err(e) = verified {
+            return Ok(Some(format!("does not verify ({e})")));
+        }
+    }
+    Ok(None)
+}
+
+/// A fresh proof made in several parts: put on disk, released as one run's is, then the last
+/// lines of `prove`.
 fn finish_split(
     out: &mut Layout,
     proof: AggregatorProof,
     expected: &PublicStatement,
     parts: usize,
+    again: &Again,
 ) -> Result<()> {
     // The aggregator commits the single run's statement under the split checker's identity.
     let expected = &expected.clone().with_split_checker();
-    let vkey = release(
-        out,
-        proof.fresh,
-        &proof.vk_bundle,
-        &proof.committed,
-        expected,
-        Proved::InSeveralParts,
-    )?;
+    let (finished, wrap) =
+        kept::save(out, proof.fresh, &proof.vk_bundle, &proof.committed).map_err(not_kept)?;
+    let asked = Proved::InSeveralParts;
+    let vkey = release(out, finished, wrap, expected, asked, again)?;
+    split_lines(out, expected, parts, &vkey);
+    Ok(())
+}
+
+/// The last lines of a run that released a proof made in several parts.
+fn split_lines(out: &Layout, expected: &PublicStatement, parts: usize, vkey: &str) {
     println!(
         "proved `{}` in {parts} leaf proof(s) and an aggregator proof",
         expected.target
@@ -1119,7 +1419,6 @@ fn finish_split(
         out.public.display(),
         out.private.display()
     );
-    Ok(())
 }
 
 /// Make `private/` readable by its owner only, as `prove` creates it.
@@ -1139,7 +1438,6 @@ pub struct StoredArgs {
     pub out: PathBuf,
     pub gpu: bool,
     pub concurrency: Option<std::num::NonZeroUsize>,
-    pub threads: Option<std::num::NonZeroUsize>,
     pub emulation_workers: Option<std::num::NonZeroUsize>,
     pub chunk_size_log2: Option<u8>,
     pub faults: Vec<String>,
@@ -1148,7 +1446,7 @@ pub struct StoredArgs {
 impl StoredArgs {
     /// The checked split stored under `<out>/private/split`, and how to prove.
     fn open(&self) -> Result<(Layout, PathBuf, split::Checked, How)> {
-        setup(self.threads, self.gpu)?;
+        setup(self.gpu)?;
         self.load()
     }
 
@@ -1166,8 +1464,21 @@ impl StoredArgs {
         // machine, with the mode it was copied with.
         close_private(&out.private)?;
         let checked = split::load(&dir, how.chunk_log2)?;
+        eprintln!("{}", stored_for(&checked.statement));
         Ok((out, dir, checked, how))
     }
+}
+
+/// What `prove-leaf` and `aggregate` say of the split they work on, before anything else: the
+/// theorem and the digest of its statement. They have no Challenge to hold it to, and may run
+/// where there is no project: the line is what the prover compares with the Challenge.
+fn stored_for(statement: &PublicStatement) -> String {
+    format!(
+        "the split stored here is for `{target}`, statement digest {}. `pico-lean statement \
+         <Challenge> --theorem {target}` prints the digest of the Challenge as it is now",
+        stmt::hex32(&statement.statement_digest),
+        target = statement.target
+    )
 }
 
 /// The chunk size a stored split was planned at, from its plan. `None` where the plan does not
@@ -1215,7 +1526,7 @@ pub fn prove_leaves_cmd(
         (!only.is_empty()).then_some(&only[..]),
         &term,
     )?;
-    if splitprove::is_gpu_worker() {
+    if splitprove::is_card_worker() {
         return Ok(());
     }
     let parts = checked.leaves.len();
@@ -1245,20 +1556,28 @@ pub fn aggregate_cmd(a: StoredArgs, wrap: Option<wrap::Options>) -> Result<()> {
     let (root_faults, unchecked) = split_faults(&a.faults)?;
     // What refuses the run from its flags and environment alone, such as a `cuda` build
     // without --gpu, comes first: such a run touches nothing.
-    setup(a.threads, a.gpu)?;
+    setup(a.gpu)?;
     // Then `public/`, before the stored split is read, which can refuse this run.
     start_on_public(&Layout::new(&a.out))?;
     let (mut out, dir, checked, how) = a.load()?;
     // The keys and the gnark backend, before anything is proved.
-    let wrap = wrap
+    let mut wrap = wrap
         .map(|options| options.prepare(&out.public))
         .transpose()?;
     how.announce(true);
     warn_of_plonk_memory(wrap.as_ref().map(wrap::Plan::system), how.mem_gib);
+    let parts = checked.leaves.len();
+    // Where the proving would start: an aggregator's proof that an earlier run kept, held to
+    // the statement of the stored split as this run holds its own.
+    let (again, asked) = (Again::SameCommand, Proved::InSeveralParts);
+    if let Some(vkey) = release_kept(&mut out, &checked.statement, asked, &mut wrap, &again)? {
+        split_lines(&out, &checked.statement, parts, &vkey);
+        return Ok(());
+    }
     let term = safety::Terminal::stderr()?;
     let settings = how.split(unchecked);
     let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term, wrap)?;
-    finish_split(&mut out, proof, &checked.statement, checked.leaves.len())
+    finish_split(&mut out, proof, &checked.statement, parts, &again)
 }
 
 /// `aggregate` starts on `public/` as `prove` does, in a directory that holds a stored split.
@@ -2167,13 +2486,339 @@ mod tests {
             vk_bundle: vec![],
             committed: statement("Foo.other").encode(),
         };
-        let e = super::finish_split(&mut out, proof, &statement("Foo.t"), 2).unwrap_err();
+        let again = super::Again::SameCommand;
+        let e = super::finish_split(&mut out, proof, &statement("Foo.t"), 2, &again).unwrap_err();
         assert!(
             e.to_string()
                 .contains("a statement other than the challenge's"),
             "{e}"
         );
         assert_eq!(std::fs::read_dir(&out.public).unwrap().count(), 0);
+        // A proof of another statement is a verdict on the proof: nothing is kept of it, and
+        // the error does not say that anything is.
+        assert!(!out.private(crate::kept::DIR).exists());
+        assert!(!e.to_string().contains("kept"), "{e}");
+    }
+
+    /// The proof of `examples/quick` that the repository ships, with its bundle and committed
+    /// bytes: a proof by the embedded guest that verifies.
+    #[cfg(pico_lean_embedded_elf)]
+    fn shipped_proof() -> [Vec<u8>; 3] {
+        use crate::layout::{BUNDLE, COMMITTED, PROOF};
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/quick/proof/public");
+        [PROOF, BUNDLE, COMMITTED].map(|name| std::fs::read(dir.join(name)).unwrap())
+    }
+
+    /// Where a run would start proving, with a proof an earlier run kept: released if it is a
+    /// proof of exactly what is asked now, and removed if it is not. And a release that fails
+    /// once the proof exists leaves the proof kept, says so, and is finished by the next run.
+    #[cfg(all(unix, pico_lean_embedded_elf, pico_lean_embedded_elf_agg))]
+    #[test]
+    fn a_kept_proof_is_released_only_as_a_proof_of_what_is_asked_now() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::{Again, Fresh, Proved};
+        use crate::{
+            checker::Checker,
+            kept,
+            layout::{Layout, BUNDLE, COMMITTED, PROOF, STATEMENT_JSON},
+            stmt::PublicStatement,
+            wrap,
+        };
+        let [proof, bundle, committed] = shipped_proof();
+        let expected = PublicStatement::decode(&committed).unwrap();
+        let elf = Checker::Nanoda.load_elf(None).unwrap();
+        let (again, asked) = (Again::SameCommand, Proved::InOneRun(&elf));
+        let tmp = tempfile::tempdir().unwrap();
+        // An output directory in which a run kept `proof` and did not release it, as the next
+        // run finds it once it has started.
+        let found = |name: &str, proof: &[u8]| {
+            let out = Layout::new(&tmp.path().join(name));
+            out.create().unwrap();
+            kept::save(&out, Fresh::Compress(proof.to_vec()), &bundle, &committed).unwrap();
+            out.create().unwrap();
+            out.require_empty_public().unwrap();
+            assert!(out.private(kept::DIR).is_dir());
+            out
+        };
+        let public = |out: &Layout| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&out.public)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Exactly what is asked: released with the checks of a run of its own, and no longer
+        // kept.
+        let mut out = found("asked", &proof);
+        let vkey = super::release_kept(&mut out, &expected, asked, &mut None, &again);
+        let vkey = vkey.unwrap().expect("released");
+        assert_eq!(vkey, super::vkey_of_bundle(&bundle).unwrap());
+        assert_eq!(public(&out), [BUNDLE, COMMITTED, PROOF, STATEMENT_JSON]);
+        assert_eq!(std::fs::read(out.public(PROOF)).unwrap(), proof);
+        assert_eq!(std::fs::read(out.public(BUNDLE)).unwrap(), bundle);
+        assert_eq!(std::fs::read(out.public(COMMITTED)).unwrap(), committed);
+        assert!(!out.private(kept::DIR).exists());
+        // Nothing kept: nothing is done, and the run proves.
+        let released = super::release_kept(&mut out, &expected, asked, &mut None, &again);
+        assert!(released.unwrap().is_none());
+
+        // Not what is asked now, each for its own reason: the run proves, and nothing of the
+        // kept proof is left or written.
+        let not_asked = |out: &mut Layout, expected: &PublicStatement, asked: Proved| {
+            let finished = kept::load(out).unwrap().unwrap();
+            let why = super::not_what_is_asked(&finished, expected, asked, None);
+            let released = super::release_kept(out, expected, asked, &mut None, &again);
+            assert!(released.unwrap().is_none());
+            assert!(!out.private(kept::DIR).exists() && public(out).is_empty());
+            why.unwrap().expect("a reason")
+        };
+        // The theorem's statement was changed since.
+        let changed = PublicStatement {
+            statement_digest: [7; 32],
+            ..expected.clone()
+        };
+        let why = not_asked(&mut found("statement", &proof), &changed, asked);
+        assert_eq!(why, "is for another statement");
+        // The same statement by another program: here the aggregator is asked for.
+        let why = not_asked(
+            &mut found("program", &proof),
+            &expected,
+            Proved::InSeveralParts,
+        );
+        assert_eq!(why, "is a proof of another program");
+        // A byte of the kept proof changed.
+        let mut damaged = proof.clone();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 1;
+        let why = not_asked(&mut found("damaged", &damaged), &expected, asked);
+        assert!(why.starts_with("does not verify ("), "{why}");
+        // A wrap is asked for now: a COMPRESS proof does not serve one.
+        let out = found("wrap", &proof);
+        let finished = kept::load(&out).unwrap().unwrap();
+        let groth16 = Some(wrap::System::Groth16);
+        let why = super::not_what_is_asked(&finished, &expected, asked, groth16);
+        assert_eq!(
+            why.unwrap().unwrap(),
+            "is a COMPRESS proof, and this run is asked for a Groth16 wrap"
+        );
+        // What is kept but is no complete save.
+        let mut out = found("cut", &proof);
+        std::fs::remove_file(out.private(kept::DIR).join("state.json")).unwrap();
+        let released = super::release_kept(&mut out, &expected, asked, &mut None, &again);
+        assert!(released.unwrap().is_none() && !out.private(kept::DIR).exists());
+
+        // A release that fails once the proof exists, here because nothing can be written
+        // under `private/`: the error says what failed, that the proof is kept and where, and
+        // what releases it. The same run again, with the cause removed, releases it.
+        // SAFETY: a call of the C library that takes nothing.
+        if unsafe { libc::geteuid() } != 0 {
+            let mut out = found("failed", &proof);
+            let mode = |m| std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(&out.private, mode(0o500)).unwrap();
+            let failed = super::release_kept(&mut out, &expected, asked, &mut None, &again);
+            std::fs::set_permissions(&out.private, mode(0o700)).unwrap();
+            let e = failed.unwrap_err().to_string();
+            let kept = out.private(kept::DIR);
+            assert!(e.starts_with("cannot create `"), "{e}");
+            assert!(
+                e.contains(&format!(
+                    "\nThe proof itself was made, and is kept in {} (private). Once the cause is \
+                     removed, the same command, run again, releases it without proving again. \
+                     To prove anew instead, remove that directory",
+                    kept.display()
+                )),
+                "{e}"
+            );
+            assert!(kept.is_dir() && public(&out).is_empty());
+            let mut out = Layout::new(&tmp.path().join("failed"));
+            out.create().unwrap();
+            let released = super::release_kept(&mut out, &expected, asked, &mut None, &again);
+            assert!(released.unwrap().is_some() && !kept.exists());
+            assert_eq!(public(&out), [BUNDLE, COMMITTED, PROOF, STATEMENT_JSON]);
+        }
+    }
+
+    /// The same under a wrap: what is kept is gnark's input, which serves either wrap. A gnark
+    /// step that fails leaves it as it was, and the next run wraps it without proving.
+    #[cfg(all(unix, pico_lean_embedded_elf))]
+    #[test]
+    fn a_kept_wrap_input_is_wrapped_by_the_next_run() {
+        use super::{Again, Proved};
+        use crate::{
+            checker::Checker,
+            kept,
+            layout::{Layout, COMMITTED, PLONK_PROOF, STATEMENT_JSON},
+            plonk,
+            stmt::PublicStatement,
+            wrap,
+        };
+        let [_, bundle, committed] = shipped_proof();
+        let expected = PublicStatement::decode(&committed).unwrap();
+        let elf = Checker::Nanoda.load_elf(None).unwrap();
+        let (again, asked) = (Again::SameCommand, Proved::InOneRun(&elf));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let mut out = Layout::new(&dir.join("out"));
+        out.create().unwrap();
+        let keys = dir.join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        std::fs::write(keys.join("vk"), "vk").unwrap();
+        // Kept by a run that was asked for Groth16; the next run is asked for PLONK.
+        let files: [&[u8]; 2] = [b"the circuit", b"the witness"];
+        let input = kept::keep_wrap_input(&out, &bundle, &committed, wrap::System::Groth16, files);
+        let finished = kept::load(&out).unwrap().unwrap();
+        let line = super::kept_line(&finished, &input, Some(wrap::System::Plonk));
+        assert!(
+            line.contains("made by an earlier run with --groth16")
+                && line.contains("it is wrapped with --plonk and released without proving again"),
+            "{line}"
+        );
+        // It does not serve a run without a wrap.
+        let why = super::not_what_is_asked(&finished, &expected, asked, None);
+        assert_eq!(
+            why.unwrap().unwrap(),
+            "is the input of a gnark wrap, and this run is asked for a COMPRESS proof"
+        );
+        let kept_files = || {
+            let read = |name| std::fs::read(input.join("wrap").join(name)).unwrap();
+            [
+                read(pico_prover::WRAP_CONSTRAINTS_FILE),
+                read(pico_prover::WRAP_WITNESS_FILE),
+            ]
+        };
+
+        // gnark does not run: the release fails, the input is kept as it was.
+        let broken = dir.join("broken");
+        std::fs::create_dir(&broken).unwrap();
+        let backend = plonk::tests::fake_backend(&broken, "no such backend", 1);
+        let mut plan = Some(wrap::Plan::Plonk(plonk::tests::plan_with(
+            backend,
+            keys.clone(),
+        )));
+        let failed = super::release_kept(&mut out, &expected, asked, &mut plan, &again);
+        let e = failed.unwrap_err().to_string();
+        assert!(
+            e.contains("The proof itself was made, and is kept in") && e.contains("(private)"),
+            "{e}"
+        );
+        assert_eq!(
+            kept_files(),
+            [b"the circuit".to_vec(), b"the witness".to_vec()]
+        );
+        assert_eq!(std::fs::read_dir(&out.public).unwrap().count(), 0);
+
+        // The next run, with a backend that works: wrapped from the kept input, released, and
+        // no longer kept.
+        let mut out = Layout::new(&dir.join("out"));
+        out.create().unwrap();
+        let backend = plonk::tests::recording_backend(&dir);
+        let mut plan = Some(wrap::Plan::Plonk(plonk::tests::plan_with(backend, keys)));
+        let released = super::release_kept(&mut out, &expected, asked, &mut plan, &again);
+        assert_eq!(
+            released.unwrap().unwrap(),
+            super::vkey_of_bundle(&bundle).unwrap()
+        );
+        assert!(plan.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("staged")).unwrap(),
+            format!(
+                "{} {} ",
+                pico_prover::WRAP_CONSTRAINTS_FILE,
+                pico_prover::WRAP_WITNESS_FILE
+            )
+        );
+        assert_eq!(
+            std::fs::read(out.public(PLONK_PROOF)).unwrap(),
+            b"the proof"
+        );
+        assert_eq!(std::fs::read(out.public(COMMITTED)).unwrap(), committed);
+        assert!(out.public(STATEMENT_JSON).is_file());
+        assert_eq!(std::fs::read_dir(&out.public).unwrap().count(), 3);
+        assert!(!out.private(kept::DIR).exists());
+    }
+
+    /// What follows the error of a release that failed once the proof existed.
+    #[test]
+    fn a_failure_after_the_proof_says_where_the_proof_is_and_what_releases_it() {
+        use std::path::Path;
+
+        use super::{after_the_proof, aggregate_again, Again};
+        use crate::wrap::System;
+        let failed = || anyhow::anyhow!("gnark prove failed (exit status: 137)");
+        let kept = Path::new("out/private/release");
+        let said = after_the_proof(failed(), Some(kept), &Again::SameCommand);
+        // A kind of its own: the error's own words say what to do, and the guide has the case.
+        assert_eq!(
+            crate::advice::kind_of(&said),
+            crate::advice::Kind::ProofKept
+        );
+        assert_eq!(crate::advice::lines(&said).len(), 1);
+        let said = said.to_string();
+        assert_eq!(
+            said,
+            "gnark prove failed (exit status: 137)\nThe proof itself was made, and is kept in \
+             out/private/release (private). Once the cause is removed, the same command, run \
+             again, releases it without proving again. To prove anew instead, remove that \
+             directory"
+        );
+        // A `prove` that made the proof in several parts is refused over its leaf proofs:
+        // `aggregate` releases, asked again for the wrap and for the GPU of a `cuda` build.
+        let out = Path::new("out");
+        assert_eq!(
+            aggregate_again(out, None, false),
+            "`pico-lean aggregate out`"
+        );
+        let command = aggregate_again(out, Some(System::Plonk), true);
+        assert_eq!(
+            command,
+            "`pico-lean aggregate out --gpu --plonk --keys <DIR>`"
+        );
+        let said = after_the_proof(failed(), Some(kept), &Again::Aggregate(command)).to_string();
+        assert!(
+            said.contains(
+                "Once the cause is removed, `pico-lean aggregate out --gpu --plonk --keys \
+                 <DIR>` releases it without proving again"
+            ),
+            "{said}"
+        );
+        // A proof that is on no disk is not said to be kept.
+        let said = after_the_proof(failed(), None, &Again::SameCommand).to_string();
+        assert!(
+            said.ends_with("could not be kept on disk: it is lost with this run")
+                && !said.contains("releases it"),
+            "{said}"
+        );
+    }
+
+    /// `prove-leaf` and `aggregate` have no Challenge to hold a stored split to: they say what
+    /// it is for, so that the prover can.
+    #[test]
+    fn the_commands_on_a_stored_split_say_what_it_is_for() {
+        use crate::stmt::{self, PublicStatement};
+        let said = super::stored_for(&PublicStatement {
+            format_version: stmt::FORMAT_VERSION,
+            checker_id: [1; 32],
+            lean_export_format: "3.1.0".into(),
+            target: "Foo.t".into(),
+            statement_digest: [0xab; 32],
+            public_env_root: [3; 32],
+            axiom_whitelist_digest: [4; 32],
+        });
+        let digest = format!("0x{}", "ab".repeat(32));
+        assert!(
+            said.starts_with(&format!(
+                "the split stored here is for `Foo.t`, statement digest {digest}. "
+            )),
+            "{said}"
+        );
+        assert!(
+            said.contains("`pico-lean statement <Challenge> --theorem Foo.t` prints the digest"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -2203,7 +2848,6 @@ mod tests {
             out: out.into(),
             gpu: false,
             concurrency: None,
-            threads: None,
             emulation_workers: None,
             chunk_size_log2: None,
             faults: vec![],
@@ -2290,7 +2934,6 @@ mod tests {
             out: tmp.path().into(),
             gpu: false,
             concurrency: None,
-            threads: None,
             emulation_workers: None,
             chunk_size_log2: None,
             faults: vec![],
@@ -2516,17 +3159,22 @@ mod tests {
             emulation_workers: None,
             chunk_size_log2: None,
         };
-        for split in [super::SplitMode::Auto, super::SplitMode::Always] {
-            let e = format!("{:#}", super::run(args(Some(split))).unwrap_err());
+        // In every mode: a run that plans no split (`--split never`, and `None`, which is
+        // `--checker both`) removes the stored split of an earlier run as well.
+        use super::SplitMode::{Always, Auto, Never};
+        for split in [Some(Auto), Some(Always), Some(Never), None] {
+            let checker = match split {
+                Some(_) => crate::checker::Checker::Nanoda,
+                None => crate::checker::Checker::Both,
+            };
+            let refused = super::run(super::ProveArgs {
+                checker,
+                ..args(split)
+            });
+            let e = format!("{:#}", refused.unwrap_err());
             assert!(e.contains("holds the proof of 1 leaf(s)"), "{e}");
             assert!(e.contains("prove-leaf"), "{e}");
         }
-        // `--split never` plans no split: it gets as far as the project that is not there.
-        let e = format!(
-            "{:#}",
-            super::run(args(Some(super::SplitMode::Never))).unwrap_err()
-        );
-        assert!(!e.contains("holds the proof of"), "{e}");
         assert_eq!(
             std::fs::read(out.public(PROOF)).unwrap(),
             b"of the earlier run"

@@ -228,15 +228,18 @@ pub fn execute(
     let queue = Mutex::new(queue);
     let run = std::thread::scope(|scope| {
         for _ in 0..counters.get() {
-            scope.spawn(|| loop {
-                let next = queue.lock().unwrap().recv();
-                let Ok((index, record)) = next else { break };
-                let counted = (index, record.is_cpu_chunk, share(&chips, &params, record));
-                if let Ok(share) = &counted.2 {
-                    so_far.fetch_add(*share, Ordering::Relaxed);
-                }
-                shares.lock().unwrap().push(counted);
-            });
+            // Shaping a record is Pico's work: on a stack of the size its work needs.
+            crate::threads::worker()
+                .spawn_scoped(scope, || loop {
+                    let next = queue.lock().unwrap().recv();
+                    let Ok((index, record)) = next else { break };
+                    let counted = (index, record.is_cpu_chunk, share(&chips, &params, record));
+                    if let Ok(share) = &counted.2 {
+                        so_far.fetch_add(*share, Ordering::Relaxed);
+                    }
+                    shares.lock().unwrap().push(counted);
+                })
+                .expect("a row counter could not be started");
         }
         let mut index = 0;
         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {

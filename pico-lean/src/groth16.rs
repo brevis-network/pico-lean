@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use pico_prover::{EvmBundle, WRAP_CONSTRAINTS_FILE, WRAP_WITNESS_FILE};
+use pico_prover::{WRAP_CONSTRAINTS_FILE, WRAP_WITNESS_FILE};
 
 use crate::{
     gnark_build,
@@ -128,7 +128,7 @@ impl Options {
 impl Plan {
     pub fn prove(
         self,
-        bundle: EvmBundle,
+        input: &Path,
         out: &Layout,
         vkey: &str,
         committed: &[u8],
@@ -137,8 +137,7 @@ impl Plan {
             .prefix(crate::layout::WRAP_STAGING)
             .tempdir_in(&out.private)?;
         let work = tmp.path().canonicalize()?;
-        bundle.write_to(&work)?;
-        drop(bundle);
+        crate::kept::stage_wrap_input(input, &work)?;
         let action = if self.setup {
             fs::DirBuilder::new()
                 .mode(0o700)
@@ -171,11 +170,11 @@ impl Plan {
         let log = out.private("gnark.log");
         let file = fs::File::create(&log)?;
         eprintln!("gnark {action} (private log in {})", log.display());
-        let status = cmd
-            .stdout(file.try_clone()?)
-            .stderr(file)
-            .status()
-            .context("running gnark")?;
+        let ran = cmd.stdout(file.try_clone()?).stderr(file).status();
+        if !ran.as_ref().is_ok_and(|status| status.success()) {
+            forget_empty_setup(&self.keys, self.setup);
+        }
+        let status = ran.context("running gnark")?;
         ensure!(
             status.success(),
             "gnark {action} failed ({status}), see {} (private)",
@@ -187,6 +186,16 @@ impl Plan {
             .verify(&self.keys.join("vk"), &proof, vkey, committed)
             .map_err(|e| anyhow::anyhow!("checking fresh Groth16 proof: {e}"))?;
         Ok(proof)
+    }
+}
+
+/// After a gnark run that failed: remove the key directory a `--setup` made for it, if
+/// nothing was written into it. The proof stays kept, and the same command, which asks for a
+/// new key directory, can then be run again as it is. A directory that holds anything stays.
+pub(crate) fn forget_empty_setup(keys: &Path, setup: bool) {
+    if setup {
+        // Fails, as it should, on a directory that is not empty.
+        let _ = fs::remove_dir(keys);
     }
 }
 

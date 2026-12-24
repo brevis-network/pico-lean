@@ -33,10 +33,26 @@ leaves can be proved one at a time and in any order. Before the aggregator is pr
 stored leaf proof is held to what the aggregator will claim: a missing, stale or foreign file
 is refused in seconds, by leaf.
 
-Repeating `prove` on that directory does not go on with the run. It would plan the split again
-and delete the leaf proofs made so far, so it is refused at its start, before anything is
-changed, while a leaf proof is there. `prove-leaf` goes on. To plan again, give another `--out`
-or remove `out/private/split`.
+Repeating `prove` on that directory does not go on with the run. Every `prove` that finds
+its project starts by removing what an earlier run left in its `--out`: the public files, and
+the stored split with its leaf proofs, since a stored split was checked for the project as it
+was then. So it is refused at its start, in every mode and before anything is changed, while
+a leaf proof is there. `prove-leaf` goes on. To prove anew, give another `--out` or remove
+`out/private/split`.
+
+`prove-leaf` and `aggregate` therefore work on the split of the last `prove` on the directory,
+or find none and say so: a `prove` that ends in one run, or that is refused once it has
+found its project, leaves none. (A `prove` that does not get that far, as one started in the
+wrong directory, removes nothing.) They have no Challenge to hold the split to, and may run on
+a machine without the project. Each says first what the stored split is for (`the split
+stored here is for ..., statement digest 0x...`); `pico-lean statement Challenge.lean
+--theorem NAME` prints the digest of the Challenge as it is now.
+
+The aggregator's proof is kept under `out/private/release/` from the moment it is made until
+it is in `public/` (see [Prover](prover-reference.md#prover)). If its release fails, in `prove`
+or in `aggregate`, `aggregate` run again releases the kept proof without proving: it holds it
+to the statement of the stored split, as it holds a proof it makes itself. `prove` is not the
+command for that: it is refused while the leaf proofs are stored.
 
 One `pico-lean` at a time works on an output directory. `prove` and `aggregate` hold it alone;
 several `prove-leaf` share it, each proving other leaves: a leaf that another run is proving

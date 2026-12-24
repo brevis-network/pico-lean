@@ -11,7 +11,7 @@ use std::{
     io::{Read, Write},
     num::NonZeroUsize,
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -200,7 +200,7 @@ impl Emulator<'_> {
     pub fn count(&self, run: &Run, limit: u64) -> Result<Count> {
         ensure!(run.input.len() == 4, "a single run's input is four vectors");
         let log = self.private.join(LOG);
-        let mut child = Command::new(self.exe);
+        let mut child = precheck::child_of_this_process(self.exe);
         child
             .arg("__run-emulate")
             .args(self.files)
@@ -224,6 +224,7 @@ impl Emulator<'_> {
         stdin.write_all(&run.input[0])?;
         drop(stdin);
         let output = child.wait_with_output()?;
+        precheck::not_a_verdict(output.status, "the guest's run in the emulator")?;
         if !output.status.success() {
             return Err(crate::advice::Kind::GuestOrProver.naming(
                 anyhow!(

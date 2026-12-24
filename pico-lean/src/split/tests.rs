@@ -904,6 +904,13 @@ fn a_plan_is_not_made_over_leaf_proofs() {
     refuse_over_leaf_proofs(&dir).unwrap();
     clear(&dir).unwrap();
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // A `prove` that plans nothing removes an earlier run's split, directory and all; where
+    // there is none, nothing is done.
+    std::fs::write(dir.join(PLAN), b"{}").unwrap();
+    forget(&dir).unwrap();
+    assert!(!dir.exists());
+    forget(&dir).unwrap();
+    clear(&dir).unwrap();
     // The new directory is its owner's alone.
     #[cfg(unix)]
     {
@@ -917,7 +924,7 @@ fn a_plan_is_not_made_over_leaf_proofs() {
     }
     let proof = dir.join("leaf-000002-000005").join(crate::splitprove::ROOT);
     std::fs::write(&proof, b"p").unwrap();
-    for refused in [refuse_over_leaf_proofs(&dir), clear(&dir)] {
+    for refused in [refuse_over_leaf_proofs(&dir), clear(&dir), forget(&dir)] {
         let message = refused.unwrap_err().to_string();
         assert!(message.contains("the proof of 1 leaf(s)"), "{message}");
         assert!(

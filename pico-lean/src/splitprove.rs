@@ -688,7 +688,7 @@ fn count_emulations_at_once(selected: usize, counters: NonZeroUsize) -> NonZeroU
     let cpus = std::thread::available_parallelism()
         .map(NonZeroUsize::get)
         .unwrap_or(1);
-    let by_cpus = (cpus.min(rayon::current_num_threads()) / counters.get()).max(1);
+    let by_cpus = (cpus.min(rayon::current_num_threads()) / counters).max(1);
     let mem_gib = crate::prove::host_mem_gib();
     let by_mem = if mem_gib == 0 {
         1
@@ -944,14 +944,48 @@ fn shard_leaves_lpt(mut items: Vec<(usize, u64)>, workers: usize) -> Vec<Vec<usi
 /// Guard env var preventing child GPU workers from recursively sharding.
 const LEAF_WORKER_ENV: &str = "PICO_LEAN_LEAF_WORKER";
 
-pub(crate) fn is_gpu_worker() -> bool {
-    cfg!(feature = "cuda") && std::env::var_os(LEAF_WORKER_ENV).is_some()
+/// Whether this process is the worker of one card: a `prove-leaf` that another `pico-lean`
+/// started ([`card_worker`]).
+pub fn is_card_worker() -> bool {
+    std::env::var_os(LEAF_WORKER_ENV).is_some()
 }
 
-pub(crate) fn end_gpu_worker_with_parent() {
-    if is_gpu_worker() {
-        crate::precheck::end_with_parent();
+/// The `prove-leaf` that proves `leaves` of the split stored under `out` on the card `card`.
+/// It is a child of this process like a check or an emulation: it is handed this process's
+/// id, and ends when this process does (`precheck::end_with_parent`, which `main` calls for
+/// a worker).
+fn card_worker(
+    exe: &Path,
+    out: &Path,
+    card: &str,
+    leaves: &[usize],
+    settings: &Settings,
+    threads: usize,
+    tier: GpuMemoryTier,
+) -> std::process::Command {
+    let mut cmd = crate::precheck::child_of_this_process(exe);
+    cmd.arg("prove-leaf")
+        .arg(out)
+        .arg("--gpu")
+        .arg("--chunk-size-log2")
+        .arg(settings.chunk_log2.to_string())
+        .arg("--concurrency")
+        .arg(settings.concurrency.to_string())
+        .arg("--threads")
+        .arg(threads.to_string());
+    if let Some(ew) = settings.emulation_workers {
+        cmd.arg("--emulation-workers").arg(ew.to_string());
     }
+    if settings.uncounted {
+        cmd.arg("--uncounted");
+    }
+    for &leaf_n in leaves {
+        cmd.arg("--leaf").arg(leaf_n.to_string());
+    }
+    cmd.env("CUDA_VISIBLE_DEVICES", card)
+        .env("PICO_GPU_MEM", format!("{}gb", leaf::tier_gb(tier)))
+        .env(LEAF_WORKER_ENV, "1");
+    cmd
 }
 
 /// Prove leaves of a checked split, each from the input its native check was given, held to
@@ -981,7 +1015,7 @@ pub fn prove_leaves(
     if cfg!(feature = "cuda")
         && settings.shard_gpus
         && !settings.unchecked.own
-        && !is_gpu_worker()
+        && !is_card_worker()
         && dir.join(crate::split::PLAN).is_file()
     {
         if let Some(out_root) = dir.parent().and_then(Path::parent).filter(|p| p.is_dir()) {
@@ -1045,29 +1079,16 @@ pub fn prove_leaves(
                                 let leaves = leaves.clone();
                                 scope.spawn(move || -> Result<()> {
                                     use std::io::{BufRead, BufReader};
-                                    let mut cmd = std::process::Command::new(&exe);
-                                    cmd.arg("prove-leaf")
-                                        .arg(&out_root)
-                                        .arg("--gpu")
-                                        .arg("--chunk-size-log2")
-                                        .arg(settings.chunk_log2.to_string())
-                                        .arg("--concurrency")
-                                        .arg(settings.concurrency.to_string())
-                                        .arg("--threads")
-                                        .arg(threads_per_worker.to_string());
-                                    if let Some(ew) = settings.emulation_workers {
-                                        cmd.arg("--emulation-workers").arg(ew.to_string());
-                                    }
-                                    if settings.uncounted {
-                                        cmd.arg("--uncounted");
-                                    }
-                                    for &leaf_n in &leaves {
-                                        cmd.arg("--leaf").arg(leaf_n.to_string());
-                                    }
-                                    cmd.env("CUDA_VISIBLE_DEVICES", &card)
-                                        .env("PICO_GPU_MEM", format!("{}gb", leaf::tier_gb(tier)))
-                                        .env(LEAF_WORKER_ENV, "1")
-                                        .stdin(std::process::Stdio::null())
+                                    let mut cmd = card_worker(
+                                        &exe,
+                                        &out_root,
+                                        &card,
+                                        &leaves,
+                                        settings,
+                                        threads_per_worker,
+                                        tier,
+                                    );
+                                    cmd.stdin(std::process::Stdio::null())
                                         .stdout(std::process::Stdio::null())
                                         .stderr(std::process::Stdio::piped());
                                     let mut child = cmd.spawn().with_context(|| {
@@ -1102,6 +1123,15 @@ pub fn prove_leaves(
                                     if let Some(e) = read_failure {
                                         return Err(e).context("cannot read GPU worker output");
                                     }
+                                    // A worker that did not find this process as its parent
+                                    // did none of its work: no verdict on a leaf.
+                                    crate::precheck::did_not_run(
+                                        status,
+                                        &format!("the `prove-leaf` on device `{card}`"),
+                                        &format!(
+                                            "It proved none of the leaves it was given ({leaves:?})"
+                                        ),
+                                    )?;
                                     ensure!(
                                         status.success(),
                                         "GPU worker on device `{card}` (leaves {:?}) failed ({status}){}",
@@ -1717,5 +1747,71 @@ mod tests {
             assert!(s.windows(2).all(|w| w[0] < w[1]));
         }
         assert_eq!(shard_leaves_lpt(vec![(1, 10), (2, 20)], 4).len(), 2);
+    }
+
+    /// The worker of a card is started as every child of `pico-lean` is: with the id of the
+    /// process that starts it, which it ends with. `tests/child_parent.rs` runs the worker
+    /// itself.
+    #[test]
+    fn the_worker_of_a_card_is_a_child_of_this_process() {
+        let settings = Settings {
+            chunk_log2: 22,
+            concurrency: NonZeroUsize::new(2).unwrap(),
+            emulation_workers: NonZeroUsize::new(3),
+            uncounted: true,
+            shard_gpus: true,
+            unchecked: Unchecked::default(),
+        };
+        let worker = card_worker(
+            Path::new("pico-lean"),
+            Path::new("out"),
+            "GPU-1",
+            &[2, 5],
+            &settings,
+            4,
+            GpuMemoryTier::Tier32GB,
+        );
+        let args: Vec<_> = worker.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            args,
+            [
+                "prove-leaf",
+                "out",
+                "--gpu",
+                "--chunk-size-log2",
+                "22",
+                "--concurrency",
+                "2",
+                "--threads",
+                "4",
+                "--emulation-workers",
+                "3",
+                "--uncounted",
+                "--leaf",
+                "2",
+                "--leaf",
+                "5"
+            ]
+        );
+        let mut set: Vec<(String, String)> = worker
+            .get_envs()
+            .map(|(k, v)| {
+                let value = v.expect("set, not removed").to_string_lossy().into_owned();
+                (k.to_string_lossy().into_owned(), value)
+            })
+            .collect();
+        set.sort();
+        assert_eq!(
+            set,
+            [
+                ("CUDA_VISIBLE_DEVICES".to_string(), "GPU-1".to_string()),
+                ("PICO_GPU_MEM".to_string(), "32gb".to_string()),
+                (LEAF_WORKER_ENV.to_string(), "1".to_string()),
+                (
+                    crate::precheck::PARENT_VAR.to_string(),
+                    std::process::id().to_string()
+                ),
+            ]
+        );
     }
 }

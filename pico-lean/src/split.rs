@@ -727,8 +727,8 @@ pub struct RunArgs<'a> {
 const DEEP_STACK: u64 = 4 << 20;
 
 /// Fail if a leaf under `dir` (`private/split/` of an output directory) already has its proof.
-/// Planning a split clears `dir`, and a leaf proof is hours of work: whoever is about to plan,
-/// or to do anything that ends in planning, asks here first. The error names the two ways on.
+/// Every `prove` removes the split an earlier run stored in `dir`, and a leaf proof is hours of
+/// work: whoever is about to remove it asks here first. The error names the two ways on.
 pub fn refuse_over_leaf_proofs(dir: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
     let leaves = match std::fs::read_dir(dir) {
@@ -747,10 +747,10 @@ pub fn refuse_over_leaf_proofs(dir: &Path) -> anyhow::Result<()> {
     let out = out.map_or("<OUT>".to_string(), |out| out.display().to_string());
     if proved != 0 {
         return Err(Kind::LeafProofsKept.of(anyhow::anyhow!(
-            "`{}` holds the proof of {proved} leaf(s) from an earlier run, and planning the \
-             split again would delete them. Nothing was changed. `pico-lean prove-leaf {out}{}` \
-             goes on with the leaves not yet proved. To plan again, give another --out or \
-             remove `{}`",
+            "`{}` holds the proof of {proved} leaf(s) from an earlier run, and a new `prove` on \
+             this directory would delete them. Nothing was changed. `pico-lean prove-leaf \
+             {out}{}` goes on with the leaves not yet proved. To prove anew, give another --out \
+             or remove `{}`",
             dir.display(),
             crate::prove::gpu_flag(),
             dir.display()
@@ -759,17 +759,27 @@ pub fn refuse_over_leaf_proofs(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Empty `dir` for a new plan: nothing of an earlier split is reused, since its leaves were cut
-/// for another proof or budget. Refused while a leaf there has its proof.
-fn clear(dir: &Path) -> anyhow::Result<()> {
+/// Remove `dir` with the split an earlier run stored in it. A `prove` does this once it has
+/// found its project, whatever it goes on to do: the stored split was checked for the project
+/// as it was then, and
+/// `prove-leaf` and `aggregate`, which work on what is stored, are to find the split of the
+/// last `prove` or none. Refused while a leaf there has its proof.
+pub fn forget(dir: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
     refuse_over_leaf_proofs(dir)?;
     match std::fs::remove_dir_all(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("cannot clear `{}`", dir.display()))
+            Err(e).with_context(|| format!("cannot clear `{}`", dir.display()))
         }
-        _ => {}
+        _ => Ok(()),
     }
+}
+
+/// Empty `dir` for a new plan: nothing of an earlier split is reused, since its leaves were cut
+/// for another proof or budget. Refused while a leaf there has its proof.
+fn clear(dir: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    forget(dir)?;
     crate::leaf::private_dir(dir).with_context(|| format!("cannot create `{}`", dir.display()))
 }
 
@@ -1036,12 +1046,15 @@ pub fn load(dir: &Path, chunk_log2: u8) -> anyhow::Result<Checked> {
     use anyhow::{ensure, Context};
     let read = |name: &str| {
         let path = dir.join(name);
-        std::fs::read(&path).with_context(|| {
-            format!(
-                "`{}`: no checked split here. Make one with `pico-lean prove ... --split always \
-                 --execute-only`",
+        std::fs::read(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!(
+                "`{}`: no checked split here. A `prove` on this directory removes the split an \
+                 earlier run stored, once it has found its project, and stores one of its own \
+                 only where it checks the proof in several parts. Make one with `pico-lean \
+                 prove ... --split always --execute-only`",
                 path.display()
-            )
+            ),
+            _ => anyhow::Error::new(e).context(format!("`{}`", path.display())),
         })
     };
     let plan: serde_json::Value =

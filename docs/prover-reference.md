@@ -86,17 +86,31 @@ out/private/   exports, guest input, lake/precheck/prove logs          <- never 
 
 `statement.json` is informational; `verify` ignores it.
 
-`prove` writes into an empty `public/` (after removing the files of an earlier run). A proof made
-in one run never writes into a file that is already there, and before it tells you to hand the
-directory over it checks that `public/` holds exactly the files above, with the bytes it wrote,
-and nothing else: building the Challenge runs its code on your machine, and that code could have
-written there. The check is made once, at the end: it does not see what a program still running
-writes afterwards. If `prove` ends with an error, do not send the directory as it is. One such
-error leaves a finished proof: other files beside the run's own in `public/`, which a file manager
-can leave too. Its message names them, says that the run's files are complete, and says how to
-finish. A proof made in several parts is written and checked the same way, by `prove` and by
-`aggregate`. `aggregate` starts on `public/` as `prove` does: it removes the files an earlier run
-of this tool left there, whichever they are, and does not run while anything else is in it.
+`prove` starts on an empty `public/`: it removes what an earlier run left in `--out`, its public
+files and the split it stored, and does not start while anything else is in `public/`. It writes
+its own public files into a new directory and moves that into place as `public/` at the end.
+So nothing that is put into `public/` while it works is in the result, or stands in its way:
+building the Challenge runs its code on your machine, and that code could have written there.
+What it finds in the place of `public/` at the end it moves under `private/`, and a warning
+names it. It then checks that `public/` holds exactly the files above, with the bytes it wrote,
+and nothing else. The check is made once: it does not see what a program still running writes
+afterwards. If `prove` ends with an error, do not send the directory as it is. A proof made in
+several parts is written and checked the same way, by `prove` and by `aggregate`. `aggregate`
+starts on `public/` as `prove` does: it removes the files an earlier run of this tool left
+there, whichever they are, and does not run while anything else is in it.
+
+**A finished proof is kept until it is released.** As soon as the proving is done, the proof is
+saved under `private/release/`, before it is checked and before anything is written for the
+verifier. If what follows fails (the gnark step of a wrap, a full disk, an output directory
+that cannot be written), the error says that the proof is kept and where. The same command,
+run again, then releases it without proving again: it goes through its steps as usual, and
+where it would start proving it takes the kept proof instead, if that is a proof of exactly
+what is asked now, the statement the Challenge gives now and the same guest program, and
+verifies again. One line, `kept proof: ...`, says so. A kept proof of anything else, or one
+that does not verify, is removed with a line that says why, and the proof is made again. For a
+proof made in several parts, `aggregate` is the command that releases. A dry run neither uses
+nor removes a kept proof. Under a wrap what is kept is gnark's input, which serves either wrap
+(see [the two wrap sections](wraps.md)).
 
 The guest's own stdout/stderr goes to `out/private/prove.log`, not the terminal. `private/` holds
 your proof in clear: keep it or delete it, but never share it. `prove` makes it readable by its

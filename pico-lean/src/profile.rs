@@ -21,7 +21,6 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -242,7 +241,7 @@ pub fn run(
     limit: Duration,
     heap: u64,
 ) -> Result<Profile> {
-    let mut child = Command::new(std::env::current_exe()?);
+    let mut child = precheck::child_of_this_process(&std::env::current_exe()?);
     child
         .arg("__profile")
         .args([export, request, witness, out])
@@ -263,6 +262,7 @@ pub fn run(
         let at = precheck::Progress::read(&precheck::Progress::path_for(out));
         return Err(precheck::OneDeclarationOverHeap::read(&stdout, heap, at).into());
     }
+    precheck::not_a_verdict(status, "the native check")?;
     if !status.success() {
         return Err(anyhow::Error::new(precheck::Rejected {
             status,

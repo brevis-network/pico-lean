@@ -294,9 +294,10 @@ fi
 
 # ---- public/ holds only what the run wrote (N27) ---------------------------------------------------
 # a: a file of the prover's own in public/ stops the run at its start. b: a file that the
-# Challenge's build writes there (an #eval in a copy of T1's Challenge) stops it at its end: the
-# run's own files are there, the other file is named, and nothing says to hand the directory over
-# or to send it (the run made no proof).
+# Challenge's build writes there (an #eval in a copy of T1's Challenge) is not in the result and
+# does not stop the run: public/ is a new directory with the run's own files and nothing else,
+# and a warning names the other file and where it was put. c: the same for a file the build
+# writes under one of the run's own names.
 if want N27 fast; then
   d=$W/N27a; rm -rf "$d"; mkdir -p "$d/out/public"; echo mine >"$d/out/public/notes.txt"
   (cd "$T1" && "$PL" prove ${CK[@]+"${CK[@]}"} "$T1/MyProof.lean" --theorem $A1 --challenge Challenge.lean \
@@ -304,18 +305,22 @@ if want N27 fast; then
   if [[ $rc != 0 ]] && grep -q 'notes.txt.*empty --out' "$d/stderr" \
       && [[ $(ls -A "$d/out/public") == notes.txt && ! -e $d/out/private/export.ndjson ]]; then obs=REFUSED; else obs=RAN; fi
   record N27a REFUSED "$obs" "rc=$rc"
-  d=$W/N27b; rm -rf "$d"; mkdir -p "$d/proj"
-  cp "$T1"/{lean-toolchain,MyProof.lean} "$d/proj/"
-  sed 's/^roots = .*/roots = ["MyProof", "Challenge"]/; /^  *"/d' "$T1/lakefile.toml" >"$d/proj/lakefile.toml"
-  { cat "$T1/Challenge.lean"; printf '\n#eval IO.FS.writeFile "%s" "x"\n' "$d/out/public/built.txt"; } >"$d/proj/Challenge.lean"
-  (cd "$d/proj" && "$PL" prove ${CK[@]+"${CK[@]}"} "$d/proj/MyProof.lean" --theorem $A1 --challenge Challenge.lean \
-      --project "$d/proj" --out "$d/out" --execute-only) >"$d/stdout" 2>"$d/stderr"; rc=$?
-  if [[ $rc == 0 ]] || grep -q 'hand to the verifier' "$d/stdout" "$d/stderr"; then obs=RAN
-  elif [[ ! -f $d/out/public/built.txt ]]; then obs=NOFILE   # the build did not write: the case tested nothing
-  elif grep -q '"built.txt".*committed.bin, statement.json.*complete and unchanged; it made no proof' "$d/stderr" \
-      && ! grep -q 'send the directory' "$d/stderr" && [[ -f $d/out/public/committed.bin ]]; then obs=REFUSED
-  else obs=ERR; fi
-  record N27b REFUSED "$obs" "rc=$rc $(grep -E '^error' "$d/stderr" | tail -1 | cut -c1-140)"
+  for case in b:built.txt c:statement.json; do
+    id=N27${case%%:*}; planted=${case#*:}
+    d=$W/$id; rm -rf "$d"; mkdir -p "$d/proj"
+    cp "$T1"/{lean-toolchain,MyProof.lean} "$d/proj/"
+    sed 's/^roots = .*/roots = ["MyProof", "Challenge"]/; /^  *"/d' "$T1/lakefile.toml" >"$d/proj/lakefile.toml"
+    { cat "$T1/Challenge.lean"; printf '\n#eval IO.FS.writeFile "%s" "x"\n' "$d/out/public/$planted"; } >"$d/proj/Challenge.lean"
+    (cd "$d/proj" && "$PL" prove ${CK[@]+"${CK[@]}"} "$d/proj/MyProof.lean" --theorem $A1 --challenge Challenge.lean \
+        --project "$d/proj" --out "$d/out" --execute-only) >"$d/stdout" 2>"$d/stderr"; rc=$?
+    moved=$(ls "$d"/out/private/public-replaced-*/"$planted" 2>/dev/null | head -1)
+    if [[ -z $moved ]]; then obs=NOFILE   # the build did not write: the case tested nothing
+    elif [[ $rc == 0 && $(cat "$moved") == x && $(ls -A "$d/out/public" | tr '\n' ' ') == "committed.bin statement.json " ]] \
+        && [[ $(cat "$d/out/public/statement.json") != x ]] && grep -q "matches the challenge's: true" "$d/stdout" \
+        && grep -q "^WARNING: .*held what this run did not write (\"$planted\"). None of it is in the result" "$d/stderr"; then obs=CLEAN
+    else obs=ERR; fi
+    record "$id" CLEAN "$obs" "rc=$rc $(grep -E '^(error|WARNING: at the end)' "$d/stderr" | tail -1 | cut -c1-140)"
+  done
 fi
 
 # ---- slow tier: full prove + verify, then file tampering ------------------------------------------
@@ -427,6 +432,46 @@ if [[ $TIER == slow || $TIER == all ]] && [[ P1 =~ $ONLY || N1 =~ $ONLY || . == 
      --out "$d/out" --skip-precheck ${PL_PROVE_ARGS:-}) >"$d/stdout" 2>"$d/stderr"; rc=$?
   [[ $rc != 0 && ! -e $d/out/public/proof.bin ]] && obs=NOPROOF || obs=PROOF
   record N24 NOPROOF "$obs" "rc=$rc"
+  # K: a finished proof is kept until it is released. PICO_LEAN_RELEASE_FAILS (a `test-faults`
+  # build) makes the release fail once the proof exists and has passed its checks.
+  # K1: the error says that the proof is kept and where, and public/ holds nothing. The same
+  # command again releases the kept proof without proving, and the result verifies.
+  kprove() { # <case dir> <project> <proof file>: `prove` into <case dir>/out
+    local d=$1 p=$2 f=$3; mem_gate
+    (cd "$p" && "$PL" prove ${CK[@]+"${CK[@]}"} "$p/$f" --theorem $A1 --challenge Challenge.lean --project "$p" \
+       --out "$d/out" ${PL_PROVE_ARGS:-}); }
+  d=$W/K1; rm -rf "$d"; mkdir -p "$d"
+  PICO_LEAN_RELEASE_FAILS=1 kprove "$d" "$T1" MyProof.lean >"$d/stdout" 2>"$d/stderr"; rc=$?
+  if [[ $rc == 1 && -s $d/out/private/release/proof.bin && -z $(ls -A "$d/out/public") ]] \
+      && grep -q 'The proof itself was made, and is kept in .*/private/release (private). Once the cause is removed, the same command, run again, releases it without proving again' "$d/stderr"; then obs=KEPT; else obs=ERR; fi
+  record K1:kept KEPT "$obs" "rc=$rc $(grep -E '^error' "$d/stderr" | tail -1 | cut -c1-100)"
+  rm -rf "$W/K-kept"; cp -r "$d/out" "$W/K-kept"   # the same kept proof, for K2 and K3
+  kprove "$d" "$T1" MyProof.lean >"$d/stdout2" 2>"$d/stderr2"; rc=$?
+  if [[ $rc == 0 && ! -e $d/out/private/release ]] && ! grep -q '^keygen' "$d/stderr2" \
+      && grep -q '^kept proof: a proof of this statement made by an earlier run is in .*; it verifies and is released without proving again' "$d/stderr2"; then obs=RELEASED; else obs=ERR; fi
+  record K1:again RELEASED "$obs" "rc=$rc"
+  verify_case K1 ACCEPT "$d/out/public" "$T1" Challenge.lean $A1 "$VK"
+  # K2: a kept proof with a byte changed is not released. It is removed, and the proof is made
+  # again.
+  d=$W/K2; rm -rf "$d"; mkdir -p "$d"; cp -r "$W/K-kept" "$d/out"
+  flip "$d/out/private/release/proof.bin" "$d/changed" 100000; mv "$d/changed" "$d/out/private/release/proof.bin"
+  kprove "$d" "$T1" MyProof.lean >"$d/stdout" 2>"$d/stderr"; rc=$?
+  if [[ $rc == 0 && ! -e $d/out/private/release ]] && grep -q '^keygen' "$d/stderr" \
+      && grep -q '^kept proof: what an earlier run kept in .* does not verify .*; it is removed and the proof is made again' "$d/stderr"; then obs=PROVED; else obs=ERR; fi
+  record K2 PROVED "$obs" "rc=$rc"
+  verify_case K2:verify ACCEPT "$d/out/public" "$T1" Challenge.lean $A1 "$VK"
+  # K3: the theorem's statement was changed under the same name since the proof was kept: the
+  # kept proof is for another statement, is removed, and the new statement is proved.
+  d=$W/K3; rm -rf "$d"; mkdir -p "$d/proj"; cp -r "$W/K-kept" "$d/out"
+  cp "$T1/lean-toolchain" "$d/proj/"; cp "$T1/ChallengeAlt.lean" "$d/proj/Challenge.lean"
+  sed 's/^roots = .*/roots = ["MyProof", "Challenge"]/; /^  *"/d' "$T1/lakefile.toml" >"$d/proj/lakefile.toml"
+  printf 'namespace Foo\n\ntheorem my_add_comm (a b : Nat) : a * b = b * a := Nat.mul_comm a b\n\nend Foo\n' >"$d/proj/MyProof.lean"
+  kprove "$d" "$d/proj" MyProof.lean >"$d/stdout" 2>"$d/stderr"; rc=$?
+  if [[ $rc == 0 && ! -e $d/out/private/release ]] && grep -q '^keygen' "$d/stderr" \
+      && grep -q '^kept proof: what an earlier run kept in .* is for another statement; it is removed and the proof is made again' "$d/stderr"; then obs=PROVED; else obs=ERR; fi
+  record K3 PROVED "$obs" "rc=$rc"
+  verify_case K3:verify ACCEPT "$d/out/public" "$d/proj" Challenge.lean $A1 "$VK"
+  verify_case K3:old V5 "$d/out/public" "$T1" Challenge.lean $A1 "$VK"
 fi
 
 echo "---- $(grep -c ' GAP ' "$RESULTS") gap, $(grep -c ' PASS ' "$RESULTS") pass, $(grep -c ' FAIL ' "$RESULTS") fail, $(grep -c ' BLOCKER ' "$RESULTS") blocker, $(grep -c ' SKIP ' "$RESULTS") skip  ($RESULTS)"
