@@ -27,13 +27,14 @@ cargo install --locked --path pico-lean
 pico-lean vkey       # prints the program id the README gives
 ```
 
-The README's [Quick start](README.md#quick-start) is this guide on an example that ships with
-the repository; run it once. Your own project can live anywhere on the machine.
+For proving on a GPU, build with the `cuda` feature instead (section 3). The README's
+[Quick start](README.md#quick-start) is this guide on an example that ships with the
+repository; run it once. Your own project can live anywhere on the machine.
 
 ## 1. Set up the project
 
 Your proof lives in a lake project, next to the challenge: the statement you and the verifier
-agree on. Four files are enough.
+agree on. Four files in a directory of their own (`MyProject` below) are enough.
 
 `lean-toolchain`:
 
@@ -49,7 +50,7 @@ defaultTargets = ["MyProject"]
 
 [[lean_lib]]
 name = "MyProject"
-roots = ["Challenge", "MyProof"]
+roots = ["Challenge", "MyProof"]   # and every other module: a shared Defs, your helpers
 ```
 
 `Challenge.lean`, the statement with its proof left as `sorry`:
@@ -81,9 +82,10 @@ The rules:
 - **The two files declare the same theorem**: the same full name (`Foo.my_add_comm`) and the
   same statement. The verifier checks your proof against their own copy of `Challenge.lean`.
 - **A definition the statement uses lives in one module that both files import**, and the
-  verifier needs that module too; `examples/sum-list-reverse` does this with `Defs.lean`. A
-  definition written out in each file can come out under different names on the two sides (a
-  `private` helper is enough), and `prove` then stops on a statement that differs.
+  verifier needs that module too; `examples/sum-list-reverse` does this with `Defs.lean`, listed
+  in `roots` on both sides. A definition written out in each file can come out under different
+  names on the two sides (a `private` helper is enough), and `prove` then stops on a statement
+  that differs.
 - **`MyProof.lean` and everything else your proof needs beyond the Challenge's imports stay on
   your machine.** They are checked inside the guest and never sent.
 - **A challenge you did not write is code**: building it runs it on your machine. Read it first
@@ -107,6 +109,25 @@ lake update
 On Linux, an export that fails with "failed to read file" needs a higher `vm.max_map_count`
 ([Memory](docs/gpu-and-memory.md#memory)).
 
+**With a development of your own.** When the proof is a repository of its own, leave it there
+and `require` it, pinned to a commit (the development itself must be on v4.36.0):
+
+```toml
+[[require]]
+name = "mydevelopment"
+git = "https://github.com/me/my-development"
+rev = "<commit>"
+```
+
+(`subDir = "<path>"` for a development in a subdirectory.) After `lake update`, `MyProof.lean`
+imports its root module and proves the theorem by the development's own; `Challenge.lean` imports
+only the module that states it, so that module and its imports are the public environment, and a
+library the proof uses beyond them (Mathlib, say) is public only if both sides name it with
+`--public-module`. A public module must be one the verifier can get and will trust without a
+check: make the statement's module public, never a proof's. `examples/elliptic-logarithm-search`
+is this layout (its `lakefile.lean` writes the `require` as
+`require «…» from git "<url>" @ "<commit>"`).
+
 **What is public.** Everything `Challenge.lean` imports is the public environment: the verifier
 has it too, and the guest takes its declarations without checking them again. What your proof
 uses beyond that is private and is checked in the guest, which costs cycles. A library module
@@ -123,6 +144,8 @@ cd MyProject
 pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean \
   --out out --execute-only
 ```
+
+On a `pico-lean` built with the `cuda` feature, add `--gpu` here as well (section 3).
 
 It builds the project, exports the theorem, checks it natively and runs the guest once. No
 proof is made. Read four lines:
@@ -142,7 +165,8 @@ proof without the cost of proving it.
 
 ## 3. Make the proof
 
-The same command without `--execute-only`:
+The same command without `--execute-only` (unless the dry run chose several parts: then the
+plan it stored is proved with `prove-leaf` and `aggregate`, section 5):
 
 ```sh
 pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean --out out
@@ -170,7 +194,9 @@ out/private/   exports, guest input, logs                              <- never 
 ```
 
 `out/private` holds your proof in clear, and its logs and any error output can quote it: do not
-forward them either.
+forward them either. A proof made in several parts ends with
+``proved `Foo.my_add_comm` in N leaf proof(s) and an aggregator proof`` instead, and its `vkey:`
+line is the aggregator program's id (section 5).
 
 ## 4. Hand it over
 
@@ -198,7 +224,12 @@ What you see: the `choice:` line says several parts; then a plan with one line p
 estimated cycles, chunks, heap and global rows); then each leaf's exact count from the
 emulator; then the proofs. The dry run does all of this but the proofs, so it tells you the
 number of leaves and their sizes beforehand. To see it on a small project, add `--split always`
-to the dry run: it forces several parts, and says so in place of the `choice:` line.
+to the dry run: it forces several parts, and says so in place of the `choice:` line. The last line
+of a dry run in several parts is `checked in … leaf run(s) and an aggregator run, natively (…):
+they accept a statement for …; matches the challenge's: true`, in place of the `executed:` lines
+of section 2. After such a dry run do not run `prove` again: it would plan and count from the
+start. The message before that line says what proves the stored plan: `pico-lean prove-leaf
+out`, then `pico-lean aggregate out` (both with `--gpu` on a `cuda` build).
 
 For a worked case, see [`examples/elliptic-logarithm-search`](examples/elliptic-logarithm-search/README.md):
 a theorem over Mathlib whose proof has 13,951 private declarations, proved with one `prove`
@@ -216,6 +247,8 @@ plan: run `prove` again.
 pico-lean prove-leaf out     # every leaf that has no proof yet
 pico-lean aggregate out      # the aggregator over the leaf proofs; writes out/public
 ```
+
+On a `cuda` build both take `--gpu`, as `prove` does.
 
 **Planning on one machine, proving on another.** Plan where the Lean project is, with the dry
 run. Copy `out/private/split` to the machine with the cards, as `<dir>/private/split`, and run
@@ -282,10 +315,10 @@ Each prompt is for an agent working in your project. All three leave the Challen
 theorem's statement alone and end with a dry run. To use one by hand, put in what the tool
 fills in: `<Dir>`, the directory `prove` was run in; `<ProofFile>`, `<Name>`, `<Challenge>`
 and `<OUT>`, the proof file, the theorem, the Challenge and the `--out` of your command;
-`<Options>`, its other options that a dry run needs, such as `--public-module` (nothing, if
-it has none); `<Refusal>`, the lines `prove` ended with, from `error:` on; `<LogFile>`, the
-file under `out/private` that the error names; `<Declaration>`, a line with the name that
-file holds, where it holds one (leave the line out otherwise).
+`<Options>`, its other options that a dry run needs, such as `--public-module` or, on a `cuda`
+build, `--gpu` (nothing, if it has none); `<Refusal>`, the lines `prove` ended with, from
+`error:` on; `<LogFile>`, the file under `out/private` that the error names; `<Declaration>`,
+a line with the name that file holds, where it holds one (leave the line out otherwise).
 
 Prompt 1, for `Why: …`:
 
