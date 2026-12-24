@@ -14,6 +14,7 @@
 out/
 out-both/
 out-test-keys/
+out-plonk-keys/
 pico-lean-out*/
 bench-out/
 /tests/matrix-work/

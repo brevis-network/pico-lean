@@ -1,5 +1,5 @@
 //! `pico-lean prove`: Lean build and export, native precheck, then a whitelist-mode Pico
-//! proof to COMPRESS or a wrap bundle for gnark.
+//! proof to COMPRESS or a wrap bundle for gnark (Groth16 or PLONK).
 
 use std::path::{Path, PathBuf};
 
@@ -9,13 +9,14 @@ use pico_vm::emulator::riscv::record::{gpu_memory_tier_from_env, GpuMemoryTier};
 
 use crate::{
     checker::Checker,
-    groth16, heapsim,
+    heapsim,
     layout::{self, Layout},
     lean::{self, Toolchain},
-    precheck, public, rows, safety, split,
+    plonk, precheck, public, rows, safety, split,
     splitprove::{self, AggregatorProof, RootFaults, Unchecked},
     stmt::{self, GuestRequest, PublicStatement},
     vkey::{statement_json, vkey_of_bundle, vkey_of_elf, Program},
+    wrap,
 };
 
 /// Whether a proof is made in one run of the guest, or in several parts: leaves that each check
@@ -42,7 +43,8 @@ pub struct ProveArgs {
     pub checker: Checker,
     pub env_args: public::EnvArgs,
     pub execute_only: bool,
-    pub groth16: Option<groth16::Options>,
+    /// Wrap with gnark, as Groth16 or as PLONK; `None` stops at COMPRESS.
+    pub wrap: Option<wrap::Options>,
     pub export: Option<PathBuf>,
     pub skip_precheck: bool,
     /// Seconds the native precheck may run before it is stopped.
@@ -250,17 +252,19 @@ impl ProveArgs {
     }
 }
 
-/// `--elf` and `--groth16` are for a proof made in one run.
-fn not_with_a_split(elf: bool, groth16: bool) -> Result<()> {
+/// `--elf` and the two wraps are for a proof made in one run.
+fn not_with_a_split(elf: bool, wrap: Option<crate::wrap::System>) -> Result<()> {
     ensure!(
         !elf,
         "--elf names the single-run guest; a proof made in several parts uses the leaf and \
          aggregator programs embedded in this pico-lean. Nothing was proved"
     );
-    ensure!(
-        !groth16,
-        "--groth16 cannot wrap a proof made in several parts in this version. Nothing was proved"
-    );
+    if let Some(system) = wrap {
+        bail!(
+            "{} cannot wrap a proof made in several parts in this version. Nothing was proved",
+            system.flag()
+        );
+    }
     Ok(())
 }
 
@@ -291,7 +295,11 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     // before the export, the keys and every check.
     let elf_unused_by_a_split = a.elf_unused_by_a_split();
     if a.split == Some(SplitMode::Always) {
-        not_with_a_split(elf_unused_by_a_split, a.groth16.is_some())?;
+        let system = a.wrap.as_ref().map(|wrap| match wrap {
+            crate::wrap::Options::Groth16(_) => crate::wrap::System::Groth16,
+            crate::wrap::Options::Plonk(_) => crate::wrap::System::Plonk,
+        });
+        not_with_a_split(elf_unused_by_a_split, system)?;
     }
     // The budgets of a leaf mean nothing to a run that makes no leaves.
     ensure!(
@@ -307,7 +315,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     let out = Layout::new(&a.out);
     out.create()?;
     let wrap = a
-        .groth16
+        .wrap
         .take()
         .map(|opts| opts.prepare(&out.public))
         .transpose()?;
@@ -495,7 +503,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                 heap,
                 chunk_log2,
                 !a.execute_only,
-                wrap.is_some(),
+                wrap.as_ref().map(wrap::Plan::system),
             );
         }
         let (reason, warning) = split_decision(mode, too_large);
@@ -556,13 +564,13 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             heap,
             chunk_log2,
             !a.execute_only,
-            wrap.is_some(),
+            wrap.as_ref().map(wrap::Plan::system),
         );
     }
     if let Some(reason) = split_reason {
         // With `--split auto` only the precheck says that the proof takes several parts: said
         // here, before the leaves are checked and run in the emulator, which can take hours.
-        not_with_a_split(elf_unused_by_a_split, wrap.is_some())
+        not_with_a_split(elf_unused_by_a_split, wrap.as_ref().map(|w| w.system()))
             .with_context(|| several_parts(reason))?;
         eprintln!("checking the proof in several parts: {reason}");
         let expected = expected.as_ref().context("no expected statement")?;
@@ -694,6 +702,19 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         builder = builder.emulation_workers(n);
     }
     how.announce(!a.execute_only);
+    if wrap.as_ref().map(wrap::Plan::system) == Some(wrap::System::Plonk) {
+        // In GPU builds too: gnark's prover runs on the host, after the Pico proof.
+        let need = plonk::PROVER_PEAK_GIB + plonk::HELD_BESIDE_GIB;
+        let mem_gib = how.mem_gib;
+        if mem_gib > 0 && mem_gib < need {
+            eprintln!(
+                "WARNING: after the Pico proof, the PLONK wrap's gnark prover needs up to {} GiB \
+                 of its own, and this host has {mem_gib} GiB of RAM: expect it to swap heavily or \
+                 to be killed. Prove on a host with {need} GiB or more, or use --groth16",
+                plonk::PROVER_PEAK_GIB
+            );
+        }
+    }
     let log = out.private("prove.log");
 
     if a.execute_only {
@@ -757,8 +778,9 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         .map_err(|e| guest_failed(e, &log))?;
         drop(prover);
         let committed = checked_output(bundle.proof())?;
+        let proof_file = wrap.system().proof_file();
         let data = wrap.prove(bundle, &out, &vkey, committed.as_bytes())?;
-        std::fs::write(out.public(layout::GROTH16_PROOF), data)?;
+        std::fs::write(out.public(proof_file), data)?;
         committed
     } else {
         let proof = {
@@ -982,7 +1004,12 @@ fn forget_earlier_proof(out: &Layout) -> Result<()> {
     if !out.private("split").join(split::PLAN).is_file() {
         return Ok(());
     }
-    for name in [layout::PROOF, layout::BUNDLE, layout::GROTH16_PROOF] {
+    for name in [
+        layout::PROOF,
+        layout::BUNDLE,
+        layout::GROTH16_PROOF,
+        layout::PLONK_PROOF,
+    ] {
         match std::fs::remove_file(out.public(name)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(e).with_context(|| format!("`{}`", out.public(name).display()))
@@ -1000,7 +1027,7 @@ fn report_estimate(
     heap: u64,
     chunk_log2: u8,
     proving: bool,
-    groth16: bool,
+    wrap: Option<wrap::System>,
 ) {
     let cycles = predicted_cycles(e, export_bytes);
     let chunks = cycles.div_ceil(cycles_per_chunk(chunk_log2)).max(1);
@@ -1017,10 +1044,15 @@ fn report_estimate(
             minutes(GPU_SETUP_MS + chunks * GPU_MS_PER_CHUNK),
             minutes(CPU_SETUP_MS + chunks * CPU_MS_PER_CHUNK)
         );
-        if groth16 {
+        if let Some(system) = wrap {
+            let ms = match system {
+                wrap::System::Groth16 => GROTH16_WRAP_MS,
+                wrap::System::Plonk => PLONK_WRAP_MS,
+            };
             eprintln!(
-                "estimate: plus about {} for the Groth16 wrap",
-                minutes(GROTH16_WRAP_MS)
+                "estimate: plus about {} for the {} wrap",
+                minutes(ms),
+                system.name()
             );
         }
     }
@@ -1043,6 +1075,8 @@ const CPU_SETUP_MS: u64 = 700_000;
 const CPU_MS_PER_CHUNK: u64 = 20_000;
 /// The Pico wrap phases plus gnark proving with existing keys, on a CPU host.
 const GROTH16_WRAP_MS: u64 = 120_000;
+/// The same for PLONK, whose gnark prover takes about a minute and a half and reads a larger key.
+const PLONK_WRAP_MS: u64 = 240_000;
 
 /// Threads that shape the records of one emulated leaf while its emulator goes on.
 const EMULATION_ROW_COUNTERS: usize = 4;
@@ -1505,7 +1539,7 @@ mod tests {
             checker: crate::checker::Checker::Nanoda,
             env_args: Default::default(),
             execute_only: true,
-            groth16: None,
+            wrap: None,
             export: None,
             skip_precheck: false,
             precheck_timeout: std::num::NonZeroU64::MIN,
@@ -1560,9 +1594,11 @@ mod tests {
             checker: crate::checker::Checker::Nanoda,
             env_args: Default::default(),
             execute_only,
-            groth16: groth16.then(|| crate::groth16::Options {
-                keys: "nowhere/keys".into(),
-                setup: false,
+            wrap: groth16.then(|| {
+                crate::wrap::Options::Groth16(crate::groth16::Options {
+                    keys: "nowhere/keys".into(),
+                    setup: false,
+                })
             }),
             export: None,
             skip_precheck: false,
@@ -1877,7 +1913,7 @@ mod tests {
             checker: crate::checker::Checker::Nanoda,
             env_args: Default::default(),
             execute_only: false,
-            groth16: None,
+            wrap: None,
             export: None,
             skip_precheck: false,
             precheck_timeout: std::num::NonZeroU64::MIN,

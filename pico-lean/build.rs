@@ -45,7 +45,7 @@ fn main() {
         }
     }
 
-    // Record the Pico checkout `pico-prover` comes from, so `--groth16` can build `pico-gnark`
+    // Record the Pico checkout `pico-prover` comes from, so a gnark wrap can build `pico-gnark`
     // (gnark/ and its field-ffi) from the same revision as the linked prover.
     match pico_source() {
         Ok((root, workspace)) => {
@@ -56,7 +56,7 @@ fn main() {
             println!("cargo:rustc-env=PICO_LEAN_PICO_SRC={}", root.display());
         }
         Err(e) => println!(
-            "cargo:warning=pico-lean cannot locate the Pico source ({e}); --groth16 will need \
+            "cargo:warning=pico-lean cannot locate the Pico source ({e}); --groth16 and --plonk will need \
              PICO_GNARK_BIN or PICO_GNARK_IMAGE"
         ),
     }

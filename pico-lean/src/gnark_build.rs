@@ -141,7 +141,7 @@ pub fn find_or_build(root: &Path, cache: &Path) -> Result<PathBuf> {
     }
     let log = dir.join(format!("{key}.log"));
     eprintln!(
-        "building pico-gnark from {} (first --groth16 run, about a minute); log in {}",
+        "building pico-gnark from {} (first --groth16 or --plonk run, about a minute); log in {}",
         root.display(),
         log.display()
     );
@@ -312,7 +312,7 @@ fn check_tools() -> Result<()> {
     }
     if !missing.is_empty() {
         bail!(
-            "--groth16 needs pico-gnark and none is configured. Building it needs {}. Install {}, {MANUAL}",
+            "--groth16 and --plonk need pico-gnark and none is configured. Building it needs {}. Install {}, {MANUAL}",
             missing.join(", "),
             if missing.len() == 1 { "it" } else { "them" }
         );

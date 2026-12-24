@@ -1,5 +1,5 @@
 //! `pico-lean verify` uses the verifier's own Challenge project and guest id, plus a trusted
-//! verifying key for Groth16. Recompute the expected bytes locally from the Challenge export
+//! verifying key for Groth16 or PLONK. Recompute the expected bytes locally from the Challenge export
 //! and public environment, then compare them byte for byte with the authenticated output.
 
 use std::path::{Path, PathBuf};
@@ -8,9 +8,10 @@ use anyhow::{Context, Result};
 
 use crate::{
     checker::Checker,
-    groth16, layout, public,
+    layout, public,
     stmt::{self, PublicStatement},
     vkey::{normalize_vkey, vkey_of_bundle},
+    wrap,
 };
 
 pub struct VerifyArgs {
@@ -19,7 +20,8 @@ pub struct VerifyArgs {
     pub project: Option<PathBuf>,
     /// The program ids the verifier accepts: the proof must name one of them.
     pub vkeys: Vec<String>,
-    pub groth16_vk: Option<PathBuf>,
+    /// Require a gnark proof of this system under this trusted key; `None` expects COMPRESS.
+    pub wrap: Option<wrap::Trust>,
     pub theorem: String,
     /// The checker this verifier expects the guest to have run.
     pub checker: Checker,
@@ -40,8 +42,8 @@ pub struct Verified {
 pub enum Failure {
     /// Missing/unreadable input, or the local Lean side failed. Exit 1.
     Input(anyhow::Error),
-    /// The proof is for another guest program: the COMPRESS bundle names it, or the Groth16
-    /// proof verifies under the id of this build's other guest. Exit 3.
+    /// The proof is for another guest program: the COMPRESS bundle names it, or the Groth16 or
+    /// PLONK proof verifies under the id of this build's other guest. Exit 3.
     VkeyMismatch {
         expected: String,
         found: String,
@@ -58,8 +60,8 @@ pub enum Failure {
 pub enum IdShownBy {
     /// The prover's `bundle.bin` names it. Nothing has been verified at that point.
     Bundle,
-    /// The Groth16 proof verifies with that id as its public input.
-    Groth16,
+    /// The Groth16 or PLONK proof verifies with that id as its public input.
+    Wrap,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,7 +100,7 @@ impl std::fmt::Display for Failure {
                 if let Some(c) = Checker::of_vkey(found) {
                     let how = match shown_by {
                         IdShownBy::Bundle => "the bundle names",
-                        IdShownBy::Groth16 => "the proof verifies under the id of",
+                        IdShownBy::Wrap => "the proof verifies under the id of",
                     };
                     write!(f, "\n  {how} this build's `--checker {}` guest", c.name())?;
                 }
@@ -298,19 +300,19 @@ fn verify_compress(dir: &Path, accepted: &[String], committed: &[u8]) -> Result<
     Ok(found_vkey)
 }
 
-/// The program id is a public input of a Groth16 proof, so a proof for another guest fails the
-/// check like any invalid proof. For a verifier who pinned one guest of this build, a rejected
-/// proof that verifies under the id of the other guest is reported as that, as the COMPRESS path
-/// does. This only names the reason for a refusal: the proof stays refused, and for any other
-/// `--vkey` the refusal is what it was.
-fn verify_groth16(
+/// The program id is a public input of a Groth16 or PLONK proof, so a proof for another guest
+/// fails the check like any invalid proof. For a verifier who pinned one guest of this build, a
+/// rejected proof that verifies under the id of the other guest is reported as that, as the
+/// COMPRESS path does. This only names the reason for a refusal: the proof stays refused, and
+/// for any other `--vkey` the refusal is what it was.
+fn verify_wrapped(
     dir: &Path,
-    vk: &Path,
+    trust: &wrap::Trust,
     expected_vkey: &str,
     committed: &[u8],
 ) -> Result<(), Failure> {
-    let proof = read(dir, layout::GROTH16_PROOF)?;
-    let refused = match groth16::verify(dir, vk, &proof, expected_vkey, committed) {
+    let proof = read(dir, trust.system().proof_file())?;
+    let refused = match trust.verify(dir, &proof, expected_vkey, committed) {
         Err(Failure::ProofRejected(e)) => e,
         other => return other,
     };
@@ -319,13 +321,13 @@ fn verify_groth16(
             .into_iter()
             .filter(|c| *c != pinned)
             .filter_map(Checker::embedded_vkey)
-            .find(|id| groth16::verify(dir, vk, &proof, id, committed).is_ok())
+            .find(|id| trust.verify(dir, &proof, id, committed).is_ok())
     });
     Err(match other_guest {
         Some(found) => Failure::VkeyMismatch {
             expected: expected_vkey.to_string(),
             found: found.to_string(),
-            shown_by: IdShownBy::Groth16,
+            shown_by: IdShownBy::Wrap,
         },
         None => Failure::ProofRejected(refused),
     })
@@ -356,11 +358,14 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
         .map(|v| normalize_vkey(v))
         .collect::<Result<Vec<String>>>()?;
     let committed = read(&a.public_dir, layout::COMMITTED)?;
-    let vkey = if let Some(vk) = &a.groth16_vk {
+    let vkey = if let Some(trust) = &a.wrap {
+        // The proof file names no program, so it is checked under exactly one id.
         let [expected_vkey] = &accepted[..] else {
-            return Err(anyhow::anyhow!("--groth16 takes exactly one --vkey").into());
+            return Err(
+                anyhow::anyhow!("{} takes exactly one --vkey", trust.system().flag()).into(),
+            );
         };
-        verify_groth16(&a.public_dir, vk, expected_vkey, &committed)?;
+        verify_wrapped(&a.public_dir, trust, expected_vkey, &committed)?;
         expected_vkey.clone()
     } else {
         verify_compress(&a.public_dir, &accepted, &committed)?
@@ -637,7 +642,7 @@ mod tests {
             challenge: d.path().join("C.lean"),
             project: None,
             vkeys: vec!["00".repeat(32)],
-            groth16_vk: None,
+            wrap: None,
             theorem: "Foo.t".into(),
             checker: Default::default(),
             env_args: Default::default(),
@@ -727,7 +732,7 @@ mod tests {
         let id = |c: Checker| c.embedded_vkey().unwrap().to_string();
         for (shown_by, how) in [
             (IdShownBy::Bundle, "the bundle names"),
-            (IdShownBy::Groth16, "the proof verifies under the id of"),
+            (IdShownBy::Wrap, "the proof verifies under the id of"),
         ] {
             let f = Failure::VkeyMismatch {
                 expected: id(Checker::Nanoda),
@@ -797,7 +802,7 @@ mod tests {
             challenge: d.path().join("C.lean"),
             project: None,
             vkeys: vec!["00".repeat(32), "01".repeat(32)],
-            groth16_vk: Some(d.path().join("vk")),
+            wrap: Some(crate::wrap::Trust::Groth16(d.path().join("vk"))),
             theorem: "Foo.t".into(),
             checker: Checker::Nanoda,
             env_args: Default::default(),

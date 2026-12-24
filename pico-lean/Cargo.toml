@@ -14,7 +14,7 @@ path = "src/main.rs"
 # The aggregator of a proof made in several parts is proved through the SDK's entry point for a
 # run with sub-proofs, which the Pico revision below has to have. No `cargo test` proves one:
 # run tests/run_split_prove.sh, which does, whenever the revision is raised.
-# Include embed/wrap for --groth16. Only that mode invokes the external gnark CLI.
+# Include embed/wrap for --groth16 and --plonk. Only those modes invoke the external gnark CLI.
 # Pico by git revision: the same commit the guest builds against (guest/Cargo.toml), so the
 # whitelist root this binary proves and verifies under is that commit's.
 pico-prover = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false, features = ["multi-field-transcript"] }

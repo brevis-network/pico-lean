@@ -6,11 +6,19 @@ use anyhow::{Context, Result};
 
 pub const PROOF: &str = "proof.bin";
 pub const GROTH16_PROOF: &str = "proof.data";
+pub const PLONK_PROOF: &str = "proof.plonk";
 pub const BUNDLE: &str = "bundle.bin";
 pub const COMMITTED: &str = "committed.bin";
 pub const STATEMENT_JSON: &str = "statement.json";
 /// Every file `public/` ever holds.
-pub const PUBLIC_FILES: [&str; 5] = [PROOF, BUNDLE, GROTH16_PROOF, COMMITTED, STATEMENT_JSON];
+pub const PUBLIC_FILES: [&str; 6] = [
+    PROOF,
+    BUNDLE,
+    GROTH16_PROOF,
+    PLONK_PROOF,
+    COMMITTED,
+    STATEMENT_JSON,
+];
 /// The start of the name of a wrap's staging directory under `private/`: it holds the proof the
 /// wrap hides, in gnark's input files.
 pub const WRAP_STAGING: &str = "wrap-";
