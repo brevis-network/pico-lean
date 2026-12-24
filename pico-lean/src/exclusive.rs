@@ -6,12 +6,17 @@
 //! The locks are the operating system's, on files under `private/`: they go when the process
 //! ends, however it ends, and the files stay.
 //!
+//! One process works on a directory that another holds alone: the `prove-leaf` that a `prove`
+//! starts as the worker of one card ([`for_worker`]). It takes no lock on the directory and
+//! works under the one of the `prove` that started it, which waits for it.
+//!
 //! A file written here is written whole or not at all, under a temporary name of the writing
 //! process's own.
 
 use std::{
     fs::{File, TryLockError},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use anyhow::{Context, Result};
@@ -21,10 +26,36 @@ pub const RUN_LOCK: &str = "run.lock";
 /// The lock of one leaf, in the leaf's directory.
 pub const LEAF_LOCK: &str = "root.lock";
 
+/// The variable in which a `pico-lean` that holds its output directory alone tells the card
+/// workers it starts that it holds it for them ([`for_worker`]).
+pub const HELD_FOR_WORKERS_VAR: &str = "PICO_LEAN_PARENT_HOLDS_OUT";
+
+/// The locks of output directories this process holds alone now: none, or the one of its
+/// command.
+static HELD_ALONE: AtomicUsize = AtomicUsize::new(0);
+
 /// A lock, held until the value is dropped.
 #[derive(Debug)]
 pub struct Lock {
     _file: File,
+    /// The operating system granted it: `false` on a file system without locks.
+    granted: bool,
+    /// It is the lock of an output directory, held alone ([`holds_out_alone`]).
+    of_out_alone: bool,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if self.of_out_alone {
+            HELD_ALONE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Whether this process holds the lock of its output directory alone, as `prove` does: what it
+/// tells the card workers it starts ([`HELD_FOR_WORKERS_VAR`]).
+pub fn holds_out_alone() -> bool {
+    HELD_ALONE.load(Ordering::SeqCst) > 0
 }
 
 /// Lock the file `path`, made if it is not there: for this process alone, or `shared` with
@@ -41,17 +72,33 @@ fn take(path: &Path, shared: bool) -> Result<Option<Lock>> {
     } else {
         file.try_lock()
     };
-    match taken {
-        Ok(()) => {}
+    let granted = match taken {
+        Ok(()) => true,
         Err(TryLockError::WouldBlock) => return Ok(None),
         // A file system without locks: the run goes on unprotected, and says so.
-        Err(TryLockError::Error(e)) => eprintln!(
-            "WARNING: `{}` cannot be locked ({e}): nothing keeps a second pico-lean from working \
-             on this directory at the same time",
-            path.display()
-        ),
-    }
-    Ok(Some(Lock { _file: file }))
+        Err(TryLockError::Error(e)) => {
+            eprintln!(
+                "WARNING: `{}` cannot be locked ({e}): nothing keeps a second pico-lean from \
+                 working on this directory at the same time",
+                path.display()
+            );
+            false
+        }
+    };
+    Ok(Some(Lock {
+        _file: file,
+        granted,
+        of_out_alone: false,
+    }))
+}
+
+/// The refusal of a run on a directory that another run holds through the file `path`.
+fn held_by_another(path: &Path) -> anyhow::Error {
+    crate::advice::Kind::Locked.of(anyhow::anyhow!(
+        "another pico-lean is working on this output directory (it holds `{}`): wait for \
+         it to end, or give another --out. Nothing was changed",
+        path.display()
+    ))
 }
 
 /// The lock of the output directory whose `private/` is `private`: alone, or `shared`. The
@@ -59,12 +106,14 @@ fn take(path: &Path, shared: bool) -> Result<Option<Lock>> {
 pub fn run_lock(private: &Path, shared: bool) -> Result<Lock> {
     let path = private.join(RUN_LOCK);
     match take(&path, shared)? {
-        Some(lock) => Ok(lock),
-        None => Err(crate::advice::Kind::Locked.of(anyhow::anyhow!(
-            "another pico-lean is working on this output directory (it holds `{}`): wait for \
-             it to end, or give another --out. Nothing was changed",
-            path.display()
-        ))),
+        Some(mut lock) => {
+            if !shared && lock.granted {
+                lock.of_out_alone = true;
+                HELD_ALONE.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(lock)
+        }
+        None => Err(held_by_another(&path)),
     }
 }
 
@@ -80,6 +129,42 @@ pub fn for_command(out: &Path, shared: bool, create: bool) -> Result<Option<Lock
         return Ok(None);
     }
     run_lock(&private, shared).map(Some)
+}
+
+/// The lock of a `prove-leaf` that another `pico-lean` started as the worker of one card, on
+/// the output directory `out`. It asks for the directory as every `prove-leaf` does, shared,
+/// and holds it where it gets it: beside a `prove-leaf` that started it, or beside nobody.
+///
+/// Where the directory is held alone, the worker is refused like any other run, with one
+/// exception. `under_its_holder`: the process that started this worker said that it holds
+/// the directory alone, and it is this process's parent now (`precheck::end_with_parent`).
+/// Then the holder is the `prove` that waits for this worker: the worker takes no lock
+/// (`Ok(None)`) and works under that one. It holds for as long as the worker lives. The
+/// `prove` keeps it until it has waited for its workers, and a worker whose parent ends is
+/// ended by the kernel with it. Everything else is refused by the lock of that `prove` as it
+/// was: a second `prove`, an `aggregate`, a `prove-leaf` that nobody or another run started.
+/// Two workers never prove one leaf: each holds the lock of the leaf it proves alone
+/// ([`leaf_lock`]).
+pub fn for_worker(out: &Path, under_its_holder: bool) -> Result<Option<Lock>> {
+    let private = crate::layout::Layout::new(out).private;
+    if !private.is_dir() {
+        return Ok(None);
+    }
+    let path = private.join(RUN_LOCK);
+    match take(&path, true)? {
+        Some(lock) => Ok(Some(lock)),
+        None if under_its_holder => Ok(None),
+        None => Err(held_by_another(&path)),
+    }
+}
+
+/// For a card's worker, first thing, while it has one thread: whether the process that
+/// started it said that it holds the output directory alone. The variable is taken out of
+/// the environment, so that nothing this process starts inherits the word.
+pub fn told_that_the_parent_holds_out() -> bool {
+    let told = std::env::var_os(HELD_FOR_WORKERS_VAR).is_some();
+    std::env::remove_var(HELD_FOR_WORKERS_VAR);
+    told
 }
 
 /// The lock of the leaf whose directory is `leaf_dir`, alone. `None`: another run holds it,
@@ -148,6 +233,51 @@ mod tests {
         assert!(for_command(&out, false, false).is_err());
         assert!(for_command(&out, false, true).is_err());
         drop((leaves, more));
+    }
+
+    /// The lock decision of a card's worker: it works under the lock of the `prove` that
+    /// started it and holds the directory alone, and under nobody else's.
+    #[test]
+    fn a_card_worker_works_under_the_lock_of_the_prove_that_started_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        // Nothing stored: no lock, as for `prove-leaf`, whatever the worker was told.
+        assert!(for_worker(&out, true).unwrap().is_none());
+        assert!(!out.exists());
+
+        // A `prove` holds the directory alone, and this process knows that it does.
+        let proving = for_command(&out, false, true).unwrap().unwrap();
+        assert!(holds_out_alone());
+        // Its own worker goes on, with no lock of its own: nothing is added to the file.
+        assert!(for_worker(&out, true).unwrap().is_none());
+        // A worker of anybody else is refused, like a `prove-leaf` run by hand,
+        let refused = for_worker(&out, false).unwrap_err();
+        assert_eq!(
+            crate::advice::kind_of(&refused),
+            crate::advice::Kind::Locked
+        );
+        assert!(refused.to_string().contains(RUN_LOCK), "{refused}");
+        assert!(for_command(&out, true, false).is_err());
+        // and the directory is still held alone against every other command, also while a
+        // worker is at work under it.
+        assert!(for_command(&out, false, false).is_err());
+        assert!(for_command(&out, false, true).is_err());
+        drop(proving);
+
+        // Nobody holds it alone: the worker shares it like every `prove-leaf`, whatever it
+        // was told, and what wants the directory alone waits for it.
+        for told in [false, true] {
+            let worker = for_worker(&out, told).unwrap().unwrap();
+            let beside = for_command(&out, true, false).unwrap().unwrap();
+            assert!(for_command(&out, false, false).is_err());
+            assert!(for_command(&out, false, true).is_err());
+            drop((worker, beside));
+        }
+
+        // An `aggregate` holds it alone, and did not start this worker.
+        let other = for_command(&out, false, false).unwrap().unwrap();
+        assert!(for_worker(&out, false).is_err());
+        drop(other);
     }
 
     #[test]

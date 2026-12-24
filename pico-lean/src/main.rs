@@ -457,14 +457,18 @@ fn main() -> ExitCode {
 fn run(cmd: Cmd) -> ExitCode {
     // A `prove-leaf` that another `pico-lean` started as the worker of one card is its child:
     // like every child it ends with its parent, first thing, before it takes a lock or starts
-    // a thread.
-    if matches!(cmd, Cmd::ProveLeaf { .. }) && splitprove::is_card_worker() {
-        precheck::end_with_parent();
-    }
+    // a thread. Whether that parent is there to take at its word, and what it said.
+    let worker = matches!(cmd, Cmd::ProveLeaf { .. }) && splitprove::is_card_worker();
+    let under_its_holder = worker && {
+        let parent_is_there = precheck::end_with_parent();
+        exclusive::told_that_the_parent_holds_out() && parent_is_there
+    };
     // One pico-lean at a time works on an output directory: held until the command ends.
     let lock = match &cmd {
         Cmd::Prove { out, .. } => exclusive::for_command(out, false, true),
         Cmd::Aggregate { out, .. } => exclusive::for_command(out, false, false),
+        // The worker of a card works under the lock of the `prove` that started it.
+        Cmd::ProveLeaf { out, .. } if worker => exclusive::for_worker(out, under_its_holder),
         Cmd::ProveLeaf { out, .. } => exclusive::for_command(out, true, false),
         _ => Ok(None),
     };

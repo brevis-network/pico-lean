@@ -307,7 +307,11 @@ steps also run as commands of their own (`prove-leaf`, `aggregate`).
 One `pico-lean` at a time works on an output directory (`exclusive.rs`). `prove` and
 `aggregate` hold `private/run.lock` alone; `prove-leaf` shares it with other `prove-leaf` runs
 and holds the `root.lock` of the leaf it is proving alone, so a leaf another run is proving is
-skipped. The locks are the operating system's: they go with the process, and the files stay.
+skipped. The `prove-leaf` that a `cuda` build starts for each of two or more cards is the one
+process that works on a directory another holds alone: started by a `prove`, it takes no lock
+on the directory and works under the one of that `prove`, which waits for it, and it ends
+when that `prove` does. It still holds the lock of each leaf it proves.
+The locks are the operating system's: they go with the process, and the files stay.
 On a file system without locks a run warns and goes on. A leaf's proof is written whole or
 not at all, under a temporary name first. Every `prove` removes the split an earlier run
 stored, once it has found its project and its toolchain and before it builds anything

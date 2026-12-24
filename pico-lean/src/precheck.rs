@@ -430,7 +430,12 @@ fn parent_is_gone(handed: Option<u32>, parent: u32) -> bool {
 /// The children are the hidden commands, and a `prove-leaf` that another `pico-lean` started
 /// as the worker of one card (`splitprove::is_card_worker`). A `prove-leaf` run by hand is
 /// nobody's child: it does not call this, and outlives the shell that started it.
-pub fn end_with_parent() {
+///
+/// Returns whether this process was handed the id of the process that started it and that
+/// process is its parent now, and will not cease to be without this process being ended.
+/// Only then may it take that process's word for anything (`exclusive::for_worker`). Never
+/// where no comparison is made.
+pub fn end_with_parent() -> bool {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: a call of the C library on this process's own state, with constant arguments.
@@ -447,7 +452,10 @@ pub fn end_with_parent() {
             // SAFETY: ends this process; the C library call takes a constant.
             unsafe { libc::_exit(EXIT_PARENT_GONE) }
         }
+        handed.is_some()
     }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// For whoever waited for a child: an error if the child ended with [`EXIT_PARENT_GONE`].

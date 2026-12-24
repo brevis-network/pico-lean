@@ -999,18 +999,25 @@ pub fn is_card_worker() -> bool {
 /// It is a child of this process like a check or an emulation: it is handed this process's
 /// id, and ends when this process does (`precheck::end_with_parent`, which `main` calls for
 /// a worker).
+///
+/// `holds_out_alone`: this process holds the output directory alone, as `prove` does. The
+/// worker is told so, and works under this process's lock, which would refuse it otherwise
+/// (`exclusive::for_worker`).
 fn card_worker(
     exe: &Path,
     out: &Path,
     card: &str,
     leaves: &[usize],
     settings: &Settings,
+    holds_out_alone: bool,
 ) -> std::process::Command {
     let mut cmd = crate::precheck::child_of_this_process(exe);
-    cmd.arg("prove-leaf")
-        .arg(out)
-        .arg("--gpu")
-        .arg("--chunk-size-log2")
+    cmd.arg("prove-leaf").arg(out);
+    // Without cards (`pretended_cards`) a worker proves as its build does.
+    if cfg!(feature = "cuda") {
+        cmd.arg("--gpu");
+    }
+    cmd.arg("--chunk-size-log2")
         .arg(settings.chunk_log2.to_string())
         .arg("--concurrency")
         .arg(settings.concurrency.to_string());
@@ -1025,7 +1032,30 @@ fn card_worker(
     }
     cmd.env("CUDA_VISIBLE_DEVICES", card)
         .env(LEAF_WORKER_ENV, "1");
+    // This process's own word, or none: never one that it inherited.
+    if holds_out_alone {
+        cmd.env(crate::exclusive::HELD_FOR_WORKERS_VAR, "1");
+    } else {
+        cmd.env_remove(crate::exclusive::HELD_FOR_WORKERS_VAR);
+    }
     cmd
+}
+
+/// Testing: the number of cards a `test-faults` build behaves as if it saw, so that leaf
+/// proofs are spread over workers on a machine without cards, each worker proving as the
+/// build does. `None` in any other build, and where the variable is not set.
+#[cfg(feature = "test-faults")]
+pub const PRETEND_CARDS_VAR: &str = "PICO_LEAN_PRETEND_CARDS";
+
+fn pretended_cards() -> Option<Vec<String>> {
+    #[cfg(feature = "test-faults")]
+    if let Some(cards) = std::env::var(PRETEND_CARDS_VAR)
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        return Some((0..cards).map(|card| card.to_string()).collect());
+    }
+    None
 }
 
 /// Prove leaves of a checked split, each from the input its native check was given, held to
@@ -1052,13 +1082,14 @@ pub fn prove_leaves(
     // Multi-GPU leaf sharding: when 2+ GPUs and 2+ unproved leaves are available in a CUDA
     // build with a stored split under `<OUT>/private/split`, dispatch cycle-balanced child
     // `prove-leaf` workers pinned to one card each.
-    if cfg!(feature = "cuda")
+    let pretended = pretended_cards();
+    if (cfg!(feature = "cuda") || pretended.is_some())
         && !settings.unchecked.own
         && std::env::var_os(LEAF_WORKER_ENV).is_none()
         && dir.join(crate::split::PLAN).is_file()
     {
         if let Some(out_root) = dir.parent().and_then(Path::parent).filter(|p| p.is_dir()) {
-            let cards = visible_gpu_cards();
+            let cards = pretended.unwrap_or_else(visible_gpu_cards);
             if cards.len() >= 2 {
                 let mut pending = Vec::new();
                 for (i, done) in checked.leaves.iter().enumerate() {
@@ -1133,6 +1164,8 @@ pub fn prove_leaves(
                     }
                     let shards = shard_leaves_lpt(weighted, cards.len());
                     let exe = std::env::current_exe()?;
+                    // Told to the workers: under a `prove` they work under its lock.
+                    let holds_out_alone = crate::exclusive::holds_out_alone();
                     term.line(&format!(
                         "proving {} leaf(s) in parallel across {} GPU(s)",
                         pending.len(),
@@ -1154,8 +1187,14 @@ pub fn prove_leaves(
                                 let leaves = leaves.clone();
                                 scope.spawn(move || -> Result<()> {
                                     use std::io::{BufRead, BufReader};
-                                    let mut cmd =
-                                        card_worker(&exe, &out_root, &card, &leaves, settings);
+                                    let mut cmd = card_worker(
+                                        &exe,
+                                        &out_root,
+                                        &card,
+                                        &leaves,
+                                        settings,
+                                        holds_out_alone,
+                                    );
                                     cmd.stdin(std::process::Stdio::null())
                                         .stdout(std::process::Stdio::null())
                                         .stderr(std::process::Stdio::piped());
@@ -1809,51 +1848,68 @@ mod tests {
             uncounted: true,
             unchecked: Unchecked::default(),
         };
-        let worker = card_worker(
-            Path::new("pico-lean"),
-            Path::new("out"),
-            "GPU-1",
-            &[2, 5],
-            &settings,
-        );
-        let args: Vec<_> = worker.get_args().map(|a| a.to_string_lossy()).collect();
-        assert_eq!(
-            args,
-            [
-                "prove-leaf",
-                "out",
-                "--gpu",
-                "--chunk-size-log2",
-                "22",
-                "--concurrency",
-                "2",
-                "--emulation-workers",
-                "3",
-                "--uncounted",
-                "--leaf",
-                "2",
-                "--leaf",
-                "5"
-            ]
-        );
-        let mut set: Vec<(String, String)> = worker
-            .get_envs()
-            .map(|(k, v)| {
-                let value = v.expect("set, not removed").to_string_lossy().into_owned();
-                (k.to_string_lossy().into_owned(), value)
-            })
-            .collect();
-        set.sort();
-        assert_eq!(
-            set,
-            [
-                ("CUDA_VISIBLE_DEVICES".to_string(), "GPU-1".to_string()),
-                (LEAF_WORKER_ENV.to_string(), "1".to_string()),
+        // What a worker is started with, by a process that holds the output directory alone
+        // or does not: its arguments and the variables set for it.
+        let started = |holds_out_alone: bool| {
+            let worker = card_worker(
+                Path::new("pico-lean"),
+                Path::new("out"),
+                "GPU-1",
+                &[2, 5],
+                &settings,
+                holds_out_alone,
+            );
+            let args: Vec<String> = worker
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            // Each variable the command sets, with its value, or takes out (`None`).
+            let mut set: Vec<(String, Option<String>)> = worker
+                .get_envs()
+                .map(|(k, v)| {
+                    let value = v.map(|v| v.to_string_lossy().into_owned());
+                    (k.to_string_lossy().into_owned(), value)
+                })
+                .collect();
+            set.sort();
+            (args, set)
+        };
+        let word = crate::exclusive::HELD_FOR_WORKERS_VAR.to_string();
+        let (args, set) = started(false);
+        // On the card in a build that has cards; as the build proves in any other.
+        let mut expected = vec!["prove-leaf", "out"];
+        if cfg!(feature = "cuda") {
+            expected.push("--gpu");
+        }
+        expected.extend(["--chunk-size-log2", "22", "--concurrency", "2"]);
+        expected.extend(["--emulation-workers", "3", "--uncounted"]);
+        expected.extend(["--leaf", "2", "--leaf", "5"]);
+        assert_eq!(args, expected);
+        let one = Some("1".to_string());
+        let child = |told: Option<String>| {
+            let mut set = vec![
+                (
+                    "CUDA_VISIBLE_DEVICES".to_string(),
+                    Some("GPU-1".to_string()),
+                ),
+                (LEAF_WORKER_ENV.to_string(), one.clone()),
                 (
                     crate::precheck::PARENT_VAR.to_string(),
-                    std::process::id().to_string()
+                    Some(std::process::id().to_string()),
                 ),
-            ]
-        );
+                (word.clone(), told),
+            ];
+            set.sort();
+            set
+        };
+        // A process that shares its output directory, as `prove-leaf` does, has no word to
+        // give, and passes none on that it may have inherited.
+        assert_eq!(set, child(None));
+        // A process that holds the output directory alone, as `prove` does, says so to its
+        // worker, which then works under that lock (`exclusive::for_worker`). Nothing else
+        // differs.
+        let (same, told) = started(true);
+        assert_eq!(same, args);
+        assert_eq!(told, child(one.clone()));
     }
 }
