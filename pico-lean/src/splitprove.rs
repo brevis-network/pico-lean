@@ -724,10 +724,24 @@ pub fn count_leaves(
             counted.chunks,
             rows::percent(counted.rows, rows::LIMIT)
         ));
+        // A leaf of one declaration has no cut left: the planning run, which has the names,
+        // refuses it by name and leaves the prompt to rewrite it.
+        let alone = if done.units.len() == 1 {
+            format!(
+                "\nhint: this leaf is one declaration, which alone is larger than one proof \
+                 holds. Plan the proof again (`pico-lean prove … --split always \
+                 --execute-only`): that run names the declaration in {} (private) and leaves \
+                 a prompt for an AI agent to rewrite its proof in {}.",
+                dir.join("failure.log").display(),
+                dir.join(crate::refused::PROMPT).display()
+            )
+        } else {
+            String::new()
+        };
         ensure!(
             counted.rows <= rows::LIMIT,
             "leaf {n} of {parts} is over the limit of global rows of one proof: it cannot be \
-             proved, and the proof has to be planned again"
+             proved, and the proof has to be planned again{alone}"
         );
     }
     Ok(())

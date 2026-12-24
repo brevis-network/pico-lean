@@ -751,6 +751,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                             | Local { .. }
                             | NatLit { .. }
                             | StringLit { .. } => results.push(e),
+                            LetLocal { .. } => unreachable!("a let-local does not leave its infer frame"),
                             Pi { binder_name, binder_style, binder_type, body, .. } => {
                                 work.push(Task::RebuildPi(e, binder_name, binder_style, binder_type, body));
                                 work.push(Task::Visit(body));
@@ -1617,6 +1618,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                             | Local { .. }
                             | StringLit { .. }
                             | NatLit { .. } => results.push(e),
+                            LetLocal { .. } => unreachable!("a let-local does not leave its infer frame"),
                             Lambda { binder_name, binder_style, binder_type, body, .. } => {
                                 work.push(Task::RebuildLambda(e, binder_name, binder_style, binder_type, body));
                                 work.push(Task::Visit(body));

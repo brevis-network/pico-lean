@@ -95,6 +95,9 @@ pub struct Checked {
 pub struct Failure {
     pub public: String,
     pub private: Option<String>,
+    /// The declaration that alone does not fit one proof, where that is why: it gets the
+    /// prompt to rewrite it.
+    pub alone: Option<String>,
 }
 
 impl Failure {
@@ -102,6 +105,7 @@ impl Failure {
         Failure {
             public: public.into(),
             private: None,
+            alone: None,
         }
     }
 
@@ -109,6 +113,7 @@ impl Failure {
         Failure {
             public: public.into(),
             private: Some(private.into()),
+            alone: None,
         }
     }
 }
@@ -385,10 +390,11 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
                 None => "no declaration was being checked".to_string(),
             };
             let alone = |public: String| {
-                Failure::with(
-                    public,
-                    format!("the declaration: {}", unit_name(job, units.start)),
-                )
+                let name = unit_name(job, units.start);
+                Failure {
+                    alone: Some(name.to_string()),
+                    ..Failure::with(public, format!("the declaration: {name}"))
+                }
             };
             match outcome {
                 Outcome::Accepted { checked, measured } => {
@@ -821,11 +827,17 @@ fn one_declaration_over_heap(e: anyhow::Error, a: &RunArgs<'_>) -> anyhow::Error
     let log = a.dir.join("failure.log");
     match std::fs::write(&log, format!("the declaration: {name}\n")) {
         Ok(()) => anyhow::anyhow!(
-            "{e}; the declaration is named in {} (private)",
-            log.display()
+            "{e}; the declaration is named in {} (private){}",
+            log.display(),
+            hint_line(crate::refused::hint(&log, &name, &e.to_string()))
         ),
         Err(_) => e,
     }
+}
+
+/// The hint, on its own line after the error; nothing where there is none.
+fn hint_line(hint: Option<String>) -> String {
+    hint.map_or(String::new(), |hint| format!("\n{hint}"))
 }
 
 /// [`run`] from the profile of the unsplit check on, with `runner` to check a leaf. The
@@ -952,10 +964,15 @@ fn run_profiled(
     let checked = check(&job, leaves, runner).map_err(|f| match f.private {
         Some(private) => {
             let log = private_log("failure.log", &private);
+            let hint = f
+                .alone
+                .as_deref()
+                .and_then(|name| crate::refused::hint(&log, name, &f.public));
             anyhow::anyhow!(
-                "{}; details in {} (private). Nothing was proved",
+                "{}; details in {} (private). Nothing was proved{}",
                 f.public,
-                log.display()
+                log.display(),
+                hint_line(hint)
             )
         }
         None => anyhow::anyhow!("{}. Nothing was proved", f.public),

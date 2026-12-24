@@ -404,6 +404,9 @@ enum SlicerLine {
     },
 }
 
+/// The references one line of the export makes, each a table and an id in it.
+type Refs = Vec<(Tab, u64)>;
+
 /// Pre-indexed guest export for cutting many leaves of one `--split` proof without re-parsing
 /// `guest_export`, re-running [`Analysis::new`], or re-parsing each rewritten leaf in
 /// [`build_leaf_witness`] on every leaf.
@@ -418,8 +421,8 @@ pub struct LeafSlicer<'a> {
     deps_with_proof: Vec<(Vec<usize>, bool)>,
     meta_line: Vec<u8>,
     lines: Vec<SlicerLine>,
-    dense_refs: Option<[Vec<Vec<(Tab, u64)>>; 3]>,
-    sparse_refs: [HashMap<u64, Vec<(Tab, u64)>>; 3],
+    dense_refs: Option<[Vec<Refs>; 3]>,
+    sparse_refs: [HashMap<u64, Refs>; 3],
 }
 
 impl<'a> LeafSlicer<'a> {
@@ -466,8 +469,7 @@ impl<'a> LeafSlicer<'a> {
         let mut lines = Vec::with_capacity(raw_lines.len().saturating_sub(1));
 
         for (li, &line) in raw_lines.iter().enumerate().skip(1) {
-            let v: Value =
-                serde_json::from_slice(line).map_err(|e| Error::Parse(e.to_string()))?;
+            let v: Value = serde_json::from_slice(line).map_err(|e| Error::Parse(e.to_string()))?;
             if is_decl_line(line) {
                 let first = decl_member_name_ids(&v).first().copied().unwrap_or(0);
                 let key = json_key(&names, first);
@@ -518,7 +520,9 @@ impl<'a> LeafSlicer<'a> {
             lines.push(SlicerLine::Table { tab: t, id, val: v });
         }
 
-        let cap_bound = (raw_lines.len() as u64).saturating_mul(4).saturating_add(64);
+        let cap_bound = (raw_lines.len() as u64)
+            .saturating_mul(4)
+            .saturating_add(64);
         let is_dense = max_id.iter().all(|&m| m <= cap_bound);
         let dense_refs = if is_dense {
             let mut dense: [Vec<Vec<(Tab, u64)>>; 3] = Default::default();

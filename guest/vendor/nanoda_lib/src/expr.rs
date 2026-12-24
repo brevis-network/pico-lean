@@ -14,6 +14,7 @@ pub(crate) const LET_HASH: u64 = 241;
 pub(crate) const PI_HASH: u64 = 719;
 pub(crate) const APP_HASH: u64 = 233;
 pub(crate) const LOCAL_HASH: u64 = 211;
+pub(crate) const LET_LOCAL_HASH: u64 = 1801;
 pub(crate) const STRING_LIT_HASH: u64 = 1493;
 pub(crate) const NAT_LIT_HASH: u64 = 1583;
 
@@ -122,6 +123,17 @@ pub enum Expr<'a> {
         binder_style: BinderStyle,
         has_univ_params: bool,
     },
+    /// The free variable a `let` binder is opened with while its body's type is inferred, as
+    /// Lean's kernel does it (`infer_let` makes a let-declaration fvar instead of substituting
+    /// the value): its type is the binder's declared type, and `whnf_core` unfolds it to its
+    /// value. The value is part of its identity because deBruijn levels are reused.
+    LetLocal {
+        binder_name: NamePtr<'a>,
+        binder_type: ExprPtr<'a>,
+        val: ExprPtr<'a>,
+        level: u16,
+        has_univ_params: bool,
+    },
 }
 
 const _: () = assert!(std::mem::size_of::<Expr<'static>>() == 20);
@@ -153,6 +165,9 @@ impl<'a> Expr<'a> {
             }
             Local { binder_name, binder_style, binder_type, id, .. } => {
                 crate::hash64!(LOCAL_HASH, binder_name, binder_style, binder_type, id)
+            }
+            LetLocal { binder_name, binder_type, val, level, .. } => {
+                crate::hash64!(LET_LOCAL_HASH, binder_name, binder_type, val, level)
             }
             StringLit { ptr } => crate::hash64!(STRING_LIT_HASH, ptr),
             NatLit { ptr } => crate::hash64!(NAT_LIT_HASH, ptr),
@@ -229,6 +244,13 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 (Local { id: i, binder_type: a, .. }, Local { id: j, binder_type: b, .. }) if i == j => {
                     todo.push((a, b));
                 }
+                (
+                    LetLocal { level: i, binder_type: a, val: v, .. },
+                    LetLocal { level: j, binder_type: b, val: w, .. },
+                ) if i == j => {
+                    todo.push((a, b));
+                    todo.push((v, w));
+                }
                 (Sort { level: a, .. }, Sort { level: b, .. })       => { debug_assert_ne!(a, b); eq = false; break; },
                 (Var { dbj_idx: a, .. }, Var { dbj_idx: b, .. })     => { debug_assert_ne!(a, b); eq = false; break; },
                 (NatLit { ptr: a, .. }, NatLit { ptr: b, .. })       => { debug_assert_ne!(a, b); eq = false; break; },
@@ -277,7 +299,8 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
             let node = self.read_expr(e);
             if !ready {
                 match node {
-                    Sort { .. } | Const { .. } | Local { .. } | StringLit { .. } | NatLit { .. } => panic!(),
+                    Sort { .. } | Const { .. } | Local { .. } | LetLocal { .. } | StringLit { .. } | NatLit { .. } =>
+                        panic!(),
                     Var { dbj_idx, .. } => {
                         debug_assert!(dbj_idx >= offset);
                         let idx = (dbj_idx - offset) as usize;
@@ -458,6 +481,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                             .abstr_cache_levels
                             .insert((e, start_pos, num_open_binders), e);
                     }
+                    LetLocal { level, .. } => {
+                        let calcd = if level < start_pos { e } else { self.fvar_to_bvar(num_open_binders, level) };
+                        self.expr_cache.abstr_cache_levels.insert((e, start_pos, num_open_binders), calcd);
+                    }
                     App { fun, arg, .. } => {
                         stack.push((e, num_open_binders, true));
                         if self.has_fvars(arg)
@@ -629,7 +656,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
             let node = self.read_expr(e);
             if !ready {
                 match node {
-                    Local { .. } => {
+                    Local { .. } | LetLocal { .. } => {
                         let calcd = locals
                             .iter()
                             .rev()
@@ -822,7 +849,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                             stack.push((binder_type, false));
                         }
                     }
-                    Local { .. } => panic!("level substitution should not find locals"),
+                    Local { .. } | LetLocal { .. } => panic!("level substitution should not find locals"),
                     Proj { structure, .. } => {
                         stack.push((e, true));
                         if self.has_univ_params(structure)
@@ -1256,6 +1283,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     stack.push(binder_type);
                 }
                 Local { binder_type, .. } => stack.push(binder_type),
+                LetLocal { binder_type, val, .. } => {
+                    stack.push(val);
+                    stack.push(binder_type);
+                }
                 Proj { structure, .. } => stack.push(structure),
             }
         }
@@ -1293,6 +1324,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     stack.push(binder_type);
                 }
                 Local { binder_type, .. } => stack.push(binder_type),
+                LetLocal { binder_type, val, .. } => {
+                    stack.push(val);
+                    stack.push(binder_type);
+                }
                 Proj { structure, .. } => stack.push(structure),
             }
         }
@@ -1361,7 +1396,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                         self.collect_params_aux(level, &mut params);
                     }
                 }
-                Local { .. } => panic!(),
+                Local { .. } | LetLocal { .. } => panic!(),
                 StringLit { .. } | NatLit { .. } | Var { .. } => {}
                 App { fun, arg, .. } => {
                     stack.push(arg);
@@ -1381,6 +1416,39 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         }
         params
     }
+
+    /// Lean's `cheap_beta_reduce` (`instantiate.cpp`): when the head of an application is a
+    /// lambda whose body, after the arguments it binds are dropped, has no loose bound
+    /// variables or is one of those arguments, apply it without an instantiation pass;
+    /// otherwise leave `e` as it is. `infer_lambda` and `infer_let` run it on the inferred
+    /// type so that a dead binder's variable does not survive in the result.
+    pub(crate) fn cheap_beta_reduce(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> {
+        if !matches!(self.read_expr(e), App { .. }) {
+            return e;
+        }
+        let (mut fun, args) = self.unfold_apps(e);
+        if !matches!(self.read_expr(fun), Lambda { .. }) {
+            return e;
+        }
+        let args = args.as_slice();
+        let mut i = 0usize;
+        while let Lambda { body, .. } = self.read_expr(fun) {
+            if i >= args.len() {
+                break;
+            }
+            i += 1;
+            fun = body;
+        }
+        if self.num_loose_bvars(fun) == 0 {
+            self.foldl_apps(fun, args[i..].iter().copied())
+        } else if let Var { dbj_idx } = self.read_expr(fun) {
+            let dbj_idx = dbj_idx as usize;
+            debug_assert!(dbj_idx < i);
+            self.foldl_apps(args[i - dbj_idx - 1], args[i..].iter().copied())
+        } else {
+            e
+        }
+    }
 }
 
 impl<'t> Expr<'t> {
@@ -1388,7 +1456,7 @@ impl<'t> Expr<'t> {
     /// in an expression which are boudn by something above it.
     pub(crate) fn num_loose_bvars(&self) -> u16 {
         match self {
-            Sort { .. } | Const { .. } | Local { .. } | StringLit { .. } | NatLit { .. } => 0,
+            Sort { .. } | Const { .. } | Local { .. } | LetLocal { .. } | StringLit { .. } | NatLit { .. } => 0,
             Var { dbj_idx, .. } => dbj_idx + 1,
             App { num_loose_bvars, .. }
             | Pi { num_loose_bvars, .. }
@@ -1400,7 +1468,7 @@ impl<'t> Expr<'t> {
 
     pub(crate) fn has_fvars(&self) -> bool {
         match self {
-            Local { .. } => true,
+            Local { .. } | LetLocal { .. } => true,
             Var { .. } | Sort { .. } | Const { .. } | NatLit { .. } | StringLit { .. } => false,
             App { has_fvars, .. }
             | Pi { has_fvars, .. }
@@ -1419,7 +1487,8 @@ impl<'t> Expr<'t> {
             | Pi { has_univ_params, .. }
             | Lambda { has_univ_params, .. }
             | Proj { has_univ_params, .. }
-            | Local { has_univ_params, .. } => *has_univ_params,
+            | Local { has_univ_params, .. }
+            | LetLocal { has_univ_params, .. } => *has_univ_params,
             Let { flags, .. } => flags.has_univ_params(),
         }
     }

@@ -1024,7 +1024,11 @@ fn deep_expressions_check_on_1mib_stack() {
     // Build a 4,000-deep `Let` chain returning `big2`.
     let big2_const = next_ie;
     next_ie += 1;
-    writeln!(ndjson, r#"{{"const":{{"name":9,"us":[]}},"ie":{big2_const}}}"#).unwrap();
+    writeln!(
+        ndjson,
+        r#"{{"const":{{"name":9,"us":[]}},"ie":{big2_const}}}"#
+    )
+    .unwrap();
     let mut let_cur = 7usize; // bvar 0
     for i in 0..4_000usize {
         let val_ie = if i == 3_999 { big2_const } else { 7 };
@@ -1053,11 +1057,31 @@ fn deep_expressions_check_on_1mib_stack() {
     let thm_ty = next_ie;
     next_ie += 1;
     let thm_val = next_ie;
-    writeln!(ndjson, r#"{{"const":{{"name":8,"us":[]}},"ie":{big1_const}}}"#).unwrap();
-    writeln!(ndjson, r#"{{"const":{{"name":10,"us":[]}},"ie":{let_const}}}"#).unwrap();
-    writeln!(ndjson, r#"{{"app":{{"arg":{big1_const},"fn":12}},"ie":{eq1}}}"#).unwrap();
-    writeln!(ndjson, r#"{{"app":{{"arg":{let_const},"fn":{eq1}}},"ie":{thm_ty}}}"#).unwrap();
-    writeln!(ndjson, r#"{{"app":{{"arg":{big2_const},"fn":16}},"ie":{thm_val}}}"#).unwrap();
+    writeln!(
+        ndjson,
+        r#"{{"const":{{"name":8,"us":[]}},"ie":{big1_const}}}"#
+    )
+    .unwrap();
+    writeln!(
+        ndjson,
+        r#"{{"const":{{"name":10,"us":[]}},"ie":{let_const}}}"#
+    )
+    .unwrap();
+    writeln!(
+        ndjson,
+        r#"{{"app":{{"arg":{big1_const},"fn":12}},"ie":{eq1}}}"#
+    )
+    .unwrap();
+    writeln!(
+        ndjson,
+        r#"{{"app":{{"arg":{let_const},"fn":{eq1}}},"ie":{thm_ty}}}"#
+    )
+    .unwrap();
+    writeln!(
+        ndjson,
+        r#"{{"app":{{"arg":{big2_const},"fn":16}},"ie":{thm_val}}}"#
+    )
+    .unwrap();
     writeln!(
         ndjson,
         r#"{{"thm":{{"all":[11],"levelParams":[],"name":11,"type":{thm_ty},"value":{thm_val}}}}}"#
@@ -1295,10 +1319,7 @@ fn units_follow_declaration_order_with_mixed_inductives_and_defs() {
     // unit 0 = True [0..3), unit 1 = PrivProp [3..4), unit 2 = Wrap [4..7), unit 3 = target [7..8).
     assert_eq!(a.units.len(), 4);
     assert_eq!(
-        a.units
-            .iter()
-            .map(|&(s, e, _)| (s, e))
-            .collect::<Vec<_>>(),
+        a.units.iter().map(|&(s, e, _)| (s, e)).collect::<Vec<_>>(),
         vec![(0, 3), (3, 4), (4, 7), (7, 8)]
     );
 
@@ -1363,8 +1384,7 @@ fn units_follow_declaration_order_with_mixed_inductives_and_defs() {
         let raw_w = crate::encode_leaf_witness(&lp.witness);
         let expected = crate::check_leaf(&base_req, &bin, &lp.witness, salt).unwrap();
         let (lef, lfmt) = parse_export_binary(&bin).unwrap();
-        let got =
-            crate::check_parsed_leaf_raw_witness(&base_req, lef, &lfmt, raw_w, salt).unwrap();
+        let got = crate::check_parsed_leaf_raw_witness(&base_req, lef, &lfmt, raw_w, salt).unwrap();
         assert_eq!(got, expected.record);
     }
 

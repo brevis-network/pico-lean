@@ -248,8 +248,12 @@ the files of the run before, wrapped or not, and never mixes them.
 `run_features.sh` covers the other direction, proofs Lean accepts. It dry-runs the twenty theorems
 of `fixtures/lean/Features`, each written to exercise one feature of a kernel checker, with each
 checker, and compares the verdicts and the reasons for the refusals with the table in the script:
-the default guest accepts 18 and the second guest 17 (it also refuses a proof that needs the proof
-of a private theorem unfolded).
+the default guest accepts all twenty; the second guest refuses two, a proof that needs the proof of
+a private theorem unfolded (con-ron never does) and a `have` proved by `rfl` and used at a large
+term, `have_rfl_big`, on which con-ron overflows its stack. nanoda accepted 18 of the twenty before
+it typed `let` as Lean's kernel does: it ran out of heap on `have_rfl_big`, and `have_eta`, a `have`
+whose declared type differs from its value's type by structure eta, failed an assertion in its
+definitional equality.
 
 `guest/conron/tests` holds the second checker's own tests: con-ron on the inductive blocks of
 `guest/statement/tests/upstream` that Lean's kernel refuses, runs with a public environment, and
@@ -312,8 +316,11 @@ it with `NO_SKIP=1`, which makes such a case fail.
 | SP40 | `--checker both` with the band given, then with the limit one unit under its count | examples/quick | counted with its own guest (another program digest and another count than SP35's); one unit under, refused with the figure |
 | SP41 | `--split never` with the limit at 1, so that even the low end of the estimate is over it | examples/sum-list-reverse | not refused on the estimate: counted, the count stopped after a few of the run's chunks (`stopped_over=1` in the kept count), refused with what was counted |
 | SP42 | `--checker both` with no fault | examples/quick | one run on the estimate, no count |
-| SP43 | `prove --execute-only` on a theorem with one declaration whose own check needs more than the guest's whole heap | fixtures/lean/Features (`have_rfl_big`) | refused at once as "one declaration alone", with the two figures; no check in several parts; the declaration named in `private/refused-declaration.log` only |
-| SP44 | the same with `--split always` | fixtures/lean/Features (`have_rfl_big`) | the profile stops at that declaration and does not run to the precheck's timeout; the same message; the declaration named in `private/split/failure.log` only |
+
+The refusal of one declaration alone, whose own check needs more than the guest's whole heap
+(no cut helps, so the default refuses at once and `--split always` stops in the profile), has
+no case: the declaration it had, `Features.have_rfl_big`, is accepted since nanoda types `let`
+as Lean's kernel does, and no proof Lean accepts is known to need that much heap in the guest.
 
 ## Split proofs (proved)
 

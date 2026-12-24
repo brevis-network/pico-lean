@@ -56,7 +56,7 @@ prover.
 | `guest/statement/` | `pico-lean-statement`: the code **shared by the guest and the host**. Export parsing (through nanoda), canonical digests, the public-environment Merkle tree, the checking procedure `check_export`, guest I/O types and the `PublicStatement` encoding. |
 | `guest/src/main.rs` | The guest program: about 20 lines that read the input, call `check_export`, and commit or panic. |
 | `guest/leaf/`, `guest/agg/` | The two programs of a proof made in several parts, each as thin: the leaf checks one segment of the private declarations (`check_leaf`) and commits a leaf record; the aggregator walks the leaves' lists (`aggregate`), claims every leaf's record and commits the statement. |
-| `guest/vendor/nanoda_lib/` | Vendored nanoda_lib at `7aa17cf`, with the one patch in [`guest/vendor/PATCHES.md`](guest/vendor/PATCHES.md). |
+| `guest/vendor/nanoda_lib/` | Vendored nanoda_lib at `7aa17cf`, with the changes listed in [`guest/vendor/PATCHES.md`](guest/vendor/PATCHES.md). |
 | `guest/elf/` | The four prebuilt guests (`pico-lean-guest.elf`, `pico-lean-guest-both.elf`, `pico-lean-leaf.elf`, `pico-lean-agg.elf`); `pico-lean/build.rs` embeds them into the CLI. `guest/build-elfs.sh` builds them. |
 | `guest/both/` | The second guest program, a member of the guest workspace: the same 20 lines, calling `check_export_binary_both`. |
 | `guest/conron/` | `pico-lean-conron`: con-ron driven the tool's way (`driver.rs`), a reader of the binary export for it (`frontend.rs`), and the check of the second guest. Shared by that guest and the host. |
@@ -997,6 +997,12 @@ gives only the second guest a new id leaves them valid.
   example proof against the program id the README states and against the recorded digest of its
   example's inputs. A test that needs generated exports or a proved split is ignored by default
   and says what it needs (the matrix, "Split proofs").
+- **nanoda's own tests:** the vendored crate is not a workspace member, so `cargo test` at the
+  root does not run `guest/vendor/nanoda_lib/src/tests/`; `src/tests/infer_let.rs` there is the
+  only test of the shape of the types nanoda infers (`test_resources/InferLet`). Run them from
+  the crate's directory, where cargo resolves them under the guest workspace:
+  `cd guest/vendor/nanoda_lib && cargo test infer_let`. Without the filter, some of upstream's
+  own tests fail in the vendored copy; they did before any change here.
 - **The second checker:** `cargo test` also runs `guest/conron/tests/both.rs`. Of the twelve
   inductive blocks of `guest/statement/tests/upstream` that Lean's kernel refuses, con-ron
   refuses nine for the block itself, among them the five that the vendored nanoda alone

@@ -3,13 +3,15 @@
 ## nanoda_lib
 
 Upstream https://github.com/ammkrn/nanoda_lib at `7aa17cf6d5aca6a298db935f5a317076db2d1e25` (0.4.33),
-copied without `.git`, `.github/`, `.gitignore`, `Cargo.lock`, `target/` and `test_resources/`.
+copied without `.git`, `.github/`, `.gitignore`, `Cargo.lock`, `target/` and `test_resources/`
+(the one directory under `test_resources/` is a fixture of this repository, see the eighth
+change).
 
-The copy differs from upstream in seven ways. `NANODA_PATCH` in the statement crate, which enters
-the checker ids, names four of them, in this order: `pub-inductive-fields-v1` (the first below),
-`binary-export-v2` (the second), `block-types-are-not-containers-v1` (the third) and
-`iterative-compact-dag-v1` (the fourth). The fifth is not in a guest, and the sixth and seventh
-change no result; none of the three has a name there.
+The copy differs from upstream in eight ways. `NANODA_PATCH` in the statement crate, which enters
+the checker ids, names five of them, in this order: `pub-inductive-fields-v1` (the first below),
+`binary-export-v2` (the second), `block-types-are-not-containers-v1` (the third),
+`iterative-compact-dag-v1` (the fourth) and `let-fvar-infer-v1` (the eighth). The fifth is not
+in a guest, and the sixth and seventh change no result; none of the three has a name there.
 
 One change, in `src/env.rs`: the fields of `InductiveData` are `pub` instead of `pub(crate)`
 (`info`, `is_recursive`, `is_nested`, `num_params`, `num_indices`, `all_ind_names`,
@@ -101,3 +103,23 @@ and fast-path shallow universe simplification and substitution without heap maps
 `src/tc.rs` stores short argument spines and universe lists inline (`AppArgs`, `InlineLevels`),
 unboxes `WhnfRecState` inside `TcFrame`, and recycles per-declaration trampoline state boxes on
 `TypeChecker`. No result changes.
+
+An eighth change is in the typing of `let`: `src/tc.rs`, `src/expr.rs` and `src/util.rs`, with
+arms for the new variant in `src/inductive.rs`, `src/debug_printer.rs` and `src/pretty_printer.rs`.
+Lean's kernel (`infer_let` in its `type_checker.cpp`) opens a `let` with a free variable whose
+type is the declared type, infers the body under it, runs `cheap_beta_reduce` on the result, and
+keeps the `let` in the inferred type only when that type mentions the variable. Upstream nanoda
+substitutes the value into the body first: every use of the variable then carries a copy of the
+value, and the body's types take the value's shape instead of the declared type, which for a
+proof bound by `let` and used under `Eq.rec` made nanoda allocate gigabytes where Lean needs
+megabytes. The change adds the let-local, `Expr::LetLocal`, whose identity holds the value as
+well as the level (levels are reused within a declaration, and the checker's caches are keyed by
+expression), which `whnf_core` unfolds to its value (zeta) and `infer` types by its declared
+type; both `infer` flags go through it, and `infer_lambda` gets Lean's `cheap_beta_reduce` too.
+What the checker accepts in principle does not change, the inferred type being definitionally
+equal to the one before; but it is another expression and the work differs, so what the guest
+accepts within its budget does, and `NANODA_PATCH` carries `let-fvar-infer-v1`. The declaration
+that motivated it, `approxDoubleExt` of an elliptic-logarithms development, took 2,486 MB of
+guest heap in the native precheck before and 3.5 MB after; some let-heavy declarations allocate
+more (up to 5.5×), 0.5–0.7% of a large export's total. `test_resources/InferLet` (new) holds a
+fixture for the shapes, with `src/tests/infer_let.rs` (listed in `src/tests.rs`).

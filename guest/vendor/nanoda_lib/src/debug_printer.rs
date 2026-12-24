@@ -165,6 +165,16 @@ impl<'x, 't, 'p> std::fmt::Debug for DebugPrinter<'x, 't, 'p, ExprPtr<'t>> {
                     self.ctx.debug_print(binder_type)
                 )
             }
+            LetLocal { binder_name, binder_type, val, level, .. } => {
+                write!(
+                    f,
+                    "#let({:?}, {} : {:?} := {:?})",
+                    self.ctx.debug_print(binder_name),
+                    level,
+                    self.ctx.debug_print(binder_type),
+                    self.ctx.debug_print(val)
+                )
+            }
             Proj { idx, structure, .. } => {
                 write!(f, "%({:?}).{}", self.ctx.debug_print(structure), idx)
             }

@@ -31,8 +31,8 @@ cp -r "$HERE/fixtures/lean/Features" "$W/Features"
 TABLE="
 unfold_private_theorem     accept          refuse:conron
 have_rfl_small             accept          accept
-have_rfl_big               refuse:heap     refuse:stack
-have_eta                   refuse:defeq    refuse:defeq
+have_rfl_big               accept          refuse:stack
+have_eta                   accept          accept
 string_literal             accept          accept
 string_length              accept          accept
 nat_literals               accept          accept
@@ -53,15 +53,18 @@ bitvec                     accept          accept
 # The reasons, as the precheck's private log states them:
 #   conron  con-ron rejects the proof. `unfold_private_theorem` checks only if the proof of a
 #           private theorem is unfolded, which con-ron never does.
-#   heap    the check of one declaration takes more than the guest's heap. `have_rfl_big` is a
-#           `have` proved by `rfl` and used at a large term
-#           (https://github.com/leanprover/con-leche/issues/25): nanoda keeps the comparison on
-#           its heap. The command here is the plain one, under which a proof that is only too
-#           large for one run is made in several parts and not refused: so for the default
-#           guest this row is held to the refusal of one declaration alone, which no cut helps.
-#   stack   the checker overflows its stack: con-ron on the same proof.
-#   defeq   nanoda's `assertion failed: self.def_eq(u, v)`. `have_eta` is a `have` whose declared
-#           type differs from its value's type by structure eta.
+#   heap    the check of one declaration takes more than the guest's heap. No row at present:
+#           `have_rfl_big`, a `have` proved by `rfl` and used at a large term
+#           (https://github.com/leanprover/con-leche/issues/25), took gigabytes while nanoda
+#           substituted the value into the body; typing the body under a let-local, as Lean's
+#           kernel does, it is accepted. Under the plain command a proof that is only too large
+#           for one run is made in several parts and not refused: so for the default guest a
+#           row with this reason is held to the refusal of one declaration alone, which no cut
+#           helps.
+#   stack   the checker overflows its stack: con-ron on `have_rfl_big`.
+#   defeq   nanoda's `assertion failed: self.def_eq(u, v)`. No row at present: `have_eta`, a
+#           `have` whose declared type differs from its value's type by structure eta, failed it
+#           before nanoda typed `let` as Lean's kernel does.
 reason_pattern() {
   case $1 in
     conron) echo 'con-ron: check: rejected' ;;

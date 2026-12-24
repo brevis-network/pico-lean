@@ -1335,6 +1335,9 @@ fn explain_refusal(e: anyhow::Error, r: &Refused<'_>, sealed: bool) -> anyhow::E
             );
             if std::fs::write(&log, line).is_ok() {
                 text += &format!("\nThe declaration is named in {} (private).", log.display());
+                if let Some(hint) = crate::refused::hint(&log, &name, &e.to_string()) {
+                    text += &format!("\n{hint}");
+                }
             }
         }
         return anyhow::anyhow!(text);

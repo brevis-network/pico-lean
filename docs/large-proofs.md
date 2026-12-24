@@ -146,9 +146,9 @@ split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the hig
 5 of 5 leaf input(s) reduced to what their checks look up; 0 refused when reduced
 leaf guests run in the emulator (no proof): 5 of 5
   leaf 1: 9.7M cycles in 2 chunk(s), global rows 3856 of 2076672 (0.2%)
-  leaf 2: 44.7M cycles in 6 chunk(s), global rows 10744 of 2076672 (0.5%)
+  leaf 2: 45.0M cycles in 6 chunk(s), global rows 10744 of 2076672 (0.5%)
   ...
-  the most global rows of a leaf: 0.5% of the limit; cycles from -33.6% to -8.5% against the prediction
+  the most global rows of a leaf: 0.5% of the limit; cycles from -33.4% to -7.9% against the prediction
 ...
 checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced; 5 leaf guest(s) run in the emulator): they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
 ```
@@ -185,16 +185,18 @@ the proof is checked as before. None is expected.
 
 Splitting costs cycles: every leaf loads the public declarations and the assumed ones it is
 given, and checks their Merkle proofs and digests again. On the example above, cut far finer than
-it needs, the five leaves take 116 M cycles against 92 M in one run. Measured with an earlier build of this
-checker, on a proof of 13,951 private declarations over Mathlib (`--split auto --execute-only` on a CPU host, 64
-minutes, 23 GiB of host memory): 31 leaves, 222.7 G cycles counted in the emulator against an
-estimated 207.9 G in one run; the largest leaf 9.7 G cycles, the most chunks of a leaf 1,184. The
-same proof on the earlier, recursive checker took 176.1 G cycles in 32 leaves of at most 5.97 G
-(about 712 chunks): that build's checker costs about 26% more cycles per declaration, in one
-run as in a split. The row estimate of step 2 was calibrated on that earlier checker and runs
-high on this one (leaves planned at 95% of the limit counted at most 66%), so leaves come out
-larger in cycles than planned; `--split-cycles 6000000000` keeps every leaf at about 750 chunks
-or fewer, as that earlier run's were. Recalibrating the estimate for this checker is left to do.
+it needs, the five leaves take 116 M cycles against 92 M in one run. Measured with this checker, on
+a proof of 13,951 private declarations over Mathlib (`examples/elliptic-logarithm-search`, `prove
+--gpu --split-cycles 6000000000` on a host with 8 GPUs): 13 leaves planned, 75.0 G cycles in all
+(47.3 G of it the leaves loading public declarations); each leaf counted in the emulator 2 to
+3.3 times the cycles planned for it (6.0 G planned, 12.0 to 19.7 G counted), and the leaves over
+the rows limit were cut in two by step 5. The same proof on the build before
+this checker typed `let` as Lean's kernel does took 222.7 G cycles in 31 leaves (the largest 9.7 G
+cycles, 1,184 chunks), and on the earlier, recursive checker 176.1 G in 32 leaves of at most
+5.97 G (about 712 chunks). The cycle constants of the estimate of step 2 were calibrated on
+that recursive checker and run low on this one; on this proof `--split-cycles 3000000000`
+would give leaves of 6 to 10 G cycles, about half the rows limit. Recalibrating the estimate for this
+checker is left to do.
 
 What the cut cannot do:
 
