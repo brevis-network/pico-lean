@@ -2,6 +2,8 @@
 # Dry-run every theorem of tests/fixtures/lean/Features with each checker and compare with the
 # table below. Each theorem is a proof Lean v4.36.0 accepts, written to exercise one feature of a
 # kernel checker; the table says which guest accepts it, and why a guest refuses. No proof is made.
+# Every run is one run of the guest (`--split never` for the default guest; the second guest
+# has no other): a proof that one run does not hold is a refusal here, not a split.
 #
 #   <theorem> <nanoda|both> <ok|DIFFERS> expected=<...> observed=<...> <cycles> <chunks>
 #
@@ -76,8 +78,10 @@ while read -r thm want_nanoda want_both; do
     want=$want_nanoda; [[ $checker == both ]] && want=$want_both
     out=$W/$thm-$checker
     rm -rf "$out"
+    # `--split` is the default checker's option, and is not given with `--checker`.
+    one_run=(--split never); [[ $checker == both ]] && one_run=(--checker both)
     "$PL" prove MyProof.lean --theorem "Features.$thm" --challenge Challenge.lean \
-      --out "$out" --execute-only --checker "$checker" \
+      --out "$out" --execute-only "${one_run[@]}" \
       --precheck-timeout 300 >"$out.log" 2>&1
     if grep -q "matches the challenge's: true" "$out.log"; then
       got=accept
