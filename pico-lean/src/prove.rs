@@ -939,21 +939,34 @@ pub fn prove_leaves_cmd(
 /// and write `public/`.
 pub fn aggregate_cmd(a: StoredArgs) -> Result<()> {
     splitprove::refuse_gpu_build()?;
-    let (out, dir, checked, how) = a.open()?;
     let (root_faults, unchecked) = split_faults(&a.faults)?;
-    // A proof of an earlier run must not look like this run's if this one is refused.
-    for name in [layout::PROOF, layout::BUNDLE, layout::GROTH16_PROOF] {
-        match std::fs::remove_file(out.public(name)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-    }
+    // Before the stored split is read, which is the first thing that can refuse this run.
+    forget_earlier_proof(&Layout::new(&a.out))?;
+    let (out, dir, checked, how) = a.open()?;
     std::fs::create_dir_all(&out.public)
         .with_context(|| format!("cannot create `{}`", out.public.display()))?;
     how.announce(true);
     let term = safety::Terminal::stderr()?;
     let proof = splitprove::aggregate(&checked, &dir, &how.split(unchecked), &root_faults, &term)?;
     finish_split(&out, &proof, &checked.statement, checked.leaves.len())
+}
+
+/// Remove the proof an earlier run left in `public/` of a directory that holds a stored split:
+/// it must not look like this run's proof if this run is refused. A directory without a stored
+/// split is not what `aggregate` is for, and loses nothing.
+fn forget_earlier_proof(out: &Layout) -> Result<()> {
+    if !out.private("split").join(split::PLAN).is_file() {
+        return Ok(());
+    }
+    for name in [layout::PROOF, layout::BUNDLE, layout::GROTH16_PROOF] {
+        match std::fs::remove_file(out.public(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("`{}`", out.public(name).display()))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Print what the precheck predicts the guest will cost, before the long run.
@@ -1313,6 +1326,44 @@ mod tests {
             [at_once(1024, 8), at_once(1024, 1), at_once(0, 8)],
             [8, 1, 1]
         );
+    }
+
+    /// A refused `aggregate` leaves no proof of an earlier run in `public/`: the files go before
+    /// the stored split is read. A directory that holds no split is left as it is.
+    #[test]
+    #[cfg(not(feature = "cuda"))]
+    fn a_refused_aggregate_leaves_no_earlier_proof() {
+        use crate::layout::{Layout, BUNDLE, COMMITTED, PROOF};
+        let tmp = tempfile::tempdir().unwrap();
+        let args = |out: &std::path::Path| super::StoredArgs {
+            out: out.into(),
+            gpu: false,
+            concurrency: None,
+            threads: None,
+            emulation_workers: None,
+            chunk_size_log2: None,
+            faults: vec![],
+        };
+        let earlier = |name: &str| {
+            let out = Layout::new(&tmp.path().join(name));
+            out.create().unwrap();
+            for file in [PROOF, BUNDLE, COMMITTED] {
+                std::fs::write(out.public(file), b"of an earlier run").unwrap();
+            }
+            out
+        };
+        // A stored split that cannot be read: refused, and the earlier proof is gone.
+        let out = earlier("split");
+        std::fs::create_dir_all(out.private("split")).unwrap();
+        std::fs::write(out.private("split").join(crate::split::PLAN), b"{}").unwrap();
+        super::aggregate_cmd(args(&tmp.path().join("split"))).unwrap_err();
+        assert!(!out.public(PROOF).exists() && !out.public(BUNDLE).exists());
+        assert!(out.public(COMMITTED).exists());
+        // No stored split: refused, and nothing is touched.
+        let out = earlier("unsplit");
+        let e = super::aggregate_cmd(args(&tmp.path().join("unsplit"))).unwrap_err();
+        assert!(format!("{e:#}").contains("no checked split here"), "{e:#}");
+        assert!(out.public(PROOF).exists() && out.public(BUNDLE).exists());
     }
 
     #[test]
