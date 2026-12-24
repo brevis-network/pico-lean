@@ -6,7 +6,9 @@
 //! private declarations that an earlier leaf checks, present here through their interface and
 //! never checked here. It commits a [`LeafRecord`]. The *aggregator* ([`aggregate`]) is given
 //! every leaf's lists, rebuilds every record from them, and returns the claims to make and the
-//! [`PublicStatement`] to commit: the statement of the unsplit check of the same theorem.
+//! [`PublicStatement`] to commit: the fields of the statement the unsplit check commits for the
+//! same theorem, under the split's checker identity
+//! ([`checker_id_split`](crate::checker_id_split)) in place of the single run's.
 //!
 //! # The tie
 //!
@@ -363,7 +365,9 @@ fn target_report(r: &mut Reader<'_>) -> Result<Option<TargetReport>, Error> {
 pub struct LeafProgram {
     /// The leaf ELF's program id, as the eight words `verify_pico_proof` takes.
     pub leaf_id: [u32; 8],
-    /// The [`checker_id`](crate::checker_id) of the checker inside that ELF.
+    /// The identity of the checker inside that ELF: a leaf's is
+    /// [`checker_id_split`](crate::checker_id_split), not the single run's
+    /// [`checker_id`](crate::checker_id).
     pub checker_id: Digest32,
 }
 
