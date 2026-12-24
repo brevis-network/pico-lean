@@ -216,7 +216,7 @@ mod tests {
     /// The README gives the program ids of the four embedded guests, and the checker ids of
     /// this source: one per single-run guest, and the one the leaf and the aggregator commit.
     /// They are those of the embedded ELFs and of this source, so a rebuilt ELF without the
-    /// README fails here.
+    /// README fails here. And it gives no other: an id left from an earlier guest fails too.
     #[test]
     #[cfg(all(
         pico_lean_embedded_elf,
@@ -227,6 +227,7 @@ mod tests {
     fn the_readme_gives_the_ids_of_the_embedded_guests() {
         use crate::vkey::{vkey_of_elf, Program};
         let readme = include_str!("../../README.md");
+        let mut stated = Vec::new();
         for c in Checker::ALL {
             let id = c.embedded_vkey().unwrap();
             assert!(readme.contains(id), "--checker {}: {id}", c.name());
@@ -236,13 +237,25 @@ mod tests {
                 "--checker {}: {checker_id}",
                 c.name()
             );
+            stated.extend([id.to_string(), checker_id]);
         }
         for p in [Program::Leaf, Program::Agg] {
             let id = vkey_of_elf(p.embedded_elf().unwrap()).unwrap();
             assert!(readme.contains(&id), "--program {p:?}: {id}");
+            stated.push(id);
         }
         let split = stmt::hex32(&stmt::checker_id_split());
         assert!(readme.contains(&split), "the split checker: {split}");
+        stated.push(split);
+        // And no other: whatever in the README has the form of an id is one of the seven.
+        for word in readme.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if word.len() == 66 && word.starts_with("0x") {
+                assert!(
+                    stated.iter().any(|id| id == word),
+                    "README.md gives {word}, which is no id of this build"
+                );
+            }
+        }
     }
 
     /// `--elf` with the other checker's embedded guest is refused; any other ELF is taken.
