@@ -228,8 +228,9 @@ pub fn execute(
     let shares = Mutex::new(Vec::new());
     // What the counters have added up so far, for the emulator to stop on.
     let so_far = AtomicU64::new(0);
-    // No buffer: the emulator stops at `send` until a counter is free.
-    let (records, queue) = mpsc::sync_channel::<(usize, EmulationRecord)>(0);
+    // Bounded buffer of `counters` records: overlaps emulation with `counters` concurrent
+    // record-shaping threads while capping in-flight unshaped records in RAM.
+    let (records, queue) = mpsc::sync_channel::<(usize, EmulationRecord)>(counters.get());
     let queue = Mutex::new(queue);
     let run = std::thread::scope(|scope| {
         for _ in 0..counters.get() {

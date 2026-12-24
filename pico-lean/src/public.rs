@@ -15,7 +15,8 @@ use crate::{
 };
 
 /// Bumped whenever the cached file's meaning changes.
-const CACHE_SCHEMA: &str = "pico-lean-public-env-v2";
+const CACHE_SCHEMA: &str = "pico-lean-public-env-v3";
+const CACHE_MAGIC: &[u8; 5] = b"PLPE\x03";
 
 /// The public environment, reduced to what proving and verifying need.
 #[derive(Serialize, Deserialize)]
@@ -23,8 +24,8 @@ pub struct PublicEnv {
     pub root: [u8; 32],
     pub export_format: String,
     pub axiom_whitelist: Vec<AxiomSpec>,
-    /// `(name, key hex, unit digest hex, axioms_ok)`, sorted by key.
-    leaves: Vec<(String, String, String, bool)>,
+    /// `(name, key bytes, unit digest bytes, axioms_ok)`, sorted by key.
+    leaves: Vec<(String, Vec<u8>, [u8; 32], bool)>,
     pub modules: Vec<String>,
 }
 
@@ -34,17 +35,16 @@ impl PublicEnv {
     }
 
     pub fn leaves(&self) -> Result<Vec<EnvLeaf>> {
-        self.leaves
+        Ok(self
+            .leaves
             .iter()
-            .map(|(name, key, digest, axioms_ok)| {
-                Ok(EnvLeaf {
-                    name: name.clone(),
-                    key: hex::decode(key)?,
-                    digest: decode32(digest)?,
-                    axioms_ok: *axioms_ok,
-                })
+            .map(|(name, key, digest, axioms_ok)| EnvLeaf {
+                name: name.clone(),
+                key: key.clone(),
+                digest: *digest,
+                axioms_ok: *axioms_ok,
             })
-            .collect()
+            .collect())
     }
 
     pub fn tree(&self) -> Result<PublicEnvTree> {
@@ -55,8 +55,120 @@ impl PublicEnv {
         );
         Ok(tree)
     }
+
+    fn encode_bin(&self) -> Vec<u8> {
+        fn put_u32(out: &mut Vec<u8>, v: usize) {
+            out.extend_from_slice(&u32::try_from(v).expect("length fits in u32").to_le_bytes());
+        }
+        fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+            put_u32(out, b.len());
+            out.extend_from_slice(b);
+        }
+        let mut out = Vec::with_capacity(64 + self.leaves.len() * 80);
+        out.extend_from_slice(CACHE_MAGIC);
+        out.extend_from_slice(&self.root);
+        put_bytes(&mut out, self.export_format.as_bytes());
+        put_u32(&mut out, self.axiom_whitelist.len());
+        for a in &self.axiom_whitelist {
+            put_bytes(&mut out, a.name.as_bytes());
+            out.extend_from_slice(&a.digest);
+        }
+        put_u32(&mut out, self.modules.len());
+        for m in &self.modules {
+            put_bytes(&mut out, m.as_bytes());
+        }
+        put_u32(&mut out, self.leaves.len());
+        for (name, key, digest, axioms_ok) in &self.leaves {
+            put_bytes(&mut out, name.as_bytes());
+            put_bytes(&mut out, key);
+            out.extend_from_slice(digest);
+            out.push(u8::from(*axioms_ok));
+        }
+        out
+    }
+
+    fn decode_bin(b: &[u8]) -> Result<Self> {
+        struct R<'a> {
+            b: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> R<'a> {
+            fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+                let end = self.pos.checked_add(n).context("cache: length overflow")?;
+                ensure!(end <= self.b.len(), "cache: truncated");
+                let s = &self.b[self.pos..end];
+                self.pos = end;
+                Ok(s)
+            }
+            fn u32(&mut self) -> Result<usize> {
+                Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)
+            }
+            fn bytes(&mut self) -> Result<Vec<u8>> {
+                let n = self.u32()?;
+                Ok(self.take(n)?.to_vec())
+            }
+            fn string(&mut self) -> Result<String> {
+                let n = self.u32()?;
+                let s = std::str::from_utf8(self.take(n)?)?;
+                Ok(s.to_owned())
+            }
+            fn digest(&mut self) -> Result<[u8; 32]> {
+                Ok(self.take(32)?.try_into().unwrap())
+            }
+            fn flag(&mut self) -> Result<bool> {
+                match self.take(1)?[0] {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => anyhow::bail!("cache: bad bool"),
+                }
+            }
+        }
+        let mut r = R { b, pos: 0 };
+        ensure!(r.take(5)? == CACHE_MAGIC, "cache: bad magic");
+        let root = r.digest()?;
+        let export_format = r.string()?;
+        let n_axioms = r.u32()?;
+        ensure!(n_axioms <= r.b.len() - r.pos, "cache: axiom count past end");
+        let mut axiom_whitelist = Vec::with_capacity(n_axioms);
+        for _ in 0..n_axioms {
+            let name = r.string()?;
+            let digest = r.digest()?;
+            axiom_whitelist.push(AxiomSpec { name, digest });
+        }
+        let n_modules = r.u32()?;
+        ensure!(
+            n_modules <= r.b.len() - r.pos,
+            "cache: module count past end"
+        );
+        let mut modules = Vec::with_capacity(n_modules);
+        for _ in 0..n_modules {
+            modules.push(r.string()?);
+        }
+        let n_leaves = r.u32()?;
+        ensure!(
+            n_leaves <= (r.b.len() - r.pos) / 33,
+            "cache: leaf count past end"
+        );
+        let mut leaves = Vec::with_capacity(n_leaves);
+        for _ in 0..n_leaves {
+            let name = r.string()?;
+            let key = r.bytes()?;
+            let digest = r.digest()?;
+            let axioms_ok = r.flag()?;
+            leaves.push((name, key, digest, axioms_ok));
+        }
+        ensure!(r.pos == b.len(), "cache: trailing bytes");
+        Ok(Self {
+            root,
+            export_format,
+            axiom_whitelist,
+            leaves,
+            modules,
+        })
+    }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 pub fn decode32(h: &str) -> Result<[u8; 32]> {
     let h = strip_0x(h);
     let v = hex::decode(h).with_context(|| format!("`{h}` is not hex"))?;
@@ -335,10 +447,10 @@ pub fn public_env(
     }
     let local = local_modules_digest(&local, &modules, |src| tc.direct_imports(project, src))?;
     let key = cache_key(&binary_id()?, &tc.version, &manifest, &local, &modules);
-    let cached = dir.join(format!("env-{key}.json"));
+    let cached = dir.join(format!("env-{key}.bin"));
     if cached.is_file() && !refresh {
-        let text = std::fs::read(&cached)?;
-        return serde_json::from_slice(&text).with_context(|| {
+        let bytes = std::fs::read(&cached)?;
+        return PublicEnv::decode_bin(&bytes).with_context(|| {
             format!(
                 "corrupt cache `{}`; rerun with --refresh-env",
                 cached.display()
@@ -375,14 +487,7 @@ pub fn public_env(
                 .tree
                 .leaves()
                 .iter()
-                .map(|l| {
-                    (
-                        l.name.clone(),
-                        hex::encode(&l.key),
-                        hex::encode(l.digest),
-                        l.axioms_ok,
-                    )
-                })
+                .map(|l| (l.name.clone(), l.key.clone(), l.digest, l.axioms_ok))
                 .collect(),
             modules: modules.clone(),
         })
@@ -391,9 +496,9 @@ pub fn public_env(
     let env = result?;
     let mut tmp = tempfile::Builder::new()
         .prefix(&format!("env-{key}."))
-        .suffix(".json.tmp")
+        .suffix(".bin.tmp")
         .tempfile_in(&dir)?;
-    std::io::Write::write_all(&mut tmp, &serde_json::to_vec(&env)?)?;
+    std::io::Write::write_all(&mut tmp, &env.encode_bin())?;
     tmp.persist(&cached)
         .with_context(|| format!("cannot write `{}`", cached.display()))?;
     Ok(env)
@@ -730,5 +835,56 @@ mod tests {
     fn with_ext_keeps_dotted_last_component() {
         let p = with_ext(Path::new("lib/Foo/bar.baz"), "olean");
         assert_eq!(p, Path::new("lib/Foo/bar.baz.olean"));
+    }
+
+    #[test]
+    fn public_env_binary_cache_roundtrip_and_rejects_corruption() {
+        let leaves = vec![
+            EnvLeaf {
+                name: "Init.Nat".into(),
+                key: stmt::name_key_of_str("Init.Nat"),
+                digest: [1u8; 32],
+                axioms_ok: true,
+            },
+            EnvLeaf {
+                name: "Init.Sorry".into(),
+                key: stmt::name_key_of_str("Init.Sorry"),
+                digest: [2u8; 32],
+                axioms_ok: false,
+            },
+        ];
+        let tree = PublicEnvTree::new(leaves.clone()).unwrap();
+        let env = PublicEnv {
+            root: tree.root(),
+            export_format: "3.1.0".into(),
+            axiom_whitelist: vec![AxiomSpec {
+                name: "propext".into(),
+                digest: [9u8; 32],
+            }],
+            leaves: tree
+                .leaves()
+                .iter()
+                .map(|l| (l.name.clone(), l.key.clone(), l.digest, l.axioms_ok))
+                .collect(),
+            modules: vec!["Init".into()],
+        };
+        let encoded = env.encode_bin();
+        let decoded = PublicEnv::decode_bin(&encoded).unwrap();
+        assert_eq!(decoded.root, env.root);
+        assert_eq!(decoded.export_format, env.export_format);
+        assert_eq!(decoded.axiom_whitelist, env.axiom_whitelist);
+        assert_eq!(decoded.modules, env.modules);
+        assert_eq!(decoded.leaf_count(), 2);
+        assert_eq!(decoded.tree().unwrap().root(), env.root);
+
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] ^= 1;
+        assert!(PublicEnv::decode_bin(&bad_magic).is_err());
+
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(PublicEnv::decode_bin(&trailing).is_err());
+
+        assert!(PublicEnv::decode_bin(&encoded[..encoded.len() - 1]).is_err());
     }
 }
