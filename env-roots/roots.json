@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "about": "Public-environment roots of the shipped examples, to compare with your own `pico-lean env-root --refresh-env`. They were computed under the digest tags in computed_by, and check.py verifies that the host code of this checkout still has them. check.py in this directory recomputes the roots; ../ARCHITECTURE.md, \"The public-environment root\", says what a root depends on. The roots do not depend on the guest program. Paths and commands are relative to the repository root. On Linux, run `ulimit -n 65536` before `lake exe cache get`. local_sources holds the sha256 of each project-local module the Challenge imports and of the lakefile that compiles it.",
+  "about": "Public-environment roots of the examples, to compare with your own `pico-lean env-root --refresh-env`. They were computed under the digest tags in computed_by, and check.py verifies that the host code of this checkout still has them. check.py in this directory recomputes the roots; ../ARCHITECTURE.md, \"The public-environment root\", says what a root depends on. The roots do not depend on the guest program. Paths and commands are relative to the repository root. On Linux, run `ulimit -n 65536` before `lake exe cache get`. local_sources holds the sha256 of each project-local module the Challenge imports and of the lakefile that compiles it.",
   "toolchain": "leanprover/lean4:v4.36.0",
   "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
   "computed_by": {
@@ -86,36 +86,6 @@
       "leaves": 59982,
       "root": "0x71ce827fb56ef86c394015cc02aff48011d584e25afd2872af7232b3f8432ed9",
       "command": "cd examples/sum-list-reverse && pico-lean env-root --refresh-env Challenge.lean"
-    },
-    {
-      "name": "ethlib-smart-mov",
-      "project": "examples/ethlib-smart-mov",
-      "challenge": "SmartMov/Challenge.lean",
-      "public_modules": [],
-      "modules": [
-        "EthLib.Cryptography.Proofs.Secp256k1.Order",
-        "Init"
-      ],
-      "packages": {
-        "EthLib": "1f08cb217ad7ba56624baffa4f8f9ecbdf923825",
-        "VCVio": "de1c84d6a948a3f7f6b379d94dd4358904188b34",
-        "mathlib": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
-        "QuantumFoundations": "5ecbeec205ce3e9e4a5b7cb900c181884856ba19",
-        "PolyFun": "7f64d8b21a0e52d5f84b1a9477e9e65e44edf429",
-        "plausible": "054b228ce0ac61d767c6e71ba73a24728f191b72",
-        "LeanSearchClient": "4fb58e749ef3fc0395fe274f6cab70c2ea85f1c9",
-        "importGraph": "8370c640afcd1cc3fb1cb9bf1560cc66eafee5e0",
-        "proofwidgets": "2f0f3520daeac2d9310ff25b7a877a0e5cdaa203",
-        "aesop": "66ff77cf0c4c898799e4b94d14db55f7a02d0c5a",
-        "Qq": "ff055a2fcc835935e0ae607339b455a5f5896b4b",
-        "batteries": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
-        "cslib": "22b39634cb3dc80d829683ad1f65c5680b722309",
-        "Cli": "50810f72af7618bee62fe9800dc26e806c188703"
-      },
-      "local_sources": {},
-      "leaves": 310569,
-      "root": "0x698919095cf5fc723c6d50c5f2799daefb17704f7586edf9344e8674db2dbad7",
-      "command": "cd examples/ethlib-smart-mov && lake exe cache get && pico-lean env-root --refresh-env SmartMov/Challenge.lean"
     },
     {
       "name": "ethlib-nonce-reuse",

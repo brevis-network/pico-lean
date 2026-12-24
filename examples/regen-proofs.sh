@@ -16,8 +16,8 @@
 #   PL_PROVE_ARGS     extra arguments for `prove`: "--concurrency 2" on a CPU host, "--gpu" with a
 #                     CUDA build (set CUDA_VISIBLE_DEVICES and LD_LIBRARY_PATH as the README's
 #                     "GPU proving" says; both are passed on)
-#   PL_LAKE_PACKAGES  a directory to keep lake dependencies in, shared by the examples that pin the
-#                     same ones (the EthLib examples do): about 9 GB once instead of per example
+#   PL_LAKE_PACKAGES  a directory to keep lake dependencies in, shared by examples that pin the
+#                     same ones: about 9 GB once instead of per example
 #   PL_RECHECK        if set, prove nothing: verify each shipped proof against the example as it is
 #                     now and, if it verifies, record the example's inputs again. For an edit that
 #                     leaves the statement and the public environment as they were, such as a comment

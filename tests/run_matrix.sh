@@ -262,16 +262,6 @@ cmp_case C17 ACCEPT    simple_nanoda          comm
 cmp_case C18 ACCEPT    simple_nanoda_compat   comm
 cmp_case C19 "L1|L2"   simple_nanoda_mismatch comm
 cmp_case C20 ACCEPT    theorem_hole_issue     hw
-# ---- EthLib sample: ETH_PROJ = a built copy of examples/ethlib-smart-mov; the negative sources
-# (SmartMov/Neg*.lean, see MATRIX.md "E") are not committed, so a case whose file is missing SKIPs.
-eth() { if [[ -z ${ETH_PROJ:-} ]]; then want "$1" fast && record "$1" "$2" SKIP "ETH_PROJ unset"; return; fi
-  if [[ ! -f $ETH_PROJ/SmartMov/$3 ]]; then want "$1" fast && record "$1" "$2" SKIP "no SmartMov/$3"; return; fi
-  src "$1" "$2" "$ETH_PROJ" secp256k1_resists_smart_and_mov SmartMov/Challenge.lean "SmartMov/$3"; }
-eth E1 ACCEPT MyProof.lean
-eth E2 L1 NegWrongStmt.lean      # bare nanoda accepts it; only the statement compare rejects
-eth E3 "L1|H" NegSorryHelper.lean   # the host may refuse the unclean sorryAx leaf first
-eth E4 "L1|H" NegAxiom.lean
-eth E5 "L1|H" NegNativeDecide.lean
 # ---- debug env vars are refused before any work (N22) --------------------------------------------
 if want N22 fast; then
   for v in MLE_REC_EMULATE_DUMP DEBUG_MEMORY_EVENTS LOG_SYSCALLS MLE_RECORD_DIGEST RUST_LOG MY_DUMP_DIR; do

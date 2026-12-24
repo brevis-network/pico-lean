@@ -22,14 +22,13 @@ zero-knowledge), from the command line. You need no prover, no GPU and no Pico i
 Together: someone holds a Lean proof of the theorem as your Challenge states it. The checker
 inside the guest (nanoda_lib, not the official Lean kernel) accepted every private declaration of
 it. It uses no axiom besides `propext`, `Classical.choice` and `Quot.sound`. It builds on the
-public environment you computed, which is trusted and not re-checked. And it was made after you
-chose your challenge value.
+public environment you computed, which is trusted and not re-checked.
 
 `VERIFIED` does not establish these:
 
 - **That the checker is right.** A soundness bug in nanoda_lib or in Pico makes `VERIFIED` wrong.
-- **Who holds the proof.** The person who sent it may have passed your challenge value to someone
-  else who proved it.
+- **Who made it, or when.** Nothing in a proof says who made it or when: the person who sent it
+  may have had someone else prove it, and anyone can present it to anyone, at any time.
 - **Secrecy of the proof.** COMPRESS is not zero-knowledge.
 
 The limits of each part are in the README's
@@ -40,7 +39,7 @@ The limits of each part are in the README's
 | | |
 |---|---|
 | OS | Linux x86_64 or macOS on Apple silicon |
-| Tools | `git`, `curl`, a C compiler reachable as `cc`, and `openssl` to draw a challenge value |
+| Tools | `git`, `curl` and a C compiler reachable as `cc` |
 | Rust | [rustup](https://rustup.rs); it fetches the nightly that the repository's `rust-toolchain` file names |
 | Lean | [elan](https://github.com/leanprover/elan) with `leanprover/lean4:v4.36.0`, exactly: no other version is accepted |
 | Disk | About 6.8 GB to install. Once `pico-lean` is installed, only the Lean toolchain (3.3 GB) and the binary are still needed. The first verification of a project also writes its public environment to a cache: 14 MB for Lean core, after 350 MB of temporary files |
@@ -78,7 +77,7 @@ pico-lean vkey
 ## Verify a shipped example
 
 [`examples/proofs.tsv`](examples/proofs.tsv) lists the examples that ship a proof in
-`proof/public/`, about 260 KB each, with the theorem, the files and the challenge value of each.
+`proof/public/`, about 260 KB each, with the theorem, the files and a digest of the inputs of each.
 From the root of the checkout:
 
 ```sh
@@ -111,53 +110,53 @@ pico-lean verify proof/public --challenge Challenge.lean --theorem Bar.sumList_r
 
 Its last line is ``VERIFIED: `Bar.sumList_reverse` has a proof accepted by the pinned checker``.
 Change what is proved or checked and it fails, for example: another `--vkey` (exit 3), a flipped
-byte in `proof.bin` (exit 4), an edited statement in `Challenge.lean` or another challenge value
+byte in `proof.bin` (exit 4), an edited statement in `Challenge.lean` or another public environment
 (exit 5); see [Failures](#failures).
 
 ### What a shipped example cannot show
 
-- **Freshness.** Its challenge value is fixed and published, so anyone can present that directory to
-  anyone, at any time. Only a proof that commits a value you drew yourself was made after you asked.
+- **Freshness.** Nothing in it says when it was made: anyone can present that directory to anyone,
+  at any time.
 - **Privacy.** The proof file `MyProof.lean` sits next to it in the repository.
 - **Independent pins.** The Challenge, the program id and the proof all come from the same checkout.
 
 It shows that your install works and what the procedure and its output look like.
 
-### The EthLib examples
+## The EthLib example
 
-Two more examples build on EthLib and Mathlib:
+`ethlib-nonce-reuse` builds on EthLib and Mathlib and ships no proof. Its theorem
+`nonceReuse_gives_key_cost` states that one procedure of at most 7 scalar-field operations returns
+the private key from the values of any two ECDSA signatures on secp256k1, made as SEC 1 specifies,
+that share a nonce and sign different hashes; the procedure model and its cost are defined in
+`NonceReuseCost/Defs.lean`. Its [README](examples/ethlib-nonce-reuse/README.md) says what it pins
+and what is public.
 
-| Example | What its theorem states |
-|---|---|
-| `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost`: one procedure of at most 7 scalar-field operations returns the private key from the values of any two ECDSA signatures on secp256k1, made as SEC 1 specifies, that share a nonce and sign different hashes. The procedure model and its cost are defined in `NonceReuseCost/Defs.lean` |
-| `ethlib-smart-mov` | `secp256k1_resists_smart_and_mov`: the number of points of secp256k1 differs from the modulus `p` of its field, and `p^(j+1)` modulo that number is not 1 for any `j < 100` |
-
-EthLib and Mathlib must be in the example's directory first. `lake exe cache get` clones them and
-downloads Mathlib's prebuilt files: about 9 GB of disk and a few minutes, over the network. Their
-public environment is larger, so the first verification takes a few minutes and about 5 GB of
-memory, later ones about 10 s. `cache get` opens thousands of files at once, hence the `ulimit`
-line:
+This section is optional, and the one place on this page that proves: to see what a Mathlib-sized
+public environment costs the verifier, you make a proof yourself and verify it, so you need the
+prover's side of the README too (a Linux host for the full `prove`, as its
+[Expected cost](README.md#expected-cost) says; the dry run with `--execute-only` runs anywhere).
+`lake exe cache get` fetches EthLib and Mathlib, about 9 GB of disk and a few minutes over the
+network; it opens thousands of files at once, hence the `ulimit` line. `VKEY` is the program id
+README states, as in [Install](#install); the block sets it again for a new shell:
 
 ```sh
 cd ../ethlib-nonce-reuse
 ulimit -n 65536
 lake exe cache get
-pico-lean verify proof/public --challenge NonceReuseCost/Challenge.lean \
-  --theorem nonceReuse_gives_key_cost \
-  --vkey "$VKEY"
+VKEY=$(grep -oE '^0x[0-9a-f]{64}$' ../../README.md | head -1)
+pico-lean prove NonceReuseCost/MyProof.lean --theorem nonceReuse_gives_key_cost \
+  --challenge NonceReuseCost/Challenge.lean --out out --execute-only
+pico-lean prove NonceReuseCost/MyProof.lean --theorem nonceReuse_gives_key_cost \
+  --challenge NonceReuseCost/Challenge.lean --out out
+pico-lean verify out/public --challenge NonceReuseCost/Challenge.lean \
+  --theorem nonceReuse_gives_key_cost --vkey "$VKEY"
 ```
 
-The type it prints fills a dozen lines, from `theorem nonceReuse_gives_key_cost : Exists` down to
-the JSON. `ethlib-smart-mov` pins the same dependencies. Link the first example's packages into
-it instead of fetching them again:
-
-```sh
-cd ../ethlib-smart-mov
-mkdir -p .lake && ln -s ../../ethlib-nonce-reuse/.lake/packages .lake/packages
-pico-lean verify proof/public --challenge SmartMov/Challenge.lean \
-  --theorem secp256k1_resists_smart_and_mov \
-  --vkey "$VKEY"
-```
+The dry run exports the public environment and checks that the guest commits the Challenge's
+statement, without proving. The environment has about 305,000 leaves, so that first export takes a
+few minutes and about 5 GB of memory; it is cached, and later verifications take about 10 s. The
+type `verify` prints fills a dozen lines, from `theorem nonceReuse_gives_key_cost : Exists` down to
+the JSON.
 
 ## Verify a proof someone sends you
 
@@ -196,18 +195,9 @@ name = "Challenge"
 roots = ["Challenge"]    # add each local module the Challenge imports
 ```
 
-In your project's directory, draw the challenge value into a file and send its content to the
-prover:
-
-```sh
-openssl rand -hex 32 > challenge-value
-cat challenge-value
-```
-
-Keep that file and verify against it. Never take the value from the received directory: its
-`statement.json` repeats whatever the proof commits. When the proof comes back, set `VKEY` again
-as in [Install](#install) if this is a new shell, and verify, with the path of the directory you
-received and the full name of your theorem in place of the two below:
+When the proof comes back, set `VKEY` again as in [Install](#install) if this is a new shell, and
+verify, with the path of the directory you received and the full name of your theorem in place of
+the two below:
 
 ```sh
 cd YourProject
@@ -259,7 +249,7 @@ stored, for example after `lake exe cache get` or after rebuilding the dependenc
 and whenever you compare roots. Without the flag, the environment exported from the earlier files
 is used again.
 
-[`env-roots/roots.json`](env-roots/roots.json) records the roots of the shipped examples and of
+[`env-roots/roots.json`](env-roots/roots.json) records the roots of the examples and of
 Lean core alone, and `python3 env-roots/check.py` recomputes them. A recorded root is something
 to compare your own result with, never a substitute for computing it from your own Challenge.
 With one `pico-lean` build, the same compiled files always give the same root; libraries built
@@ -276,7 +266,7 @@ statements (exit 5). Only exit 0 is an acceptance.
 
 | Exit | Output starts with | Meaning | What to do |
 |---|---|---|---|
-| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` or the challenge value is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; `--theorem` is not in your Challenge (`declaration … not found`); or, for Groth16, the backend could not run or read its key | Fix what the message names and run again |
+| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; `--theorem` is not in your Challenge (`declaration … not found`); or, for Groth16, the backend could not run or read its key | Fix what the message names and run again |
 | 2 | `error:`, then a usage line, or `[possible values: nanoda, both]` for `--checker` | A required argument is missing or unknown, or `--checker` has an unknown value | Fix the command line |
 | 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than your `--vkey`; for Groth16, the proof verifies under the id of the other `--checker`'s guest | Check the id you pinned. If it is right, the proof was made by another program: reject it |
 | 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16, also a proof for another program id, unless that id is the other `--checker`'s guest (exit 3) | Have the directory sent again; check that both sides built the same commit |
