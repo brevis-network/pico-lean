@@ -212,6 +212,10 @@ fn run(input: &Input<'_>, stage: &mut dyn FnMut(&'static str, String)) -> Result
     let params = recursion_params_with_128_bits_security;
     let map = shipped_map()?;
     let subs = input.sub_proofs;
+    refuse_chunk_overrides(
+        pico_vm::emulator::riscv::chunk_split::event_limits_off(),
+        pico_vm::emulator::riscv::chunk_split::event_limit_scale(),
+    )?;
 
     // ── Keygen ──────────────────────────────────────────────────────────────────────────────
     stage(KEYGEN, String::new());
@@ -437,6 +441,18 @@ fn run(input: &Input<'_>, stage: &mut dyn FnMut(&'static str, String)) -> Result
     })
 }
 
+/// SDK (`ProverBuilder::build`): `CHUNK_EVENT_LIMITS_OFF` and a `CHUNK_EVENT_LIMIT_SCALE` above
+/// 1 move where chunks end and let a chunk's memory events outgrow its tables. The SDK's builder
+/// refuses both before it makes anything, and so does this path.
+fn refuse_chunk_overrides(limits_off: bool, scale: f64) -> Result<()> {
+    ensure!(
+        !limits_off && scale <= 1.0,
+        "CHUNK_EVENT_LIMITS_OFF and CHUNK_EVENT_LIMIT_SCALE change where chunks end, and the \
+         prover refuses them; unset them"
+    );
+    Ok(())
+}
+
 fn ensure_listed<'a>(
     map: &MleVkMap,
     what: &str,
@@ -533,6 +549,16 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_variables_that_move_chunk_ends_are_refused() {
+        refuse_chunk_overrides(false, 1.0).unwrap();
+        refuse_chunk_overrides(false, 0.5).unwrap();
+        for (limits_off, scale) in [(true, 1.0), (false, 1.5), (true, 2.0)] {
+            let e = refuse_chunk_overrides(limits_off, scale).unwrap_err();
+            assert!(e.to_string().contains("CHUNK_EVENT_LIMITS_OFF"), "{e}");
+        }
+    }
 
     #[test]
     fn the_fold_depends_on_every_claim_and_on_the_order() {
