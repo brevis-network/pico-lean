@@ -26,6 +26,7 @@ mod split;
 mod splitprove;
 mod stmt;
 mod table;
+mod threads;
 mod verify;
 mod vkey;
 mod witness;
@@ -356,7 +357,6 @@ impl HowToProve {
             out,
             gpu: self.gpu,
             concurrency: self.concurrency,
-            threads: self.threads,
             emulation_workers: self.emulation_workers,
             chunk_size_log2: self.chunk_size_log2,
             faults: self.faults,
@@ -438,7 +438,6 @@ impl HowToAggregate {
             out,
             gpu: self.gpu,
             concurrency: self.concurrency,
-            threads: self.threads,
             emulation_workers: None,
             chunk_size_log2: self.chunk_size_log2,
             faults: self.faults,
@@ -477,6 +476,13 @@ fn run(cmd: Cmd) -> ExitCode {
         Ok(lock) => lock,
         Err(e) => return refusal(e),
     };
+    // Pico's work runs on rayon's global pool, which is fixed at its first use: built here,
+    // before anything touches rayon, with the stack that work needs.
+    if let Some(workers) = workers_of(&cmd) {
+        if let Err(e) = threads::build_global_pool(workers) {
+            return failure(e);
+        }
+    }
     let r = match cmd {
         Cmd::Verify {
             public_dir,
@@ -694,6 +700,35 @@ fn run(cmd: Cmd) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if advised => refusal(e),
         Err(e) => failure(e),
+    }
+}
+
+/// For a command that can reach Pico's prover, key generation or emulator: how many workers
+/// rayon's pool gets (`Some(None)`: rayon's own count). `None` for a command that cannot, which
+/// builds no pool.
+fn workers_of(cmd: &Cmd) -> Option<Option<std::num::NonZeroUsize>> {
+    match cmd {
+        // The prover, with as many workers as `--threads` says.
+        Cmd::Prove { threads, .. } => Some(*threads),
+        Cmd::ProveLeaf { how, .. } => Some(how.threads),
+        Cmd::Aggregate { how, .. } => Some(how.threads),
+        // Pico's verifier, and key generation for a program id.
+        Cmd::Verify { .. } | Cmd::Vkey { .. } => Some(None),
+        // Nothing of Pico's is on its path. It prints what `verify` checks against, and is
+        // kept with it.
+        Cmd::Statement { .. } => Some(None),
+        // A guest in Pico's emulator, in a child process.
+        Cmd::LeafEmulate { .. } | Cmd::RunEmulate { .. } => Some(None),
+        // Lean's files, a stored prompt, gnark, and the native checks, which run on a thread of
+        // their own size.
+        Cmd::EnvRoot { .. }
+        | Cmd::Decode { .. }
+        | Cmd::Prompt { .. }
+        | Cmd::PlonkSrs { .. }
+        | Cmd::Precheck { .. }
+        | Cmd::Unsealed { .. }
+        | Cmd::Profile { .. }
+        | Cmd::LeafPrecheck { .. } => None,
     }
 }
 
@@ -1301,6 +1336,52 @@ mod tests {
         ));
         assert!(parse(&["plonk-srs"]).is_err());
         assert!(parse(&["statement", "C.lean"]).is_err());
+    }
+
+    /// Which commands build rayon's pool, and with how many workers.
+    #[test]
+    fn a_command_that_can_reach_pico_builds_the_pool_for_its_work() {
+        let workers = |args: &[&str]| workers_of(&parse(args).unwrap().cmd);
+        let count = |n| Some(std::num::NonZeroUsize::new(n));
+        let prove = ["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"];
+        assert_eq!(workers(&prove), Some(None));
+        assert_eq!(
+            workers(&[&prove[..], &["--threads", "8"]].concat()),
+            count(8)
+        );
+        assert_eq!(workers(&["prove-leaf", "out", "--threads", "3"]), count(3));
+        assert_eq!(workers(&["aggregate", "out", "--threads", "2"]), count(2));
+        assert_eq!(workers(&["aggregate", "out"]), Some(None));
+        let verify = [
+            "verify",
+            "public",
+            "--theorem",
+            "T",
+            "--challenge",
+            "C.lean",
+        ];
+        assert_eq!(
+            workers(&[&verify[..], &["--vkey", ID]].concat()),
+            Some(None)
+        );
+        assert_eq!(workers(&["vkey"]), Some(None));
+        assert_eq!(workers(&["vkey", "--elf", "guest.elf"]), Some(None));
+        assert_eq!(
+            workers(&["statement", "C.lean", "--theorem", "T"]),
+            Some(None)
+        );
+        // The children that run a guest in the emulator, and not those of the native checks.
+        assert_eq!(workers(&["__leaf-emulate", "leaf", "23", "4"]), Some(None));
+        let run = ["__run-emulate", "r", "e", "w", "23", "4", "nanoda", "9"];
+        assert_eq!(workers(&run), Some(None));
+        assert_eq!(workers(&["__leaf-precheck", "leaf", "0"]), None);
+        assert_eq!(workers(&["__precheck", "e", "r", "w", "0", "nanoda"]), None);
+        assert_eq!(workers(&["__unsealed", "e", "r", "w"]), None);
+        assert_eq!(workers(&["__profile", "e", "r", "w", "out", "0"]), None);
+        assert_eq!(workers(&["decode", "committed.bin"]), None);
+        assert_eq!(workers(&["prompt", "out"]), None);
+        assert_eq!(workers(&["env-root", "C.lean"]), None);
+        assert_eq!(workers(&["plonk-srs", "srs"]), None);
     }
 
     #[test]

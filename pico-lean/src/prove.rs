@@ -122,16 +122,10 @@ fn default_concurrency(mem_gib: u64, chunk_log2: u8) -> usize {
 }
 
 /// What every proving command does first: refuse the debug switches that dump witness data,
-/// fix the thread pool, and hold `--gpu` to the build.
-fn setup(threads: Option<std::num::NonZeroUsize>, gpu: bool) -> Result<()> {
+/// and hold `--gpu` to the build. The thread pool is built before, where the command starts
+/// (`threads::build_global_pool`).
+fn setup(gpu: bool) -> Result<()> {
     safety::refuse_debug_env(std::env::vars_os()).refused_as(Kind::Usage)?;
-    // Before anything touches rayon, or the global pool is already fixed.
-    if let Some(n) = threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n.get())
-            .build_global()
-            .context("--threads: setting up the thread pool")?;
-    }
     check_gpu(gpu).refused_as(Kind::Usage)
 }
 
@@ -334,7 +328,7 @@ fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
 }
 
 fn prove(mut a: ProveArgs) -> Result<()> {
-    setup(a.threads, a.gpu)?;
+    setup(a.gpu)?;
     // From here on `a.split` is what decides, given or not.
     a.split = chosen_split(a.split, a.checker);
     // A run that may plan a split would clear the leaf proofs an earlier run left here. Asked
@@ -1138,7 +1132,6 @@ pub struct StoredArgs {
     pub out: PathBuf,
     pub gpu: bool,
     pub concurrency: Option<std::num::NonZeroUsize>,
-    pub threads: Option<std::num::NonZeroUsize>,
     pub emulation_workers: Option<std::num::NonZeroUsize>,
     pub chunk_size_log2: Option<u8>,
     pub faults: Vec<String>,
@@ -1147,7 +1140,7 @@ pub struct StoredArgs {
 impl StoredArgs {
     /// The checked split stored under `<out>/private/split`, and how to prove.
     fn open(&self) -> Result<(Layout, PathBuf, split::Checked, How)> {
-        setup(self.threads, self.gpu)?;
+        setup(self.gpu)?;
         self.load()
     }
 
@@ -1240,7 +1233,7 @@ pub fn aggregate_cmd(a: StoredArgs, wrap: Option<wrap::Options>) -> Result<()> {
     let (root_faults, unchecked) = split_faults(&a.faults)?;
     // What refuses the run from its flags and environment alone, such as a `cuda` build
     // without --gpu, comes first: such a run touches nothing.
-    setup(a.threads, a.gpu)?;
+    setup(a.gpu)?;
     // Then `public/`, before the stored split is read, which can refuse this run.
     start_on_public(&Layout::new(&a.out))?;
     let (mut out, dir, checked, how) = a.load()?;
@@ -2198,7 +2191,6 @@ mod tests {
             out: out.into(),
             gpu: false,
             concurrency: None,
-            threads: None,
             emulation_workers: None,
             chunk_size_log2: None,
             faults: vec![],
@@ -2285,7 +2277,6 @@ mod tests {
             out: tmp.path().into(),
             gpu: false,
             concurrency: None,
-            threads: None,
             emulation_workers: None,
             chunk_size_log2: None,
             faults: vec![],
