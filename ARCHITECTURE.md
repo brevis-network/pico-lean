@@ -430,7 +430,7 @@ trailing bytes. Integers are little-endian, strings are a `u32` length followed 
 
 | Field | Bytes | Meaning |
 |---|---|---|
-| `format_version` | u32 | `FORMAT_VERSION`, currently 1 |
+| `format_version` | u32 | `FORMAT_VERSION`, currently 2 (version 1 ended in a 32-byte verifier challenge and is refused) |
 | `checker_id` | 32 | SHA-256 of `"pico-lean/checker/v1\0"`, the nanoda commit, the patch name and `GUEST_VERSION` (`checker_id()`); for the second guest, `checker_id_both()` |
 | `lean_export_format` | string | always `"3.1.0"`, a constant, not the prover's claim |
 | `target` | string | the theorem's full name |
