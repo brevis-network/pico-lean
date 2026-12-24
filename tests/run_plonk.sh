@@ -4,7 +4,9 @@
 # exercise reuse; its manifest says whether the keys are test keys. The gnark backend is chosen
 # as by pico-lean (see the README). With GROTH16_VK set to a Groth16 verifying key, also check
 # that the PLONK verifier does not take it. PL_CHECKER=both runs it with the second guest (the
-# same keys serve both guests).
+# same keys serve both guests). With the default guest it also proves `quick` in several parts
+# and wraps the aggregator's proof under the same keys: two leaf proofs and three aggregator
+# proofs more.
 set -euo pipefail
 umask 077
 PL=${PL:-pico-lean}
@@ -88,9 +90,71 @@ expect 3 "${verify_other[@]}" "${trust[@]}" --vkey "$other_vk"
 because "the proof verifies under the id of this build's \`--checker $checker\` guest"
 expect 1 "${verify_other[@]}" "${inputs[@]}" "${trust[@]}"
 because '--vkey and --checker disagree'
-# The proof file names no program, so it is checked under exactly one id.
-expect 1 "${verify[@]}" "${inputs[@]}" --vkey "$other_vk" "${trust[@]}"
-because '--plonk takes exactly one --vkey'
+# The proof file names no program: it is checked under each id given, and accepted under its own.
+expect 0 "${verify[@]}" "${inputs[@]}" --vkey "$other_vk" "${trust[@]}"
+because "program id of the proof: $vk"
+
+if [[ $checker == nanoda ]]; then
+    # A proof made in several parts is wrapped as one run's is: gnark wraps the aggregator's
+    # proof, under the same keys. Its program id is the aggregator's, and its statement carries
+    # the split checker's id.
+    agg_vk=$("$PL" vkey --program agg)
+    statement=("$PL" statement "$tmp/verifier/Challenge.lean" --theorem Quick.eq_chain)
+    one_id=$("${statement[@]}" | grep '"checker_id"')
+    split_id=$("${statement[@]}" --split | grep '"checker_id"')
+    [[ -n $one_id && -n $split_id && $one_id != "$split_id" ]]
+    split="$tmp/split"
+    spub="$split/public"
+    "$PL" prove "$tmp/prover/MyProof.lean" --theorem Quick.eq_chain \
+        --challenge "$tmp/prover/Challenge.lean" --out "$split" --split always \
+        --plonk --keys "$keys"
+    [[ $(LC_ALL=C ls -A1 "$spub") == $'committed.bin\nproof.plonk\nstatement.json' ]]
+    grep -Fq "\"vkey\": \"$agg_vk\"" "$spub/statement.json"
+    verify_split=("$PL" verify "$spub" --theorem Quick.eq_chain
+        --challenge "$tmp/verifier/Challenge.lean")
+    # A verifier gives both program ids and need not know how the proof was made: in either
+    # order, and with one given twice, each proof is accepted as what it is.
+    for ids in "$vk $agg_vk" "$agg_vk $vk" "$agg_vk $vk $agg_vk"; do
+        both=()
+        for id in $ids; do both+=(--vkey "$id"); done
+        expect 0 "${verify_split[@]}" "${both[@]}" "${trust[@]}"
+        because "program id of the proof: $agg_vk"
+        because "$split_id"
+        expect 0 "${verify[@]}" "${both[@]}" "${trust[@]}"
+        because "program id of the proof: $vk"
+        because "$one_id"
+    done
+    # Given only the other kind's id, each is refused, and the program it is of is named.
+    expect 3 "${verify_split[@]}" --vkey "$vk" "${trust[@]}"
+    because "the proof verifies under the id of this build's aggregator"
+    expect 3 "${verify[@]}" --vkey "$agg_vk" "${trust[@]}"
+    because "the proof verifies under the id of this build's \`--checker nanoda\` guest"
+    # The committed bytes of one kind beside the proof of the other: refused under every id.
+    for pair in "$spub $pub" "$pub $spub"; do
+        read -r proof_of committed_of <<< "$pair"
+        rm -rf "$tmp/mixed"; mkdir "$tmp/mixed"
+        cp "$proof_of/proof.plonk" "$committed_of/committed.bin" "$tmp/mixed/"
+        expect 4 "$PL" verify "$tmp/mixed" --theorem Quick.eq_chain \
+            --challenge "$tmp/verifier/Challenge.lean" --vkey "$vk" --vkey "$agg_vk" "${trust[@]}"
+        because 'it verifies under none of the 2 program ids given'
+        because "under $vk"
+        because "under $agg_vk"
+    done
+    # `aggregate` makes the proof again from the stored leaf proofs, wrapped when asked: the
+    # files of the run before are replaced, never mixed with this run's.
+    "$PL" aggregate "$split"
+    [[ $(LC_ALL=C ls -A1 "$spub") == $'bundle.bin\ncommitted.bin\nproof.bin\nstatement.json' ]]
+    expect 0 "${verify_split[@]}" --vkey "$vk" --vkey "$agg_vk"
+    because "program id of the proof: $agg_vk"
+    "$PL" aggregate "$split" --plonk --keys "$keys"
+    [[ $(LC_ALL=C ls -A1 "$spub") == $'committed.bin\nproof.plonk\nstatement.json' ]]
+    expect 0 "${verify_split[@]}" --vkey "$agg_vk" "${trust[@]}"
+    # What this tool did not write refuses `aggregate`, and stays.
+    touch "$spub/notes.txt"
+    expect 1 "$PL" aggregate "$split" --plonk --keys "$keys"
+    because 'holds files that are not a proof'
+    [[ $(LC_ALL=C ls -A1 "$spub") == notes.txt ]]
+fi
 
 # Another statement under the same theorem name: the verifier's own Challenge decides.
 mkdir "$tmp/other"
@@ -153,13 +217,6 @@ expect 1 env -u PICO_GNARK_IMAGE PICO_GNARK_BIN="$old" \
     "${prove[@]}" --out "$tmp/out-old" --plonk --keys "$keys"
 because 'cannot make the PLONK wrap'
 [[ ! -e $tmp/out-old/private/export.ndjson && -z $(ls -A "$tmp/out-old/public") ]]
-# A proof that takes several parts is not wrapped: refused before any proof is made, as
-# --groth16 is.
-expect 1 "$PL" prove "$tmp/prover/MyProof.lean" --theorem Quick.eq_chain \
-    --challenge "$tmp/prover/Challenge.lean" --out "$tmp/out-split" --split always \
-    --plonk --keys "$keys"
-because '--plonk cannot wrap a proof made in several parts'
-[[ -z $(ls -A "$tmp/out-split/public") ]]
 if [[ -n ${PICO_GNARK_IMAGE:-} ]]; then
     # Docker cannot mount a path with a colon: such an --out is refused before the build, not
     # after the proof.

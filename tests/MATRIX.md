@@ -237,6 +237,12 @@ then the default guest's check). The expected layers are the same: the second gu
 default guest refuses. `run_groth16.sh` takes `PL_CHECKER` the same way, and `bench/run.sh` takes
 `--checker`.
 
+With the default guest, `run_groth16.sh` and `run_plonk.sh` also prove `quick` in several parts and
+wrap the aggregator's proof under the same keys. They hold that a verifier who gives both program
+ids, in either order, accepts each proof as what it is; that either proof is refused under the
+other kind's id alone, and beside the other kind's committed bytes; and that `aggregate` replaces
+the files of the run before, wrapped or not, and never mixes them.
+
 `run_features.sh` covers the other direction, proofs Lean accepts. It dry-runs the twenty theorems
 of `fixtures/lean/Features`, each written to exercise one feature of a kernel checker, with each
 checker, and compares the verdicts and the reasons for the refusals with the table in the script:
