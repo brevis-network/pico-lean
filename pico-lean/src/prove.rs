@@ -655,13 +655,14 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             let settings = how.split(unchecked);
             splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
             if cfg!(feature = "cuda") {
-                println!(
-                    "the {parts} leaf proof(s) are made. This GPU build does not make the \
-                     aggregator's proof: finish with `pico-lean aggregate {}` from a pico-lean \
-                     built without `cuda`",
+                // Not a success: `public/` is empty until the aggregator is proved.
+                bail!(
+                    "the {parts} leaf proof(s) are made, but this GPU build does not make the \
+                     aggregator's proof, so `{}` holds no proof yet. Finish with `pico-lean \
+                     aggregate {}` from a pico-lean built without `cuda`",
+                    a.out.join("public").display(),
                     a.out.display()
                 );
-                return Ok(());
             }
             let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term)?;
             return finish_split(&out, &proof, expected, parts);

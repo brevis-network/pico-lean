@@ -676,6 +676,25 @@ pub struct RunArgs<'a> {
 /// host's.
 const DEEP_STACK: u64 = 4 << 20;
 
+/// The proof of a leaf of an earlier run stored under `dir`, if any: the first leaf directory
+/// that holds one.
+fn earlier_leaf_proof(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::from(e).context(format!("cannot read `{}`", dir.display())))
+        }
+    };
+    for entry in entries {
+        let proof = entry?.path().join(crate::splitprove::ROOT);
+        if proof.is_file() {
+            return Ok(Some(proof));
+        }
+    }
+    Ok(None)
+}
+
 /// The split precheck of `pico-lean prove`: profile the unsplit check, cut, check every leaf
 /// and the aggregator natively, and require the expected statement. The plan and the progress go
 /// to stderr without a private name; what names declarations goes to files under `a.dir`.
@@ -684,6 +703,19 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
 
     use crate::prove::millions;
     // Nothing of an earlier split is reused: its leaves were cut for another proof or budget.
+    // But a leaf proof already made is not deleted without a word: it took a run of the prover.
+    if let Some(proof) = earlier_leaf_proof(a.dir)? {
+        let out = a.dir.ancestors().nth(2).unwrap_or(a.dir);
+        bail!(
+            "`{}` holds a leaf proof of an earlier run ({}), which `prove` would delete with the \
+             whole stored split. To go on with that split, run `pico-lean prove-leaf {out}` and \
+             `pico-lean aggregate {out}`; to start again, pass another --out or delete the \
+             directory",
+            a.dir.display(),
+            proof.display(),
+            out = out.display()
+        );
+    }
     match std::fs::remove_dir_all(a.dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(e).with_context(|| format!("cannot clear `{}`", a.dir.display()))
