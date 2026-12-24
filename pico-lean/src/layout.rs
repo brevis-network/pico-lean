@@ -11,10 +11,18 @@ pub const COMMITTED: &str = "committed.bin";
 pub const STATEMENT_JSON: &str = "statement.json";
 /// Every file `public/` ever holds.
 pub const PUBLIC_FILES: [&str; 5] = [PROOF, BUNDLE, GROTH16_PROOF, COMMITTED, STATEMENT_JSON];
+/// The start of the name of a wrap's staging directory under `private/`: it holds the proof the
+/// wrap hides, in gnark's input files.
+pub const WRAP_STAGING: &str = "wrap-";
 
 pub struct Layout {
     pub public: PathBuf,
     pub private: PathBuf,
+}
+
+/// The private directory beside a run's `public/`.
+pub fn private_beside(public: &Path) -> PathBuf {
+    public.with_file_name("private")
 }
 
 impl Layout {
@@ -26,7 +34,8 @@ impl Layout {
     }
 
     /// Create both directories, `private/` readable by the owner only. Stale public files from an
-    /// earlier run are removed first, so a failed run never leaves an old proof looking current.
+    /// earlier run are removed first, so a failed run never leaves an old proof looking current,
+    /// and so is a wrap staging directory that a killed run left behind.
     pub fn create(&self) -> Result<()> {
         for d in [&self.public, &self.private] {
             std::fs::create_dir_all(d)
@@ -42,6 +51,16 @@ impl Layout {
             match std::fs::remove_file(&p) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
+            }
+        }
+        for entry in std::fs::read_dir(&self.private)? {
+            let entry = entry?;
+            let stale = entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(WRAP_STAGING);
+            if stale && entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
             }
         }
         Ok(())
@@ -69,9 +88,15 @@ mod tests {
             std::fs::write(l.public(name), b"old").unwrap();
         }
         std::fs::write(l.private("export.ndjson"), b"x").unwrap();
+        // A killed wrap leaves its staging directory, with the proof in it.
+        std::fs::create_dir(l.private("wrap-AbCd12")).unwrap();
+        std::fs::write(l.private("wrap-AbCd12/wrap_groth16_witness.json"), b"x").unwrap();
+        std::fs::write(l.private("wrap-notes.txt"), b"x").unwrap();
         l.create().unwrap();
         assert!(PUBLIC_FILES.iter().all(|name| !l.public(name).exists()));
         assert!(l.private("export.ndjson").exists());
+        assert!(!l.private("wrap-AbCd12").exists() && l.private("wrap-notes.txt").exists());
+        assert_eq!(private_beside(&l.public), l.private);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
