@@ -48,9 +48,10 @@ development's `EllipticLogarithm.solution`.
 
 Measured with the guests of this change, on one host with 8 GPUs (`prove --gpu --split-cycles
 6000000000`; every leaf counted in the emulator, then proved): 13 leaves planned, 75.0 G guest
-cycles in all, 47.3 G of it the leaves loading public declarations; each leaf then counted 2 to
-3.3 times the cycles planned for it (6.0 G planned, 12.0 to 19.7 G counted), so the leaves over
-the rows limit of one proof were cut in two by `prove` itself. The aggregator is about 32.9 M
+cycles in all, 47.3 G of it the leaves loading public declarations. That plan was made before the
+constants of the estimate were fitted to this checker: each leaf then counted 2 to 3.3 times the
+cycles planned for it (6.0 G planned, 12.0 to 19.7 G counted), so the leaves over the rows limit
+of one proof were cut in two by `prove` itself. The aggregator is about 32.9 M
 cycles; the export, precheck and plan took about 11 min. docs/large-proofs.md has these figures
 beside the earlier checkers'.
 
@@ -74,13 +75,9 @@ one proof, and makes it: every leaf, then the aggregator over them; `out/public/
 result and `prove` prints its program id, the aggregator's. The README's
 [Proofs too large for one run](../../README.md#proofs-too-large-for-one-run) has the options:
 `--gpu` proves on a GPU, `--execute-only` plans and counts the leaves without proving,
-`--split-cycles 3000000000` sizes the leaves, and `prove-leaf out` and `aggregate out` go on
-with an interrupted run. The planner's cycle constants were calibrated on an earlier checker,
-and on this proof each leaf counts 2 to 3.3 times the cycles planned for it: with
-`--split-cycles 6000000000`, some of the 13 leaves went over the rows limit and were cut in two
-by `prove` itself; with `3000000000` the leaves would come out at 6 to 10 G cycles, about half
-the rows limit. Smaller still, and the fixed cost of a leaf, loading the public declarations (3
-to 4 G cycles each here), takes a growing share.
+`--split-cycles N` caps the predicted cycles of a leaf, and `prove-leaf out` and `aggregate out`
+go on with an interrupted run. Without a cap the rows limit sizes the leaves. With a small one,
+the fixed cost of a leaf, loading the public declarations, takes a growing share.
 
 ## Verifying it
 

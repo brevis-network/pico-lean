@@ -109,7 +109,7 @@ if [[ $checker == nanoda ]]; then
     # In two leaves, so that the wrapped proof is of an aggregator that claims several.
     "$PL" prove "$tmp/prover/MyProof.lean" --theorem Quick.eq_chain \
         --challenge "$tmp/prover/Challenge.lean" --out "$split" --split always \
-        --split-cycles 1000000 --plonk --keys "$keys" 2> "$tmp/split.log" \
+        --split-cycles 100000 --plonk --keys "$keys" 2> "$tmp/split.log" \
         || { cat "$tmp/split.log" >&2; exit 1; }
     grep -q 'proving 2 leaf proof(s), then the aggregator.s over them, which gnark wraps' \
         "$tmp/split.log" || { cat "$tmp/split.log" >&2; exit 1; }

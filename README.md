@@ -180,7 +180,7 @@ cd examples/quick
    ```
 
    Expect "executed: 970482 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
-   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.4M cycles, 1 chunk(s)"
+   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.0M cycles, 1 chunk(s)"
    and the line that states the choice, "choice: one run, on the estimate: ...".
 
 2. Full proof to COMPRESS (see Expected cost).
@@ -215,7 +215,7 @@ pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.
 ```
 
 The first command is the dry run. Expect "executed: 3131578 cycle(s) in 1 chunk(s)" and "matches
-the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 8.3M
+the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 8.4M
 cycles, 2 chunk(s)".
 
 ## Examples
@@ -258,7 +258,7 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | `quick` | 0.97M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
 | `sum-list-reverse` | 93.0M (12) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
-| `elliptic-logarithm-search` | 13 leaves planned at 75.0G, each counted at 2 to 3.3 times its plan (its README) | - | 8 GPUs (its README) | - |
+| `elliptic-logarithm-search` | 13 leaves planned at 75.0G by the estimate of that time, each counted at 2 to 3.3 times its plan (its README) | - | 8 GPUs (its README) | - |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
 see [Memory](docs/gpu-and-memory.md#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
