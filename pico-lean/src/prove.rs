@@ -663,13 +663,17 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             let settings = how.split(unchecked);
             splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
             let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term)?;
-            return finish_split(&out, &proof, expected, parts);
+            return finish_split(&mut out, proof, expected, parts);
         }
         // `--execute-only`: every leaf's guest has run in the emulator where the leaf guest is
         // built in. The aggregator's guest is run where the proofs are made.
         let committed = checked.statement.encode();
-        std::fs::write(out.public(layout::COMMITTED), &committed)?;
-        write_statement_json(&out, &checked.statement, None)?;
+        out.write_public(layout::COMMITTED, &committed)?;
+        out.write_public(
+            layout::STATEMENT_JSON,
+            statement_text(&checked.statement, None)?,
+        )?;
+        out.require_exactly(false)?;
         let emulated = checked
             .leaves
             .iter()
@@ -760,54 +764,41 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     );
     let mut prover = builder.build().map_err(build_error)?;
     let vk_bundle = prover.vk_bundle()?;
-    let vkey = vkey_of_bundle(&vk_bundle)?;
-    let checked_output = |proof: &pico_prover::Proof| -> Result<pico_prover::CommittedValues> {
+    let chunks = |proof: &pico_prover::Proof| {
         if let Some(n) = proof.chunk_count() {
             eprintln!("proved: {n} chunk proof(s)");
         }
-        let committed = proof.committed();
-        ensure!(
-            committed.as_bytes() == expected.encode(),
-            "the guest committed a statement other than the challenge's; no public files written"
-        );
-        Ok(committed)
     };
 
     // Pico v3.3 takes stdin in both entry points. Select one before running the guest.
-    let committed = if let Some(wrap) = wrap {
+    let (fresh, committed) = if let Some(wrap) = wrap {
         let bundle = {
             let _quiet = safety::Redirect::to_file(&log)?;
             prover.prove_evm(stdin)
         }
         .map_err(|e| guest_failed(e, &log))?;
         drop(prover);
-        let committed = checked_output(bundle.proof())?;
-        let proof_file = wrap.system().proof_file();
-        let data = wrap.prove(bundle, &out, &vkey, committed.as_bytes())?;
-        out.write_public(proof_file, data)?;
-        committed
+        chunks(bundle.proof());
+        let committed = bundle.proof().committed();
+        (Fresh::Wrapped(Box::new(bundle), wrap), committed)
     } else {
         let proof = {
             let _quiet = safety::Redirect::to_file(&log)?;
             prover.prove_to(stdin, Phase::Compress)
         }
         .map_err(|e| guest_failed(e, &log))?;
-        let committed = checked_output(&proof)?;
-        let (envelope, _) = proof.export_compress_v5()?;
-        pico_verifier::verify_compress(&vk_bundle, &envelope, committed.as_bytes())
-            .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
-        out.write_public(layout::PROOF, &envelope)?;
-        out.write_public(layout::BUNDLE, &vk_bundle)?;
-        committed
+        chunks(&proof);
+        let committed = proof.committed();
+        (Fresh::Compress(proof.export_compress_v5()?.0), committed)
     };
-    out.write_public(layout::COMMITTED, committed.as_bytes())?;
-    out.write_public(
-        layout::STATEMENT_JSON,
-        statement_text(&expected, Some(&vkey))?,
+    let vkey = release(
+        &mut out,
+        fresh,
+        &vk_bundle,
+        committed.as_bytes(),
+        &expected,
+        Proved::InOneRun,
     )?;
-    // The Challenge's build code ran on this machine since public/ was found empty: hand over
-    // only what this run wrote, as it wrote it. The proof was verified above, in either branch.
-    out.require_exactly(true)?;
     println!("proved `{}`", a.theorem);
     println!("vkey: {vkey}");
     println!("public env root: {}", stmt::hex32(&env.root));
@@ -838,34 +829,99 @@ fn proving_plan(parts: usize, dir: &Path, out: &Path) -> String {
     )
 }
 
-/// A fresh proof made in several parts: checked as a verifier will check it, then written to
-/// `public/` with the last lines of `prove`.
+/// A fresh proof before it is released into `public/`: one run's and the aggregator's alike.
+pub(crate) enum Fresh {
+    /// A COMPRESS envelope.
+    Compress(Vec<u8>),
+    /// What a gnark wrap is made from, with the wrap that was asked for.
+    Wrapped(Box<pico_prover::EvmBundle>, wrap::Plan),
+}
+
+/// Whose proof `release` is given.
+#[derive(Clone, Copy)]
+enum Proved {
+    /// The guest's, of a proof made in one run.
+    InOneRun,
+    /// The aggregator's, of a proof made in several parts.
+    InSeveralParts,
+}
+
+/// The last step of every proving run: the fresh proof is held to the expected statement,
+/// wrapped by gnark where a wrap was asked for, checked as a verifier will check it, and written
+/// with its statement into `public/`, which must then hold exactly these files. Returns the
+/// program id a verifier pins.
+///
+/// One function for a proof made in one run and for the aggregator's proof: what is handed
+/// over, and what is checked before it is, does not depend on how the proof was made.
+fn release(
+    out: &mut Layout,
+    fresh: Fresh,
+    vk_bundle: &[u8],
+    committed: &[u8],
+    expected: &PublicStatement,
+    proved: Proved,
+) -> Result<String> {
+    let who = match proved {
+        Proved::InOneRun => "guest",
+        Proved::InSeveralParts => "aggregator",
+    };
+    ensure!(
+        committed == expected.encode(),
+        "the {who} committed a statement other than the challenge's; no public files written"
+    );
+    let vkey = vkey_of_bundle(vk_bundle)?;
+    if let Proved::InSeveralParts = proved {
+        // The id a verifier is told to pin is the embedded aggregator's.
+        ensure!(
+            vkey == vkey_of_elf(Program::Agg.embedded_elf()?)?,
+            "the fresh proof names another program than the embedded aggregator; no public \
+             files written"
+        );
+    }
+    match fresh {
+        Fresh::Wrapped(bundle, wrap) => {
+            let proof_file = wrap.system().proof_file();
+            // gnark's proof is checked there against the id and the committed bytes.
+            let data = wrap.prove(*bundle, out, &vkey, committed)?;
+            out.write_public(proof_file, data)?;
+        }
+        Fresh::Compress(envelope) => {
+            pico_verifier::verify_compress(vk_bundle, &envelope, committed)
+                .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
+            out.write_public(layout::PROOF, &envelope)?;
+            out.write_public(layout::BUNDLE, vk_bundle)?;
+        }
+    }
+    out.write_public(layout::COMMITTED, committed)?;
+    out.write_public(
+        layout::STATEMENT_JSON,
+        statement_text(expected, Some(&vkey))?,
+    )?;
+    // Code that is not this tool's may have run on this machine since public/ was found empty,
+    // such as the Challenge's when it was built: hand over only what this run wrote, as it
+    // wrote it. The proof was verified above, in either branch.
+    out.require_exactly(true)?;
+    Ok(vkey)
+}
+
+/// A fresh proof made in several parts: released as one run's is, then the last lines of
+/// `prove`.
 fn finish_split(
-    out: &Layout,
-    proof: &AggregatorProof,
+    out: &mut Layout,
+    proof: AggregatorProof,
     expected: &PublicStatement,
     parts: usize,
 ) -> Result<()> {
     // The aggregator commits the single run's statement under the split checker's identity.
     let expected = &expected.clone().with_split_checker();
-    ensure!(
-        proof.committed == expected.encode(),
-        "the aggregator committed a statement other than the challenge's; no public files \
-         written"
-    );
-    pico_verifier::verify_compress(&proof.vk_bundle, &proof.envelope, &proof.committed)
-        .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
-    // The id a verifier is told to pin is the embedded aggregator's.
-    let vkey = vkey_of_bundle(&proof.vk_bundle)?;
-    ensure!(
-        vkey == vkey_of_elf(Program::Agg.embedded_elf()?)?,
-        "the fresh proof names another program than the embedded aggregator; no public files \
-         written"
-    );
-    std::fs::write(out.public(layout::PROOF), &proof.envelope)?;
-    std::fs::write(out.public(layout::BUNDLE), &proof.vk_bundle)?;
-    std::fs::write(out.public(layout::COMMITTED), &proof.committed)?;
-    write_statement_json(out, expected, Some(&vkey))?;
+    let vkey = release(
+        out,
+        proof.fresh,
+        &proof.vk_bundle,
+        &proof.committed,
+        expected,
+        Proved::InSeveralParts,
+    )?;
     println!(
         "proved `{}` in {parts} leaf proof(s) and an aggregator proof",
         expected.target
@@ -997,37 +1053,28 @@ pub fn prove_leaves_cmd(
 pub fn aggregate_cmd(a: StoredArgs) -> Result<()> {
     let (root_faults, unchecked) = split_faults(&a.faults)?;
     // Before the stored split is read, which is the first thing that can refuse this run.
-    forget_earlier_proof(&Layout::new(&a.out))?;
-    let (out, dir, checked, how) = a.open()?;
-    std::fs::create_dir_all(&out.public)
-        .with_context(|| format!("cannot create `{}`", out.public.display()))?;
+    start_on_public(&Layout::new(&a.out))?;
+    let (mut out, dir, checked, how) = a.open()?;
     how.announce(true);
     let term = safety::Terminal::stderr()?;
     let proof = splitprove::aggregate(&checked, &dir, &how.split(unchecked), &root_faults, &term)?;
-    finish_split(&out, &proof, &checked.statement, checked.leaves.len())
+    finish_split(&mut out, proof, &checked.statement, checked.leaves.len())
 }
 
-/// Remove the proof an earlier run left in `public/` of a directory that holds a stored split:
-/// it must not look like this run's proof if this run is refused. A directory without a stored
-/// split is not what `aggregate` is for, and loses nothing.
-fn forget_earlier_proof(out: &Layout) -> Result<()> {
+/// `aggregate` starts on `public/` as `prove` does, in a directory that holds a stored split.
+/// The files an earlier run of this tool wrote there are removed, whichever they are: the dry
+/// run's two, a proof of an earlier `aggregate` or of a `prove` that was stopped while it wrote.
+/// So a refused run leaves no proof that looks like its own, and a finished one no mixture of
+/// two runs' files. Anything else in `public/` refuses the run, since the whole directory is
+/// handed to the verifier.
+///
+/// A directory without a stored split is not what `aggregate` is for, and is left as it is.
+fn start_on_public(out: &Layout) -> Result<()> {
     if !out.private("split").join(split::PLAN).is_file() {
         return Ok(());
     }
-    for name in [
-        layout::PROOF,
-        layout::BUNDLE,
-        layout::GROTH16_PROOF,
-        layout::PLONK_PROOF,
-    ] {
-        match std::fs::remove_file(out.public(name)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("`{}`", out.public(name).display()))
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    out.create()?;
+    out.require_empty_public_or("move them out of it before `aggregate`")
 }
 
 /// Print what the precheck predicts the guest will cost, before the long run.
@@ -1401,13 +1448,6 @@ fn statement_text(s: &PublicStatement, vkey: Option<&str>) -> Result<String> {
     Ok(serde_json::to_string_pretty(&statement_json(s, vkey))? + "\n")
 }
 
-/// `statement.json` of a proof made in several parts, whose runs do not go through
-/// `Layout::write_public`.
-fn write_statement_json(out: &Layout, s: &PublicStatement, vkey: Option<&str>) -> Result<()> {
-    std::fs::write(out.public(layout::STATEMENT_JSON), statement_text(s, vkey)?)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     /// Every build proves a split to its end, and says before it starts how to go on after a
@@ -1724,14 +1764,14 @@ mod tests {
             axiom_whitelist_digest: [4; 32],
         };
         let tmp = tempfile::tempdir().unwrap();
-        let out = Layout::new(tmp.path());
+        let mut out = Layout::new(tmp.path());
         out.create().unwrap();
         let proof = AggregatorProof {
-            envelope: vec![],
+            fresh: super::Fresh::Compress(vec![]),
             vk_bundle: vec![],
             committed: statement("Foo.other").encode(),
         };
-        let e = super::finish_split(&out, &proof, &statement("Foo.t"), 2).unwrap_err();
+        let e = super::finish_split(&mut out, proof, &statement("Foo.t"), 2).unwrap_err();
         assert!(
             e.to_string()
                 .contains("a statement other than the challenge's"),
@@ -1754,12 +1794,14 @@ mod tests {
         );
     }
 
-    /// A refused `aggregate` leaves no proof of an earlier run in `public/`: the files go before
-    /// the stored split is read. A directory that holds no split is left as it is.
+    /// `aggregate` starts on `public/` as `prove` does. A refused one leaves no file of an
+    /// earlier run there: they go before the stored split is read, the proof of either wrap
+    /// and the statement's two files with them, so that no later run can end with a mixture.
+    /// What this tool did not write refuses the run, and is left where it is. A directory that
+    /// holds no split is left as it is.
     #[test]
-    #[cfg(not(feature = "cuda"))]
-    fn a_refused_aggregate_leaves_no_earlier_proof() {
-        use crate::layout::{Layout, BUNDLE, COMMITTED, PROOF};
+    fn a_refused_aggregate_leaves_no_file_of_an_earlier_run() {
+        use crate::layout::{Layout, BUNDLE, COMMITTED, PROOF, PUBLIC_FILES};
         let tmp = tempfile::tempdir().unwrap();
         let args = |out: &std::path::Path| super::StoredArgs {
             out: out.into(),
@@ -1773,23 +1815,47 @@ mod tests {
         let earlier = |name: &str| {
             let out = Layout::new(&tmp.path().join(name));
             out.create().unwrap();
-            for file in [PROOF, BUNDLE, COMMITTED] {
+            for file in PUBLIC_FILES {
                 std::fs::write(out.public(file), b"of an earlier run").unwrap();
             }
             out
         };
-        // A stored split that cannot be read: refused, and the earlier proof is gone.
+        let files = |out: &Layout| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&out.public)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // A stored split that cannot be read: refused, and the earlier run's files are gone,
+        // with the staging a killed wrap left.
         let out = earlier("split");
         std::fs::create_dir_all(out.private("split")).unwrap();
         std::fs::write(out.private("split").join(crate::split::PLAN), b"{}").unwrap();
+        let staging = out.private(&format!("{}killed", crate::layout::WRAP_STAGING));
+        std::fs::create_dir(&staging).unwrap();
         super::aggregate_cmd(args(&tmp.path().join("split"))).unwrap_err();
-        assert!(!out.public(PROOF).exists() && !out.public(BUNDLE).exists());
-        assert!(out.public(COMMITTED).exists());
+        assert_eq!(files(&out), Vec::<String>::new());
+        assert!(!staging.exists());
+        // A file this tool did not write: refused for it, before the stored split is read, and
+        // the file is left.
+        std::fs::write(out.public("notes.txt"), b"not a proof's").unwrap();
+        let e = super::aggregate_cmd(args(&tmp.path().join("split"))).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(
+                "holds files that are not a proof's (\"notes.txt\"): move them out of it before \
+                 `aggregate`"
+            ),
+            "{e:#}"
+        );
+        assert_eq!(files(&out), ["notes.txt"]);
         // No stored split: refused, and nothing is touched.
         let out = earlier("unsplit");
         let e = super::aggregate_cmd(args(&tmp.path().join("unsplit"))).unwrap_err();
         assert!(format!("{e:#}").contains("no checked split here"), "{e:#}");
         assert!(out.public(PROOF).exists() && out.public(BUNDLE).exists());
+        assert!(out.public(COMMITTED).exists());
     }
 
     #[test]

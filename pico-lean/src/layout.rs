@@ -96,14 +96,19 @@ impl Layout {
     /// Require an empty `public/` at the start of a run, after the files of an earlier run were
     /// removed: everything in it at the end is handed to the verifier.
     pub fn require_empty_public(&self) -> Result<()> {
+        self.require_empty_public_or("prove into an empty --out")
+    }
+
+    /// The same for a command with another way out, which the refusal names.
+    pub fn require_empty_public_or(&self, way_out: &str) -> Result<()> {
         let mut found: Vec<String> = std::fs::read_dir(&self.public)?
             .map(|e| Ok(quoted(&e?.file_name())))
             .collect::<Result<_>>()?;
         found.sort();
         anyhow::ensure!(
             found.is_empty(),
-            "`{}` holds files that are not a proof's ({}): prove into an empty --out, since \
-             everything in public/ is handed to the verifier",
+            "`{}` holds files that are not a proof's ({}): {way_out}, since everything in \
+             public/ is handed to the verifier",
             self.public.display(),
             found.join(", ")
         );

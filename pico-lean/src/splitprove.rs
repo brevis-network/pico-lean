@@ -44,7 +44,9 @@ use pico_vm::{
 };
 
 use crate::{
-    leaf, rows,
+    leaf,
+    prove::Fresh,
+    rows,
     safety::{self, Terminal},
     split::Checked,
     stmt::{self, Claim, LeafProgram},
@@ -59,11 +61,11 @@ pub struct LeafProof {
     pub chunk_proofs: Option<usize>,
 }
 
-/// The proof of a split: the aggregator's COMPRESS proof, the bundle that names the
-/// aggregator's program id, and the bytes the aggregator committed. The three files of
-/// `public/`, as for an unsplit proof.
+/// The proof of a split: the aggregator's fresh proof, the bundle that names the aggregator's
+/// program id, and the bytes the aggregator committed. What `public/` is written from, as for
+/// an unsplit proof.
 pub struct AggregatorProof {
-    pub envelope: Vec<u8>,
+    pub fresh: Fresh,
     pub vk_bundle: Vec<u8>,
     pub committed: Vec<u8>,
 }
@@ -525,7 +527,7 @@ pub fn prove_aggregator(
     );
     let (envelope, _) = proof.export_compress_v5()?;
     Ok(AggregatorProof {
-        envelope,
+        fresh: Fresh::Compress(envelope),
         vk_bundle: prover.vk_bundle()?,
         committed,
     })
