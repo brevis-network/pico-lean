@@ -233,6 +233,32 @@ fn split_faults(faults: &[String]) -> Result<(RootFaults, Unchecked)> {
     }
 }
 
+impl ProveArgs {
+    /// Whether `--elf` is given where a proof made in several parts would not look at it. The
+    /// one place it would: a dry run of a build without the leaf guest reads the size of the
+    /// heap from that ELF.
+    fn elf_unused_by_a_split(&self) -> bool {
+        self.elf.is_some()
+            && (!self.execute_only || crate::vkey::Program::Leaf.embedded_elf().is_ok())
+    }
+}
+
+/// `--elf` and `--groth16` are for a proof made in one run.
+/// SDK-ENTRY-POINT: the refusal of `--groth16` goes when the SDK proves the aggregator, and
+/// with it wraps what it proved.
+fn not_with_a_split(elf: bool, groth16: bool) -> Result<()> {
+    ensure!(
+        !elf,
+        "--elf names the single-run guest; a proof made in several parts uses the leaf and \
+         aggregator programs embedded in this pico-lean. Nothing was proved"
+    );
+    ensure!(
+        !groth16,
+        "--groth16 cannot wrap a proof made in several parts in this version. Nothing was proved"
+    );
+    Ok(())
+}
+
 pub fn run(mut a: ProveArgs) -> Result<()> {
     setup(a.threads, a.gpu)?;
     #[cfg(not(feature = "test-faults"))]
@@ -249,6 +275,12 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         !no_expect || (a.execute_only && a.skip_precheck),
         "--fault no-expect: needs --execute-only and --skip-precheck"
     );
+    // What cannot go with a proof made in several parts is known from the flags alone: said
+    // before the export, the keys and every check.
+    let elf_unused_by_a_split = a.elf_unused_by_a_split();
+    if a.split == Some(SplitMode::Always) {
+        not_with_a_split(elf_unused_by_a_split, a.groth16.is_some())?;
+    }
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
@@ -484,6 +516,10 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         );
     }
     if let Some(reason) = split_reason {
+        // With `--split auto` only the precheck says that the proof takes several parts: said
+        // here, before the leaves are checked and run in the emulator, which can take hours.
+        not_with_a_split(elf_unused_by_a_split, wrap.is_some())
+            .with_context(|| format!("this proof takes several parts ({reason})"))?;
         eprintln!("checking the proof in several parts: {reason}");
         let expected = expected.as_ref().context("no expected statement")?;
         #[cfg(feature = "test-faults")]
@@ -555,16 +591,6 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         if !a.execute_only {
             // The proofs of a split: every leaf from the input its native check was given,
             // then the aggregator over the leaves' roots, read back from their files.
-            ensure!(
-                a.elf.is_none(),
-                "--elf names the single-run guest; a proof made in several parts uses the leaf \
-                 and aggregator programs embedded in this pico-lean"
-            );
-            ensure!(
-                wrap.is_none(),
-                "--groth16 cannot wrap a proof made in several parts in this version. Nothing \
-                 was proved"
-            );
             let (root_faults, unchecked) = split_faults(&a.faults)?;
             let dir = out.private("split");
             how.announce(true);
@@ -1196,6 +1222,54 @@ mod tests {
         }
         std::fs::write(&path, meta).unwrap();
         super::read_export(&path).unwrap();
+    }
+
+    /// `--elf` and `--groth16` with `--split always` are refused from the flags, before anything
+    /// is looked for: no file, project or key of these arguments exists.
+    #[test]
+    fn a_split_refuses_elf_and_groth16_before_any_work() {
+        let args = |elf: Option<&str>, groth16: bool, execute_only: bool| super::ProveArgs {
+            file: Some("nowhere/MyProof.lean".into()),
+            theorem: "Foo.t".into(),
+            challenge: "nowhere/Challenge.lean".into(),
+            project: None,
+            out: "nowhere/out".into(),
+            gpu: false,
+            elf: elf.map(Into::into),
+            checker: crate::checker::Checker::Nanoda,
+            env_args: Default::default(),
+            execute_only,
+            groth16: groth16.then(|| crate::groth16::Options {
+                keys: "nowhere/keys".into(),
+                setup: false,
+            }),
+            export: None,
+            skip_precheck: false,
+            precheck_timeout: std::num::NonZeroU64::MIN,
+            ignore_heap_estimate: false,
+            split: Some(super::SplitMode::Always),
+            split_cycles: None,
+            split_heap_mib: None,
+            faults: vec![],
+            concurrency: None,
+            threads: None,
+            emulation_workers: None,
+            chunk_size_log2: None,
+        };
+        let refusal = |a| format!("{:#}", super::run(a).unwrap_err());
+        let elf = refusal(args(Some("nowhere/guest.elf"), false, false));
+        assert!(elf.starts_with("--elf names the single-run guest"), "{elf}");
+        let groth16 = refusal(args(None, true, false));
+        assert!(groth16.starts_with("--groth16 cannot wrap"), "{groth16}");
+        // A dry run would not look at the ELF either, where the leaf guest is built in.
+        if crate::vkey::Program::Leaf.embedded_elf().is_ok() {
+            let dry = refusal(args(Some("nowhere/guest.elf"), false, true));
+            assert!(dry.starts_with("--elf names the single-run guest"), "{dry}");
+        }
+        // Neither flag: the run gets as far as looking for what does not exist.
+        let neither = refusal(args(None, false, false));
+        assert!(!neither.contains("several parts"), "{neither}");
+        assert!(!std::path::Path::new("nowhere").exists());
     }
 
     #[test]
