@@ -682,6 +682,43 @@ fn leaves_exist(only: Option<&[usize]>, parts: usize) -> Result<()> {
 /// Run leaves of a checked split in Pico's emulator, with no proof, and count each run's
 /// global rows exactly: each leaf's guest must commit the record of its native check, and the
 /// count is kept in the leaf's directory, where [`prove_leaves`] reads it before it proves the
+/// Host memory in GiB (total, or the cgroup limit); 0 when unreadable.
+fn host_mem_gib() -> u64 {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total = sys.total_memory();
+    if total == 0 {
+        return 0;
+    }
+    let bytes = sys
+        .cgroup_limits()
+        .map_or(total, |l| l.total_memory.min(total));
+    bytes >> 30
+}
+
+/// Concurrent leaf emulations for `count_leaves`, bounded by host RAM (16 GiB per emulation),
+/// CPU threads (4 shaping threads per emulation), `split::MOST_LEAVES_AT_ONCE`, and `selected`.
+fn count_emulations_at_once(selected: usize) -> NonZeroUsize {
+    const COUNTERS_PER_LEAF: usize = 4;
+    const GIB_PER_LEAF: u64 = 16;
+    let cpus = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1);
+    let by_cpus = (cpus / COUNTERS_PER_LEAF).max(1);
+    let mem_gib = host_mem_gib();
+    let by_mem = if mem_gib == 0 {
+        1
+    } else {
+        (mem_gib / GIB_PER_LEAF).max(1) as usize
+    };
+    let cap = by_cpus
+        .min(by_mem)
+        .min(crate::split::MOST_LEAVES_AT_ONCE)
+        .min(selected.max(1))
+        .max(1);
+    NonZeroUsize::new(cap).expect("not zero")
+}
+
 /// leaf. The emulation hands its records on one at a time and keeps none.
 pub fn count_leaves(
     checked: &Checked,
@@ -692,13 +729,23 @@ pub fn count_leaves(
 ) -> Result<()> {
     let parts = checked.leaves.len();
     leaves_exist(only, parts)?;
+    let selected: Vec<(usize, _)> = checked
+        .leaves
+        .iter()
+        .enumerate()
+        .filter_map(|(i, done)| {
+            let n = i + 1;
+            (!only.is_some_and(|only| !only.contains(&n))).then_some((n, done))
+        })
+        .collect();
     let mut stages = Stages::new(dir, "leaves, emulated");
+    let at_once = count_emulations_at_once(selected.len());
     let emulator = leaf::Emulated::new(
         std::env::current_exe()?,
         dir.to_path_buf(),
         settings.chunk_log2,
         NonZeroUsize::new(4).expect("not zero"),
-        NonZeroUsize::MIN,
+        at_once,
         // Counted for the tier this machine proves at. The prover a `cuda` build makes to
         // learn it is not kept: nothing is proved here.
         proving_tier(&mut None, settings, term, &mut stages)?,
@@ -707,26 +754,10 @@ pub fn count_leaves(
         "counting for GPU cards of the {} GB tier, the one this machine proves at",
         leaf::tier_gb(emulator.tier)
     ));
-    for (i, done) in checked.leaves.iter().enumerate() {
-        let n = i + 1;
-        if only.is_some_and(|only| !only.contains(&n)) {
-            continue;
-        }
-        stages.begin(format!("leaf {n}, emulated"));
-        let counted = emulator
-            .count_stored(&done.units)
-            .with_context(|| format!("leaf {n} of {parts}"))?;
-        let seconds = stages.end_of_child();
-        term.line(&format!(
-            "leaf {n} of {parts}: executed in {seconds:.0} s, {} cycles in {} chunk(s), global \
-             rows {} of the limit of one proof; commits the record of its native check",
-            counted.cycles,
-            counted.chunks,
-            rows::percent(counted.rows, rows::LIMIT)
-        ));
-        // A leaf of one declaration has no cut left: the planning run, which has the names,
-        // refuses it by name and leaves the prompt to rewrite it.
-        let alone = if done.units.len() == 1 {
+    // A leaf of one declaration has no cut left: the planning run, which has the names,
+    // refuses it by name and leaves the prompt to rewrite it.
+    let over_row_limit_hint = |single_unit: bool| -> String {
+        if single_unit {
             format!(
                 "\nhint: this leaf is one declaration, which alone is larger than one proof \
                  holds. Plan the proof again (`pico-lean prove … --split always \
@@ -737,7 +768,68 @@ pub fn count_leaves(
             )
         } else {
             String::new()
-        };
+        }
+    };
+    if at_once.get() <= 1 || selected.len() <= 1 {
+        for &(n, done) in &selected {
+            stages.begin(format!("leaf {n}, emulated"));
+            let counted = emulator
+                .count_stored(&done.units)
+                .with_context(|| format!("leaf {n} of {parts}"))?;
+            let seconds = stages.end_of_child();
+            term.line(&format!(
+                "leaf {n} of {parts}: executed in {seconds:.0} s, {} cycles in {} chunk(s), global \
+                 rows {} of the limit of one proof; commits the record of its native check",
+                counted.cycles,
+                counted.chunks,
+                rows::percent(counted.rows, rows::LIMIT)
+            ));
+            let alone = over_row_limit_hint(done.units.len() == 1);
+            ensure!(
+                counted.rows <= rows::LIMIT,
+                "leaf {n} of {parts} is over the limit of global rows of one proof: it cannot be \
+                 proved, and the proof has to be planned again{alone}"
+            );
+        }
+        return Ok(());
+    }
+
+    stages.begin(format!(
+        "{} leaves, emulated ({} at once)",
+        selected.len(),
+        at_once
+    ));
+    let results: Vec<(usize, bool, Result<leaf::Counted>, f64)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = selected
+            .iter()
+            .map(|&(n, done)| {
+                let emu = &emulator;
+                let single_unit = done.units.len() == 1;
+                scope.spawn(move || {
+                    let t0 = Instant::now();
+                    let res = emu
+                        .count_stored(&done.units)
+                        .with_context(|| format!("leaf {n} of {parts}"));
+                    (n, single_unit, res, t0.elapsed().as_secs_f64())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("leaf emulation thread panicked"))
+            .collect()
+    });
+    let _ = stages.end_of_child();
+    for (n, single_unit, res, seconds) in results {
+        let counted = res?;
+        term.line(&format!(
+            "leaf {n} of {parts}: executed in {seconds:.0} s, {} cycles in {} chunk(s), global \
+             rows {} of the limit of one proof; commits the record of its native check",
+            counted.cycles,
+            counted.chunks,
+            rows::percent(counted.rows, rows::LIMIT)
+        ));
+        let alone = over_row_limit_hint(single_unit);
         ensure!(
             counted.rows <= rows::LIMIT,
             "leaf {n} of {parts} is over the limit of global rows of one proof: it cannot be \
@@ -825,6 +917,78 @@ fn proving_tier(
     Ok(get_prover_hardware_config().tier())
 }
 
+/// Parse `CUDA_VISIBLE_DEVICES` into individual card selectors.
+#[cfg(any(test, feature = "cuda"))]
+fn parse_cuda_visible_devices(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-1" || trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// GPU cards visible to this process (from `CUDA_VISIBLE_DEVICES`, or `nvidia-smi` when unset).
+#[cfg(feature = "cuda")]
+fn visible_gpu_cards() -> Vec<String> {
+    if let Ok(raw) = std::env::var("CUDA_VISIBLE_DEVICES") {
+        return parse_cuda_visible_devices(&raw);
+    }
+    let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=index", "--format=csv,noheader"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn visible_gpu_cards() -> Vec<String> {
+    Vec::new()
+}
+
+/// Partition `(leaf_number, weight)` items into `workers` buckets by greedy min-load (LPT),
+/// preserving ascending leaf order within each bucket.
+fn shard_leaves_lpt(mut items: Vec<(usize, u64)>, workers: usize) -> Vec<Vec<usize>> {
+    let w = workers.max(1).min(items.len().max(1));
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut buckets: Vec<(u64, Vec<usize>)> = (0..w).map(|_| (0, Vec::new())).collect();
+    for (leaf_n, weight) in items {
+        let best = buckets
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (load, _))| *load)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        buckets[best].0 = buckets[best].0.saturating_add(weight);
+        buckets[best].1.push(leaf_n);
+    }
+    buckets
+        .into_iter()
+        .map(|(_, mut leaves)| {
+            leaves.sort_unstable();
+            leaves
+        })
+        .filter(|leaves| !leaves.is_empty())
+        .collect()
+}
+
+/// Guard env var preventing child GPU workers from recursively sharding.
+const LEAF_WORKER_ENV: &str = "PICO_LEAN_LEAF_WORKER";
+
 /// Prove leaves of a checked split, each from the input its native check was given, held to
 /// the record that check returned, and keep each root in the leaf's directory. `dir` is
 /// `private/split/`.
@@ -845,6 +1009,177 @@ pub fn prove_leaves(
     let mut prover: Option<LeafProver> = None;
     let bundle = leaf_bundle()?;
     let costs = checked.costs();
+
+    // Multi-GPU leaf sharding: when 2+ GPUs and 2+ unproved leaves are available in a CUDA
+    // build with a stored split under `<OUT>/private/split`, dispatch cycle-balanced child
+    // `prove-leaf` workers pinned to one card each.
+    if cfg!(feature = "cuda")
+        && !settings.unchecked.own
+        && std::env::var_os(LEAF_WORKER_ENV).is_none()
+        && dir.join(crate::split::PLAN).is_file()
+    {
+        if let Some(out_root) = dir.parent().and_then(Path::parent).filter(|p| p.is_dir()) {
+            let cards = visible_gpu_cards();
+            if cards.len() >= 2 {
+                let mut pending = Vec::new();
+                for (i, done) in checked.leaves.iter().enumerate() {
+                    let n = i + 1;
+                    if only.is_some_and(|only| !only.contains(&n)) {
+                        continue;
+                    }
+                    let leaf_dir = leaf::leaf_dir(dir, &done.units);
+                    let path = leaf_dir.join(ROOT);
+                    let record = done.checked.record.encode();
+                    if matches!(stored_root(&path, &bundle, &record), Ok(Some(_))) {
+                        continue;
+                    }
+                    pending.push((i, n, leaf_dir));
+                }
+                if pending.len() >= 2 {
+                    // Report already-verified leaves first, then pre-validate counts so any
+                    // NoCount refusal happens immediately before spawning GPU workers.
+                    for (i, done) in checked.leaves.iter().enumerate() {
+                        let n = i + 1;
+                        if only.is_some_and(|only| !only.contains(&n)) {
+                            continue;
+                        }
+                        let path = leaf::leaf_dir(dir, &done.units).join(ROOT);
+                        let record = done.checked.record.encode();
+                        if matches!(stored_root(&path, &bundle, &record), Ok(Some(_))) {
+                            term.line(&format!(
+                                "leaf {n} of {parts}: its proof is in {} and verifies; not proved again",
+                                path.display()
+                            ));
+                        }
+                    }
+                    let tier = proving_tier(&mut prover, settings, term, &mut stages)?;
+                    drop(prover.take());
+                    let mut weighted = Vec::with_capacity(pending.len());
+                    for &(i, n, ref leaf_dir) in &pending {
+                        match leaf::count_before_proving(
+                            leaf_dir,
+                            settings.chunk_log2,
+                            rows::LIMIT,
+                            tier,
+                        ) {
+                            Ok(counted) => weighted.push((n, counted.cycles)),
+                            Err(_)
+                                if settings.uncounted && !leaf_dir.join(leaf::COUNT).is_file() =>
+                            {
+                                weighted.push((n, costs[i].cycles));
+                            }
+                            Err(e) => {
+                                let limitless = || {
+                                    leaf::count_before_proving(
+                                        leaf_dir,
+                                        settings.chunk_log2,
+                                        u64::MAX,
+                                        tier,
+                                    )
+                                };
+                                let why = if e.downcast_ref::<leaf::TierMismatch>().is_some() {
+                                    NoCount::OtherTier(tier)
+                                } else if !leaf_dir.join(leaf::COUNT).is_file() {
+                                    NoCount::Missing
+                                } else if limitless().is_ok() {
+                                    NoCount::OverLimit
+                                } else {
+                                    NoCount::Stale
+                                };
+                                return Err(e).with_context(|| {
+                                    format!("leaf {n} of {parts} is not proved{}", why.advice(n))
+                                });
+                            }
+                        }
+                    }
+                    let shards = shard_leaves_lpt(weighted, cards.len());
+                    let exe = std::env::current_exe()?;
+                    term.line(&format!(
+                        "proving {} leaf(s) in parallel across {} GPU(s)",
+                        pending.len(),
+                        shards.len()
+                    ));
+                    stages.begin(format!(
+                        "{} leaves across {} GPUs",
+                        pending.len(),
+                        shards.len()
+                    ));
+                    let worker_results: Vec<Result<()>> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = shards
+                            .iter()
+                            .enumerate()
+                            .map(|(w, leaves)| {
+                                let card = cards[w].clone();
+                                let exe = exe.clone();
+                                let out_root = out_root.to_path_buf();
+                                let leaves = leaves.clone();
+                                scope.spawn(move || -> Result<()> {
+                                    use std::io::{BufRead, BufReader};
+                                    let mut cmd = std::process::Command::new(&exe);
+                                    cmd.arg("prove-leaf")
+                                        .arg(&out_root)
+                                        .arg("--gpu")
+                                        .arg("--chunk-size-log2")
+                                        .arg(settings.chunk_log2.to_string())
+                                        .arg("--concurrency")
+                                        .arg(settings.concurrency.to_string());
+                                    if let Some(ew) = settings.emulation_workers {
+                                        cmd.arg("--emulation-workers").arg(ew.to_string());
+                                    }
+                                    if settings.uncounted {
+                                        cmd.arg("--uncounted");
+                                    }
+                                    for &leaf_n in &leaves {
+                                        cmd.arg("--leaf").arg(leaf_n.to_string());
+                                    }
+                                    cmd.env("CUDA_VISIBLE_DEVICES", &card)
+                                        .env(LEAF_WORKER_ENV, "1")
+                                        .stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::piped());
+                                    let mut child = cmd.spawn().with_context(|| {
+                                        format!("cannot spawn GPU worker on device `{card}`")
+                                    })?;
+                                    let mut last_err = String::new();
+                                    if let Some(stderr) = child.stderr.take() {
+                                        for line in BufReader::new(stderr).lines() {
+                                            let line = line?;
+                                            if line.starts_with("error:") {
+                                                last_err = line.clone();
+                                            }
+                                            term.line(&format!("[gpu {card}] {line}"));
+                                        }
+                                    }
+                                    let status = child.wait()?;
+                                    ensure!(
+                                        status.success(),
+                                        "GPU worker on device `{card}` (leaves {:?}) failed ({status}){}",
+                                        leaves,
+                                        if last_err.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(": {last_err}")
+                                        }
+                                    );
+                                    Ok(())
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("GPU leaf worker thread panicked"))
+                            .collect()
+                    });
+                    stages.end();
+                    for res in worker_results {
+                        res?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     for (i, done) in checked.leaves.iter().enumerate() {
         let n = i + 1;
         if only.is_some_and(|only| !only.contains(&n)) {
@@ -1408,5 +1743,26 @@ mod tests {
         assert_eq!(peak("in a child"), "-");
         #[cfg(target_os = "linux")]
         assert!(peak("here").parse::<u64>().is_ok(), "{text}");
+    }
+
+    #[test]
+    fn cuda_visible_devices_and_lpt_sharding() {
+        assert!(parse_cuda_visible_devices("").is_empty());
+        assert!(parse_cuda_visible_devices("-1").is_empty());
+        assert!(parse_cuda_visible_devices("none").is_empty());
+        assert_eq!(parse_cuda_visible_devices("1"), vec!["1"]);
+        assert_eq!(parse_cuda_visible_devices("0, 2, 3"), vec!["0", "2", "3"]);
+
+        let shards = shard_leaves_lpt(vec![(1, 100), (2, 80), (3, 70), (4, 60), (5, 50)], 2);
+        assert_eq!(shards.len(), 2);
+        // LPT balances: bucket 0 gets 100 + 60 + 50 = 210? Wait: 100 -> b0(100), 80 -> b1(80),
+        // 70 -> b1(150), 60 -> b0(160), 50 -> b1(200) -> loads 160 vs 200.
+        let mut flat: Vec<usize> = shards.iter().flatten().copied().collect();
+        flat.sort_unstable();
+        assert_eq!(flat, vec![1, 2, 3, 4, 5]);
+        for s in &shards {
+            assert!(s.windows(2).all(|w| w[0] < w[1]));
+        }
+        assert_eq!(shard_leaves_lpt(vec![(1, 10), (2, 20)], 4).len(), 2);
     }
 }

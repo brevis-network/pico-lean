@@ -30,8 +30,8 @@ use crate::{
     stmt::{self, CheckEvent, GuestRequest, LeafChecked, LeafRecord},
 };
 
-/// What the leaf guest reads, in the order it reads it, and the leaf's export as NDJSON, which
-/// only the host uses (to name the declaration a failed check stopped at).
+/// What the leaf guest reads, in the order it reads it, and the leaf's declaration names (or
+/// NDJSON fallback), which only the host uses (to name the declaration a failed check stopped at).
 #[derive(Clone)]
 pub struct LeafInput {
     /// Fresh per leaf. Unlike the unsplit guest's it is committed, in the leaf's record, so it
@@ -41,6 +41,7 @@ pub struct LeafInput {
     pub export: Vec<u8>,
     pub witness: Vec<u8>,
     pub export_ndjson: Vec<u8>,
+    decl_names: Option<Vec<String>>,
 }
 
 impl LeafInput {
@@ -65,18 +66,28 @@ impl LeafInput {
         Self::from_pruned(request, pruned)
     }
 
-    /// [`Self::build`] from a pre-indexed [`stmt::pubenv::LeafSlicer`], avoiding re-parsing
-    /// `guest_export` across the leaves of a split proof.
+    /// [`Self::build`] from a pre-indexed [`stmt::pubenv::LeafSlicer`], encoding the leaf binary
+    /// export directly without re-parsing `guest_export` or round-tripping through NDJSON.
     pub fn build_from_slicer(
         slicer: &stmt::pubenv::LeafSlicer<'_>,
         request: &GuestRequest,
         units: Range<usize>,
         wanted: Option<&HashSet<Vec<u8>>>,
     ) -> Result<Self> {
-        let pruned = slicer.prune_leaf(units, wanted)?;
-        Self::from_pruned(request, pruned)
+        let sliced = slicer.slice_leaf_binary(units, wanted)?;
+        let mut salt = [0u8; 32];
+        getrandom::getrandom(&mut salt).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
+        Ok(Self {
+            salt,
+            request: stmt::pubenv::encode_request(request),
+            export: sliced.export_bin,
+            witness: stmt::encode_leaf_witness(&sliced.witness),
+            export_ndjson: Vec::new(),
+            decl_names: Some(sliced.decl_names),
+        })
     }
 
+    #[cfg(test)]
     fn from_pruned(request: &GuestRequest, pruned: stmt::pubenv::LeafPruned) -> Result<Self> {
         let mut salt = [0u8; 32];
         getrandom::getrandom(&mut salt).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
@@ -90,6 +101,7 @@ impl LeafInput {
             export,
             witness,
             export_ndjson: pruned.export,
+            decl_names: None,
         })
     }
 
@@ -101,15 +113,19 @@ impl LeafInput {
 
     /// The name of the declaration at `index` of the leaf's export. Private.
     pub fn name_at(&self, index: u64) -> Option<String> {
+        if let Some(names) = &self.decl_names {
+            return names.get(index as usize).cloned();
+        }
         declaration_name(&self.export_ndjson, index)
     }
 }
 
 /// The name of the declaration at `index` of an export given as NDJSON. Private.
+///
+/// Formats the name directly from the parsed export without hashing every expression in the
+/// export via `Analysis::new`.
 pub fn declaration_name(export_ndjson: &[u8], index: u64) -> Option<String> {
-    let ef = stmt::parse_export(export_ndjson).ok()?;
-    let a = stmt::canon::Analysis::new(&ef).ok()?;
-    a.names.get(index as usize).cloned()
+    stmt::pubenv::declaration_name_at(export_ndjson, usize::try_from(index).ok()?)
 }
 
 /// How the native run of one leaf ended.
@@ -802,6 +818,7 @@ mod tests {
             export: vec![2],
             witness: vec![3],
             export_ndjson: Vec::new(),
+            decl_names: None,
         };
         assert!(children.run(&(0..2), &input).is_err());
         assert_eq!(mode(&leaf_dir(&split, &(0..2))), 0o700);
@@ -831,6 +848,7 @@ mod tests {
             export: vec![2, 2],
             witness: vec![3, 3, 3],
             export_ndjson: Vec::new(),
+            decl_names: None,
         };
         // The child cannot be started. By then the leaf's input is written, and no result or
         // count of an earlier run is there to be taken for this one's.
@@ -1019,5 +1037,67 @@ mod tests {
             Some(GpuMemoryTier::Tier32GB)
         );
         assert_eq!(tier_of_gb(16), None);
+    }
+
+    #[test]
+    fn binary_slicer_matches_ndjson_roundtrip_and_decl_names() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../guest/statement/tests");
+        for (rel, priv_prefix, target) in [
+            ("split/Chain.ndjson", "Priv.", "Priv.goal"),
+            ("split/Str.ndjson", "Priv.", "Priv.goal"),
+            ("upstream/staged_containers.ndjson", "Staged.", "Staged.c"),
+        ] {
+            let raw = std::fs::read(dir.join(rel)).unwrap();
+            let ef = stmt::parse_export(&raw).unwrap();
+            let a = stmt::canon::Analysis::new(&ef).unwrap();
+            let mut leaves = Vec::new();
+            for &(s, e, digest) in &a.units {
+                if !(s..e).any(|i| a.names[i].starts_with(priv_prefix)) {
+                    for i in s..e {
+                        leaves.push(stmt::EnvLeaf {
+                            name: a.names[i].clone(),
+                            key: a.keys[i].clone(),
+                            digest,
+                            axioms_ok: true,
+                        });
+                    }
+                }
+            }
+            let tree = PublicEnvTree::new(leaves).unwrap();
+            let guest_export = stmt::pubenv::prune_for_guest(&raw, &tree).unwrap().export;
+            let privs = stmt::pubenv::private_units(&guest_export, &tree).unwrap();
+            let req = GuestRequest {
+                target: target.into(),
+                axiom_whitelist: vec![],
+                public_env_root: tree.root(),
+            };
+            let slicer = stmt::pubenv::LeafSlicer::new(&guest_export, &tree).unwrap();
+            let empty_wanted: HashSet<Vec<u8>> = HashSet::new();
+            for cut in 1..privs.len() {
+                for range in [0..cut, cut..privs.len()] {
+                    for wanted in [None, Some(&empty_wanted)] {
+                        let via_ndjson =
+                            LeafInput::build(&guest_export, &tree, &req, range.clone(), wanted)
+                                .unwrap();
+                        let via_bin =
+                            LeafInput::build_from_slicer(&slicer, &req, range.clone(), wanted)
+                                .unwrap();
+                        assert_eq!(via_bin.request, via_ndjson.request, "{rel} {range:?}");
+                        assert_eq!(via_bin.export, via_ndjson.export, "{rel} {range:?}");
+                        assert_eq!(via_bin.witness, via_ndjson.witness, "{rel} {range:?}");
+                        let mut idx = 0u64;
+                        while let Some(expected_name) = via_ndjson.name_at(idx) {
+                            assert_eq!(
+                                via_bin.name_at(idx).as_deref(),
+                                Some(expected_name.as_str()),
+                                "{rel} {range:?} decl {idx}"
+                            );
+                            idx += 1;
+                        }
+                        assert_eq!(via_bin.name_at(idx), None);
+                    }
+                }
+            }
+        }
     }
 }
