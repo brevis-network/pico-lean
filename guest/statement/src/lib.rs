@@ -46,7 +46,11 @@ pub type DetMap<K, V> =
 pub type DetSet<K> =
     std::collections::HashSet<K, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 
-pub const FORMAT_VERSION: u32 = 1;
+/// The layout of [`PublicStatement`]. Version 1 carried a 32-byte verifier challenge after
+/// `checker_id`; without it the layout is new, so the number moved on, and a decoder of the
+/// earlier layout refuses this one as an unknown version instead of reading the fields out of
+/// place.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// The checker the guest runs: nanoda_lib at this commit, with `vendor/PATCHES.md` applied, and
 /// this guest version. Changing either changes `checker_id`, and [`checker_id_split`] with it.

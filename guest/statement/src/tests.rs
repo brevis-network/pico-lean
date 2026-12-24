@@ -301,6 +301,27 @@ fn public_statement_round_trips_and_rejects_trailing_bytes() {
     assert!(PublicStatement::decode(&b).is_err());
 }
 
+/// The number of the layout that carried a verifier challenge (1) is refused as unknown, before
+/// any field is read out of place.
+#[test]
+fn the_earlier_format_number_is_refused() {
+    let s = PublicStatement {
+        format_version: FORMAT_VERSION,
+        checker_id: checker_id(),
+        lean_export_format: LEAN_EXPORT_FORMAT.into(),
+        target: "Foo.bar".into(),
+        statement_digest: [1; 32],
+        public_env_root: [2; 32],
+        axiom_whitelist_digest: [3; 32],
+    };
+    let mut b = s.encode();
+    b[..4].copy_from_slice(&1u32.to_le_bytes());
+    match PublicStatement::decode(&b) {
+        Err(Error::Decode(m)) => assert_eq!(m, "unknown format_version 1"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The request lost its last field, the verifier challenge, and nothing else: the new encoding
 /// is the old one without its last 32 bytes, and the decoder refuses the old one.
 #[test]

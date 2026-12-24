@@ -217,6 +217,17 @@ must both accept (README, [Two checkers](README.md#two-checkers)). Verify it wit
 Install section, which `pico-lean vkey --checker both` prints. Without `--checker both`,
 `verify` expects a proof of the default guest and refuses one of the second guest.
 
+### A proof made in several parts
+
+A proof made with `prove --split` (several leaf proofs and one aggregator proof) arrives as the
+same files as a proof in one piece and is verified the same way, under the aggregator's program
+id: `pico-lean vkey --program agg`, the aggregator's row of the README's "Two checkers" table. Its
+committed statement is the single run's with the split checker's identity in `checker_id`;
+`pico-lean statement Challenge.lean --theorem Foo.my_add_comm --split` prints it. `--vkey` may be
+given more than once: `verify` then accepts a proof of any of those programs (the single-run
+guest's id and the aggregator's, say, when you do not know how the proof was made) and prints
+which one the proof is for; a proof of none of them exits 3.
+
 ## Where each trusted value comes from
 
 | Value | Where it comes from |

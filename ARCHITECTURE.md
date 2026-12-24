@@ -415,7 +415,7 @@ trailing bytes. Integers are little-endian, strings are a `u32` length followed 
 
 | Field | Bytes | Meaning |
 |---|---|---|
-| `format_version` | u32 | `FORMAT_VERSION`, currently 1 |
+| `format_version` | u32 | `FORMAT_VERSION`, currently 2 (1 carried a verifier challenge after `checker_id`) |
 | `checker_id` | 32 | SHA-256 of `"pico-lean/checker/v1\0"`, the nanoda commit, the patch name and `GUEST_VERSION` (`checker_id()`); for the second guest, `checker_id_both()` |
 | `lean_export_format` | string | always `"3.1.0"`, a constant, not the prover's claim |
 | `target` | string | the theorem's full name |
@@ -708,8 +708,9 @@ statement. `checker_id` is the hash of the nanoda commit, `NANODA_PATCH` and `GU
 bump `GUEST_VERSION`, or `NANODA_PATCH` for a nanoda change. The leaf and the aggregator commit
 `checker_id_split` instead: the hash of the same nanoda commit and patch, of `SPLIT_VERSION`
 and of the sealing setting (`LEAF_SEALS_CHECKED_THEOREMS`), so a change to the leaf's check
-bumps `SPLIT_VERSION`. The aggregator commits the statement the single-run guest commits for
-the same theorem, under that identity. The second guest has `checker_id_both`.
+bumps `SPLIT_VERSION`. The aggregator commits the single run's statement for the same theorem
+with `checker_id` replaced by `checker_id_split`; the bytes differ in that field alone. The second
+guest has `checker_id_both`.
 
 Rebuild with `guest/build-elfs.sh` (see the README's "Do I need to install Pico?"). It keeps the
 order the programs need: the leaf; its program id, written into `guest/agg/src/leaf_id.rs`; the
@@ -728,8 +729,8 @@ cargo test --release -p pico-lean-elf-tests
 
 They read the single-run, leaf and aggregator ELFs as the prover decodes them and run them in
 Pico's emulator, without a proof, against the native checks: every leaf of every cut of a fixture commits the record of
-the native `check_leaf`; the aggregator commits the statement the single-run guest commits, under
-`checker_id_split`, and the digest of its claims is the fold of the leaf ELF's own runs; inputs the native checks
+the native `check_leaf`; the aggregator commits the single run's statement with `checker_id` replaced
+by `checker_id_split`, and the digest of its claims is the fold of the leaf ELF's own runs; inputs the native checks
 refuse end with a non-zero exit code.
 
 ### What the aggregator's program id stands for

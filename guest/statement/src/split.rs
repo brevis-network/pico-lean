@@ -6,7 +6,8 @@
 //! private declarations that an earlier leaf checks, present here through their interface and
 //! never checked here. It commits a [`LeafRecord`]. The *aggregator* ([`aggregate`]) is given
 //! every leaf's lists, rebuilds every record from them, and returns the claims to make and the
-//! [`PublicStatement`] to commit: the statement of the unsplit check of the same theorem.
+//! [`PublicStatement`] to commit: the statement of the unsplit check of the same theorem, with
+//! `checker_id` replaced by `checker_id_split`.
 //!
 //! # The tie
 //!

@@ -475,6 +475,26 @@ mod tests {
         ));
     }
 
+    /// The number of the layout that carried a verifier challenge is refused as unknown: no
+    /// field of it is compared.
+    #[test]
+    fn the_earlier_format_number_is_refused() {
+        let mut b = st().encode();
+        b[..4].copy_from_slice(&1u32.to_le_bytes());
+        match judge(&st(), &b) {
+            Err(Failure::StatementMismatch(d)) => {
+                assert_eq!(d.len(), 1);
+                assert_eq!(d[0].field, "committed bytes");
+                assert!(
+                    d[0].found.contains("unknown format_version 1"),
+                    "{:?}",
+                    d[0]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn prover_strings_are_escaped() {
         let mut found = st();

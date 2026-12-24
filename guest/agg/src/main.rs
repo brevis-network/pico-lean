@@ -1,8 +1,8 @@
 //! The aggregator of a proof made in several parts. Reads its request (every leaf's two lists,
 //! target report and salt), walks the lists, claims every leaf's record with
 //! `verify_pico_proof`, and commits the PublicStatement once, only on success: the statement the
-//! single-run guest commits for the same theorem. A failure panics (non-zero exit), and there
-//! is no proof.
+//! single-run guest commits for the same theorem, with `checker_id` replaced by
+//! `checker_id_split`. A failure panics (non-zero exit), and there is no proof.
 //!
 //! What this file owes the proof system:
 //! - It ends through the SDK: `entrypoint!` and a normal return. The SDK's halt commits the
