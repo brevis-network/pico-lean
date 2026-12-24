@@ -268,6 +268,11 @@ fn not_with_a_split(elf: bool, groth16: bool) -> Result<()> {
 
 pub fn run(mut a: ProveArgs) -> Result<()> {
     setup(a.threads, a.gpu)?;
+    // A run that may plan a split would clear the leaf proofs an earlier run left here. Asked
+    // before `public/` is emptied and before the export, not where the plan starts.
+    if matches!(a.split, Some(SplitMode::Auto | SplitMode::Always)) {
+        split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
+    }
     #[cfg(not(feature = "test-faults"))]
     ensure!(
         a.faults.is_empty(),
@@ -1565,5 +1570,63 @@ mod tests {
         assert_eq!(super::millions(196_797_808), "196.8M");
         assert_eq!(super::millions(2_807_482_894), "2.8G");
         assert_eq!(super::minutes(1), "1 min");
+    }
+
+    /// A `prove` that may plan a split is refused over the leaf proofs of an earlier run before
+    /// it touches anything: `public/` keeps the proof it holds.
+    #[test]
+    fn prove_is_refused_over_leaf_proofs_before_anything_is_touched() {
+        use crate::layout::{Layout, PROOF};
+        let tmp = tempfile::tempdir().unwrap();
+        let out = Layout::new(tmp.path());
+        out.create().unwrap();
+        std::fs::write(out.public(PROOF), b"of the earlier run").unwrap();
+        let root = out
+            .private("split")
+            .join("leaf-000000-000001")
+            .join(crate::splitprove::ROOT);
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        std::fs::write(&root, b"a leaf proof").unwrap();
+        let args = |split| super::ProveArgs {
+            file: Some("nowhere/MyProof.lean".into()),
+            theorem: "Foo.t".into(),
+            challenge: "nowhere/Challenge.lean".into(),
+            project: None,
+            out: tmp.path().into(),
+            gpu: false,
+            elf: None,
+            checker: crate::checker::Checker::Nanoda,
+            env_args: Default::default(),
+            execute_only: false,
+            groth16: None,
+            export: None,
+            skip_precheck: false,
+            precheck_timeout: std::num::NonZeroU64::MIN,
+            ignore_heap_estimate: false,
+            split,
+            split_cycles: None,
+            split_heap_mib: None,
+            faults: vec![],
+            concurrency: None,
+            threads: None,
+            emulation_workers: None,
+            chunk_size_log2: None,
+        };
+        for split in [super::SplitMode::Auto, super::SplitMode::Always] {
+            let e = format!("{:#}", super::run(args(Some(split))).unwrap_err());
+            assert!(e.contains("holds the proof of 1 leaf(s)"), "{e}");
+            assert!(e.contains("prove-leaf"), "{e}");
+        }
+        // `--split never` plans no split: it gets as far as the project that is not there.
+        let e = format!(
+            "{:#}",
+            super::run(args(Some(super::SplitMode::Never))).unwrap_err()
+        );
+        assert!(!e.contains("holds the proof of"), "{e}");
+        assert_eq!(
+            std::fs::read(out.public(PROOF)).unwrap(),
+            b"of the earlier run"
+        );
+        assert!(root.is_file());
     }
 }
