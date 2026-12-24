@@ -481,21 +481,25 @@ ok=0
   grep -q '^choice: several parts, on the estimate: even the low end of the estimate of one run.s global rows is over the limit' "$D/stderr" && ok=1
 record SP33 $ok "rc=$RC leaves=$(leaves_of "$D") $(grep -E '^choice' "$D/stderr" | cut -c1-70)"
 
-# SP34: --checker both has no leaf program: what does not fit one run is refused before any
-# work, with the way that exists.
+# SP34: --checker both has no leaf program. With even the low end of its estimate over the
+# limit it is not refused on the estimate: its guest is counted, and the refusal names the
+# count, before anything is proved or committed, with the way that exists.
 D=$W/SP34; rm -rf "$D"; mkdir -p "$D"
 auto --execute-only --checker both --fault one-run-rows:1
 ok=0
-[[ $RC == 1 && ! -e $D/out/public/committed.bin && ! -e $D/out/private/split ]] &&
-  grep -q '^error: one run does not hold this proof' "$D/stderr" &&
+[[ $RC == 1 && ! -e $D/out/public/committed.bin && ! -e $D/out/private/split &&
+   -s $D/out/private/emulated.txt ]] &&
+  grep -qE '^error: one run does not hold this proof: .* its count in the emulator (is [0-9]+ units|passed the 1 units)' "$D/stderr" &&
   grep -q 'there is no leaf program for the second checker' "$D/stderr" && ok=1
 record SP34 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 
-# SP35 to SP40: where the estimate cannot tell whether one run holds the proof, the single-run
-# guest is run once in the emulator and its count decides. The estimate's band is given for
-# the test (`--fault one-run-band:`), from one unit to far over the limit, so that the small
-# example stands in the middle whatever the model's constants are; the limit is moved to the
-# count itself and to one unit under it.
+# SP35 to SP42: where the estimate does not decide whether one run holds the proof, the
+# single-run guest is run once in the emulator and its count decides. The estimate's band is
+# given for the test (`--fault one-run-band:`), from one unit to far over the limit, so that
+# the small example stands in the middle whatever the model's constants are; the limit is moved
+# to the count itself and to one unit under it. Where a split is excluded (`--split never`:
+# SP39, SP36 and SP38, SP41; `--checker both`: SP42, SP40, SP34) each of the three cases of the
+# estimate is held: within, in the middle, and with its low end over the limit.
 BAND=(--fault one-run-band:1:1000000000)
 counted_rows() { sed -n 's/.* rows=\([0-9]*\) .*/\1/p' "$1/out/private/emulated.txt" 2>/dev/null; }
 
@@ -507,11 +511,23 @@ N=$(counted_rows "$D")
 ok=0
 [[ $RC == 0 && -n $N && ! -e $D/out/private/split ]] && same_statement "$D" "$Q" $QT &&
   grep -qE "^cycles=[0-9]+ chunks=[0-9]+ rows=$N gpu_mem=(24|32) chunk_log2=2[23] input=[0-9a-f]{64} program=[0-9a-f]{64}\$" "$D/out/private/emulated.txt" &&
-  grep -q '^the estimate cannot tell whether one run holds' "$D/stderr" &&
+  grep -q '^the estimate does not decide whether one run holds' "$D/stderr" &&
   grep -q "^choice: one run, by count: .* its count in the emulator is $N units" "$D/stderr" &&
   grep -q "^global rows of this run: $N units" "$D/stderr" &&
   ! grep -q '^executing the guest' "$D/stderr" && ok=1
-record SP35 $ok "rc=$RC rows=$N $(grep -E '^choice' "$D/stderr" | cut -c1-40)"
+# What a dry run prints and writes is all there, from the run that counted, and is what the
+# plain dry run of SP32 printed and wrote: cycles and chunks, the committed bytes, whether they
+# match the challenge's, and the statement.
+P=$W/SP32
+[[ $ok == 1 ]] && ok=0 &&
+  grep -qE '^executed: [0-9]+ cycle\(s\) in [0-9]+ chunk\(s\)$' "$D/stderr" &&
+  [[ $(grep '^executed: ' "$D/stderr") == "$(grep '^executed: ' "$P/stderr")" ]] &&
+  grep -q "^executed: the guest committed a statement for .*; matches the challenge's: true$" "$D/stdout" &&
+  [[ $(cat "$D/stdout") == "$(cat "$P/stdout")" ]] &&
+  cmp -s "$D/out/public/committed.bin" "$P/out/public/committed.bin" &&
+  cmp -s "$D/out/public/statement.json" "$P/out/public/statement.json" &&
+  [[ $(LC_ALL=C ls -A1 "$D/out/public") == $'committed.bin\nstatement.json' ]] && ok=1
+record SP35 $ok "rc=$RC rows=$N $(grep -E '^choice' "$D/stderr" | cut -c1-40); $(grep '^executed: ' "$D/stderr")"
 
 # SP36: at the limit the count still fits, with --split never too.
 D=$W/SP36; rm -rf "$D"; mkdir -p "$D"
@@ -540,14 +556,43 @@ ok=0
   grep -q 'with --split auto, the proof is made in several parts. Nothing was proved' "$D/stderr" && ok=1
 record SP38 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-60)"
 
-# SP39: --split never on a proof whose estimate is over the limit at its low end is refused on
-# the estimate, without a count.
+# SP39: --split never where even the high end of the estimate is within the limit: one run on
+# the estimate, no count. On the larger example, whose chunks SP41 compares with.
 D=$W/SP39; rm -rf "$D"; mkdir -p "$D"
-auto --execute-only --fault one-run-rows:1 --split never
+never_s() { # <prove args...>: `prove --split never --execute-only` on the larger example; sets RC
+  (cd "$S" && "$PL" prove MyProof.lean --theorem $ST --challenge Challenge.lean \
+      --out "$D/out" --split never --execute-only "$@") >"$D/stdout" 2>"$D/stderr"; RC=$?
+}
+never_s
+KS=$(sed -n 's/^executed: [0-9]* cycle(s) in \([0-9]*\) chunk(s)$/\1/p' "$D/stderr")
 ok=0
-[[ $RC == 1 && ! -e $D/out/public/committed.bin && ! -e $D/out/private/emulated.txt ]] &&
-  grep -q '^error: one run does not hold this proof: even the low end' "$D/stderr" && ok=1
-record SP39 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-60)"
+[[ $RC == 0 && -n $KS && $KS -gt 3 && ! -e $D/out/private/emulated.txt ]] &&
+  same_statement "$D" "$S" $ST &&
+  grep -q '^global rows of this run: not counted (even the high end' "$D/stderr" &&
+  ! grep -q '^choice: ' "$D/stderr" && ok=1
+record SP39 $ok "rc=$RC chunks=$KS"
+
+# SP41: --split never where even the low end of the estimate is over the limit is not refused
+# on the estimate. The run is counted, the count stops once it has passed the limit (here after
+# a few of the run's chunks), and the refusal names the counted figure and the way out.
+D=$W/SP41; rm -rf "$D"; mkdir -p "$D"
+never_s --fault one-run-rows:1
+K=$(sed -n 's/.* chunks=\([0-9]*\) .*/\1/p' "$D/out/private/emulated.txt" 2>/dev/null)
+ok=0
+[[ $RC == 1 && -n $K && $K -lt $KS && ! -e $D/out/public/committed.bin && ! -e $D/out/private/split ]] &&
+  grep -q ' stopped_over=1$' "$D/out/private/emulated.txt" &&
+  grep -qE "^error: one run does not hold this proof: .* its count in the emulator passed the 1 units one proof holds: [0-9]+ units after $K chunk\(s\), where the count was stopped" "$D/stderr" &&
+  grep -q 'with --split auto, the proof is made in several parts. Nothing was proved' "$D/stderr" && ok=1
+record SP41 $ok "rc=$RC stopped after $K of $KS chunks $(grep -E '^error' "$D/stderr" | cut -c1-40)"
+
+# SP42: --checker both where even the high end of its estimate is within the limit: one run on
+# the estimate, no count.
+D=$W/SP42; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only --checker both
+ok=0
+[[ $RC == 0 && ! -e $D/out/private/emulated.txt && -s $D/out/public/committed.bin ]] &&
+  grep -q '^global rows of this run: not counted (even the high end' "$D/stderr" && ok=1
+record SP42 $ok "rc=$RC $(grep -E '^global rows' "$D/stderr" | cut -c1-50)"
 
 # SP40: --checker both is counted with its own guest, and refused one unit under its count:
 # it has no way to several parts.
