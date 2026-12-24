@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 
 use pico_lean_statement::{
-    aggregate, check_export, check_leaf_with,
+    aggregate, check_export, check_leaf_with, check_parsed_leaf_raw_witness_with, encode_export,
+    encode_leaf_witness, parse_export_binary,
     pubenv::{
         build_public_env_with, private_units, prune_for_guest, prune_for_leaf, LeafPruned, Pruned,
     },
@@ -225,7 +226,10 @@ pub fn unsealed() -> LeafOptions {
     }
 }
 
-/// Run the leaf check on an NDJSON export, with the salt `[salt; 32]`.
+/// Run the leaf check on an NDJSON export, with the salt `[salt; 32]`: the check of a decoded
+/// witness, which also returns the leaf's lists, and beside it the check the leaf guest calls,
+/// which reads the witness as bytes. The two must commit the same record, or refuse with the
+/// same error or the same panic.
 pub fn run_leaf(
     options: &LeafOptions,
     request: &GuestRequest,
@@ -233,9 +237,31 @@ pub fn run_leaf(
     witness: &LeafWitness,
     salt: u8,
 ) -> Result<LeafChecked, Refusal> {
+    let export = encode_export(export_ndjson).map_err(Refusal::Error)?;
+    let guest = {
+        let (options, request, export) = (options.clone(), request.clone(), export.clone());
+        let witness = encode_leaf_witness(witness);
+        checked(move || {
+            let (ef, format) = parse_export_binary(&export)?;
+            check_parsed_leaf_raw_witness_with(
+                &options,
+                &request,
+                ef,
+                &format,
+                witness,
+                &[salt; 32],
+            )
+        })
+    };
     let (options, request, witness) = (options.clone(), request.clone(), witness.clone());
-    let export = pico_lean_statement::encode_export(export_ndjson).map_err(Refusal::Error)?;
-    checked(move || check_leaf_with(&options, &request, &export, &witness, &[salt; 32]))
+    let decoded =
+        checked(move || check_leaf_with(&options, &request, &export, &witness, &[salt; 32]));
+    assert_eq!(
+        guest,
+        decoded.clone().map(|leaf| leaf.record),
+        "the leaf guest's check against the check of a decoded witness"
+    );
+    decoded
 }
 
 /// An accepted split: the leaves' results, the aggregator's input and its output.

@@ -2,7 +2,7 @@
 //! its claims name exactly the records rebuilt from the lists it was given.
 
 use pico_lean_statement::{
-    aggregate, checker_id_split, decode_agg_request, decode_leaf_witness, encode_leaf_witness,
+    aggregate_raw, checker_id_split, decode_agg_request, decode_leaf_witness, encode_leaf_witness,
     leaf_id_is_canonical, list_digest, name_key_of_str, split_context, AggLeaf, AggRequest,
     Aggregated, Error, LeafProgram, LeafRecord, LeafWitness, ListEntry, ListKind, MembershipProof,
     NeighborProof, NonMembershipProof, TargetReport,
@@ -57,6 +57,14 @@ fn request(target: &str, leaves: Vec<AggLeaf>) -> AggRequest {
         axiom_whitelist_digest: WHITELIST,
         leaves,
     }
+}
+
+/// The walk over a decoded request, and beside it the one the aggregator guest calls, which
+/// reads the request as bytes: the two must give the same claims and statement or the same error.
+fn aggregate(programs: &[LeafProgram], request: &AggRequest) -> Result<Aggregated, Error> {
+    let decoded = pico_lean_statement::aggregate(programs, request);
+    assert_eq!(aggregate_raw(programs, &request.encode()), decoded);
+    decoded
 }
 
 fn run(target: &str, leaves: Vec<AggLeaf>) -> Result<Aggregated, Error> {
