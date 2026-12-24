@@ -706,8 +706,8 @@ fn check_leaf_rules_indexed(
             Kind::Axiom if !public => return Err(Error::Policy("private axiom".into())),
             Kind::Axiom => {
                 let d = digests.decl_digest(i)?;
-                let ok = index.key(i) != never
-                    && request.axiom_whitelist.iter().any(|w| w.digest == d);
+                let ok =
+                    index.key(i) != never && request.axiom_whitelist.iter().any(|w| w.digest == d);
                 if !ok {
                     return Err(Error::Policy("axiom outside the whitelist".into()));
                 }
@@ -1426,8 +1426,7 @@ fn check_leaf_steps(
                 witness.leaf_count,
                 entries,
             )?;
-            let target =
-                check_leaf_rules_indexed(request, &ef, &g_index, &mut digests, &class)?;
+            let target = check_leaf_rules_indexed(request, &ef, &g_index, &mut digests, &class)?;
             if !class.iter().any(|c| c.is_checked()) {
                 return Err(Error::Policy("the leaf establishes nothing".into()));
             }

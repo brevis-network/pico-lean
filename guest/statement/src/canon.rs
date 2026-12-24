@@ -353,8 +353,9 @@ impl Analysis {
             if b < blocks.len() && blocks[b].0 == i {
                 let (s, e) = blocks[b];
                 let u = a.units.len();
-                let mut members: Vec<(&Vec<u8>, &Digest32)> =
-                    (s..e).map(|idx| (&a.keys[idx], &a.decl_digests[idx])).collect();
+                let mut members: Vec<(&Vec<u8>, &Digest32)> = (s..e)
+                    .map(|idx| (&a.keys[idx], &a.decl_digests[idx]))
+                    .collect();
                 members.sort();
                 let mut buf = Vec::new();
                 buf.extend_from_slice(&(members.len() as u64).to_le_bytes());
@@ -971,7 +972,8 @@ pub(crate) struct GuestIndex {
 impl GuestIndex {
     pub fn new<'p>(ef: &ExportFile<'p>, ctx: &TcCtx<'_, 'p>) -> Result<Self, Error> {
         let n = ef.declars.len();
-        let n_u32 = u32::try_from(n).map_err(|_| Error::Encoding("too many declarations".into()))?;
+        let n_u32 =
+            u32::try_from(n).map_err(|_| Error::Encoding("too many declarations".into()))?;
         let mut key_arena = Vec::with_capacity(n.saturating_mul(28));
         let mut key_offsets = Vec::with_capacity(n + 1);
         key_offsets.push(0);
@@ -1050,7 +1052,10 @@ impl GuestIndex {
                 i = e;
                 b += 1;
             } else {
-                if matches!(kinds[i], Kind::Constructor | Kind::Recursor | Kind::Inductive) {
+                if matches!(
+                    kinds[i],
+                    Kind::Constructor | Kind::Recursor | Kind::Inductive
+                ) {
                     return Err(Error::Encoding("inductive member outside a block".into()));
                 }
                 unit_of[i] = units.len() as u32;
@@ -1138,8 +1143,7 @@ impl<'c, 't, 'p: 't> GuestDigests<'c, 't, 'p> {
             && !matches!(
                 self.index.kinds[s],
                 Kind::Inductive | Kind::Constructor | Kind::Recursor
-            )
-        {
+            ) {
             self.decl_digest(s)?
         } else {
             let mut members: Vec<(&[u8], Digest32)> = Vec::with_capacity(e - s);

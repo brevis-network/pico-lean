@@ -466,8 +466,7 @@ impl<'a> LeafSlicer<'a> {
         let mut lines = Vec::with_capacity(raw_lines.len().saturating_sub(1));
 
         for (li, &line) in raw_lines.iter().enumerate().skip(1) {
-            let v: Value =
-                serde_json::from_slice(line).map_err(|e| Error::Parse(e.to_string()))?;
+            let v: Value = serde_json::from_slice(line).map_err(|e| Error::Parse(e.to_string()))?;
             if is_decl_line(line) {
                 let first = decl_member_name_ids(&v).first().copied().unwrap_or(0);
                 let key = json_key(&names, first);
@@ -518,7 +517,9 @@ impl<'a> LeafSlicer<'a> {
             lines.push(SlicerLine::Table { tab: t, id, val: v });
         }
 
-        let cap_bound = (raw_lines.len() as u64).saturating_mul(4).saturating_add(64);
+        let cap_bound = (raw_lines.len() as u64)
+            .saturating_mul(4)
+            .saturating_add(64);
         let is_dense = max_id.iter().all(|&m| m <= cap_bound);
         let dense_refs = if is_dense {
             let mut dense: [Vec<Vec<(Tab, u64)>>; 3] = Default::default();
