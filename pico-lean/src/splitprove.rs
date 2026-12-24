@@ -83,6 +83,7 @@ pub const ROOT: &str = "root.v3";
 pub const STAGES: &str = "stages.tsv";
 const AGG_LOG: &str = "agg-prove.log";
 const LEAF_LOG: &str = "prove.log";
+const AGG_REFUSED_LOG: &str = "agg-refused.log";
 
 /// The identity of an embedded guest program, computed from its ELF, once per process: it
 /// commits the program's tables, which takes seconds.
@@ -197,8 +198,38 @@ fn native_claims(request: &[u8]) -> Result<stmt::Aggregated> {
         leaf_id: id_words(&vm_vk(Program::Leaf)?),
         checker_id: stmt::checker_id_split(),
     }];
-    stmt::aggregate(&programs, &request)
-        .map_err(|e| anyhow!("the aggregator refuses its input: {e}"))
+    stmt::aggregate(&programs, &request).map_err(|e| {
+        anyhow::Error::new(RefusedInput {
+            detail: e.to_string(),
+        })
+    })
+}
+
+/// The aggregator's function refused its input. Its own words can quote that input, which is
+/// private, so they are kept apart from the sentence for the terminal.
+#[derive(Debug)]
+struct RefusedInput {
+    detail: String,
+}
+
+impl std::fmt::Display for RefusedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the aggregator refuses its input")
+    }
+}
+
+impl std::error::Error for RefusedInput {}
+
+/// For an error that is the aggregator's refusal: its reason written to `log`, a private file,
+/// and the file named. Any other error comes back as it is.
+fn reason_in_private_log(e: anyhow::Error, log: &Path) -> anyhow::Error {
+    let Some(refused) = e.downcast_ref::<RefusedInput>() else {
+        return e;
+    };
+    match std::fs::write(log, format!("{}\n", refused.detail)) {
+        Ok(()) => anyhow!("{refused}: the reason is in {} (private)", log.display()),
+        Err(_) => e,
+    }
 }
 
 /// Hold the leaf proofs to what the aggregator will claim, before anything is proved: per leaf,
@@ -772,7 +803,8 @@ pub fn aggregate(
     let request = checked.request.encode();
     if !settings.unchecked.own {
         stages.begin("claims against leaf proofs");
-        let aggregated = native_claims(&request)?;
+        let aggregated = native_claims(&request)
+            .map_err(|e| reason_in_private_log(e, &dir.join(AGG_REFUSED_LOG)))?;
         ensure!(
             aggregated.statement == checked.statement,
             "the aggregator's function returns another statement than the split check did"
