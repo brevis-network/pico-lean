@@ -277,7 +277,7 @@ pub struct Children {
 impl Children {
     /// The child that checks the leaf in `dir`, told the heap it may take.
     fn child(&self, dir: &Path) -> Command {
-        let mut child = Command::new(&self.exe);
+        let mut child = precheck::child_of_this_process(&self.exe);
         child
             .arg("__leaf-precheck")
             .arg(dir)
@@ -326,6 +326,7 @@ impl Runner for Children {
         if status.code() == Some(heapsim::EXIT_OUT_OF_HEAP) {
             return Ok(Outcome::OutOfHeap { at });
         }
+        precheck::not_a_verdict(status, "a leaf's native check")?;
         let why = format!("{status}; details in {} (private)", log.display());
         if status.code().is_none() {
             return Ok(Outcome::Crashed { why });
@@ -564,7 +565,7 @@ impl Emulated {
     /// The child that emulates the leaf in `dir`: told the chunk size, its counters and, by
     /// `PICO_GPU_MEM`, the memory tier to emulate for.
     fn child(&self, dir: &Path) -> Command {
-        let mut child = Command::new(&self.exe);
+        let mut child = precheck::child_of_this_process(&self.exe);
         child
             .arg("__leaf-emulate")
             .arg(dir)
@@ -611,6 +612,7 @@ impl Emulated {
         let output = child
             .output()
             .context("cannot run a leaf in the emulator")?;
+        precheck::not_a_verdict(output.status, "a leaf guest's run in the emulator")?;
         ensure!(
             output.status.success(),
             "the leaf guest's run in the emulator failed ({}); details in {} (private)",
@@ -1025,7 +1027,16 @@ mod tests {
                 .collect();
             set
         };
-        let variable = |value: &str| vec![("PICO_GPU_MEM".to_string(), Some(value.to_string()))];
+        // With it, as every child, the id of the process that starts it.
+        let variable = |value: &str| {
+            vec![
+                ("PICO_GPU_MEM".to_string(), Some(value.to_string())),
+                (
+                    precheck::PARENT_VAR.to_string(),
+                    Some(std::process::id().to_string()),
+                ),
+            ]
+        };
         assert_eq!(environment(GpuMemoryTier::Tier32GB), variable("32gb"));
         assert_eq!(environment(GpuMemoryTier::Tier24GB), variable("24gb"));
         assert_eq!(

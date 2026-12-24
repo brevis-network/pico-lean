@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use pico_prover::{EvmBundle, WRAP_CONSTRAINTS_FILE, WRAP_WITNESS_FILE};
+use pico_prover::{WRAP_CONSTRAINTS_FILE, WRAP_WITNESS_FILE};
 
 use crate::{
     groth16::{self, Extra, Runner, VerifyAs},
@@ -226,13 +226,14 @@ impl Options {
 impl Plan {
     pub fn prove(
         self,
-        bundle: EvmBundle,
+        input: &Path,
         out: &Layout,
         vkey: &str,
         committed: &[u8],
     ) -> Result<Vec<u8>> {
-        // The bundle moves into the closure and is dropped with it, before gnark runs.
-        self.run(out, vkey, committed, move |work| Ok(bundle.write_to(work)?))
+        self.run(out, vkey, committed, |work| {
+            crate::kept::stage_wrap_input(input, work)
+        })
     }
 
     /// The backend run that is given the witness. It reaches the staging directory, the key
@@ -301,11 +302,11 @@ impl Plan {
         let log = out.private("gnark.log");
         let file = fs::File::create(&log)?;
         eprintln!("gnark {action} (private log in {})", log.display());
-        let status = cmd
-            .stdout(file.try_clone()?)
-            .stderr(file)
-            .status()
-            .context("running gnark")?;
+        let ran = cmd.stdout(file.try_clone()?).stderr(file).status();
+        if !ran.as_ref().is_ok_and(|status| status.success()) {
+            groth16::forget_empty_setup(&self.keys, self.setup);
+        }
+        let status = ran.context("running gnark")?;
         ensure!(
             status.success(),
             "gnark {action} failed ({status}), see {} (private)",
@@ -413,10 +414,22 @@ fn name_the_way_out(failure: Failure) -> Failure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    /// For a test of another module: a PLONK wrap with existing test keys in `keys`, run by
+    /// the backend at `backend`.
+    pub(crate) fn plan_with(backend: PathBuf, keys: PathBuf) -> Plan {
+        Plan {
+            runner: Runner::Binary(backend),
+            keys,
+            setup: false,
+            srs: None,
+            test_keys: true,
+        }
+    }
 
     fn shipped_root() -> [u32; 8] {
         pico_verifier::hash::digest_to_u32s(&pico_verifier::shipped_vk_root())
@@ -450,7 +463,7 @@ mod tests {
     }
 
     /// A stand-in for pico-gnark: a script that prints `stdout` and exits with `code`.
-    fn fake_backend(dir: &Path, stdout: &str, code: i32) -> PathBuf {
+    pub(crate) fn fake_backend(dir: &Path, stdout: &str, code: i32) -> PathBuf {
         let path = dir.join("pico-gnark");
         stand_in(&path, &format!("cat <<'EOF'\n{stdout}\nEOF\nexit {code}\n"));
         path
@@ -701,7 +714,7 @@ mod tests {
     /// the capability question (without the zero-knowledge line once a file `no-zk` is beside
     /// it), "proves" by listing its work directory into `staged` and writing a proof file, makes
     /// the `vk` of a setup, and accepts every proof.
-    fn recording_backend(dir: &Path) -> PathBuf {
+    pub(crate) fn recording_backend(dir: &Path) -> PathBuf {
         let path = dir.join("pico-gnark");
         let script = r#"here=$(dirname "$0")
 echo "$*" >> "$here/calls"
@@ -846,6 +859,52 @@ esac
         );
         assert!(!staged.get() && !staging_left());
         assert_eq!(calls(), ["-cmd capabilities"]);
+    }
+
+    // A setup whose gnark run fails: the key directory it made is removed again if nothing is
+    // in it, so that the same command, which asks for a new one, can be run again; a directory
+    // gnark wrote into stays.
+    #[test]
+    fn a_failed_setup_leaves_no_empty_key_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let out = Layout::new(&dir.join("out"));
+        out.create().unwrap();
+        let vkey = format!("0x{}", "00".repeat(32));
+        // It answers the capability question, and fails when it is asked to prove: after
+        // writing a key file if a file `writes` is beside it.
+        let backend = dir.join("pico-gnark");
+        let script = r#"here=$(dirname "$0")
+prev=
+for arg in "$@"; do
+    [ "$prev" = "-pk" ] && pk=$arg
+    prev=$arg
+done
+case "$*" in
+*"-cmd capabilities"*) echo "capability: plonk"; echo "capability: plonk-statistical-zk" ;;
+*) [ -e "$here/writes" ] && printf 'pk' > "$pk"; exit 1 ;;
+esac
+"#;
+        stand_in(&backend, script);
+        let setup = |keys: &Path| {
+            let plan = Plan {
+                runner: Runner::Binary(backend.clone()),
+                keys: keys.to_path_buf(),
+                setup: true,
+                srs: Some(dir.join("srs")),
+                test_keys: false,
+            };
+            let err = plan.run(&out, &vkey, b"committed", |_| Ok(())).unwrap_err();
+            assert!(format!("{err:#}").contains("gnark setupAndProve failed"));
+        };
+        let keys = dir.join("keys");
+        setup(&keys);
+        assert!(!keys.exists());
+        // The same command again is not refused for the directory of the first attempt.
+        setup(&keys);
+        fs::write(dir.join("writes"), "").unwrap();
+        setup(&keys);
+        assert_eq!(fs::read(keys.join("pk")).unwrap(), b"pk");
     }
 
     // The run that is given the witness, as Docker is asked for it: no network, the keys

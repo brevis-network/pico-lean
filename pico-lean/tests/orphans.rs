@@ -17,7 +17,7 @@ fn a_child_ends_when_its_parent_is_killed() {
     // A shell stands for the parent: it starts the precheck child, which is told to hang,
     // says its process id and waits.
     let script = format!(
-        "{} __precheck {} request witness 0 & echo $!; wait",
+        "{} __precheck {} request witness 0 nanoda & echo $!; wait",
         env!("CARGO_BIN_EXE_pico-lean"),
         export.display()
     );
