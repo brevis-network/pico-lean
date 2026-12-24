@@ -295,9 +295,14 @@ fn decode_roots(leaf_roots: &[Vec<u8>]) -> Result<Vec<ProofWithVk>, LeafMismatch
 /// request's leaves, to COMPRESS.
 ///
 /// The pinned Pico SDK has no entry point for a run with sub-proofs, so the tree is built in
-/// `aggtree` from `pico-vm`'s machines. When the SDK has one, the call of `aggtree::prove`
-/// below becomes that call (`request` as the guest's stdin, `leaf_roots` as they are, the
-/// COMPRESS phase), `aggtree.rs` goes, and the checks before and after it stay.
+/// `aggtree` from `pico-vm`'s machines.
+///
+/// SDK-ENTRY-POINT: when the SDK has one, the call of `aggtree::prove` below becomes that call
+/// (`request` as the guest's stdin, the COMPRESS phase), `aggtree.rs` goes, and the checks
+/// before and after it stay. Expect such an entry point to take each sub-proof as the SDK's own
+/// proof value, which is made from a root envelope together with the bytes its run committed.
+/// This function is given the envelopes only. A leaf's committed bytes are its record, which
+/// [`aggregate`] has from the checked split and would then pass down.
 ///
 /// `stage` is told each stage of the proof as it starts.
 pub fn prove_aggregator(
