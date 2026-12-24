@@ -104,6 +104,17 @@ impl std::fmt::Display for Failure {
                     };
                     write!(f, "\n  {how} this build's `--checker {}` guest", c.name())?;
                 }
+                if crate::vkey::aggregator_vkey() == Some(found.as_str()) {
+                    let how = match shown_by {
+                        IdShownBy::Bundle => "the bundle names",
+                        IdShownBy::Wrap => "the proof verifies under the id of",
+                    };
+                    write!(
+                        f,
+                        "\n  {how} this build's aggregator (`pico-lean vkey --program agg`): \
+                         the proof is made in several parts"
+                    )?;
+                }
                 if let Some(c) = Checker::of_vkey(expected) {
                     write!(
                         f,
@@ -300,37 +311,87 @@ fn verify_compress(dir: &Path, accepted: &[String], committed: &[u8]) -> Result<
     Ok(found_vkey)
 }
 
-/// The program id is a public input of a Groth16 or PLONK proof, so a proof for another guest
-/// fails the check like any invalid proof. For a verifier who pinned one guest of this build, a
-/// rejected proof that verifies under the id of the other guest is reported as that, as the
-/// COMPRESS path does. This only names the reason for a refusal: the proof stays refused, and
-/// for any other `--vkey` the refusal is what it was.
+/// The program id is a public input of a Groth16 or PLONK proof, and the proof file names no
+/// program. So the proof is checked under each id the verifier accepts: it can verify under one
+/// of them only, and that one is the program the proof is of, as the id `bundle.bin` names is
+/// for a COMPRESS proof. What the committed bytes must then say is decided in one place for
+/// both ([`run`]). Returns the id the proof verified under.
 fn verify_wrapped(
     dir: &Path,
     trust: &wrap::Trust,
-    expected_vkey: &str,
+    accepted: &[String],
     committed: &[u8],
-) -> Result<(), Failure> {
+) -> Result<String, Failure> {
     let proof = read(dir, trust.system().proof_file())?;
-    let refused = match trust.verify(dir, &proof, expected_vkey, committed) {
-        Err(Failure::ProofRejected(e)) => e,
-        other => return other,
-    };
-    let other_guest = Checker::of_vkey(expected_vkey).and_then(|pinned| {
-        Checker::ALL
-            .into_iter()
-            .filter(|c| *c != pinned)
-            .filter_map(Checker::embedded_vkey)
-            .find(|id| trust.verify(dir, &proof, id, committed).is_ok())
-    });
-    Err(match other_guest {
-        Some(found) => Failure::VkeyMismatch {
-            expected: expected_vkey.to_string(),
-            found: found.to_string(),
-            shown_by: IdShownBy::Wrap,
-        },
-        None => Failure::ProofRejected(refused),
+    under_one_id(accepted, programs_of_this_build, |id| {
+        trust.verify(dir, &proof, id, committed)
     })
+}
+
+/// The ids a verifier may pin for this build: the guest of each checker, and the aggregator of
+/// a proof made in several parts.
+fn programs_of_this_build() -> Vec<&'static str> {
+    Checker::ALL
+        .into_iter()
+        .filter_map(Checker::embedded_vkey)
+        .chain(crate::vkey::aggregator_vkey())
+        .collect()
+}
+
+/// The one id of `accepted` under which `verifies` accepts.
+///
+/// The ids are tried in sorted order, each once, so neither the order of `--vkey` nor a value
+/// given twice changes the answer or the message. A proof that verifies under none is refused,
+/// and the refusal names every id tried. Any other failure, such as a key that cannot be read,
+/// is not about the id and ends the check at once.
+///
+/// For a verifier who pinned a program of this build (`build` lists them), a refused proof that
+/// verifies under the id of another program of this build is reported as that, as the COMPRESS
+/// path reports a bundle that names another program. This only names the reason for a refusal:
+/// the proof stays refused, and for any other `--vkey` the refusal is what it was.
+fn under_one_id(
+    accepted: &[String],
+    build: impl FnOnce() -> Vec<&'static str>,
+    verifies: impl Fn(&str) -> Result<(), Failure>,
+) -> Result<String, Failure> {
+    let mut ids: Vec<&str> = accepted.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err(Failure::Input(anyhow::anyhow!(
+            "no program id to check the proof under: pass --vkey"
+        )));
+    }
+    let mut refusals = Vec::with_capacity(ids.len());
+    for id in &ids {
+        match verifies(id) {
+            Ok(()) => return Ok(id.to_string()),
+            Err(Failure::ProofRejected(why)) => refusals.push(format!("under {id}: {why}")),
+            Err(other) => return Err(other),
+        }
+    }
+    let build = build();
+    if ids.iter().any(|id| build.contains(id)) {
+        let other = build
+            .iter()
+            .filter(|id| !ids.contains(id))
+            .find(|id| verifies(id).is_ok());
+        if let Some(found) = other {
+            return Err(Failure::VkeyMismatch {
+                expected: ids.join(" or "),
+                found: found.to_string(),
+                shown_by: IdShownBy::Wrap,
+            });
+        }
+    }
+    Err(Failure::ProofRejected(match &refusals[..] {
+        [only] => only.clone(),
+        all => format!(
+            "it verifies under none of the {} program ids given ({})",
+            all.len(),
+            all.join("; ")
+        ),
+    }))
 }
 
 /// The proof is valid for the program `--vkey` names. If that program committed the checker id
@@ -358,15 +419,10 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
         .map(|v| normalize_vkey(v))
         .collect::<Result<Vec<String>>>()?;
     let committed = read(&a.public_dir, layout::COMMITTED)?;
+    // The program the proof is of: the one of the accepted ids that the bundle names, or that
+    // the wrapped proof verifies under. From here on the two kinds of proof are under one rule.
     let vkey = if let Some(trust) = &a.wrap {
-        // The proof file names no program, so it is checked under exactly one id.
-        let [expected_vkey] = &accepted[..] else {
-            return Err(
-                anyhow::anyhow!("{} takes exactly one --vkey", trust.system().flag()).into(),
-            );
-        };
-        verify_wrapped(&a.public_dir, trust, expected_vkey, &committed)?;
-        expected_vkey.clone()
+        verify_wrapped(&a.public_dir, trust, &accepted, &committed)?
     } else {
         verify_compress(&a.public_dir, &accepted, &committed)?
     };
@@ -385,7 +441,8 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
     // A proof made in several parts commits the single run's statement under the split
     // checker's identity. The program `--vkey` pinned decides what its statement means, and
     // the aggregator commits that identity and the single-run guests never do, so the committed
-    // identity says which of the two expectations the pinned program is held to.
+    // identity says which of the two expectations the pinned program is held to. A verifier
+    // can therefore give both ids, and need not know how the proof was made.
     let statement = if commits_split_checker(&committed) {
         if a.checker != Checker::Nanoda {
             return Err(Failure::Input(anyhow::anyhow!(
@@ -792,23 +849,104 @@ mod tests {
         }
     }
 
-    /// A Groth16 proof names no program, so it is checked under exactly one id.
+    /// A wrapped proof names no program, so it is checked under each id given: the answer is
+    /// the id it verifies under, whatever the order of the ids and however often one is given.
     #[test]
-    fn groth16_takes_one_program_id() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join(layout::COMMITTED), b"x").unwrap();
-        let e = run(VerifyArgs {
-            public_dir: d.path().into(),
-            challenge: d.path().join("C.lean"),
-            project: None,
-            vkeys: vec!["00".repeat(32), "01".repeat(32)],
-            wrap: Some(crate::wrap::Trust::Groth16(d.path().join("vk"))),
-            theorem: "Foo.t".into(),
-            checker: Checker::Nanoda,
-            env_args: Default::default(),
-        })
-        .err()
-        .expect("refused");
-        assert!(e.to_string().contains("exactly one --vkey"), "{e}");
+    fn a_wrapped_proof_is_checked_under_each_id_given() {
+        use std::cell::RefCell;
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let nothing_of_this_build = Vec::new;
+        // A proof of program "b": the check says so for any other id.
+        let tried = RefCell::new(Vec::new());
+        let of_b = |id: &str| {
+            tried.borrow_mut().push(id.to_string());
+            match id {
+                "b" => Ok(()),
+                other => Err(Failure::ProofRejected(format!("not for {other}"))),
+            }
+        };
+        for accepted in [
+            ids(&["a", "b"]),
+            ids(&["b", "a"]),
+            ids(&["b", "a", "b", "a"]),
+            ids(&["b"]),
+        ] {
+            tried.borrow_mut().clear();
+            let found = under_one_id(&accepted, nothing_of_this_build, of_b).unwrap();
+            assert_eq!(found, "b", "{accepted:?}");
+            // Each id once, in the same order whatever the order they were given in.
+            let expected = if accepted.len() == 1 {
+                ids(&["b"])
+            } else {
+                ids(&["a", "b"])
+            };
+            assert_eq!(*tried.borrow(), expected, "{accepted:?}");
+        }
+        // Under none: refused as an invalid proof, and every id tried is named, in one order.
+        let messages: Vec<String> = [ids(&["a", "c"]), ids(&["c", "a", "c"])]
+            .iter()
+            .map(|accepted| {
+                let e = under_one_id(accepted, nothing_of_this_build, of_b).unwrap_err();
+                assert_eq!(e.exit_code(), 4, "{e}");
+                e.to_string()
+            })
+            .collect();
+        assert_eq!(messages[0], messages[1]);
+        assert!(
+            messages[0].contains(
+                "it verifies under none of the 2 program ids given (under a: not for a; under \
+                 c: not for c)"
+            ),
+            "{}",
+            messages[0]
+        );
+        let e = under_one_id(&ids(&["a"]), nothing_of_this_build, of_b).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "REJECTED: the proof is invalid: under a: not for a"
+        );
+        // A failure that is not about the id ends the check: no other id is tried.
+        tried.borrow_mut().clear();
+        let unreadable = |id: &str| {
+            tried.borrow_mut().push(id.to_string());
+            Err(Failure::Input(anyhow::anyhow!("the key cannot be read")))
+        };
+        let e = under_one_id(&ids(&["b", "a"]), nothing_of_this_build, unreadable).unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        assert_eq!(*tried.borrow(), ids(&["a"]));
+        // No id at all is the verifier's mistake, not the proof's.
+        let e = under_one_id(&[], nothing_of_this_build, of_b).unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+    }
+
+    /// A verifier who pinned a program of this build is told when the refused proof is of
+    /// another program of this build; with ids of no program of this build nothing more is
+    /// tried, and the refusal is what it was.
+    #[test]
+    fn a_wrapped_proof_of_another_program_of_this_build_is_named() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let build = || vec!["single", "both", "agg"];
+        let of_agg = |id: &str| match id {
+            "agg" => Ok(()),
+            other => Err(Failure::ProofRejected(format!("not for {other}"))),
+        };
+        match under_one_id(&ids(&["single", "both"]), build, of_agg).unwrap_err() {
+            Failure::VkeyMismatch {
+                expected,
+                found,
+                shown_by,
+            } => {
+                assert_eq!(expected, "both or single");
+                assert_eq!(found, "agg");
+                assert_eq!(shown_by, IdShownBy::Wrap);
+            }
+            other => panic!("{other}"),
+        }
+        // With the aggregator's id among those given, the proof is accepted under it.
+        let found = under_one_id(&ids(&["single", "agg"]), build, of_agg).unwrap();
+        assert_eq!(found, "agg");
+        // Ids of no program of this build: the proof is not tried under this build's.
+        let e = under_one_id(&ids(&["elsewhere"]), build, of_agg).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
     }
 }

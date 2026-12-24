@@ -119,6 +119,15 @@ mod agg_source {
     include!("../../guest/agg/src/leaf_id.rs");
 }
 
+/// The program id of the embedded aggregator, if this build has one: the id a verifier of a
+/// proof made in several parts pins. Computing an id takes seconds, so it is computed once, and
+/// only on paths that have already failed.
+pub fn aggregator_vkey() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| Program::Agg.embedded_elf().and_then(vkey_of_elf).ok())
+        .as_deref()
+}
+
 /// The same id in the wrap circuit's / on-chain `vkey_hash` spelling (`ProgramId::vkey_hash`):
 /// the 8 words packed base 2^31, first word most significant, as 32 big-endian bytes.
 pub fn vkey_hash_bn254(vkey: &str) -> Result<String> {
