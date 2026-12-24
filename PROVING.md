@@ -200,11 +200,12 @@ emulator; then the proofs. The dry run does all of this but the proofs, so it te
 number of leaves and their sizes beforehand. To see it on a small project, add `--split always`
 to the dry run: it forces several parts, and says so in place of the `choice:` line.
 
-For scale, one proof whose three leaves run 15.5 G cycles (833, 781 and 245 chunks): the leaves
-took 6 min 16 s on eight RTX 5090 cards and the aggregator 1 min 28 s. Before that, on a
-192-core server shared with other jobs, counting the single run to decide took 33 minutes (the
-estimate could not tell), and planning the parts, with each leaf's count, 20 minutes. These
-figures are of the guest build before the present one.
+For a worked case, see [`examples/elliptic-logarithm-search`](examples/elliptic-logarithm-search/README.md):
+a theorem over Mathlib whose proof has 13,951 private declarations, proved with one `prove`
+command on one host with 8 GPUs. 13 leaves were planned, 75.0 G guest cycles in all; the
+export, precheck and plan took about 11 min, and the leaves that the emulator counted over the
+rows limit of one proof were cut in two by `prove` itself. Its README has the command and the
+sizes.
 
 **After an interruption**, once the leaves' counts were printed the plan is stored, and you go
 on with the two steps `prove` is made of (repeating `prove` on a directory that holds leaf
