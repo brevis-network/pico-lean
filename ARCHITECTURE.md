@@ -1052,6 +1052,9 @@ gives only the second guest a new id leaves them valid.
 
 ## Tests
 
+- **CI:** `.github/workflows/ci.yml` runs on every pull request and push to `main`: rustfmt on the
+  repository's own crates, clippy on the workspace with warnings refused, and the tests of the
+  statement and conron crates. The rest of this list, the CLI's tests included, is run by hand.
 - **Unit tests:** `cargo test` at the repository root runs the CLI's tests, the statement crate's
   tests (`guest/statement/src/tests.rs` and `guest/statement/tests/`, whose `upstream/` directory holds
   reproducers of nanoda upstream issues) and the tests of the prebuilt ELFs (`guest/elf-tests`,

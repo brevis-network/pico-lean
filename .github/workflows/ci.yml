@@ -1,0 +1,57 @@
+# A short check of every pull request and of main: formatting of the repository's own crates,
+# clippy on the workspace, and the tests that run in a few minutes without Lean, a GPU or a guest
+# rebuild. The guest ELFs are taken as committed. The host crate's own tests, the ELF tests,
+# `guest/build-elfs.sh --check` and the example proofs stay outside this workflow: each needs a
+# release build, the Pico guest toolchain or Lean, and takes tens of minutes on a free runner.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces its run; pushes to main each get their own.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: fmt, clippy, statement and conron tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The nightly that `rust-toolchain` pins, with clippy and rustfmt. The action does not read
+      # the file (`toolchain` is a required input), so keep the two in step.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-12-10
+        with:
+          toolchain: nightly-2026-09-27
+          components: clippy, rustfmt
+
+      # Keyed on Cargo.lock, which pins Pico by git revision: a cold build of the workspace is
+      # about 300 crates, a warm one only the repository's own.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (the commit the tag v2 names)
+        with:
+          cache-on-failure: true
+
+      # The repository's own crates only: `--all` would also format the vendored nanoda under
+      # guest/vendor, which is kept as upstream wrote it.
+      - name: rustfmt
+        run: cargo fmt -p pico-lean -p pico-lean-statement -p pico-lean-conron -p pico-lean-elf-tests -- --check
+
+      # A warning fails the job. `--no-deps` keeps the lints to the workspace's own crates.
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --no-deps --locked -- -D warnings
+
+      # The checker crate and the second checker: pure Rust, a few minutes.
+      - name: tests (statement, conron)
+        run: cargo test -p pico-lean-statement -p pico-lean-conron --locked
