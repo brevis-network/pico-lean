@@ -399,7 +399,8 @@ impl RootFaults {
     }
 }
 
-/// Time and peak resident memory of each stage, appended to a private file as the run goes.
+/// Time and peak resident memory of each stage, appended to a private file as the run goes. A
+/// stage whose work ran in a child process (a leaf in the emulator) has `-` for its peak.
 pub struct Stages {
     path: PathBuf,
     open: Option<(String, Instant)>,
@@ -438,12 +439,23 @@ impl Stages {
 
     /// Close the open stage; returns its seconds.
     pub fn end(&mut self) -> f64 {
+        self.close(true)
+    }
+
+    /// Close a stage whose work ran in a child process: this process's peak says nothing of
+    /// it, so none is written.
+    pub fn end_of_child(&mut self) -> f64 {
+        self.close(false)
+    }
+
+    fn close(&mut self, in_this_process: bool) -> f64 {
         let Some((name, started)) = self.open.take() else {
             return 0.0;
         };
         let seconds = started.elapsed().as_secs_f64();
         let peak = std::fs::read_to_string("/proc/self/status")
             .ok()
+            .filter(|_| in_this_process)
             .and_then(|status| {
                 let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
                 line.split_whitespace().next()?.parse::<u64>().ok()
@@ -508,7 +520,7 @@ pub fn count_leaves(
         let counted = emulator
             .count_stored(&done.units)
             .with_context(|| format!("leaf {n} of {parts}"))?;
-        let seconds = stages.end();
+        let seconds = stages.end_of_child();
         term.line(&format!(
             "leaf {n} of {parts}: executed in {seconds:.0} s, {} cycles in {} chunk(s), global \
              rows {} of the limit of one proof; commits the record of its native check",
@@ -927,5 +939,25 @@ mod tests {
             .map(|l| l.split('\t').next().unwrap())
             .collect();
         assert_eq!(names, ["# test", "stage", "one", "two"]);
+    }
+
+    /// A stage that ran in a child process has no peak here: the figure of this process says
+    /// nothing of the child's memory.
+    #[test]
+    fn a_stage_run_in_a_child_has_no_peak_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stages = Stages::new(dir.path(), "test");
+        stages.begin("here");
+        stages.end();
+        stages.begin("in a child");
+        stages.end_of_child();
+        let text = std::fs::read_to_string(dir.path().join(STAGES)).unwrap();
+        let peak = |name: &str| {
+            let line = text.lines().find(|l| l.starts_with(name)).unwrap();
+            line.split('\t').nth(2).unwrap().to_string()
+        };
+        assert_eq!(peak("in a child"), "-");
+        #[cfg(target_os = "linux")]
+        assert!(peak("here").parse::<u64>().is_ok(), "{text}");
     }
 }
