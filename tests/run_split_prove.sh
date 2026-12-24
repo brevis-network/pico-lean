@@ -83,6 +83,19 @@ ok=0
   ! grep -q 'proving' "$W/sv3.stderr" && ok=1
 record SV3 $ok "prove-leaf on a finished run: rc=$RC, $(grep -c 'not proved again' "$W/sv3.stderr") leaf proof(s) found"
 
+# SV3:cut: the count `prove-leaf` ends with is of leaf proofs it has looked at, not of files:
+# with leaf 2's file cut short it is one of two, and `aggregate` is not named.
+X=$W/x/out
+rm -rf "$W/x"; mkdir -p "$W/x"; cp -r "$A" "$X"
+L2=$(ls -d "$X"/private/split/leaf-*/ | sed -n 2p)
+head -c 1000 "${L2}root.v3" >"${L2}root.cut" && mv "${L2}root.cut" "${L2}root.v3"
+"$PL" prove-leaf "$X" --leaf 1 "${PROVE[@]}" >"$W/sv3cut.stdout" 2>"$W/sv3cut.stderr"; RC=$?
+ok=0
+[[ $RC == 0 ]] && grep -q '^1 of 2 leaf proof(s) are in' "$W/sv3cut.stdout" &&
+  ! grep -q 'makes the proof' "$W/sv3cut.stdout" &&
+  grep -q "leaf 2 of 2: the file .* is not this leaf's proof" "$W/sv3cut.stderr" && ok=1
+record SV3:cut $ok "leaf 2's file cut to 1000 bytes: rc=$RC, $(head -1 "$W/sv3cut.stdout" | cut -c1-40)"
+
 # SV4: the unsplit proof of the same theorem commits the same bytes but for the checker id
 # (bytes 4..36), and is not accepted under the aggregator's id.
 say "SV4: the unsplit proof"

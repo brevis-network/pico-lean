@@ -635,6 +635,46 @@ pub fn prove_leaves(
     Ok(())
 }
 
+/// Of leaf proof files, each given with the record it must verify with: how many are that
+/// leaf's proof, and which are not, by position, with the reason. A file that is not there is
+/// neither.
+fn count_stored(
+    bundle: &[u8],
+    files: impl Iterator<Item = (PathBuf, Vec<u8>)>,
+) -> (usize, Vec<(usize, PathBuf, String)>) {
+    let (mut proved, mut not) = (0, Vec::new());
+    for (i, (path, record)) in files.enumerate() {
+        match stored_root(&path, bundle, &record) {
+            Ok(Some(_)) => proved += 1,
+            Ok(None) => {}
+            Err(why) => not.push((i, path, why)),
+        }
+    }
+    (proved, not)
+}
+
+/// How many leaves of a checked split have their proof under `dir` (`private/split/`). Each
+/// file is looked at as [`prove_leaves`] and [`aggregate`] look at it, so the number is not one
+/// of files: a file that is not its leaf's proof is named on the terminal and not counted.
+pub fn proved_leaves(checked: &Checked, dir: &Path, term: &Terminal) -> Result<usize> {
+    let parts = checked.leaves.len();
+    let files = checked.leaves.iter().map(|done| {
+        (
+            leaf::leaf_dir(dir, &done.units).join(ROOT),
+            done.checked.record.encode().to_vec(),
+        )
+    });
+    let (proved, not) = count_stored(&leaf_bundle()?, files);
+    for (i, path, why) in not {
+        term.line(&format!(
+            "leaf {} of {parts}: the file {} is not this leaf's proof ({why})",
+            i + 1,
+            path.display()
+        ));
+    }
+    Ok(proved)
+}
+
 /// Prove the aggregator of a checked split over the leaf proofs kept under `dir`
 /// (`private/split/`), read back from their files.
 ///
@@ -777,6 +817,21 @@ mod tests {
         assert_eq!(stored_root(&path, &[], &[]).unwrap(), None);
         std::fs::write(&path, b"not a proof").unwrap();
         assert!(stored_root(&path, &[], &[]).is_err());
+    }
+
+    /// The leaf proofs are counted by looking at them: a file under the name of a proof that is
+    /// not one is reported, not counted.
+    #[test]
+    #[cfg(pico_lean_embedded_elf)]
+    fn a_file_that_is_no_proof_is_not_counted_as_a_leaf_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let (missing, cut) = (dir.path().join("a.v3"), dir.path().join("b.v3"));
+        std::fs::write(&cut, vec![0u8; 1000]).unwrap();
+        let files = [(missing, vec![1u8]), (cut.clone(), vec![2u8])];
+        let (proved, not) = count_stored(&leaf_bundle().unwrap(), files.into_iter());
+        assert_eq!(proved, 0);
+        assert_eq!(not.len(), 1);
+        assert_eq!((not[0].0, &not[0].1), (1, &cut));
     }
 
     #[test]

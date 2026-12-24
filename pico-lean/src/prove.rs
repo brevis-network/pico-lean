@@ -901,15 +901,8 @@ pub fn prove_leaves_cmd(
         &term,
     )?;
     let parts = checked.leaves.len();
-    let proved = checked
-        .leaves
-        .iter()
-        .filter(|l| {
-            crate::leaf::leaf_dir(&dir, &l.units)
-                .join(splitprove::ROOT)
-                .is_file()
-        })
-        .count();
+    // Counted by looking at each: a file of that name is not yet a leaf's proof.
+    let proved = splitprove::proved_leaves(&checked, &dir, &term)?;
     println!(
         "{proved} of {parts} leaf proof(s) are in {} (private){}",
         dir.display(),
