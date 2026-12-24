@@ -1,12 +1,13 @@
 //! An honest host for the tests: an export cut into leaves with the statement crate's own host
-//! functions, the inputs each guest reads, and the native checks the guests are compared with.
+//! functions, the inputs each guest reads, and the native checks the guests are compared with:
+//! the functions the guests' `main`s call, each held to the check of the decoded input.
 
 use std::{ops::Range, path::Path};
 
 use pico_lean_statement::{
-    aggregate, check_export, check_export_binary, check_leaf, check_leaf_ndjson, checker_id_split,
-    decode_agg_request, decode_leaf_witness, decode_request, decode_witness, guest_input_elements,
-    leaf_input_elements,
+    aggregate, aggregate_raw, check_export_binary, check_leaf, check_parsed_export_raw_witness,
+    check_parsed_leaf_raw_witness, checker_id_split, decode_agg_request, decode_leaf_witness,
+    decode_request, decode_witness, guest_input_elements, leaf_input_elements, parse_export_binary,
     pubenv::{
         build_public_env_with, cache::PublicEnv, private_units, prune_for_guest, prune_for_leaf,
         LeafPruned, Pruned,
@@ -193,12 +194,7 @@ impl Case {
 
     /// The native single-run check.
     pub fn single_native(&self) -> Result<PublicStatement, String> {
-        let (request, export, witness) = (
-            self.request.clone(),
-            self.pruned.export.clone(),
-            self.pruned.witness.clone(),
-        );
-        native(move || check_export(&request, &export, &witness))
+        single_check(&self.single_input())
     }
 
     /// The ranges of units of the leaves for the cuts `cuts`: leaf `i` establishes the units
@@ -222,13 +218,7 @@ impl Case {
 
     /// The native leaf check.
     pub fn leaf_native(&self, leaf: &LeafPruned, salt: &[u8; 32]) -> Result<LeafChecked, String> {
-        let (request, export, witness, salt) = (
-            self.request.clone(),
-            leaf.export.clone(),
-            leaf.witness.clone(),
-            *salt,
-        );
-        native(move || check_leaf_ndjson(&request, &export, &witness, &salt))
+        leaf_check(&self.leaf_input(leaf, salt))
     }
 
     /// The aggregator's request for these leaves in this order.
@@ -246,49 +236,80 @@ pub fn programs(leaf_id: [u32; 8]) -> [LeafProgram; 1] {
     }]
 }
 
-/// The native aggregation.
+/// The native aggregation: the walk the aggregator guest calls, over the request as bytes, and
+/// the walk over the decoded request, which must do the same.
 pub fn aggregate_native(leaf_id: [u32; 8], request: &AggRequest) -> Result<Aggregated, String> {
-    aggregate(&programs(leaf_id), request).map_err(|e| e.to_string())
+    let guest = aggregate_raw(&programs(leaf_id), &request.encode());
+    let decoded = aggregate(&programs(leaf_id), request);
+    assert_eq!(guest, decoded, "the aggregator guest's walk");
+    decoded.map_err(|e| e.to_string())
 }
 
-/// What the leaf guest's `main` does with its four inputs, natively: the bytes it would commit.
-pub fn leaf_main(inputs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
-    let inputs = inputs.to_vec();
-    native(move || {
-        let [salt, request, export, witness] = &inputs[..] else {
-            return Err(Error::Decode("a leaf reads four inputs".into()));
-        };
-        let salt: [u8; 32] = salt
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::Decode("salt must be 32 bytes".into()))?;
-        let request = decode_request(request)?;
-        let witness = decode_leaf_witness(witness)?;
-        let checked = check_leaf(&request, export, &witness, &salt)?;
-        Ok(checked.record.encode().to_vec())
-    })
-}
-
-/// What the single-run guest's `main` does with its four inputs, natively.
-pub fn single_main(inputs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+/// Read a guest's salt and request as its `main` does, and run `check` on them, the export and
+/// the witness.
+fn on_inputs<T: Send + 'static>(
+    inputs: &[Vec<u8>],
+    check: impl FnOnce(&[u8; 32], &GuestRequest, &[u8], &[u8]) -> Result<T, Error> + Send + 'static,
+) -> Result<T, String> {
     let inputs = inputs.to_vec();
     native(move || {
         let [salt, request, export, witness] = &inputs[..] else {
             return Err(Error::Decode("the guest reads four inputs".into()));
         };
-        if salt.len() != 32 {
-            return Err(Error::Decode("salt must be 32 bytes".into()));
-        }
-        let request = decode_request(request)?;
-        let witness = decode_witness(witness)?;
-        Ok(check_export_binary(&request, export, &witness)?.encode())
+        let salt = salt
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Decode("salt must be 32 bytes".into()))?;
+        check(salt, &decode_request(request)?, export, witness)
     })
+}
+
+/// The leaf check on the leaf guest's four inputs: the function its `main` calls, which reads
+/// the witness as bytes, and the check of the decoded witness, which also returns the leaf's
+/// lists. The two must give the same record or refuse with the same message.
+fn leaf_check(inputs: &[Vec<u8>]) -> Result<LeafChecked, String> {
+    let guest = on_inputs(inputs, |salt, request, export, witness| {
+        let (ef, format) = parse_export_binary(export)?;
+        check_parsed_leaf_raw_witness(request, ef, &format, witness.to_vec(), salt)
+    });
+    let decoded = on_inputs(inputs, |salt, request, export, witness| {
+        check_leaf(request, export, &decode_leaf_witness(witness)?, salt)
+    });
+    let record = decoded.clone().map(|leaf| leaf.record);
+    assert_eq!(guest, record, "the leaf guest's check");
+    decoded
+}
+
+/// The same for the single-run guest: the function its `main` calls, and the check of the
+/// decoded witness.
+fn single_check(inputs: &[Vec<u8>]) -> Result<PublicStatement, String> {
+    let guest = on_inputs(inputs, |_, request, export, witness| {
+        let (ef, format) = parse_export_binary(export)?;
+        check_parsed_export_raw_witness(request, ef, &format, witness.to_vec())
+    });
+    let decoded = on_inputs(inputs, |_, request, export, witness| {
+        check_export_binary(request, export, &decode_witness(witness)?)
+    });
+    assert_eq!(guest, decoded, "the single-run guest's check");
+    guest
+}
+
+/// What the leaf guest's `main` does with its four inputs, natively: the bytes it would commit.
+pub fn leaf_main(inputs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    leaf_check(inputs).map(|leaf| leaf.record.encode().to_vec())
+}
+
+/// What the single-run guest's `main` does with its four inputs, natively.
+pub fn single_main(inputs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    single_check(inputs).map(|statement| statement.encode())
 }
 
 /// What the aggregator guest's `main` does with its input, natively, for the leaf program
 /// `leaf_id`: the claims it would make and the bytes it would commit.
 pub fn agg_main(leaf_id: [u32; 8], input: &[u8]) -> Result<(Vec<Claim>, Vec<u8>), String> {
-    let request = decode_agg_request(input).map_err(|e| e.to_string())?;
-    let aggregated = aggregate_native(leaf_id, &request)?;
+    let guest = aggregate_raw(&programs(leaf_id), input);
+    let decoded = decode_agg_request(input).and_then(|r| aggregate(&programs(leaf_id), &r));
+    assert_eq!(guest, decoded, "the aggregator guest's walk");
+    let aggregated = guest.map_err(|e| e.to_string())?;
     Ok((aggregated.claims, aggregated.statement.encode()))
 }
