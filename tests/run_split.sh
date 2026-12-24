@@ -186,6 +186,21 @@ ok=0
   grep -q 'linter.defProp' "$D/stderr" &&
   grep -q 'depth_zero' "$D/out/private/refused-declaration.log" && ok=1
 record "SP9:always" $ok "rc=$RC $(grep -c 'Why:' "$D/stderr") advice line(s)"
+# The refusal ends with where the guide has it and with the prompt for a coding agent, which
+# `prompt` prints: the dry run of this command, and the declaration, which the terminal never
+# names. The next run on the directory removes the prompt and the file that names the
+# declaration before it looks at the proof.
+ok=0
+grep -q '^guide: PROVING.md, section 6, ' "$D/stderr" &&
+  grep -q "^prompt: $D/out/private/agent-prompt.txt holds a prompt" "$D/stderr" &&
+  "$PL" prompt "$D/out" >"$D/prompt" 2>/dev/null &&
+  grep -q -- "--out $D/out --split always --execute-only" "$D/prompt" &&
+  grep -q 'stopped at: `Priv.depth_zero`' "$D/prompt" && clean "$D" && ok=1
+(cd "$U" && "$PL" prove MyProof.lean --theorem Priv.target --challenge Challenge.lean \
+    --out "$D/out" --execute-only --split never) >"$D/stdout2" 2>"$D/stderr2"
+[[ $? == 0 && ! -e $D/out/private/agent-prompt.txt && ! -e $D/out/private/refused-declaration.log ]] || ok=0
+"$PL" prompt "$D/out" >/dev/null 2>"$D/noprompt"; [[ $? == 1 ]] && grep -q '^error: no prompt in ' "$D/noprompt" || ok=0
+record "SP9:prompt" $ok "the prompt of the refusal, printed by \`prompt\`; gone after the next run: $(cut -c1-60 "$D/noprompt")"
 UD=$(unfold_project UnfoldDef)
 split SP10 "$UD" Priv.target --split always --fault "split-at:1,2,3,4"
 ok=0; [[ $RC == 0 && $(leaves_of "$D") == 5 ]] && same_statement "$D" "$UD" Priv.target split && ok=1
