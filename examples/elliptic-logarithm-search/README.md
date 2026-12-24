@@ -41,13 +41,23 @@ development's `EllipticLogarithm.solution`.
 
 ## Size
 
-Measured with the guests of this change, on one host with 8 GPUs (`prove --gpu --split-cycles
-6000000000`; every leaf counted in the emulator, then proved): 13 leaves planned, 75.0 G guest
-cycles in all, 47.3 G of it the leaves loading public declarations. That plan was made before the
-constants of the estimate were fitted to this checker: each leaf then counted 2 to 3.3 times the
-cycles planned for it (6.0 G planned, 12.0 to 19.7 G counted), so the leaves over the rows limit
-of one proof were cut in two by `prove` itself. The aggregator is about 32.9 M
-cycles; the export, precheck and plan took about 11 min.
+Measured with the guests of this change, on one host with 8 GPUs of 32 GB (`prove --gpu
+--split-cycles 6000000000`; every leaf counted in the emulator, then proved): 13 leaves planned,
+75.0 G guest cycles in all, 47.3 G of it the leaves loading public declarations. That plan was
+made before the constants of the estimate were fitted to this checker: each leaf then counted 2
+to 3.3 times the cycles planned for it (12.0 to 25.6 G), and the 7 of the 13 over the rows limit
+of one proof were cut in two by `prove` itself. So 20 leaves were proved: 208.5 G cycles in all,
+24,938 chunks of 2^23; the largest leaf 14.6 G cycles in 1,749 chunks, 94% of the rows limit, the
+smallest 4.4 G in 525. The aggregator is about 32.9 M cycles.
+
+The stages: export, precheck and plan, about 11 min; the leaves' counts in the emulator, those of
+the re-cut leaves included, 2 h 20 min, 8 leaves at a time; the 20 leaf proofs 70 min, each leaf
+on all 8 cards, 1.5 to 5 min a leaf; the aggregator's proof 3 min 55 s, with `--concurrency 1`.
+At the default concurrency the aggregator ran out of GPU memory on a 32 GB card, and `pico-lean
+aggregate out --gpu --concurrency 1` made the proof from the leaf proofs `prove` had kept
+([Running it](#running-it)). About 3 h 44 min end to end; `prove` peaked at 75 GiB of host
+memory, the aggregator at 42 GiB. `out/public/proof.bin` is 248 KB. `verify` took 16 s and
+2.9 GiB, and accepted the proof under the aggregator's program id.
 [docs/large-proofs.md](../../docs/large-proofs.md#proofs-too-large-for-one-run) has these figures
 beside the earlier checkers'.
 
@@ -76,6 +86,11 @@ options: `--gpu` proves on a GPU, `--execute-only` plans and counts the leaves w
 `--split-cycles N` caps the predicted cycles of a leaf, and `prove-leaf out` and `aggregate out`
 go on with an interrupted run. Without a cap the rows limit sizes the leaves. With a small one,
 the fixed cost of a leaf, loading the public declarations, takes a growing share.
+
+On a 32 GB card the aggregator's proof needs `--concurrency 1`: at the default, `prove` ran out
+of GPU memory there once the leaves were proved, and `pico-lean aggregate out --gpu
+--concurrency 1` made the proof from the leaf proofs it had kept. On `prove` itself
+`--concurrency 1` applies to the leaf proofs as well, and slows them.
 
 ## Verifying it
 

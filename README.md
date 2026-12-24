@@ -260,16 +260,18 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | `quick` | 0.97M (1) | 2 min 53 s, 20 GiB (192-core server); an earlier guest: ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
 | `sum-list-reverse` | 93.0M (12) | ~20 min, ~272 GB (an earlier guest) | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
-| `elliptic-logarithm-search` | 13 leaves planned at 75.0G by the estimate of that time, each counted at 2 to 3.3 times its plan (its README) | - | 8 GPUs (its README) | - |
+| `elliptic-logarithm-search` | 208.5G (24,938), in 20 leaves (its README) | - | 8 GPUs: ~3 h 44 min end to end, 75 GiB host (its README) | 16 s, 2.9 GB |
 
 Machines: CPU on a 124-core x86 server, except where a 192-core one is named, at concurrency 4
 (the default only from 284 GiB of RAM; see [Memory](docs/gpu-and-memory.md#memory)); GPU on an RTX
-5090 32 GB. Except the `quick` CPU figure, the prove times and memory come from an earlier guest
-build that ran more cycles on these examples, so they are upper bounds. GPU memory stays about
-29 GB whatever the chunk count; CPU memory grows with concurrency, about 85 GiB at concurrency 1.
-The `ethlib-nonce-reuse` GPU time includes about 2.5 minutes of first public-environment export
-and precheck. `elliptic-logarithm-search` is proved in several parts on one host with 8 GPUs of
-the same tier (its README has the sizes); the other examples ran on one card.
+5090 32 GB. Except the `quick` CPU figure and the `elliptic-logarithm-search` row, the prove
+times and memory come from an earlier guest build that ran more cycles on these examples, so they
+are upper bounds. GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with
+concurrency, about 85 GiB at concurrency 1. The `ethlib-nonce-reuse` GPU time includes about 2.5
+minutes of first public-environment export and precheck. `elliptic-logarithm-search` is proved
+in several parts on one host with 8 GPUs of the same tier, and its time is end to end, from the
+export to the aggregator's proof, the leaves' counts in the emulator included (its README has
+the stages); the other examples ran on one card.
 
 With `--checker both` the guest runs longer, because con-ron checks every private declaration
 before nanoda does:

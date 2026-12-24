@@ -39,7 +39,9 @@ export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
-A 32 GB card fits every [example in the README](../README.md#examples) (29 GB used). Other cards are untested. The leaves of a
+A 32 GB card fits every [example in the README](../README.md#examples) (29 GB used); the
+aggregator of `elliptic-logarithm-search` fits it at `--concurrency 1` ([Memory](#memory)). Other
+cards are untested. The leaves of a
 proof made in several parts are counted for the memory tier of the cards that prove them (see
 [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)).
 
@@ -63,7 +65,9 @@ higher on the one-chunk `quick`. The knobs:
 - `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. The default is the
   largest N up to 4 whose modelled peak (85 GiB, plus 63 GiB per further chunk, at 2^23; 62 plus
   55 at 2^22), plus 10 GiB, fits in detected RAM: at 2^23, 1 below 158 GiB, 2 below 221 GiB,
-  3 below 284 GiB, else 4. Lower means less memory, slower proving.
+  3 below 284 GiB, else 4. Lower means less memory, slower proving, on the GPU as well: the
+  aggregator of `examples/elliptic-logarithm-search` ran out of memory on a 32 GB card at the
+  default and proved at `--concurrency 1`.
 - `--chunk-size-log2 22|23`: instructions per chunk. 2^22 peaks about 24 GiB lower at
   `--concurrency 1`, more at higher concurrency, but makes about 1.7x as many chunks. The
   program id is the same for both. The

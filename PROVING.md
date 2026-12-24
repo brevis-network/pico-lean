@@ -248,7 +248,10 @@ pico-lean prove-leaf out     # every leaf that has no proof yet
 pico-lean aggregate out      # the aggregator over the leaf proofs; writes out/public
 ```
 
-On a `cuda` build both take `--gpu`, as `prove` does.
+On a `cuda` build both take `--gpu`, as `prove` does. The aggregator's proof can run out of GPU
+memory on a 32 GB card at the default concurrency, after every leaf is proved: `pico-lean
+aggregate out --gpu --concurrency 1` then makes it from the leaf proofs
+([`--concurrency`](docs/gpu-and-memory.md#memory)).
 
 **Planning on one machine, proving on another.** Plan where the Lean project is, with the dry
 run. Copy `out/private/split` to the machine with the cards, as `<dir>/private/split`, and run
