@@ -455,6 +455,12 @@ fn main() -> ExitCode {
 /// Runs a command and maps the outcome to the process exit code: `verify` has its own codes
 /// (see [`verify::Failure`]), every other failure is 1.
 fn run(cmd: Cmd) -> ExitCode {
+    // A `prove-leaf` that another `pico-lean` started as the worker of one card is its child:
+    // like every child it ends with its parent, first thing, before it takes a lock or starts
+    // a thread.
+    if matches!(cmd, Cmd::ProveLeaf { .. }) && splitprove::is_card_worker() {
+        precheck::end_with_parent();
+    }
     // One pico-lean at a time works on an output directory: held until the command ends.
     let lock = match &cmd {
         Cmd::Prove { out, .. } => exclusive::for_command(out, false, true),
