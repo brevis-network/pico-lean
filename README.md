@@ -780,7 +780,7 @@ Other commands:
 
 | Command | Prints |
 |---|---|
-| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--public-module M]... [--checker both]` | expected PublicStatement |
+| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--public-module M]... [--checker both \| --split]` | expected PublicStatement |
 | `pico-lean env-root Challenge.lean [--public-module M]...` | the public-environment root |
 | `pico-lean vkey [--elf path \| --checker both]` | the guest program id |
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |

@@ -31,10 +31,11 @@ split() {
       --out "$D/out" --execute-only "$@") >"$D/stdout" 2>"$D/stderr"
   RC=$?
 }
-# The committed statement is the one the Challenge implies.
-same_statement() { # dir project theorem
+# The committed statement is the one the Challenge implies: for a split, under the split
+# checker's identity (`statement --split`); for one run, the single run's.
+same_statement() { # dir project theorem [split]
   "$PL" decode "$1/out/public/committed.bin" 2>/dev/null | norm_json >"$1/got.json"
-  (cd "$2" && "$PL" statement Challenge.lean --theorem "$3" 2>/dev/null) | norm_json >"$1/want.json"
+  (cd "$2" && "$PL" statement Challenge.lean --theorem "$3" ${4:+--split} 2>/dev/null) | norm_json >"$1/want.json"
   [[ -s $1/want.json ]] && cmp -s "$1/got.json" "$1/want.json"
 }
 leaves_of() { grep -oE 'checked in [0-9]+ leaf' "$1/stdout" | grep -oE '[0-9]+'; }
@@ -49,18 +50,18 @@ S=$W/sum-list-reverse; ST=Bar.sumList_reverse
 
 # SP1: a proof that fits one leaf, split on request: one leaf, the unsplit statement.
 split SP1 "$Q" $QT --split always
-ok=0; [[ $RC == 0 && $(leaves_of "$D") == 1 ]] && same_statement "$D" "$Q" $QT && ok=1
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == 1 ]] && same_statement "$D" "$Q" $QT split && ok=1
 record SP1 $ok "quick, default budgets: rc=$RC leaves=$(leaves_of "$D")"
 
 # SP2: a budget below one declaration: every declaration a leaf of its own.
 split SP2 "$Q" $QT --split always --split-cycles 1000000
-ok=0; [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT && ok=1
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT split && ok=1
 record SP2 $ok "quick, 1M cycles a leaf: rc=$RC leaves=$(leaves_of "$D")"
 
 # SP3: sum-list-reverse under a small budget.
 split SP3 "$S" $ST --split always --split-cycles 20000000
 n=$(leaves_of "$D"); ok=0
-[[ $RC == 0 && ${n:-0} -ge 2 ]] && same_statement "$D" "$S" $ST && ok=1
+[[ $RC == 0 && ${n:-0} -ge 2 ]] && same_statement "$D" "$S" $ST split && ok=1
 record SP3 $ok "sum-list-reverse, 20M cycles a leaf: rc=$RC leaves=$n"
 UNITS=$(units_of "$D")
 
@@ -83,13 +84,13 @@ record SP12 $ok "every leaf's guest ran in the emulator and left its count"
 bad=""
 for ((c = 1; c < UNITS; c++)); do
   split "SP4-$c" "$S" $ST --split always --fault "split-at:$c"
-  [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$S" $ST || bad="$bad $c"
+  [[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$S" $ST split || bad="$bad $c"
 done
 ok=0; [[ -z $bad ]] && ok=1
 record SP4 $ok "every two-leaf cut of $UNITS units${bad:+; failed at$bad}"
 all=$(seq -s, 1 $((UNITS - 1)))
 split SP4-all "$S" $ST --split always --fault "split-at:$all"
-ok=0; [[ $RC == 0 && $(leaves_of "$D") == "$UNITS" ]] && same_statement "$D" "$S" $ST && ok=1
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == "$UNITS" ]] && same_statement "$D" "$S" $ST split && ok=1
 record SP4:all $ok "one unit a leaf: rc=$RC leaves=$(leaves_of "$D")"
 
 # SP5: two runs of one split give the same statement and other leaf records (fresh salts).
@@ -183,12 +184,12 @@ ok=0
 record "SP9:always" $ok "rc=$RC $(grep -c 'Why:' "$D/stderr") advice line(s)"
 UD=$(unfold_project UnfoldDef)
 split SP10 "$UD" Priv.target --split always --fault "split-at:1,2,3,4"
-ok=0; [[ $RC == 0 && $(leaves_of "$D") == 5 ]] && same_statement "$D" "$UD" Priv.target && ok=1
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == 5 ]] && same_statement "$D" "$UD" Priv.target split && ok=1
 record SP10 $ok "the theorem stated as a definition, one unit a leaf: rc=$RC leaves=$(leaves_of "$D")"
 
 # SP11: with everything its units reach in every leaf, the same statement.
 split SP11 "$S" $ST --split always --fault "split-at:$all" --fault "split-whole-reach:"
-ok=0; [[ $RC == 0 && $(leaves_of "$D") == "$UNITS" ]] && same_statement "$D" "$S" $ST && ok=1
+ok=0; [[ $RC == 0 && $(leaves_of "$D") == "$UNITS" ]] && same_statement "$D" "$S" $ST split && ok=1
 more=$(python3 -I -c '
 import json, sys
 a, b = (json.load(open(p + "/out/private/split/plan.json"))["leaves"] for p in sys.argv[1:3])

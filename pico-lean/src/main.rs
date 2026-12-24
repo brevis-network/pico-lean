@@ -218,6 +218,10 @@ enum Cmd {
         project: Option<PathBuf>,
         #[command(flatten)]
         checker_arg: CheckerArg,
+        /// The statement a proof made in several parts (`prove --split`) commits: the same,
+        /// under the split checker's identity.
+        #[arg(long, conflicts_with = "checker")]
+        split: bool,
         #[command(flatten)]
         env_args: public::EnvArgs,
     },
@@ -421,6 +425,7 @@ fn run(cmd: Cmd) -> ExitCode {
             theorem,
             project,
             checker_arg,
+            split,
             env_args,
         } => (|| {
             let e = public::expectation(
@@ -430,7 +435,12 @@ fn run(cmd: Cmd) -> ExitCode {
                 &env_args,
                 checker_arg.checker,
             )?;
-            print_statement(&e.statement)
+            let statement = if split {
+                e.statement.with_split_checker()
+            } else {
+                e.statement
+            };
+            print_statement(&statement)
         })(),
         Cmd::EnvRoot {
             challenge,
@@ -654,6 +664,14 @@ mod tests {
         assert!(split(&["--split", "auto", "--checker", "both"]).is_err());
         assert!(split(&["--split", "auto", "--segment-chunks", "3"]).is_err());
         assert!(split(&["--split", "never", "--segment-chunks", "0"]).is_err());
+        // `statement --split` prints what such a proof commits; it is the default checker's.
+        let statement =
+            |opts: &[&str]| parse(&[&["statement", "C.lean", "--theorem", "T"][..], opts].concat());
+        assert!(matches!(
+            statement(&["--split"]).unwrap().cmd,
+            Cmd::Statement { split: true, .. }
+        ));
+        assert!(statement(&["--split", "--checker", "both"]).is_err());
         assert_eq!(
             split(&["--split-cycles", "20000000", "--split-heap-mib", "512"]).unwrap(),
             (None, Some(20_000_000), Some(512))
