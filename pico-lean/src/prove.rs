@@ -574,7 +574,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                         chunk_log2,
                         tier,
                     };
-                    let count = emulator.count(&run)?;
+                    let count = emulator.count(&run, choice_limit)?;
                     let figures = count.counted;
                     counted = Some(count);
                     Ok(figures)
@@ -812,8 +812,9 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         log.display()
     );
     if let Some(count) = &counted {
+        // A proof is made on the count of a run that went to its end, and committed this.
         ensure!(
-            count.committed == expected.encode(),
+            count.complete && count.committed == expected.encode(),
             "in the emulator the guest committed a statement other than the challenge's; \
              nothing was proved"
         );
@@ -837,7 +838,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                     crate::leaf::tier_gb(counted),
                     crate::leaf::tier_gb(proving)
                 );
-                emulator.count(&run)?.counted
+                emulator.count(&run, choice_limit)?.counted
             }
             Err(other) => bail!("{other}. Nothing was proved"),
         };

@@ -615,7 +615,8 @@ pub fn emulate_in_process(dir: &Path, chunk_log2: u8, counters: NonZeroUsize) ->
     let elf = crate::vkey::Program::Leaf.embedded_elf()?;
     let input = read_input(dir)?;
     let record = std::fs::read(dir.join(RECORD))?;
-    let run = crate::rows::execute(elf, &input, 1 << chunk_log2, counters)
+    // To its end, whatever it comes to: a leaf over the limit is cut again by its exact count.
+    let run = crate::rows::execute(elf, &input, 1 << chunk_log2, counters, None)
         .map_err(|e| anyhow::anyhow!("the leaf guest did not accept its input: {e}"))?;
     ensure!(
         run.committed_bytes == record,

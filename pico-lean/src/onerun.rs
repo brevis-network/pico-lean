@@ -59,6 +59,8 @@ fn program_digest(elf: &[u8]) -> String {
 pub enum NotThisRuns {
     /// There is no count, or none this program reads.
     Unreadable(String),
+    /// The count was stopped over the limit, before the run's end: no proof is made on it.
+    Stopped,
     /// Taken on another input.
     Input,
     /// Taken with another guest program.
@@ -76,6 +78,11 @@ impl std::fmt::Display for NotThisRuns {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreadable(why) => write!(f, "the count of the run's global rows: {why}"),
+            Self::Stopped => write!(
+                f,
+                "the count of the run's global rows was stopped over the limit of one proof, \
+                 before the run's end"
+            ),
             Self::Input => write!(
                 f,
                 "the run's global rows were counted on another input than the one to be proved"
@@ -116,6 +123,9 @@ fn of_run(line: &str, run: &Run) -> Result<Counted, NotThisRuns> {
     let counted = Counted::parse(line)
         .ok_or_else(|| NotThisRuns::Unreadable("its line is not a count".into()))?;
     let field = |key: &str| leaf::field(line, key);
+    if field(STOPPED_OVER).is_some() {
+        return Err(NotThisRuns::Stopped);
+    }
     if field("input") != Some(leaf::input_digest(run.input).as_str()) {
         return Err(NotThisRuns::Input);
     }
@@ -134,10 +144,16 @@ fn of_run(line: &str, run: &Run) -> Result<Counted, NotThisRuns> {
     Ok(counted)
 }
 
-/// A count as it is kept: with everything it was taken on.
-fn line_of(counted: &Counted, run: &Run) -> String {
+/// The field of a count that was stopped once it had passed a limit, with that limit: the
+/// figures before it are then of the run up to the stop.
+const STOPPED_OVER: &str = "stopped_over";
+
+/// A count as it is kept: with everything it was taken on, and for a count that was stopped
+/// over a limit, that limit.
+fn line_of(counted: &Counted, run: &Run, stopped_over: Option<u64>) -> String {
+    let stopped = stopped_over.map_or(String::new(), |limit| format!(" {STOPPED_OVER}={limit}"));
     format!(
-        "cycles={} chunks={} rows={} gpu_mem={} chunk_log2={} input={} program={}\n",
+        "cycles={} chunks={} rows={} gpu_mem={} chunk_log2={} input={} program={}{stopped}\n",
         counted.cycles,
         counted.chunks,
         counted.rows,
@@ -151,7 +167,12 @@ fn line_of(counted: &Counted, run: &Run) -> String {
 /// A run of the single-run guest in the emulator: its count, and the bytes it committed.
 pub struct Count {
     pub counted: Counted,
+    /// Empty for a run that was stopped.
     pub committed: Vec<u8>,
+    /// Whether the guest ran to its end. `false` for a run that was stopped once its count had
+    /// passed the limit: `counted.rows` is then what was counted until the stop, over the
+    /// limit, and `counted.chunks` the chunks counted until then.
+    pub complete: bool,
 }
 
 /// The single-run guest in Pico's emulator, in a child process as a leaf's guest is: the
@@ -174,7 +195,9 @@ pub struct Emulator<'a> {
 
 impl Emulator<'_> {
     /// Run `run` in the emulator, and keep its count in `private/`. Nothing of it is proved.
-    pub fn count(&self, run: &Run) -> Result<Count> {
+    /// The run is stopped once its count has passed `limit`: nothing more is needed of a run
+    /// that one proof does not hold.
+    pub fn count(&self, run: &Run, limit: u64) -> Result<Count> {
         ensure!(run.input.len() == 4, "a single run's input is four vectors");
         let log = self.private.join(LOG);
         let mut child = Command::new(self.exe);
@@ -183,7 +206,8 @@ impl Emulator<'_> {
             .args(self.files)
             .arg(run.chunk_log2.to_string())
             .arg(self.counters.to_string())
-            .arg(self.checker.name());
+            .arg(self.checker.name())
+            .arg(limit.to_string());
         if let Some(elf) = self.elf_path {
             child.arg(elf);
         }
@@ -228,11 +252,27 @@ impl Emulator<'_> {
             leaf::tier_gb(counted.tier),
             leaf::tier_gb(run.tier)
         );
-        let committed = field("committed")
-            .and_then(|bytes| hex::decode(bytes).ok())
-            .context("the guest's emulation printed no committed bytes")?;
-        std::fs::write(self.private.join(COUNT), line_of(&counted, run))?;
-        Ok(Count { counted, committed })
+        let complete = field(STOPPED_OVER).is_none();
+        let committed = match complete {
+            true => field("committed")
+                .and_then(|bytes| hex::decode(bytes).ok())
+                .context("the guest's emulation printed no committed bytes")?,
+            false => Vec::new(),
+        };
+        ensure!(
+            complete || counted.rows > limit,
+            "the guest's emulation was stopped within the limit it was given"
+        );
+        let stopped_over = (!complete).then_some(limit);
+        std::fs::write(
+            self.private.join(COUNT),
+            line_of(&counted, run, stopped_over),
+        )?;
+        Ok(Count {
+            counted,
+            committed,
+            complete,
+        })
     }
 }
 
@@ -240,12 +280,14 @@ impl Emulator<'_> {
 /// the three files. Prints the run's cycles, chunks and exact global row count, what it ran
 /// (the digests of its input and of its program), and the bytes the guest committed. What the
 /// guest prints, and one line per record of the run, go to stderr, which the parent points at
-/// a private log.
+/// a private log. A run whose count passes `stop_over` is stopped there: it prints what was
+/// counted until then, and `stopped_over` in the place of the committed bytes.
 pub fn emulate_in_process(
     files: [&Path; 3],
     chunk_log2: u8,
     counters: NonZeroUsize,
     checker: Checker,
+    stop_over: u64,
     elf: Option<&Path>,
 ) -> Result<()> {
     precheck::end_with_parent();
@@ -256,7 +298,7 @@ pub fn emulate_in_process(
     for file in files {
         input.push(std::fs::read(file).with_context(|| format!("`{}`", file.display()))?);
     }
-    let run = crate::rows::execute(&elf, &input, 1 << chunk_log2, counters)
+    let run = crate::rows::execute(&elf, &input, 1 << chunk_log2, counters, Some(stop_over))
         .map_err(|e| anyhow!("the guest did not accept its input: {e}"))?;
     let rows = run
         .rows
@@ -264,14 +306,17 @@ pub fn emulate_in_process(
     // The tier the run was emulated for: latched by its first record from `PICO_GPU_MEM`, or
     // the 32 GB tier without it.
     let tier = get_prover_hardware_config().tier();
+    let end = match run.complete {
+        true => format!("committed={}", hex::encode(&run.committed_bytes)),
+        false => format!("{STOPPED_OVER}={stop_over}"),
+    };
     println!(
-        "cycles={} chunks={} rows={rows} gpu_mem={} input={} program={} committed={}",
+        "cycles={} chunks={} rows={rows} gpu_mem={} input={} program={} {end}",
         run.cycles,
         run.chunks,
         leaf::tier_gb(tier),
         leaf::input_digest(&input),
         program_digest(&elf),
-        hex::encode(&run.committed_bytes)
     );
     Ok(())
 }
@@ -308,8 +353,13 @@ mod tests {
             rows: 1500,
             tier: Tier32GB,
         };
-        let line = line_of(&counted, &run);
+        let line = line_of(&counted, &run, None);
         assert_eq!(of_run(&line, &run), Ok(counted));
+        // A count that was stopped over the limit is no count a proof is made on, whatever
+        // else it names.
+        let stopped = line_of(&counted, &run, Some(1000));
+        assert!(stopped.ends_with(" stopped_over=1000\n"), "{stopped}");
+        assert_eq!(of_run(&stopped, &run), Err(NotThisRuns::Stopped));
 
         // Another input: one byte of the salt, of a vector, or a byte moved between two.
         let mut salted = input.clone();
@@ -356,6 +406,7 @@ mod tests {
                 ..counted
             },
             &other,
+            None,
         );
         assert_eq!(
             of_run(&small, &run),
@@ -385,6 +436,7 @@ mod tests {
             (NotThisRuns::Input, "another input"),
             (NotThisRuns::Program, "another guest program"),
             (NotThisRuns::ChunkSize, "another chunk size"),
+            (NotThisRuns::Stopped, "stopped over the limit"),
             (
                 NotThisRuns::Tier {
                     counted: Tier32GB,
@@ -413,7 +465,7 @@ mod tests {
             rows: 42,
             tier: Tier24GB,
         };
-        let line = line_of(&counted, &run);
+        let line = line_of(&counted, &run, None);
         assert!(
             line.starts_with("cycles=9 chunks=3 rows=42 gpu_mem=24 chunk_log2=22 input="),
             "{line}"

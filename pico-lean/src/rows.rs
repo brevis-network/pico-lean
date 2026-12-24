@@ -11,7 +11,10 @@
 use std::{
     num::NonZeroUsize,
     panic::AssertUnwindSafe,
-    sync::{mpsc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Mutex,
+    },
 };
 
 use pico_mle_core::config::{riscv_params_with_128_bits_security, SystemParams};
@@ -150,7 +153,16 @@ pub struct Executed {
     /// The run's global row count in the unit of [`LIMIT`], as its proof would publish it. The
     /// error names a record that has no shape the prover accepts.
     pub rows: Result<u64, String>,
+    /// Whether the guest ran to its end. `false` for a run that was stopped because its count
+    /// had passed the limit it was given: `rows` is then what was counted until the stop, a
+    /// lower bound over that limit, `chunks` the chunks counted until then, and nothing is
+    /// known of the cycles or of what the guest would have committed.
+    pub complete: bool,
 }
+
+/// What stops the emulation of a run whose count has passed its limit: unwound from the
+/// emulator's callback, which has no other way to end the run, and caught in [`execute`].
+struct PassedTheLimit;
 
 /// Every emulator option of a whitelist-mode prover, as Pico's SDK states them for
 /// `ProverBuilder::execute_chunked`. They decide where chunks end, and so the count:
@@ -178,11 +190,16 @@ pub(crate) fn emulator_opts(chunk_size: u32) -> EmulatorOpts {
 /// records it has handed on, so the run never holds more than `counters` of them and the one
 /// it waits to hand on. Shaping a record costs about as much as emulating it, which makes this
 /// run several times slower than `execute_chunked`.
+///
+/// `stop_over`: a limit after which nothing more is wanted of the run. Once the records
+/// counted so far add up to more, the emulation is stopped and the result is not `complete`.
+/// The counters work behind the emulator, so the run goes a few records past the point.
 pub fn execute(
     elf: &[u8],
     input: &[Vec<u8>],
     chunk_size: u32,
     counters: NonZeroUsize,
+    stop_over: Option<u64>,
 ) -> Result<Executed, ProveError> {
     // The prover refuses both: they let a chunk's memory events outgrow its tables.
     if event_limits_off() || event_limit_scale() > 1.0 {
@@ -204,6 +221,8 @@ pub fn execute(
     let chips = RiscvChipType::<Kb>::all_chips();
     let params = riscv_params_with_128_bits_security(riscv::DEFAULT_LOG_STACKED_HEIGHT);
     let shares = Mutex::new(Vec::new());
+    // What the counters have added up so far, for the emulator to stop on.
+    let so_far = AtomicU64::new(0);
     // No buffer: the emulator stops at `send` until a counter is free.
     let (records, queue) = mpsc::sync_channel::<(usize, EmulationRecord)>(0);
     let queue = Mutex::new(queue);
@@ -213,6 +232,9 @@ pub fn execute(
                 let next = queue.lock().unwrap().recv();
                 let Ok((index, record)) = next else { break };
                 let counted = (index, record.is_cpu_chunk, share(&chips, &params, record));
+                if let Ok(share) = &counted.2 {
+                    so_far.fetch_add(*share, Ordering::Relaxed);
+                }
                 shares.lock().unwrap().push(counted);
             });
         }
@@ -223,6 +245,10 @@ pub fn execute(
                 &stdin,
                 emulator_opts(chunk_size),
                 |record| {
+                    if stop_over.is_some_and(|limit| so_far.load(Ordering::Relaxed) > limit) {
+                        // Not a panic: no hook runs, and `catch_unwind` below takes it.
+                        std::panic::resume_unwind(Box::new(PassedTheLimit));
+                    }
                     index += 1;
                     // A counter that panicked is gone; the others still take records.
                     let _ = records.send((index, record));
@@ -232,25 +258,32 @@ pub fn execute(
         drop(records);
         run
     });
-    let run = run
-        .map_err(|payload| ProveError::EmulationAborted(panic_message(&*payload)))?
-        .map_err(|e| match e {
-            EmulateError::Emulation(EmulationError::UnsupportedSyscall(code)) => {
-                ProveError::UnsupportedSyscall {
-                    code,
-                    name: SyscallCode::try_from_u32(code)
-                        .map_or_else(|| "unrecognised".to_string(), |c| format!("{c:?}")),
-                }
-            }
-            e => ProveError::Emulate(e),
-        })?;
+    // `None`: the run was stopped over its limit, and did not end.
+    let run = match run {
+        Err(payload) if payload.is::<PassedTheLimit>() => None,
+        run => Some(
+            run.map_err(|payload| ProveError::EmulationAborted(panic_message(&*payload)))?
+                .map_err(|e| match e {
+                    EmulateError::Emulation(EmulationError::UnsupportedSyscall(code)) => {
+                        ProveError::UnsupportedSyscall {
+                            code,
+                            name: SyscallCode::try_from_u32(code)
+                                .map_or_else(|| "unrecognised".to_string(), |c| format!("{c:?}")),
+                        }
+                    }
+                    e => ProveError::Emulate(e),
+                })?,
+        ),
+    };
 
     let mut shares = shares.into_inner().unwrap();
     shares.sort_unstable_by_key(|(index, ..)| *index);
     let mut rows = Ok(0u64);
+    let mut chunks_counted = 0u32;
     // One line per record, to stderr, which the caller points at the private log.
     for (index, is_chunk, share) in shares {
         let kind = if is_chunk {
+            chunks_counted += 1;
             "chunk"
         } else {
             "memory or precompile record"
@@ -264,11 +297,24 @@ pub fn execute(
             (_, Err(_)) => {}
         }
     }
-    Ok(Executed {
-        committed_bytes: run.committed_bytes,
-        cycles: run.cycles,
-        chunks: run.chunks,
-        rows,
+    Ok(match run {
+        Some(run) => Executed {
+            committed_bytes: run.committed_bytes,
+            cycles: run.cycles,
+            chunks: run.chunks,
+            rows,
+            complete: true,
+        },
+        None => {
+            eprintln!("global row count: over the limit given, the run was stopped here");
+            Executed {
+                committed_bytes: Vec::new(),
+                cycles: 0,
+                chunks: chunks_counted,
+                rows,
+                complete: false,
+            }
+        }
     })
 }
 
@@ -495,7 +541,9 @@ mod tests {
                 .chunk_size(chunk_size)
                 .execute_chunked(stdin)
                 .unwrap();
-            let counted = execute(&elf, &input, chunk_size, NonZeroUsize::new(2).unwrap()).unwrap();
+            let counters = NonZeroUsize::new(2).unwrap();
+            let counted = execute(&elf, &input, chunk_size, counters, None).unwrap();
+            assert!(counted.complete);
             assert_eq!(counted.committed_bytes, sdk.committed_bytes);
             assert_eq!((counted.cycles, counted.chunks), (sdk.cycles, sdk.chunks));
             assert!(sdk.chunks > 1 || chunk_size == 1 << 23, "{}", sdk.chunks);
@@ -503,5 +551,37 @@ mod tests {
             let rows = counted.rows.unwrap();
             assert!(rows >= 132 * u64::from(sdk.chunks), "{rows}");
         }
+    }
+
+    /// A run that is over the limit it is given is not emulated to its end: the count stops
+    /// once it has passed the limit, with what was counted until then. A run within its limit,
+    /// to the unit, is counted whole.
+    #[test]
+    #[cfg_attr(
+        not(pico_lean_embedded_elf),
+        ignore = "needs the guest ELFs (guest/elf), which this build does not embed"
+    )]
+    fn the_count_stops_once_it_has_passed_its_limit() {
+        let elf = crate::checker::Checker::Nanoda.load_elf(None).unwrap();
+        let input = small_guest_input();
+        let run = |stop_over| execute(&elf, &input, 1 << 18, NonZeroUsize::MIN, stop_over).unwrap();
+        let whole = run(None);
+        let rows = whole.rows.clone().unwrap();
+        assert!(whole.complete && whole.chunks > 1, "{}", whole.chunks);
+        // At a limit equal to its count the run is not over: counted to its end, as without.
+        let at = run(Some(rows));
+        assert!(at.complete);
+        assert_eq!(at.rows, Ok(rows));
+        assert_eq!(
+            (at.cycles, at.chunks, &at.committed_bytes),
+            (whole.cycles, whole.chunks, &whole.committed_bytes)
+        );
+        // Over a limit of nothing it is stopped after its first records.
+        let stopped = run(Some(0));
+        assert!(!stopped.complete);
+        let counted = stopped.rows.unwrap();
+        assert!(0 < counted && counted < rows, "{counted} of {rows}");
+        assert!(stopped.chunks < whole.chunks, "{}", stopped.chunks);
+        assert!(stopped.committed_bytes.is_empty() && stopped.cycles == 0);
     }
 }

@@ -1768,6 +1768,7 @@ fn plan_of_a_profiled_input() {
                     &elements,
                     1 << b.chunk_log2,
                     counters.parse().unwrap(),
+                    None,
                 )
                 .unwrap();
                 format!(

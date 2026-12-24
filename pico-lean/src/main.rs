@@ -300,6 +300,8 @@ enum Cmd {
         counters: std::num::NonZeroUsize,
         #[arg(value_enum)]
         checker: Checker,
+        /// Units of global rows after which the run is stopped.
+        stop_over: u64,
         /// The guest's ELF, where it is not the checker's embedded one.
         elf: Option<PathBuf>,
     },
@@ -645,12 +647,14 @@ fn run(cmd: Cmd) -> ExitCode {
             chunk_log2,
             counters,
             checker,
+            stop_over,
             elf,
         } => onerun::emulate_in_process(
             [&request, &export, &witness],
             chunk_log2,
             counters,
             checker,
+            stop_over,
             elf.as_deref(),
         ),
     };
