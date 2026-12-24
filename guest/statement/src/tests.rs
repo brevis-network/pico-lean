@@ -1384,13 +1384,12 @@ fn segmented_private_inductive_after_private_def() {
     .unwrap();
     assert_eq!(unit_costs.len(), 3);
 
-    // Slice into 3 segments ([0..1) = PrivProp, [1..2) = Wrap block, [2..3) = target) via `plan_segments`.
+    // Slice into 3 segments ([0..1) = PrivProp, [1..2) = Wrap block, [2..3) = target).
     let salt = [0x33u8; 32];
-    let segs = crate::pubenv::plan_segments(
+    let segs = crate::pubenv::slice_pruned_export_by_ranges(
         &pruned.export,
         &tree,
-        &[10, 10, 10],
-        10,
+        &[(0, 1), (1, 2), (2, 3)],
         salt,
         &base_req,
     )
@@ -1419,4 +1418,153 @@ fn segmented_private_inductive_after_private_def() {
     };
     assert!(committed[2].is_final);
     assert_eq!(committed[2].statement_digest, single_stmt.statement_digest);
+}
+
+#[test]
+fn a_theorem_whose_proof_a_later_unit_unfolds_is_found() {
+    // Public: T : Prop, tt : T, D : Type, d0 : D, EqD : D -> D -> Prop, reflD : EqD t t
+    // Private units, in order:
+    //   0  inductive W : Prop | mk : T -> W   (eliminates into Type: one constructor, a proof field)
+    //   1  theorem pad1 : T := tt
+    //   2  theorem thm_w : W := W.mk tt
+    //   3  theorem pad2 : T := tt
+    //   4  theorem target : EqD (W.rec (fun _ => D) (fun _ => d0) thm_w) d0 := reflD d0
+    // `W.rec` reduces only once `thm_w` is unfolded to `W.mk`, so `target` needs that proof.
+    let e = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"T"}}
+{"in":2,"str":{"pre":0,"str":"tt"}}
+{"in":3,"str":{"pre":0,"str":"W"}}
+{"in":4,"str":{"pre":3,"str":"mk"}}
+{"in":5,"str":{"pre":3,"str":"rec"}}
+{"in":6,"str":{"pre":0,"str":"u"}}
+{"in":7,"str":{"pre":0,"str":"motive"}}
+{"in":8,"str":{"pre":0,"str":"h"}}
+{"in":9,"str":{"pre":0,"str":"t"}}
+{"in":10,"str":{"pre":0,"str":"D"}}
+{"in":11,"str":{"pre":0,"str":"d0"}}
+{"in":12,"str":{"pre":0,"str":"EqD"}}
+{"in":13,"str":{"pre":0,"str":"reflD"}}
+{"in":14,"str":{"pre":0,"str":"thm_w"}}
+{"in":15,"str":{"pre":0,"str":"target"}}
+{"in":16,"str":{"pre":0,"str":"pad1"}}
+{"in":17,"str":{"pre":0,"str":"pad2"}}
+{"il":1,"param":6}
+{"il":2,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"sort":1}
+{"ie":2,"sort":2}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
+{"const":{"name":1,"us":[]},"ie":3}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":3}}
+{"const":{"name":2,"us":[]},"ie":4}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":10,"type":2}}
+{"const":{"name":10,"us":[]},"ie":5}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":11,"type":5}}
+{"const":{"name":11,"us":[]},"ie":6}
+{"forallE":{"binderInfo":"default","body":0,"name":9,"type":5},"ie":7}
+{"forallE":{"binderInfo":"default","body":7,"name":9,"type":5},"ie":8}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":12,"type":8}}
+{"const":{"name":12,"us":[]},"ie":9}
+{"bvar":0,"ie":10}
+{"app":{"arg":10,"fn":9},"ie":11}
+{"app":{"arg":10,"fn":11},"ie":12}
+{"forallE":{"binderInfo":"default","body":12,"name":9,"type":5},"ie":13}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":13,"type":13}}
+{"const":{"name":13,"us":[]},"ie":14}
+{"const":{"name":3,"us":[]},"ie":15}
+{"forallE":{"binderInfo":"default","body":15,"name":8,"type":3},"ie":16}
+{"forallE":{"binderInfo":"default","body":1,"name":9,"type":15},"ie":17}
+{"const":{"name":4,"us":[]},"ie":18}
+{"bvar":1,"ie":19}
+{"app":{"arg":10,"fn":18},"ie":20}
+{"app":{"arg":20,"fn":19},"ie":21}
+{"forallE":{"binderInfo":"default","body":21,"name":8,"type":3},"ie":22}
+{"bvar":2,"ie":23}
+{"app":{"arg":10,"fn":23},"ie":24}
+{"forallE":{"binderInfo":"default","body":24,"name":9,"type":15},"ie":25}
+{"forallE":{"binderInfo":"default","body":25,"name":4,"type":22},"ie":26}
+{"forallE":{"binderInfo":"implicit","body":26,"name":7,"type":17},"ie":27}
+{"app":{"arg":10,"fn":19},"ie":28}
+{"ie":29,"lam":{"binderInfo":"default","body":28,"name":8,"type":3}}
+{"ie":30,"lam":{"binderInfo":"default","body":29,"name":4,"type":22}}
+{"ie":31,"lam":{"binderInfo":"default","body":30,"name":7,"type":17}}
+{"inductive":{"ctors":[{"cidx":0,"induct":3,"isUnsafe":false,"levelParams":[],"name":4,"numFields":1,"numParams":0,"type":16}],"recs":[{"all":[3],"isUnsafe":false,"k":false,"levelParams":[6],"name":5,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":0,"rules":[{"ctor":4,"nfields":1,"rhs":31}],"type":27}],"types":[{"all":[3],"ctors":[4],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":3,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+{"thm":{"all":[16],"levelParams":[],"name":16,"type":3,"value":4}}
+{"app":{"arg":4,"fn":18},"ie":32}
+{"thm":{"all":[14],"levelParams":[],"name":14,"type":15,"value":32}}
+{"thm":{"all":[17],"levelParams":[],"name":17,"type":3,"value":4}}
+{"const":{"name":14,"us":[]},"ie":33}
+{"const":{"name":5,"us":[2]},"ie":34}
+{"ie":35,"lam":{"binderInfo":"default","body":5,"name":9,"type":15}}
+{"app":{"arg":35,"fn":34},"ie":36}
+{"ie":37,"lam":{"binderInfo":"default","body":6,"name":8,"type":3}}
+{"app":{"arg":37,"fn":36},"ie":38}
+{"app":{"arg":33,"fn":38},"ie":39}
+{"app":{"arg":39,"fn":9},"ie":40}
+{"app":{"arg":6,"fn":40},"ie":41}
+{"app":{"arg":6,"fn":14},"ie":42}
+{"thm":{"all":[15],"levelParams":[],"name":15,"type":41,"value":42}}
+"#;
+
+    let ef = parse_export(e).unwrap();
+    let a = Analysis::new(&ef).unwrap();
+    let pub_names = ["T", "tt", "D", "d0", "EqD", "reflD"];
+    let leaves: Vec<EnvLeaf> = pub_names
+        .iter()
+        .map(|&s| {
+            let key = name_key_of_str(s);
+            let digest = a.unit_digest(a.find_key(&key).unwrap());
+            EnvLeaf {
+                name: s.into(),
+                key,
+                digest,
+                axioms_ok: true,
+            }
+        })
+        .collect();
+    let tree = PublicEnvTree::new(leaves).unwrap();
+    let pruned = crate::pubenv::prune_for_guest(e, &tree).unwrap();
+    let req = GuestRequest {
+        target: "target".into(),
+        axiom_whitelist: crate::canon::whitelist_of(&a, &pub_names).unwrap(),
+        public_env_root: tree.root(),
+        verifier_challenge: [0x5A; 32],
+    };
+    check_export(&req, &pruned.export, &pruned.witness).unwrap();
+
+    // Whether each segment of a cut passes; nanoda's refusals are panics.
+    let passes = |ranges: &[(usize, usize)]| -> Vec<bool> {
+        crate::pubenv::slice_pruned_export_by_ranges(&pruned.export, &tree, ranges, [7; 32], &req)
+            .unwrap()
+            .into_iter()
+            .map(|s| {
+                std::panic::catch_unwind(|| {
+                    crate::check_segment_export_binary(&s.request, &s.export_bin, s.witness_bytes)
+                })
+                .is_ok_and(|r| r.unwrap() == s.expected_statement)
+            })
+            .collect()
+    };
+    assert_eq!(passes(&[(0, 3), (3, 5)]), [true, false]);
+
+    let find = |units| {
+        let mut found = Vec::new();
+        crate::find_unfolded_private_theorems(
+            &req,
+            &encode_export(&pruned.export).unwrap(),
+            &crate::encode_witness(&pruned.witness),
+            units,
+            || (),
+            |unit, first| found.push((unit, first)),
+        )
+        .unwrap();
+        found
+    };
+    // The segment with `target` (4) may start at `thm_w` (2), and no later.
+    assert_eq!(find(3..5), [(4, 2)]);
+    assert_eq!(find(4..5), [(4, 2)]);
+    assert_eq!(find(2..5), []);
+    assert_eq!(find(1..2), []);
+    assert_eq!(passes(&[(0, 2), (2, 5)]), [true, true]);
+    assert_eq!(passes(&[(0, 1), (1, 2), (2, 5)]), [true, true, true]);
 }

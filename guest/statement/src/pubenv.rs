@@ -704,54 +704,8 @@ pub struct PreparedSegment {
     pub expected_statement: SegmentStatement,
 }
 
-/// Partition `costs` (`1` entry per private unit in topological order) into contiguous `[start, end)`
-/// slices whose individual cost sum stays within `budget` (at least 1 unit per slice).
-pub fn partition_private_units(costs: &[u64], budget: u64) -> Vec<(usize, usize)> {
-    if costs.is_empty() {
-        return Vec::new();
-    }
-    let budget = budget.max(1);
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    let mut acc = 0u64;
-    for (i, &c) in costs.iter().enumerate() {
-        let weight = c.max(1);
-        if i > start && acc.saturating_add(weight) > budget {
-            ranges.push((start, i));
-            start = i;
-            acc = weight;
-        } else {
-            acc = acc.saturating_add(weight);
-        }
-    }
-    ranges.push((start, costs.len()));
-    ranges
-}
-
-/// Partition `pruned_export_ndjson` (output of [`prune_for_guest`]) using `private_unit_costs`
-/// and `budget`, and build every segment's binary export, `PLW\x02` witness, request, and expected
-/// [`SegmentStatement`].
-pub fn plan_segments(
-    pruned_export_ndjson: &[u8],
-    tree: &PublicEnvTree,
-    private_unit_costs: &[u64],
-    budget: u64,
-    chain_salt: Digest32,
-    base_request: &GuestRequest,
-) -> Result<Vec<PreparedSegment>, Error> {
-    let ranges = partition_private_units(private_unit_costs, budget);
-    slice_pruned_export_by_ranges(
-        pruned_export_ndjson,
-        tree,
-        &ranges,
-        chain_salt,
-        base_request,
-    )
-}
-
 /// Slice `pruned_export_ndjson` along explicit private-unit index ranges `ranges` (`[start, end)`
-/// covering `0..num_private_units` contiguously). Parses the NDJSON once and emits each segment's
-/// minimal reachable sub-export without re-parsing JSON lines.
+/// covering `0..num_private_units` contiguously).
 pub fn slice_pruned_export_by_ranges(
     pruned_export_ndjson: &[u8],
     tree: &PublicEnvTree,
@@ -759,9 +713,49 @@ pub fn slice_pruned_export_by_ranges(
     chain_salt: Digest32,
     base_request: &GuestRequest,
 ) -> Result<Vec<PreparedSegment>, Error> {
-    if ranges.is_empty() {
-        return Err(Error::Policy("empty segment ranges".into()));
+    let parsed = parse_for_slicing(pruned_export_ndjson, tree, base_request)?;
+    slice_parsed_export(&parsed, ranges, chain_salt)
+}
+
+struct DeclLine {
+    line_ix: usize,
+    unit_ix: usize,
+    full_val: Value,
+    full_refs: Vec<(Tab, u64)>,
+    stub_val: Value,
+    stub_refs: Vec<(Tab, u64)>,
+}
+
+/// A pruned export (output of [`prune_for_guest`]) parsed once, for [`slice_parsed_export`] to cut
+/// along as many sets of ranges as the caller tries.
+pub struct ParsedForSlicing<'a> {
+    tree: &'a PublicEnvTree,
+    base_request: &'a GuestRequest,
+    a: Analysis,
+    is_public_unit: Vec<bool>,
+    /// The private units in export order, which is what a range indexes, and each unit's place there.
+    priv_units: Vec<usize>,
+    priv_rank: Vec<usize>,
+    target_u: usize,
+    final_statement_digest: Digest32,
+    kernel_units: Vec<usize>,
+    meta_line: &'a [u8],
+    decl_lines: Vec<DeclLine>,
+    table_recs: [Vec<Option<(usize, Vec<(Tab, u64)>, Value)>>; 3],
+}
+
+impl ParsedForSlicing<'_> {
+    /// The first declaration of a private unit. Private: for the prover's own log only.
+    pub fn private_unit_name(&self, unit: usize) -> &str {
+        &self.a.names[self.a.units[self.priv_units[unit]].0]
     }
+}
+
+pub fn parse_for_slicing<'a>(
+    pruned_export_ndjson: &'a [u8],
+    tree: &'a PublicEnvTree,
+    base_request: &'a GuestRequest,
+) -> Result<ParsedForSlicing<'a>, Error> {
     let ef = parse_export(pruned_export_ndjson)?;
     let a = Analysis::new(&ef)?;
     drop(ef);
@@ -778,22 +772,6 @@ pub fn slice_pruned_export_by_ranges(
             priv_rank[u] = priv_units.len();
             priv_units.push(u);
         }
-    }
-
-    let total_priv = priv_units.len();
-    let mut cursor = 0usize;
-    for &(s, e) in ranges {
-        if s != cursor || s >= e || e > total_priv {
-            return Err(Error::Policy(format!(
-                "invalid segment private-unit range [{s}, {e}) for {total_priv} private units"
-            )));
-        }
-        cursor = e;
-    }
-    if cursor != total_priv {
-        return Err(Error::Policy(
-            "segment ranges do not cover all private units".into(),
-        ));
     }
 
     let target_decl = a
@@ -814,15 +792,6 @@ pub fn slice_pruned_export_by_ranges(
         return Err(Error::Parse("empty export".into()));
     }
     let meta_line = lines[0];
-
-    struct DeclLine {
-        line_ix: usize,
-        unit_ix: usize,
-        full_val: Value,
-        full_refs: Vec<(Tab, u64)>,
-        stub_val: Value,
-        stub_refs: Vec<(Tab, u64)>,
-    }
 
     let mut names_map: HashMap<u64, (u64, NamePart)> = HashMap::new();
     let mut table_recs: [Vec<Option<(usize, Vec<(Tab, u64)>, Value)>>; 3] =
@@ -884,6 +853,63 @@ pub fn slice_pruned_export_by_ranges(
         .filter_map(|k| a.find_key(&name_key_of_str(k)).map(|i| a.unit_of[i]))
         .collect();
 
+    Ok(ParsedForSlicing {
+        tree,
+        base_request,
+        a,
+        is_public_unit,
+        priv_units,
+        priv_rank,
+        target_u,
+        final_statement_digest,
+        kernel_units,
+        meta_line,
+        decl_lines,
+        table_recs,
+    })
+}
+
+/// Build the segments of `ranges` (`[start, end)` private units each, covering all of them in
+/// order), each with its minimal reachable sub-export.
+pub fn slice_parsed_export(
+    parsed: &ParsedForSlicing<'_>,
+    ranges: &[(usize, usize)],
+    chain_salt: Digest32,
+) -> Result<Vec<PreparedSegment>, Error> {
+    let ParsedForSlicing {
+        tree,
+        base_request,
+        a,
+        is_public_unit,
+        priv_units,
+        priv_rank,
+        kernel_units,
+        meta_line,
+        decl_lines,
+        table_recs,
+        ..
+    } = parsed;
+    let (target_u, final_statement_digest) = (parsed.target_u, parsed.final_statement_digest);
+    let num_units = a.units.len();
+    if ranges.is_empty() {
+        return Err(Error::Policy("empty segment ranges".into()));
+    }
+    let total_priv = priv_units.len();
+    let mut cursor = 0usize;
+    for &(s, e) in ranges {
+        if s != cursor || s >= e || e > total_priv {
+            return Err(Error::Policy(format!(
+                "invalid segment private-unit range [{s}, {e}) for {total_priv} private units"
+            )));
+        }
+        cursor = e;
+    }
+    if cursor != total_priv {
+        return Err(Error::Policy(
+            "segment ranges do not cover all private units".into(),
+        ));
+    }
+
     let whitelist_digest = axiom_whitelist_digest(&base_request.axiom_whitelist);
     let c_id = checker_id();
     let chain_comm = chain_commitment(&chain_salt);
@@ -902,7 +928,7 @@ pub fn slice_pruned_export_by_ranges(
             role[u] = 3;
             u_stack.push(u);
         }
-        for &ku in &kernel_units {
+        for &ku in kernel_units {
             if role[ku] == 0 {
                 role[ku] = 1;
                 u_stack.push(ku);
@@ -996,7 +1022,7 @@ pub fn slice_pruned_export_by_ranges(
             vec![false; table_recs[2].len()],
         ];
         let mut ref_stack: Vec<(Tab, u64)> = Vec::new();
-        for dl in &decl_lines {
+        for dl in decl_lines {
             match role[dl.unit_ix] {
                 0 => {}
                 1 | 2 => ref_stack.extend_from_slice(&dl.stub_refs),
@@ -1054,7 +1080,7 @@ pub fn slice_pruned_export_by_ranges(
                 }
             }
         }
-        for dl in &decl_lines {
+        for dl in decl_lines {
             let mut cloned = match role[dl.unit_ix] {
                 0 => continue,
                 1 | 2 => dl.stub_val.clone(),

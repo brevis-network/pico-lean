@@ -14,6 +14,7 @@ mod pretty;
 mod prove;
 mod public;
 mod safety;
+mod segments;
 mod stmt;
 mod verify;
 mod vkey;
@@ -144,7 +145,8 @@ enum Cmd {
         /// program id is the same for both [default: from RAM, see the README].
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
         chunk_size_log2: Option<u8>,
-        /// Target chunk budget per COMPRESS proof segment (`0` disables automatic segmentation)
+        /// Target chunk budget per COMPRESS proof segment (`0` disables automatic segmentation).
+        /// A segment that cannot be brought under it is proved anyway, with a warning
         /// [default: 450, safely below Pico's single-proof Global LogUp limit].
         #[arg(long, value_name = "CHUNKS", default_value_t = prove::DEFAULT_SEGMENT_CHUNKS)]
         segment_chunks: u64,
@@ -219,6 +221,20 @@ enum Cmd {
         heap_limit: u64,
         #[arg(value_enum)]
         checker: Checker,
+        /// The guest heap the check of any one declaration may take; 0 for no limit.
+        #[arg(long, value_name = "BYTES", default_value_t = 0)]
+        declaration_heap: u64,
+    },
+    #[command(name = "__unfolded", hide = true)]
+    Unfolded {
+        export: PathBuf,
+        request: PathBuf,
+        witness: PathBuf,
+        /// The private units to look at: `start` up to, not including, `end`.
+        start: usize,
+        end: usize,
+        /// The guest heap the check of any one declaration may take; 0 for no limit.
+        declaration_heap: u64,
     },
 }
 
@@ -385,7 +401,24 @@ fn run(cmd: Cmd) -> ExitCode {
             witness,
             heap_limit,
             checker,
-        } => precheck::check_in_process(&export, &request, &witness, heap_limit, checker),
+            declaration_heap,
+        } => {
+            let heap = precheck::HeapLimits {
+                whole: heap_limit,
+                declaration: declaration_heap,
+            };
+            precheck::check_in_process(&export, &request, &witness, heap, checker)
+        }
+        Cmd::Unfolded {
+            export,
+            request,
+            witness,
+            start,
+            end,
+            declaration_heap,
+        } => {
+            precheck::unfolded_in_process(&export, &request, &witness, start..end, declaration_heap)
+        }
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

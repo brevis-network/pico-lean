@@ -4,7 +4,9 @@
 //! This global allocator serves them from the selected host allocator, and in the precheck child
 //! replays each one through a model of the guest's allocator (pico-sdk's `SimpleAlloc`: size
 //! lists, a large list, a bump pointer that only moves up) to find how far the guest's bump
-//! pointer would move. Past the guest's heap the child stops at once, as the guest would.
+//! pointer would move. Past the guest's heap the child stops at once, as the guest would. When the
+//! whole development may be larger than one guest (it is then cut into segments), only the check of
+//! a single declaration is held to that heap: a declaration cannot be cut.
 //! Everywhere else the model is off, and costs one relaxed load per request.
 
 #[cfg(not(feature = "jemalloc"))]
@@ -90,6 +92,12 @@ struct Model {
     last: usize,
     last_end: u64,
     bytes: u64,
+    /// Bytes in the blocks held now, by the guest's block sizes.
+    live: u64,
+    /// `live` when the check of the current declaration began, once one has.
+    unit_base: Option<u64>,
+    /// The most that check may hold on top of `unit_base`; 0 means no limit.
+    unit_limit: u64,
 }
 
 impl Model {
@@ -104,6 +112,60 @@ impl Model {
             last: 0,
             last_end: 0,
             bytes: 0,
+            live: 0,
+            unit_base: None,
+            unit_limit: 0,
+        }
+    }
+
+    /// Whether the declaration being checked still fits a guest that holds nothing else. What it
+    /// holds now is held in every segment that checks it, so past the limit no cut can help.
+    fn unit_fits(&self) -> bool {
+        match self.unit_base {
+            Some(base) if self.unit_limit != 0 => self.live.saturating_sub(base) <= self.unit_limit,
+            _ => true,
+        }
+    }
+
+    /// A request the host has served: count it, then say whether the guest could serve it too.
+    fn on_alloc(&mut self, size: usize, align: usize, host: usize) -> bool {
+        self.bytes += size as u64;
+        if !self.on {
+            return true;
+        }
+        self.live += block_size(size) as u64;
+        self.unit_fits() && self.alloc(size, align, host)
+    }
+
+    fn on_dealloc(&mut self, size: usize, host: usize) {
+        if self.on {
+            self.live = self.live.saturating_sub(block_size(size) as u64);
+            self.dealloc(size, host);
+        }
+    }
+
+    fn on_realloc(
+        &mut self,
+        old: usize,
+        old_host: usize,
+        new: usize,
+        align: usize,
+        new_host: usize,
+    ) -> bool {
+        self.bytes += new as u64;
+        if !self.on {
+            return true;
+        }
+        self.live = (self.live + block_size(new) as u64).saturating_sub(block_size(old) as u64);
+        self.unit_fits() && self.realloc(old, old_host, new, align, new_host)
+    }
+
+    /// The limit that stopped the model: the declaration's, or the whole heap's.
+    fn exceeded(&self) -> u64 {
+        if self.unit_fits() {
+            self.limit
+        } else {
+            self.unit_limit
         }
     }
 
@@ -298,10 +360,9 @@ unsafe impl GlobalAlloc for GuestHeapModel {
         let p = HostAllocator.alloc(layout);
         if ON.load(Ordering::Relaxed) && !p.is_null() {
             let (ok, limit) = with_model(|m| {
-                m.bytes += layout.size() as u64;
                 (
-                    !m.on || m.alloc(layout.size(), layout.align(), p as usize),
-                    m.limit,
+                    m.on_alloc(layout.size(), layout.align(), p as usize),
+                    m.exceeded(),
                 )
             });
             if !ok {
@@ -316,10 +377,9 @@ unsafe impl GlobalAlloc for GuestHeapModel {
         let p = HostAllocator.alloc_zeroed(layout);
         if ON.load(Ordering::Relaxed) && !p.is_null() {
             let (ok, limit) = with_model(|m| {
-                m.bytes += layout.size() as u64;
                 (
-                    !m.on || m.alloc(layout.size(), layout.align(), p as usize),
-                    m.limit,
+                    m.on_alloc(layout.size(), layout.align(), p as usize),
+                    m.exceeded(),
                 )
             });
             if !ok {
@@ -332,11 +392,7 @@ unsafe impl GlobalAlloc for GuestHeapModel {
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         if ON.load(Ordering::Relaxed) {
-            with_model(|m| {
-                if m.on {
-                    m.dealloc(layout.size(), p as usize);
-                }
-            });
+            with_model(|m| m.on_dealloc(layout.size(), p as usize));
         }
         HostAllocator.dealloc(p, layout)
     }
@@ -346,17 +402,15 @@ unsafe impl GlobalAlloc for GuestHeapModel {
         let q = HostAllocator.realloc(p, layout, new_size);
         if ON.load(Ordering::Relaxed) && !q.is_null() {
             let (ok, limit) = with_model(|m| {
-                m.bytes += new_size as u64;
                 (
-                    !m.on
-                        || m.realloc(
-                            layout.size(),
-                            p as usize,
-                            new_size,
-                            layout.align(),
-                            q as usize,
-                        ),
-                    m.limit,
+                    m.on_realloc(
+                        layout.size(),
+                        p as usize,
+                        new_size,
+                        layout.align(),
+                        q as usize,
+                    ),
+                    m.exceeded(),
                 )
             });
             if !ok {
@@ -367,11 +421,13 @@ unsafe impl GlobalAlloc for GuestHeapModel {
     }
 }
 
-/// Start the model with a guest heap of `limit` bytes (0: no limit). Call once, in the child.
-pub fn start(limit: u64) {
+/// Start the model with a guest heap of `limit` bytes, and `unit_limit` bytes for the check of any
+/// one declaration (0: no limit). Call once, in the child.
+pub fn start(limit: u64, unit_limit: u64) {
     with_model(|m| {
         m.on = true;
         m.limit = limit;
+        m.unit_limit = unit_limit;
     });
     ON.store(true, Ordering::Relaxed);
 }
@@ -388,9 +444,13 @@ pub fn stop() -> Stats {
     })
 }
 
-/// Cumulative bytes requested so far while the model is active (does not allocate).
-pub fn current_bytes() -> u64 {
-    with_model(|m| m.bytes)
+/// Marks the start (or the end) of one declaration's check, and returns the bytes requested so far
+/// (does not allocate).
+pub fn mark_unit() -> u64 {
+    with_model(|m| {
+        m.unit_base = Some(m.live);
+        m.bytes
+    })
 }
 
 /// The guest's heap size for `elf`: from the end of its image (`_heap_start`, right after
@@ -489,6 +549,28 @@ mod tests {
         // Full: 8 bytes come out of the free 2 KiB block.
         assert!(m.alloc(8, 8, 4));
         assert_eq!(m.bump, 4096);
+    }
+
+    #[test]
+    fn one_declaration_is_held_to_its_own_limit() {
+        let mut m = Model::new();
+        m.on = true;
+        m.unit_limit = 4096;
+        // Before the first declaration there is nothing to hold to the limit.
+        assert!(m.on_alloc(1 << 20, 8, 1));
+        m.unit_base = Some(m.live);
+        assert!(m.on_alloc(4096, 8, 2));
+        // Freed and shrunk blocks do not count, and what was there before does not either.
+        m.on_dealloc(4096, 2);
+        assert!(m.on_alloc(2048, 8, 3));
+        assert!(m.on_realloc(2048, 3, 1024, 8, 3));
+        assert!(m.on_alloc(3072, 8, 4));
+        assert!(!m.on_alloc(8, 8, 5));
+        assert_eq!(m.exceeded(), 4096);
+        // The next declaration starts from what is held by then.
+        m.unit_base = Some(m.live);
+        assert!(m.on_alloc(4096, 8, 6));
+        assert!(!m.on_realloc(4096, 6, 8192, 8, 6));
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub use checker::{
 #[cfg(feature = "host")]
 pub use checker::{
     build_witness, check_any_parsed_export_raw_witness_profiled, check_export,
-    check_segment_export,
+    check_segment_export, find_unfolded_private_theorems,
 };
 pub use merkle::{EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof, PublicEnvTree};
 pub use priv_env::{
@@ -48,7 +48,7 @@ pub const SEGMENT_FORMAT_VERSION: u32 = 2;
 pub const NANODA_COMMIT: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
 pub const NANODA_PATCH: &str =
     "pub-inductive-fields-v1+binary-export-v2+block-types-are-not-containers-v1+iterative-compact-dag-v1";
-pub const GUEST_VERSION: &str = "pico-lean-guest 0.3.0";
+pub const GUEST_VERSION: &str = "pico-lean-guest 0.3.1";
 
 /// The axioms admitted by default; `sorryAx` is never admitted, whatever the whitelist says.
 pub const DEFAULT_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];

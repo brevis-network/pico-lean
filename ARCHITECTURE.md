@@ -332,6 +332,18 @@ Global LogUp real-row bound) or the single-guest `1.86 GiB` heap under `--checke
 slices the private units in topological order using per-unit allocation costs measured during the
 native precheck.
 
+That is a first cut. Every segment then gets a native check of its own, on the exact input of its
+guest, and `segments.rs` cuts again until all of them pass:
+
+- A segment over the budget, or over the guest's heap, is cut further. Each part reads the closure
+  it shares with the others again, so parts are not made so small that they mostly repeat it: what
+  cannot be brought under the budget is proved anyway, first, with a warning.
+- A segment can be refused although the uncut proof passes: earlier private theorems are axioms in
+  it (below), and nanoda now and then has to unfold the proof of one, as in a recursion that reduces
+  through its termination proof. `find_unfolded_private_theorems` finds which theorem, and the two
+  units go in one segment.
+- A proof that no cut makes shorter is proved whole.
+
 Segments chain a **salted compacted 256-bit Sparse Merkle Tree** (`priv_env::PrivEnvTree`) under a
 fresh 32-byte OS-random `chain_salt` (kept in `private/`, committed publicly only via
 `chain_commitment = SHA256("pico-lean/chain-salt/v1\0" ‖ chain_salt)`):
@@ -383,6 +395,8 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | `public/proof.data` | Groth16 | the gnark proof |
 | `public/statement.json` | both | informational JSON; never read by `verify` |
 | `private/*` | both | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700) |
+| `private/segments/<NNNN>/` | segmented COMPRESS | a segment's guest input and logs, and its proof as soon as it is made |
+| `private/segments/plan.json` | segmented COMPRESS | the cut and its salt, until the last segment is proved: a later `prove` with the same inputs (guest, exports, statement, budget) goes on from there |
 
 ## What is public, what is private
 
@@ -580,6 +594,7 @@ recorded one.
 |---|---|
 | `pico-lean/src/main.rs` | CLI parsing, subcommand dispatch, exit codes, printing |
 | `pico-lean/src/prove.rs` | the `prove` pipeline, prover settings (concurrency, chunk size, threads, workers) and their memory model, cost estimate |
+| `pico-lean/src/segments.rs` | where a private development is cut into segments, and the plan an interrupted `prove` goes on from |
 | `pico-lean/src/verify.rs` | the `verify` pipeline, `Failure` and its exit codes, byte comparison (`judge`) |
 | `pico-lean/src/public.rs` | the public environment and its cache, Challenge export, `expected_statement` |
 | `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lean --deps`, `leanexport` |

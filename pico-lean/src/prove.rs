@@ -11,7 +11,7 @@ use crate::{
     groth16, heapsim,
     layout::{self, Layout},
     lean::{self, Toolchain},
-    precheck, public, safety,
+    precheck, public, safety, segments,
     stmt::{self, GuestRequest, PublicStatement},
     vkey::{statement_json, vkey_of_bundle},
 };
@@ -308,26 +308,62 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             wrap.is_some(),
         );
     } else {
-        eprintln!("native precheck (nanoda, same checker as the guest)");
         let heap = heapsim::guest_heap_bytes(&elf)?;
         let expected_ref = expected.as_ref().context("no expected statement")?;
-        let timeout = std::time::Duration::from_secs(a.precheck_timeout.get());
-        // Profile with `heap_limit = 0` so developments larger than one guest's 1.86 GiB heap
-        // profile cleanly on the host and slice into bounded segments instead of aborting early.
-        let prof = precheck::run_bytes(
-            precheck::Input {
-                export: &guest_bin_path,
-                request: &request_path,
-                witness: &witness_path,
-            },
+        let segmented = Segmented {
+            a: &a,
+            out: &out,
+            elf: &elf,
+            heap,
+            mem_gib,
+            chunk_log2,
+            expected: expected_ref,
+            request: &request,
+            dir: out.private(if a.execute_only {
+                layout::DRY_RUN_SEGMENTS_DIR
+            } else {
+                layout::SEGMENTS_DIR
+            }),
+        };
+        // A segment's proof stays valid for these inputs, whichever run made it.
+        let inputs = segments::inputs_digest(&[
+            &elf,
+            &elements[1],
+            &elements[2],
+            &elements[3],
             &expected_ref.encode(),
-            0,
+            &a.segment_chunks.to_le_bytes(),
+            &[chunk_log2],
+        ]);
+        if !a.execute_only && wrap.is_none() {
+            if let Some(plan) = unfinished_plan(&segmented, &inputs, &guest_export, &tree) {
+                return run_segmented(&segmented, &plan);
+            }
+        }
+
+        eprintln!("native precheck (nanoda, same checker as the guest)");
+        let whole = precheck::Input {
+            export: &guest_bin_path,
+            request: &request_path,
+            witness: &witness_path,
+        };
+        // A development larger than one guest's heap can still be cut into segments, so only a
+        // single declaration is held to that heap here; each segment is checked against it later.
+        let limits = precheck::HeapLimits {
+            whole: 0,
+            declaration: if a.ignore_heap_estimate { 0 } else { heap },
+        };
+        let log = out.private("precheck.log");
+        let prof = precheck::run_bytes(
+            whole,
+            &expected_ref.encode(),
+            limits,
             a.checker,
-            &out.private("precheck.log"),
-            timeout,
-        )?;
-        let seg_cycles = segment_predicted_cycles(&prof.estimate, elements[2].len() as u64);
-        let seg_est_chunks = seg_cycles.div_ceil(cycles_per_chunk(chunk_log2)).max(1);
+            &log,
+            std::time::Duration::from_secs(a.precheck_timeout.get()),
+        )?
+        .passed(limits, &log)?;
+        let seg_est_chunks = segment_chunks(&prof.estimate, elements[2].len() as u64, chunk_log2);
         let over_heap = !a.ignore_heap_estimate && prof.estimate.heap_peak > heap;
         let needs_split = seg_est_chunks > a.segment_chunks || over_heap;
 
@@ -338,19 +374,23 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                  chunk(s) exceeds --segment-chunks {}); pass --segment-chunks 0 to attempt a single proof",
                 a.segment_chunks
             );
-            return run_segmented(
-                &a,
-                &out,
-                &elf,
-                heap,
-                mem_gib,
-                chunk_log2,
-                &guest_export,
-                &tree,
-                &request,
-                expected_ref,
+            if let Some(plan) = plan_segmented(
+                &segmented,
+                whole,
                 &prof,
                 seg_est_chunks,
+                over_heap,
+                &guest_export,
+                &tree,
+            )? {
+                if !a.execute_only {
+                    segments::save_plan(&segmented.dir, &inputs, &plan)?;
+                }
+                return run_segmented(&segmented, &plan);
+            }
+            eprintln!(
+                "cutting this proof does not make it shorter; see {} (private)",
+                segmented.dir.join("plan.log").display()
             );
         }
         if over_heap {
@@ -359,6 +399,14 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                  guest's {:.2} GiB under the guest's allocator. Nothing was proved; pass \
                  --ignore-heap-estimate to run the guest anyway",
                 heap as f64 / (1u64 << 30) as f64
+            );
+        }
+        if seg_est_chunks > a.segment_chunks {
+            eprintln!(
+                "WARNING: one proof for all of it may take more than the {} chunk(s) of \
+                 --segment-chunks. Pico refuses a proof with too many chunks, and finds out only \
+                 while proving",
+                a.segment_chunks
             );
         }
         report_estimate(
@@ -590,23 +638,71 @@ fn segment_predicted_cycles(e: &precheck::Estimate, export_bytes: u64) -> u64 {
         as u64
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_segmented(
-    a: &ProveArgs,
-    out: &Layout,
-    elf: &[u8],
+/// The chunks a segment is sized by.
+fn segment_chunks(e: &precheck::Estimate, export_bytes: u64, chunk_log2: u8) -> u64 {
+    segment_predicted_cycles(e, export_bytes)
+        .div_ceil(cycles_per_chunk(chunk_log2))
+        .max(1)
+}
+
+/// A proof that is, or may be, made in segments.
+struct Segmented<'a> {
+    a: &'a ProveArgs,
+    out: &'a Layout,
+    elf: &'a [u8],
     heap: u64,
     mem_gib: u64,
     chunk_log2: u8,
+    expected: &'a PublicStatement,
+    request: &'a GuestRequest,
+    /// The segments' private directory.
+    dir: PathBuf,
+}
+
+/// The plan of a run with these inputs that did not finish, if there is one. Its segments passed
+/// their checks then, and are cut the same way again.
+fn unfinished_plan(
+    s: &Segmented<'_>,
+    inputs: &str,
     guest_export: &[u8],
     tree: &stmt::PublicEnvTree,
-    base_request: &GuestRequest,
-    expected: &PublicStatement,
+) -> Option<segments::Plan> {
+    let (chain_salt, ranges, estimates) = segments::load_plan(&s.dir, inputs)?;
+    // A plan this version cannot cut is no use: the run then starts over.
+    let segments = stmt::pubenv::slice_pruned_export_by_ranges(
+        guest_export,
+        tree,
+        &ranges,
+        chain_salt,
+        s.request,
+    )
+    .ok()?;
+    eprintln!(
+        "going on with an unfinished run of this proof: {} of {} segment(s) are proved, in {}",
+        segments::proved(&s.dir, segments.len()),
+        segments.len(),
+        s.dir.display()
+    );
+    Some(segments::Plan {
+        chain_salt,
+        ranges,
+        segments,
+        estimates,
+    })
+}
+
+/// Cut the proof into segments, each of which passes its own native check. `None` if it is better
+/// left whole.
+fn plan_segmented(
+    s: &Segmented<'_>,
+    whole: precheck::Input<'_>,
     prof: &precheck::ProfiledEstimate,
     seg_est_chunks: u64,
-) -> Result<()> {
-    use rayon::prelude::*;
-
+    over_heap: bool,
+    guest_export: &[u8],
+    tree: &stmt::PublicEnvTree,
+) -> Result<Option<segments::Plan>> {
+    let (a, chunk_log2) = (s.a, s.chunk_log2);
     let k_min = (seg_est_chunks.div_ceil(a.segment_chunks.max(1)) as usize)
         .max(2)
         .min(prof.private_unit_bytes.len());
@@ -622,92 +718,60 @@ fn run_segmented(
     let mut chain_salt = [0u8; 32];
     getrandom::getrandom(&mut chain_salt).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
 
-    let segments = stmt::pubenv::plan_segments(
-        guest_export,
-        tree,
-        &prof.private_unit_bytes,
-        alloc_budget,
-        chain_salt,
-        base_request,
-    )
-    .map_err(|e| {
-        private_error(
-            "cannot slice the private export into segments",
-            e,
-            &out.private("segment-plan.log"),
-        )
-    })?;
+    let stale = segments::proved(&s.dir, crate::verify::MAX_SEGMENTS);
+    if stale > 0 {
+        eprintln!(
+            "dropping {stale} proved segment(s) of an unfinished run with other inputs from {}",
+            s.dir.display()
+        );
+    }
+    segments::clear_dir(&s.dir)?;
+    let parsed = segments::parse(guest_export, tree, s.request, &s.dir)?;
+    eprintln!("cutting the proof into segments, and checking each natively");
+    segments::Planner {
+        parsed: &parsed,
+        whole,
+        unit_bytes: &prof.private_unit_bytes,
+        budget: a.segment_chunks,
+        whole_chunks: (!over_heap).then_some(seg_est_chunks),
+        chunks: &|e, export_bytes| segment_chunks(e, export_bytes, chunk_log2),
+        heap: if a.ignore_heap_estimate { 0 } else { s.heap },
+        timeout: std::time::Duration::from_secs(a.precheck_timeout.get()),
+        dir: &s.dir,
+    }
+    .plan(alloc_budget, chain_salt)
+}
+
+/// Execute or prove the segments of `plan`.
+fn run_segmented(s: &Segmented<'_>, plan: &segments::Plan) -> Result<()> {
+    let &Segmented {
+        a,
+        out,
+        elf,
+        heap,
+        mem_gib,
+        chunk_log2,
+        expected,
+        request: base_request,
+        dir: ref priv_segs_root,
+    } = s;
+    let segments = &plan.segments;
     let num_segs = segments.len();
-    ensure!(
-        (1..=crate::verify::MAX_SEGMENTS).contains(&num_segs),
-        "segmented plan produced {num_segs} segment(s), outside 1..={}",
-        crate::verify::MAX_SEGMENTS
-    );
-
-    let priv_segs_root = out.private(layout::SEGMENTS_DIR);
-    std::fs::create_dir_all(&priv_segs_root)?;
-    let timeout = std::time::Duration::from_secs(a.precheck_timeout.get());
-    let seg_heap_limit = if a.ignore_heap_estimate { 0 } else { heap };
-
-    let seg_estimates: Vec<precheck::Estimate> = segments
-        .par_iter()
-        .enumerate()
-        .map(|(idx, seg)| -> Result<precheck::Estimate> {
-            let dir = priv_segs_root.join(format!("{idx:04}"));
-            std::fs::create_dir_all(&dir)?;
-            let req_path = dir.join("request.bin");
-            let exp_path = dir.join("guest-export.bin");
-            let wit_path = dir.join("witness.bin");
-            let log_path = dir.join("precheck.log");
-            std::fs::write(&req_path, &seg.request_bytes)?;
-            std::fs::write(&exp_path, &seg.export_bin)?;
-            std::fs::write(&wit_path, &seg.witness_bytes)?;
-            let res = precheck::run_bytes(
-                precheck::Input {
-                    export: &exp_path,
-                    request: &req_path,
-                    witness: &wit_path,
-                },
-                &seg.expected_statement.encode(),
-                seg_heap_limit,
-                Checker::Nanoda,
-                &log_path,
-                timeout,
-            )
-            .with_context(|| format!("segment {idx:04}"))?;
-            Ok(res.estimate)
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let max_heap = seg_estimates
+    let max_heap = plan
+        .estimates
         .iter()
         .map(|e| e.heap_peak)
         .max()
         .unwrap_or(0);
-    let total_cycles_est: u64 = seg_estimates
-        .iter()
-        .zip(&segments)
-        .map(|(e, seg)| segment_predicted_cycles(e, seg.export_bin.len() as u64))
+    let export_bytes = |i: usize| segments[i].export_bin.len() as u64;
+    let total_cycles_est: u64 = (0..num_segs)
+        .map(|i| segment_predicted_cycles(&plan.estimates[i], export_bytes(i)))
         .sum();
-    let total_chunks_est: u64 = seg_estimates
-        .iter()
-        .zip(&segments)
-        .map(|(e, seg)| {
-            segment_predicted_cycles(e, seg.export_bin.len() as u64)
-                .div_ceil(cycles_per_chunk(chunk_log2))
-                .max(1)
-        })
-        .sum();
-    let max_chunks_est: u64 = seg_estimates
-        .iter()
-        .zip(&segments)
-        .map(|(e, seg)| {
-            segment_predicted_cycles(e, seg.export_bin.len() as u64)
-                .div_ceil(cycles_per_chunk(chunk_log2))
-                .max(1)
-        })
-        .max()
-        .unwrap_or(1);
+    let chunks_est: Vec<u64> = (0..num_segs)
+        .map(|i| segment_chunks(&plan.estimates[i], export_bytes(i), chunk_log2))
+        .collect();
+    let total_chunks_est: u64 = chunks_est.iter().sum();
+    let max_chunks_est = chunks_est.iter().max().copied().unwrap_or(1);
 
     eprintln!(
         "segmented plan: {num_segs} segment(s); max segment guest heap {} of {} MiB; about {} cycles, \
@@ -716,6 +780,21 @@ fn run_segmented(
         heap >> 20,
         millions(total_cycles_est),
     );
+    let over_budget = |i: usize| chunks_est[i] > a.segment_chunks;
+    let over: Vec<String> = (0..num_segs)
+        .filter(|&i| over_budget(i))
+        .map(|i| format!("{} (about {})", i + 1, chunks_est[i]))
+        .collect();
+    if !over.is_empty() {
+        eprintln!(
+            "WARNING: {} segment(s) stay over --segment-chunks {}, because they cannot be cut or \
+             mostly repeat what they share with the others: {}. Pico refuses a segment with too many \
+             chunks, and finds out only while proving, so these are proved first",
+            over.len(),
+            a.segment_chunks,
+            over.join(", ")
+        );
+    }
     if !a.execute_only {
         eprintln!(
             "estimate: proving {num_segs} segment(s) takes roughly {} on one GPU",
@@ -820,55 +899,57 @@ fn run_segmented(
     let mut prover = builder.build().map_err(build_error)?;
     let vk_bundle = prover.vk_bundle()?;
     let vkey = vkey_of_bundle(&vk_bundle)?;
-    let mut committed_vec = Vec::with_capacity(num_segs);
-    let mut staged_outputs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(num_segs);
+    let committed_vec: Vec<Vec<u8>> = segments
+        .iter()
+        .map(|seg| seg.expected_statement.encode())
+        .collect();
+    crate::verify::judge_segment_chain(expected, &committed_vec)
+        .map_err(|e| anyhow::anyhow!("the planned segment chain does not verify: {e}"))?;
 
-    for (idx, seg) in segments.iter().enumerate() {
-        let mut seg_salt = [0u8; 32];
-        getrandom::getrandom(&mut seg_salt).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
-        let mut stdin = Stdin::new();
-        stdin.write_bytes(&seg_salt);
-        stdin.write_bytes(&seg.request_bytes);
-        stdin.write_bytes(&seg.export_bin);
-        stdin.write_bytes(&seg.witness_bytes);
-
+    // Segments are proved on their own, so those that may fail go first. Each proof is kept in
+    // private/ as soon as it is made: a run that stops here goes on from there.
+    let proof_path = |idx: usize| segments::segment_dir(priv_segs_root, idx).join(layout::PROOF);
+    let mut order: Vec<usize> = (0..num_segs).collect();
+    order.sort_by_key(|&idx| !over_budget(idx));
+    for idx in order {
+        let (seg, committed) = (&segments[idx], &committed_vec[idx]);
+        // An earlier run's proof is used only if it verifies.
+        let kept = std::fs::read(proof_path(idx)).is_ok_and(|envelope| {
+            pico_verifier::verify_compress(&vk_bundle, &envelope, committed).is_ok()
+        });
+        if kept {
+            eprintln!("segment {}/{num_segs} is already proved", idx + 1);
+            continue;
+        }
         let log = priv_segs_root.join(format!("{idx:04}/prove.log"));
         eprintln!(
             "proving segment {}/{num_segs}; guest output goes to {}",
             idx + 1,
             log.display()
         );
-        let proof = {
-            let _quiet = safety::Redirect::to_file(&log)?;
-            prover.prove_to(stdin, Phase::Compress)
-        }
-        .map_err(|e| guest_failed(e, &log))?;
-        if let Some(n) = proof.chunk_count() {
-            eprintln!("proved segment {}/{num_segs}: {n} chunk proof(s)", idx + 1);
-        }
-        let committed = proof.committed();
-        ensure!(
-            committed.as_bytes() == seg.expected_statement.encode(),
-            "segment {idx:04} committed unexpected bytes; no public files written"
-        );
-        let (envelope, _) = proof.export_compress_v5()?;
-        pico_verifier::verify_compress(&vk_bundle, &envelope, committed.as_bytes())
-            .map_err(|e| anyhow::anyhow!("fresh segment {idx:04} proof does not verify: {e}"))?;
-        committed_vec.push(committed.as_bytes().to_vec());
-        staged_outputs.push((envelope, committed.as_bytes().to_vec()));
+        let (envelope, chunks) = prove_segment(&mut prover, &vk_bundle, seg, committed, &log)
+            .with_context(|| {
+                format!(
+                    "segment {}/{num_segs} (the {} proved so far are kept in {}, and the same \
+                     command goes on from there)",
+                    idx + 1,
+                    segments::proved(priv_segs_root, num_segs),
+                    priv_segs_root.display()
+                )
+            })?;
+        segments::write_whole(&proof_path(idx), &envelope)?;
+        eprintln!("proved segment {}/{num_segs}{chunks}", idx + 1);
     }
 
-    crate::verify::judge_segment_chain(expected, &committed_vec)
-        .map_err(|e| anyhow::anyhow!("fresh segment chain failed self-verification: {e}"))?;
-
-    for (idx, (envelope, committed_bytes)) in staged_outputs.into_iter().enumerate() {
-        let pub_seg_dir = pub_segs_root.join(format!("{idx:04}"));
+    for (idx, committed) in committed_vec.iter().enumerate() {
+        let pub_seg_dir = segments::segment_dir(&pub_segs_root, idx);
         std::fs::create_dir_all(&pub_seg_dir)?;
-        std::fs::write(pub_seg_dir.join(layout::PROOF), envelope)?;
-        std::fs::write(pub_seg_dir.join(layout::COMMITTED), committed_bytes)?;
+        std::fs::copy(proof_path(idx), pub_seg_dir.join(layout::PROOF))?;
+        std::fs::write(pub_seg_dir.join(layout::COMMITTED), committed)?;
     }
     std::fs::write(out.public(layout::BUNDLE), &vk_bundle)?;
     write_segmented_statement_json(out, expected, Some(&vkey), num_segs)?;
+    segments::forget_plan(priv_segs_root)?;
     println!("proved `{}` ({num_segs} segments)", a.theorem);
     println!("vkey: {vkey}");
     println!(
@@ -881,6 +962,40 @@ fn run_segmented(
         out.private.display()
     );
     Ok(())
+}
+
+/// One segment's COMPRESS proof, checked as a verifier will check it, and `: N chunk proof(s)` when
+/// the prover counts them.
+fn prove_segment(
+    prover: &mut Prover,
+    vk_bundle: &[u8],
+    seg: &stmt::pubenv::PreparedSegment,
+    committed: &[u8],
+    log: &Path,
+) -> Result<(Vec<u8>, String)> {
+    let mut seg_salt = [0u8; 32];
+    getrandom::getrandom(&mut seg_salt).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
+    let mut stdin = Stdin::new();
+    stdin.write_bytes(&seg_salt);
+    stdin.write_bytes(&seg.request_bytes);
+    stdin.write_bytes(&seg.export_bin);
+    stdin.write_bytes(&seg.witness_bytes);
+    let proof = {
+        let _quiet = safety::Redirect::to_file(log)?;
+        prover.prove_to(stdin, Phase::Compress)
+    }
+    .map_err(|e| guest_failed(e, log))?;
+    ensure!(
+        proof.committed().as_bytes() == committed,
+        "the guest committed unexpected bytes"
+    );
+    let (envelope, _) = proof.export_compress_v5()?;
+    pico_verifier::verify_compress(vk_bundle, &envelope, committed)
+        .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
+    let chunks = proof
+        .chunk_count()
+        .map_or(String::new(), |n| format!(": {n} chunk proof(s)"));
+    Ok((envelope, chunks))
 }
 
 fn write_segmented_statement_json(
@@ -921,7 +1036,7 @@ fn read_export(path: &Path) -> Result<Vec<u8>> {
 
 /// An error whose text can name private declarations or quote private source: the details go to
 /// `log` only, and the returned error carries just `what` and the path.
-fn private_error(what: &str, e: impl std::fmt::Display, log: &Path) -> anyhow::Error {
+pub fn private_error(what: &str, e: impl std::fmt::Display, log: &Path) -> anyhow::Error {
     match std::fs::write(log, format!("{e:#}\n")) {
         Ok(()) => anyhow::anyhow!("{what}; details in {} (private)", log.display()),
         Err(w) => anyhow::anyhow!(

@@ -476,6 +476,55 @@ fn refuse_contradictory_arguments(checker: Checker, committed: &[u8]) -> Result<
     }
 }
 
+/// The segment directories, which must be `0000`, `0001`, … without a gap. The prover chose the
+/// names: they are escaped wherever they are printed.
+fn segment_names(segments_dir: &Path) -> Result<Vec<String>, Failure> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(segments_dir)
+        .with_context(|| format!("cannot read `{}`", segments_dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading `{}`", segments_dir.display()))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 entry in `{}`", segments_dir.display()))?;
+        let ft = entry
+            .file_type()
+            .with_context(|| format!("`{}` in `{}`", printable(&name), segments_dir.display()))?;
+        if !ft.is_dir() {
+            // What a Mac leaves behind (`.DS_Store`, `._0000`); nothing reads it.
+            if name.starts_with('.') {
+                continue;
+            }
+            return Err(Failure::Input(anyhow::anyhow!(
+                "unexpected non-directory `{}` inside `{}`",
+                printable(&name),
+                segments_dir.display()
+            )));
+        }
+        names.push(name);
+    }
+    names.sort();
+    if names.is_empty() || names.len() > MAX_SEGMENTS {
+        return Err(Failure::Input(anyhow::anyhow!(
+            "`{}` holds {} segment(s); expected 1..={MAX_SEGMENTS}",
+            segments_dir.display(),
+            names.len()
+        )));
+    }
+    for (idx, name) in names.iter().enumerate() {
+        let want = format!("{idx:04}");
+        if name != &want {
+            return Err(Failure::Input(anyhow::anyhow!(
+                "expected segment directory `{want}` in `{}`, found `{}`",
+                segments_dir.display(),
+                printable(name)
+            )));
+        }
+    }
+    Ok(names)
+}
+
 fn read_and_verify_segments(
     public_dir: &Path,
     segments_dir: &Path,
@@ -499,49 +548,14 @@ fn read_and_verify_segments(
         });
     }
 
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(segments_dir)
-        .with_context(|| format!("cannot read `{}`", segments_dir.display()))?
-    {
-        let entry = entry.with_context(|| format!("reading `{}`", segments_dir.display()))?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("non-UTF-8 entry in `{}`", segments_dir.display()))?;
-        let ft = entry
-            .file_type()
-            .with_context(|| format!("`{}`", entry.path().display()))?;
-        if !ft.is_dir() {
-            return Err(Failure::Input(anyhow::anyhow!(
-                "unexpected non-directory `{}` inside `{}`",
-                name,
-                segments_dir.display()
-            )));
-        }
-        names.push(name);
-    }
-    names.sort();
-    if names.is_empty() || names.len() > MAX_SEGMENTS {
-        return Err(Failure::Input(anyhow::anyhow!(
-            "`{}` holds {} segment(s); expected 1..={MAX_SEGMENTS}",
-            segments_dir.display(),
-            names.len()
-        )));
-    }
+    let names = segment_names(segments_dir)?;
     let mut committeds = Vec::with_capacity(names.len());
-    for (idx, name) in names.iter().enumerate() {
-        let want = format!("{idx:04}");
-        if name != &want {
-            return Err(Failure::Input(anyhow::anyhow!(
-                "expected segment directory `{want}` in `{}`, found `{name}`",
-                segments_dir.display()
-            )));
-        }
+    for name in &names {
         let seg_dir = segments_dir.join(name);
         let proof = read(&seg_dir, layout::PROOF)?;
         let committed = read(&seg_dir, layout::COMMITTED)?;
         pico_verifier::verify_compress(&bundle, &proof, &committed)
-            .map_err(|e| Failure::ProofRejected(format!("segment {want}: {e}")))?;
+            .map_err(|e| Failure::ProofRejected(format!("segment {name}: {e}")))?;
         committeds.push(committed);
     }
     Ok(committeds)
@@ -734,6 +748,40 @@ mod tests {
         assert!(read(d.path(), "fifo").is_err());
         std::fs::write(d.path().join("ok"), b"x").unwrap();
         assert_eq!(read(d.path(), "ok").unwrap(), b"x");
+    }
+
+    #[test]
+    fn segment_names_cannot_write_to_the_terminal() {
+        let d = tempfile::tempdir().unwrap();
+        let forged = "x\r\u{1b}[2KVERIFIED: `Foo.t` has a proof\n";
+        let refused = |make: &dyn Fn(&Path)| {
+            let dir = tempfile::tempdir_in(d.path()).unwrap();
+            std::fs::create_dir(dir.path().join("0000")).unwrap();
+            make(dir.path());
+            let e = segment_names(dir.path()).unwrap_err();
+            assert_eq!(e.exit_code(), 1);
+            let shown = e.to_string();
+            assert!(!shown.contains(char::is_control), "{shown:?}");
+            shown
+        };
+        let shown = refused(&|dir| std::fs::write(dir.join(forged), b"").unwrap());
+        assert!(shown.contains(r"unexpected non-directory `x\r\u{1b}[2KVERIFIED"));
+        let shown = refused(&|dir| std::fs::create_dir(dir.join(forged)).unwrap());
+        assert!(shown.contains(r"found `x\r\u{1b}[2KVERIFIED"));
+        refused(&|dir| std::fs::create_dir(dir.join("0002")).unwrap());
+    }
+
+    #[test]
+    fn files_a_mac_leaves_among_the_segments_are_ignored() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["0001", "0000"] {
+            std::fs::create_dir(d.path().join(name)).unwrap();
+        }
+        std::fs::write(d.path().join(".DS_Store"), b"").unwrap();
+        std::fs::write(d.path().join("._0000"), b"").unwrap();
+        assert_eq!(segment_names(d.path()).unwrap(), ["0000", "0001"]);
+        std::fs::write(d.path().join("note.txt"), b"").unwrap();
+        assert!(segment_names(d.path()).is_err());
     }
 
     /// The digest `examples/regen-proofs.sh` records in `examples/proofs.tsv` for the files a

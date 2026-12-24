@@ -37,3 +37,9 @@ blocks and does not return on others (nanoda_lib#101). With the change its posit
 meets a block type that is not applied to the block's parameters, and refuses. The change can
 only make nanoda refuse more. The guest's staging rule refuses these blocks before nanoda sees
 them; this removes the cause as well.
+
+A further change is to cost only: `src/util.rs` empties the per-call tables of `ExprCache` with
+`reset_scratch_map` and `reset_scratch_set`, which drop a table that its last use left mostly empty
+instead of clearing it. `clear` rewrites every control byte, and in the guest each 64 KiB of that is
+8,192 rows of the memory-copy chip: after one large term, some 130 small calls to `inst` filled a
+chunk. No result changes.

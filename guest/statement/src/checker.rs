@@ -1238,3 +1238,99 @@ where
     }
     Ok(())
 }
+
+/// Host only (last in this file, so that an edit moves no line the guest compiles in): which private
+/// units cannot be cut from the private theorems before them.
+///
+/// A segment takes the theorems of earlier segments as axioms of their type. nanoda now and then has
+/// to unfold one (a recursion that reduces through its termination proof), and then refuses in a
+/// segment what it accepts whole. For each private unit in `units` that nanoda refuses with every
+/// theorem before `units.start` an axiom, `found` gets `(unit, first)`: the unit is accepted when the
+/// segment that holds it starts at private unit `first`, and not when it starts one later. Units count
+/// private units only, in export order, as the ranges of `pubenv::slice_parsed_export` do.
+///
+/// The input is the guest input of the uncut proof, which must have passed. nanoda's refusals are
+/// panics, caught here; anything else that ends the process leaves what `found` was given so far.
+#[cfg(feature = "host")]
+pub fn find_unfolded_private_theorems(
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness_raw: &[u8],
+    units: std::ops::Range<usize>,
+    before_check: impl Fn(),
+    mut found: impl FnMut(usize, usize),
+) -> Result<(), Error> {
+    let (mut ef, _) = parse_export_binary(export_bin)?;
+    let (public, private) = ef.with_ctx(|ctx| -> Result<_, Error> {
+        let index = GuestIndex::new(&ef, ctx)?;
+        let mut digests = GuestDigests::new(&ef, &index, ctx);
+        let root = &request.public_env_root;
+        let public = verify_raw_witness(root, witness_raw, &index, &mut digests)?;
+        let private: Vec<(usize, usize)> = index
+            .units
+            .iter()
+            .map(|&(s, e)| (s as usize, e as usize))
+            .filter(|&(s, _)| !public[s])
+            .collect();
+        Ok((public, private))
+    })?;
+    let as_axiom = |d: &Declar<'static>| match d {
+        Declar::Theorem { info, .. } => Some(Declar::Axiom { info: *info }),
+        _ => None,
+    };
+    for i in (0..public.len()).filter(|&i| public[i]) {
+        let (_, d) = ef.declars.get_index_mut(i).unwrap();
+        if let Some(axiom) = as_axiom(d) {
+            *d = axiom;
+        }
+    }
+    // The private theorems before `units`, in order: (unit, declaration, the theorem itself).
+    let mut theorems: Vec<(usize, usize, Declar<'static>)> = Vec::new();
+    for (u, &(s, _)) in private.iter().enumerate().take(units.start) {
+        let (_, d) = ef.declars.get_index(s).unwrap();
+        if as_axiom(d).is_some() {
+            theorems.push((u, s, d.clone()));
+        }
+    }
+    // Whether the unit is accepted by a segment that starts at `first`: the theorems before it are
+    // axioms. Only those between the last `first` and this one change.
+    let mut last = 0;
+    let mut accepts = |unit: usize, first: usize| {
+        let changed = last.min(first)..last.max(first);
+        for (_, i, theorem) in theorems.iter().filter(|(u, ..)| changed.contains(u)) {
+            let (_, d) = ef.declars.get_index_mut(*i).unwrap();
+            *d = if first > last {
+                as_axiom(theorem).unwrap()
+            } else {
+                theorem.clone()
+            };
+        }
+        last = first;
+        let (s, e) = private[unit];
+        before_check();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for i in s..e {
+                let (_, d) = ef.declars.get_index(i).unwrap();
+                ef.check_declar(d);
+            }
+        }))
+        .is_ok()
+    };
+    for unit in units.start..units.end.min(private.len()) {
+        if accepts(unit, units.start) {
+            continue;
+        }
+        // Accepted from `ok` (the uncut proof passed), refused from `bad`.
+        let (mut ok, mut bad) = (0, units.start);
+        while bad - ok > 1 {
+            let mid = ok + (bad - ok) / 2;
+            if accepts(unit, mid) {
+                ok = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        found(unit, ok);
+    }
+    Ok(())
+}

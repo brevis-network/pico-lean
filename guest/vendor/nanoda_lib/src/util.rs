@@ -195,6 +195,32 @@ pub(crate) fn new_fx_hash_map<K, V>() -> FxHashMap<K, V> { FxHashMap::with_hashe
 
 pub(crate) fn new_fx_hash_set<K>() -> FxHashSet<K> { FxHashSet::with_hasher(Default::default()) }
 
+/// Whether a scratch table is dropped instead of cleared before its next use.
+///
+/// `clear` rewrites one byte for every bucket, so it costs what the table once grew to, not what its
+/// last use put in. After one large term, clearing a 64 Ki-bucket table before every small call is
+/// 64 KiB of `memset` a call, and about 130 of those fill a Pico chunk on their own. A table that
+/// is still well filled is kept, so back-to-back large terms do not grow it again.
+fn scratch_is_oversized(capacity: usize, len: usize) -> bool { capacity > 1024 && capacity / 8 > len }
+
+/// Empties a per-call cache at a cost that follows its last use; see [`scratch_is_oversized`].
+pub(crate) fn reset_scratch_map<K, V>(map: &mut FxHashMap<K, V>) {
+    if scratch_is_oversized(map.capacity(), map.len()) {
+        *map = new_fx_hash_map();
+    } else {
+        map.clear();
+    }
+}
+
+/// [`reset_scratch_map`] for a set.
+pub(crate) fn reset_scratch_set<K>(set: &mut FxHashSet<K>) {
+    if scratch_is_oversized(set.capacity(), set.len()) {
+        *set = new_fx_hash_set();
+    } else {
+        set.clear();
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn new_fx_index_set<K>() -> FxIndexSet<K> { FxIndexSet::with_hasher() }
 #[allow(dead_code)]

@@ -132,7 +132,7 @@ The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest
 Its program id is:
 
 ```
-0x1181cc5c6703f06149fdce1536e912c80a87a47428e1fe666dc2b1c05a77206f
+0x643c078d7386576e5e1c4fc112f839aa22dfb1173dec6fc3298de46747995ab0
 ```
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
@@ -141,7 +141,7 @@ It also embeds the second guest, `guest/elf/pico-lean-guest-both.elf`, which `--
 selects (see [Two checkers](#two-checkers)). `pico-lean vkey --checker both` prints its program id:
 
 ```
-0x132e03236d35aba0443545276cdf083c478faf727dc8fc9b6deb7d4753245b6a
+0x59617e09319e3b486c99e334242132397a6a21654aa7d2d52aff237a5a563c88
 ```
 
 ### Do I need to install Pico?
@@ -183,7 +183,7 @@ The same holds for the second guest and `elf/pico-lean-guest-both.elf`.
 ## Quick start
 
 `examples/quick` proves a one-line theorem (`Quick.eq_chain : a = b → c = b → a = c`) through the
-whole pipeline, including a private helper lemma. Its guest run is about 1.4M cycles (one chunk),
+whole pipeline, including a private helper lemma. Its guest run is about 1.0M cycles (one chunk),
 so proving costs only the fixed overhead of a COMPRESS proof.
 
 ```sh
@@ -201,7 +201,7 @@ VC=0x$(openssl rand -hex 32)
      --verifier-challenge $VC --out out --execute-only
    ```
 
-   Expect "executed: 1000174 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+   Expect "executed: 1000459 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
    after the precheck's "estimate: guest heap 1 of 1909 MiB; about 0.9M cycles, 1 chunk(s)".
 
 2. Full proof to COMPRESS (see Expected cost).
@@ -222,7 +222,9 @@ Run step 1 before any proof: it confirms the guest accepts your proof, and the c
 prints is what drives proving time and memory. Proofs that exceed a single run's cross-chunk
 Global LogUp or guest heap budget automatically split into a chained sequence of COMPRESS
 segment proofs under `out/public/segments/` (controlled by `--segment-chunks`, default `450`;
-`pico-lean verify out/public ...` verifies the whole chain in one command).
+`pico-lean verify out/public ...` verifies the whole chain in one command). Each segment's proof is
+kept in `out/private/segments/` as soon as it is made: if `prove` stops halfway, run the same command
+again and it proves only the segments that are missing.
 
 For the second guest, add `--checker both` to all three commands and give `verify` the second
 program id:
@@ -236,8 +238,8 @@ pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.
   --verifier-challenge $VC --checker both --vkey "$(pico-lean vkey --checker both)"
 ```
 
-The first command is the dry run. Expect "executed: 3556526 cycle(s) in 1 chunk(s)" and "matches
-the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 4.7M
+The first command is the dry run. Expect "executed: 3157120 cycle(s) in 1 chunk(s)" and "matches
+the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 4.2M
 cycles, 1 chunk(s)".
 
 ## Examples
@@ -280,14 +282,15 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
-| `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `sum-list-reverse` | 133M (16) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
-| `ethlib-smart-mov` | 580M (71) | - | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
-| `ethlib-nonce-reuse` | 510M (62) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
+| `quick` | 1.00M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 96.7M (12) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `ethlib-smart-mov` | 381M (46) | - | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
+| `ethlib-nonce-reuse` | 289M (35) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
 see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
-guest build with 48% (`sum-list-reverse`) to 73% (`quick`) more cycles, so they are upper bounds.
+guest build with 2.0 (`sum-list-reverse`) to 2.4 (`quick`) times the cycles, so they are upper
+bounds.
 GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about
 85 GiB at concurrency 1. The EthLib GPU times include about 2.5 minutes of first public-environment
 export and precheck.
@@ -297,10 +300,10 @@ before nanoda does:
 
 | Example | Default guest: cycles (2^23 chunks) | `--checker both`: cycles (2^23 chunks) |
 |---|---|---|
-| `quick` | 1.41M (1) | 3.56M (1) |
-| `sum-list-reverse` | 133M (16) | 198M (24) |
-| `ethlib-smart-mov` | 580M (71) | 847M (102) |
-| `ethlib-nonce-reuse` | 510M (62) | 668M (81) |
+| `quick` | 1.00M (1) | 3.16M (1) |
+| `sum-list-reverse` | 96.7M (12) | 162M (20) |
+| `ethlib-smart-mov` | 381M (46) | 649M (79) |
+| `ethlib-nonce-reuse` | 289M (35) | 448M (55) |
 
 Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` peaks at 42 GB,
 against 33 GB with the default guest.
@@ -322,8 +325,8 @@ and `vkey`:
 
 | `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |
 |---|---|---|---|
-| `nanoda` (default) | nanoda | `0x1181cc5c6703f06149fdce1536e912c80a87a47428e1fe666dc2b1c05a77206f` | `0x52cadc7602b03c34ef083b97cf21683d15c1f52fd5ab8d03b505b52505ad5f18` |
-| `both` | con-ron and nanoda | `0x132e03236d35aba0443545276cdf083c478faf727dc8fc9b6deb7d4753245b6a` | `0x61b04ccb9324c84f84d1c59d1107255f7c346858eb27a21c8a8e85a87c4efd54` |
+| `nanoda` (default) | nanoda | `0x643c078d7386576e5e1c4fc112f839aa22dfb1173dec6fc3298de46747995ab0` | `0x5184c959555e1023cf918bc866799612530d59893fe6a5fb2402732d7134800a` |
+| `both` | con-ron and nanoda | `0x59617e09319e3b486c99e334242132397a6a21654aa7d2d52aff237a5a563c88` | `0xb8e1d78b39158093353284d9ac539d0c2ba7b05e270fa41e1ffbe916ec98a480` |
 
 The second guest first checks every private declaration, and every `Quot` record of the export,
 with [con-ron](https://github.com/leanprover/con-ron), a Lean kernel checker written independently
@@ -409,13 +412,14 @@ Steps, in order:
    path dependencies, so a rebuilt `pico-lean` exports afresh). Edits inside `.lake/packages` are not
    tracked: after changing them, pass `--refresh-env`.
 4. Split the closure for the guest and run the native precheck. It replays the check's memory
-   requests through a model of the guest's allocator; if the guest would run out of heap, it
-   stops before the guest runs, and nothing is proved (`--ignore-heap-estimate` runs the guest
-   anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
-   time. Only the heap limit gates proving; the cycle estimate is a guide, within about 10% on
-   the examples, but large literals can be underestimated by up to about 30%. The estimate is
-   fitted to the default guest. With `--checker both` it is within 12% from 35M cycles up and up
-   to 65% too high below that, on `quick`, `sum-list-reverse` and the feature proofs, and a proof
+   requests through a model of the guest's allocator. If the guest would run out of heap, the
+   proof is cut into segments. With `--checker both`, or if checking a single declaration would
+   take more than the heap, `prove` stops before the guest runs, and nothing is proved
+   (`--ignore-heap-estimate` runs the guest anyway). It then prints the estimated guest heap,
+   cycles and chunks, and a rough proving time. Only the heap limit gates proving; the cycle
+   estimate is a guide, within about 25% on the examples, but a proof that reduces a lot can cost
+   twice what it shows. The estimate is fitted to the default guest. With `--checker both` it is
+   within about 15% on the examples but `quick`, up to 65% too high below 35M cycles, and a proof
    of several billion cycles costs about 25% more than it shows. `--execute-only`
    prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
@@ -742,8 +746,8 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   show it to the verifier who chose that challenge, and a proof made with `--no-verifier-challenge`
   can be shown to anyone.
 - The guest has about 1.9 GiB of memory: very large proof closures cannot be checked.
-- The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
-  with either checker.
+- The guest has an 8 MiB stack. con-ron recurses on it, so with `--checker both` a proof whose
+  terms nest very deeply overflows it and is refused.
 - Heavy computation must go through public lemmas. A direct kernel evaluation of a curve
   multiplication needs over 5 GiB under the guest's allocator; the precheck now rejects it in
   seconds (in the guest it ran out of heap after about 30 minutes).

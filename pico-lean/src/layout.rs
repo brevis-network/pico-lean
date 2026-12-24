@@ -9,7 +9,11 @@ pub const GROTH16_PROOF: &str = "proof.data";
 pub const BUNDLE: &str = "bundle.bin";
 pub const COMMITTED: &str = "committed.bin";
 pub const STATEMENT_JSON: &str = "statement.json";
+/// In `public/`, the segment proofs; in `private/`, their inputs, and the plan and the proofs of a
+/// run that has not finished.
 pub const SEGMENTS_DIR: &str = "segments";
+/// In `private/`, what `--execute-only` cuts: a dry run leaves an unfinished run's segments alone.
+pub const DRY_RUN_SEGMENTS_DIR: &str = "segments-dry-run";
 /// Every top-level file `public/` holds in single-proof mode; segmented mode holds `bundle.bin`,
 /// `statement.json`, and `segments/<NNNN>/{proof.bin,committed.bin}`.
 pub const PUBLIC_FILES: [&str; 5] = [PROOF, BUNDLE, GROTH16_PROOF, COMMITTED, STATEMENT_JSON];
