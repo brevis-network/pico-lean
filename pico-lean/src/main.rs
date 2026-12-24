@@ -171,7 +171,7 @@ enum Cmd {
         /// The --out directory of the `prove --split` run.
         out: PathBuf,
         #[command(flatten)]
-        how: HowToProve,
+        how: HowToAggregate,
     },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
     Verify {
@@ -312,6 +312,42 @@ impl HowToProve {
             concurrency: self.concurrency,
             threads: self.threads,
             emulation_workers: self.emulation_workers,
+            chunk_size_log2: self.chunk_size_log2,
+            faults: self.faults,
+        }
+    }
+}
+
+/// How `aggregate` proves: the settings of `prove-leaf` that do something for it. There is no
+/// `--gpu`, because the aggregator is proved by a build without `cuda`, and no
+/// `--emulation-workers`, because its guest runs for a moment on one thread.
+#[derive(clap::Args, Debug)]
+struct HowToAggregate {
+    /// Recursion proofs in flight at once; lower means less peak memory
+    /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM].
+    #[arg(long, value_name = "N")]
+    concurrency: Option<std::num::NonZeroUsize>,
+    /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
+    #[arg(long, value_name = "N")]
+    threads: Option<std::num::NonZeroUsize>,
+    /// Instructions per chunk, as a power of two: 23 or 22. The aggregator's run is one chunk
+    /// at either.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
+    chunk_size_log2: Option<u8>,
+    /// Testing (`test-faults` builds only): give the aggregator other leaf proofs than it
+    /// claims, or leave out host-side checks, `<kind>:<arg>`.
+    #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
+    faults: Vec<String>,
+}
+
+impl HowToAggregate {
+    fn stored(self, out: PathBuf) -> prove::StoredArgs {
+        prove::StoredArgs {
+            out,
+            gpu: false,
+            concurrency: self.concurrency,
+            threads: self.threads,
+            emulation_workers: None,
             chunk_size_log2: self.chunk_size_log2,
             faults: self.faults,
         }
@@ -837,5 +873,24 @@ mod tests {
         assert!(parse(&["vkey", "--program", "leaf", "--checker", "both"]).is_err());
         parse(&["decode", "committed.bin"]).unwrap();
         assert!(parse(&["statement", "C.lean"]).is_err());
+    }
+
+    #[test]
+    fn aggregate_offers_only_the_settings_it_uses() {
+        parse(&["aggregate", "out"]).unwrap();
+        let settings = [
+            "--threads",
+            "8",
+            "--concurrency",
+            "2",
+            "--chunk-size-log2",
+            "22",
+        ];
+        parse(&[&["aggregate", "out"], &settings[..]].concat()).unwrap();
+        // Never proved on a card, and no replay workers to set for a run of a moment.
+        assert!(parse(&["aggregate", "out", "--gpu"]).is_err());
+        assert!(parse(&["aggregate", "out", "--emulation-workers", "2"]).is_err());
+        // `prove-leaf` has both.
+        parse(&["prove-leaf", "out", "--gpu", "--emulation-workers", "2"]).unwrap();
     }
 }

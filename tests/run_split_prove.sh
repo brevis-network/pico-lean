@@ -13,7 +13,8 @@
 # Environment:
 #   PL     pico-lean built with `--features test-faults` and without `cuda`   (required)
 #   W      scratch dir                                    (default: ./split-prove-work)
-#   PROVE  extra arguments of every proving command, such as "--threads 64 --concurrency 2"
+#   PROVE  extra arguments of every proving command, such as "--threads 64 --concurrency 2":
+#          settings that `prove`, `prove-leaf` and `aggregate` all take
 #   OTHER_PROGRAM  optional: a command `<cmd> <bytes file> <out file>` that proves, in whitelist
 #          mode at the pinned Pico revision, a program other than the leaf that commits the bytes
 #          of the first file, and writes the root envelope (v3) of that proof to the second.
