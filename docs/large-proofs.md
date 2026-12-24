@@ -1,0 +1,215 @@
+# Proofs too large for one run
+
+One run of the guest is limited: about 1.9 GiB of heap, and Pico's bound on the rows that tie
+the chunks of one proof together (the global rows), which this guest reaches somewhere between
+6 and 20 G cycles, depending on what the proof does. A larger proof is proved in several parts,
+which `prove` chooses by itself (the options are below): **leaves**, each a run that checks a
+consecutive segment of the private
+declarations and takes the earlier private declarations it uses as assumed, and one
+**aggregator** run that ties the leaves together and commits the statement the single run
+commits, with the split checker's `checker_id` in place of the single run's (see
+[Two checkers](two-checkers.md#two-checkers)). The result is one proof, verified in one step: this is the way
+to prove a large proof.
+
+`prove` checks all parts first (below), runs each leaf's guest in the emulator for its exact
+count of global rows, then proves them: every leaf to a proof of its
+own, kept in the leaf's directory under `out/private/split/`, and the aggregator over those
+proofs, to COMPRESS. `public/` then holds the same files as for an unsplit proof. **The program
+id of such a proof is the aggregator's** (`pico-lean vkey --program agg`), not the single-run
+guest's: `prove` prints it, and the verifier passes that id to `verify --vkey`. A leaf's proof
+is private, like its input: it is a proof about a part of your Lean proof.
+
+The two steps can also be run on their own, from what `prove ... --execute-only` (which
+checks the parts, counts every leaf's global rows and proves nothing) or an interrupted `prove`
+stored in `out/`:
+
+```sh
+pico-lean prove-leaf out     # every leaf that has no proof yet; --leaf N for one leaf
+pico-lean aggregate out      # the aggregator over the stored leaf proofs; writes out/public
+```
+
+A leaf that already has its proof is skipped, so `prove-leaf` goes on where a run stopped, and
+leaves can be proved one at a time and in any order. Before the aggregator is proved, each
+stored leaf proof is held to what the aggregator will claim: a missing, stale or foreign file
+is refused in seconds, by leaf.
+
+Repeating `prove` on that directory does not go on with the run. It would plan the split again
+and delete the leaf proofs made so far, so it is refused at its start, before anything is
+changed, while a leaf proof is there. `prove-leaf` goes on. To plan again, give another `--out`
+or remove `out/private/split`.
+
+One `pico-lean` at a time works on an output directory. `prove` and `aggregate` hold it alone;
+several `prove-leaf` share it, each proving other leaves: a leaf that another run is proving
+is skipped, with a line. A run that cannot have the directory is refused at once and changes
+nothing.
+
+A leaf is proved only with its count of global rows: taken on the input in its directory, by
+this leaf program, at the chunk size and for the GPU memory tier it is proved with, and
+within the limit of one proof. `prove-leaf --execute-only` counts again, for the machine it
+runs on. `--uncounted` proves a leaf that has no count at all; it does not admit a count of
+another input, program, chunk size or tier. `prove-leaf` and `aggregate` prove at the chunk
+size the split was planned at, unless `--chunk-size-log2` says another.
+
+Pico cuts the records of some precompiles by the memory of the cards, in two tiers: 30 GiB or
+more, and less. A count holds for one tier. A planning run counts for the 32 GB tier unless
+`PICO_GPU_MEM=24gb` is set, and says which before it starts. A leaf counted for another tier
+than the machine proves at is refused before it is proved, and
+`pico-lean prove-leaf out --leaf N --execute-only` on that machine counts it for its cards.
+For cards under 30 GiB, set `PICO_GPU_MEM=24gb` for the planning run as well, so that its
+counts are the ones those cards need.
+
+With `--groth16` or `--plonk`, `prove` wraps the aggregator's proof as it wraps one run's, under
+the same keys, and `aggregate` takes the same options (see the two wrap sections below). The
+leaves are proved as without a wrap. A build with `cuda` proves the leaves and the aggregator on
+the GPU (`--gpu` on each command); what one build stored, the other proves from the same files.
+
+- `--elf` names the single-run guest and is refused for a proof in several parts before any
+  work: with `--split always` from the flags, otherwise as soon as the tool decides for several
+  parts.
+- `aggregate` takes `--gpu`, `--concurrency`, `--threads` and `--chunk-size-log2`, and the wrap
+  options of `prove`. It has no `--emulation-workers`.
+
+The options of `prove` for a proof in several parts:
+
+- Without `--split`, and with `--split auto`, `prove` chooses between one run and several parts.
+  A check that does not fit the guest's heap takes several parts. Otherwise the estimate of the
+  run's global rows decides where it can. It is a band, and there are three cases:
+  - even its high end is within the limit of one proof less a margin of 5%: one run;
+  - even its low end is over the limit: several parts;
+  - between the two, the single-run guest is run once in the emulator, which counts the rows
+    exactly, at the chunk size and for the GPU memory tier the run would be proved with. One
+    run if the count is within the limit, several parts if not.
+
+  One line, `choice: ...`, says what was chosen, which case decided, and the figures: in the
+  third case, the exact count. `--split never`,
+  `--split always` and `--checker both` print no such line.
+- `--split never`: one run or none. Nothing is refused on an estimate: wherever the estimate
+  does not say that one run holds the proof, the run is counted, and a count over the limit
+  ends `prove` before anything is proved, with the figure. `--checker both`, which has no leaf
+  program, is treated the same, and is counted with its own guest.
+- `--split always`: several parts whatever the size (testing).
+- The count of a single run is kept in `out/private/emulated.txt` with what it was taken on:
+  the input, the guest program, the chunk size and the memory tier. A proof in one run that had
+  a count is made only on a count of exactly that; if the cards that prove are of the other
+  tier, the run is counted again for them first. Counting takes several times as long as a dry
+  run, and stops once the count has passed the limit.
+- `--split-heap-mib N` (default 85% of the guest's heap): the heap budget of one leaf.
+  `--split-cycles N` (no default): a cap on the predicted cycles of one leaf, for leaves
+  smaller than the row limit allows.
+
+A split run:
+
+1. checks the whole proof natively once more, as the leaves check it (a checked private theorem
+   sealed from then on), without a heap limit and on a deep stack. It measures every private
+   declaration and records which declarations each check looks up (so it needs host memory
+   beyond the guest's 1.9 GiB). A proof that needs a private theorem's proof unfolded is refused
+   here, with the advice;
+2. cuts the private declarations, in the order they are checked, into consecutive leaves. A
+   leaf is filled until the high end of its estimated global rows reaches 95% of the limit, or
+   its heap budget. A declaration that is over a budget alone gets a leaf of its own. A leaf's
+   cost includes loading the public and assumed declarations it is given, so cutting finer
+   than the limits need costs cycles;
+3. prints the plan: per leaf its estimated cycles, chunks, guest heap and global rows. No name
+   is printed, and no count of declarations: only a leaf that is one declaration over a budget
+   is marked as one. The cut is in `out/private/split/plan.json`. The figures still describe
+   your proof: its size, the number of leaves and, through the aggregator's cycles, roughly
+   how many private declarations it has. Share the output only as you would share that;
+4. builds every leaf's input: its own declarations, and of all the others only those its
+   checks looked up in step 1, those of the names the checker treats specially (such as `Nat`,
+   `String` and `List.cons`) and, for the leaf that proves the theorem, those its statement
+   needs. It runs the leaf's check natively on that input under a model of the guest's heap,
+   up to eight leaves at a time. A leaf that runs out of heap there is cut in two, and both
+   halves go through this step again. One declaration that is over the heap alone cannot be
+   proved in any cut: `prove` stops, and its name is in `out/private/split/failure.log`;
+5. runs every leaf's guest in the emulator on the same input, with `--execute-only` and
+   without. The guest must commit what the native check returned, and the run gives the leaf's
+   **exact** global row count. A leaf over the limit is cut in two and both halves go through
+   steps 4 and 5 again. One declaration that is over the limit alone cannot be proved in any
+   cut: `prove` stops, and its name is in `out/private/split/failure.log`;
+6. runs the aggregator's check over the leaves and requires the Challenge's statement.
+
+```
+$ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challenge.lean \
+    --out out --split always --split-cycles 20000000 --execute-only
+...
+each leaf's guest is run in the emulator, for its exact count of global rows on GPU cards of the 32 GB tier (PICO_GPU_MEM=24gb counts for cards under 30 GiB): 8 at a time, 4 row counter(s) each
+...
+estimate, in one run: guest heap 3 of 1909 MiB; about 91.4M cycles, 80.9M of it loading
+split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the high end of its global rows reaches 95% of the limit, or 1622 MiB of heap, or 20.0M cycles
+  leaf 1: about 12.4M cycles (11.4M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.05% to 0.3% of the limit
+  leaf 2: about 48.0M cycles (44.1M of it loading), 7 chunk(s), guest heap 4 MiB, global rows estimated at 0.2% to 0.8% of the limit (one declaration, over the budget alone)
+  ...
+  aggregator: about 0.5M cycles; its proof takes about 10 s more per leaf on a CPU host
+  total: about 136.0M cycles, 125.1M of it the leaves loading their public and assumed declarations
+  cycles are predicted from the native check, with constants measured on an earlier version of the checker: the present guests have run fewer on the proofs measured so far, and the emulator's count is what decides
+...
+5 of 5 leaf input(s) reduced to what their checks look up; 0 refused when reduced
+leaf guests run in the emulator (no proof): 5 of 5
+  leaf 1: 9.7M cycles in 2 chunk(s), global rows 3856 of 2076672 (0.2%)
+  leaf 2: 44.7M cycles in 6 chunk(s), global rows 10744 of 2076672 (0.5%)
+  ...
+  the most global rows of a leaf: 0.5% of the limit; cycles from -33.6% to -8.5% against the prediction
+...
+checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced; 5 leaf guest(s) run in the emulator): they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
+```
+
+**The estimate plans, the emulator decides.** The global rows of a run follow from the shapes
+of its chunks, and no figure the native check gives bounds them: per million cycles they
+differ severalfold from one proof to another, and the cycle prediction has an error of its
+own. So the plan's figures are estimates, and nothing is refused on them: not on the rows, and
+not on the heap, which the leaf's own check under the heap model settles (step 4). The count
+of step 5 is Pico's own. It is exact for the leaf program, the input, the chunk size
+(`--chunk-size-log2`; a run takes more rows at 2^22 than at 2^23) and the GPU memory tier it
+was taken for, and it is kept in each leaf's directory with all four. Emulating a leaf with
+the count is slower than emulating it alone; it needs no GPU, and a host emulates as many
+leaves at once as it has 16 GiB of memory for, eight at most (fewer with a smaller
+`--threads`). `prove-leaf --execute-only` emulates one leaf at a time.
+
+**What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
+what its checks look up, and the declarations of the names the checker treats specially. That is
+the prover's choice of input, as the whole export is. It cannot make a false statement accepted:
+the leaf guest binds every declaration it is given, by a Merkle proof, by the list of what it
+assumes, or by its own check, and the aggregator holds the lists together. Reducing a leaf's input
+in this way changes nothing about what the leaf accepts: each of its checks does what it would do
+if the leaf were given everything its declarations reach. (How a leaf differs from the single run
+is another matter, in the list below.) A check depends on two things: the declarations it looks
+up, and which of about thirty special names the export holds (the checker reads literals and
+reduces arithmetic through them, and takes them from the export's table of names without a lookup:
+it can open the literal `""` only while `Char.ofNat` and `List.cons` are names of the export). A
+leaf holds every declaration its checks looked up in the check of step 1, which checks the whole
+proof as the leaves do, and every special name's declaration the whole export holds, so each check
+does what it did there. The leaf's own check on the reduced input runs before anything is proved.
+Should it refuse the leaf all the same, the leaf is checked once more with everything its
+declarations reach, and the run's summary counts such leaves: they load more than they need, and
+the proof is checked as before. None is expected.
+
+Splitting costs cycles: every leaf loads the public declarations and the assumed ones it is
+given, and checks their Merkle proofs and digests again. On the example above, cut far finer than
+it needs, the five leaves take 116 M cycles against 92 M in one run. Measured with an earlier build of this
+checker, on a proof of 13,951 private declarations over Mathlib (`--split auto --execute-only` on a CPU host, 64
+minutes, 23 GiB of host memory): 31 leaves, 222.7 G cycles counted in the emulator against an
+estimated 207.9 G in one run; the largest leaf 9.7 G cycles, the most chunks of a leaf 1,184. The
+same proof on the earlier, recursive checker took 176.1 G cycles in 32 leaves of at most 5.97 G
+(about 712 chunks): that build's checker costs about 26% more cycles per declaration, in one
+run as in a split. The row estimate of step 2 was calibrated on that earlier checker and runs
+high on this one (leaves planned at 95% of the limit counted at most 66%), so leaves come out
+larger in cycles than planned; `--split-cycles 6000000000` keeps every leaf at about 750 chunks
+or fewer, as that earlier run's were. Recalibrating the estimate for this checker is left to do.
+
+What the cut cannot do:
+
+- A declaration that alone needs more than the guest's heap, or more global rows than one
+  proof has, cannot be proved in any cut. `prove` stops with its name in
+  `out/private/split/failure.log`. Neither is decided on an estimate: the heap by the
+  declaration's own check under the heap model (already in the profile of step 1, which stops
+  at a declaration whose check alone passes a whole heap), the rows by the emulator's count.
+- A cut and one run differ by one rule, in both directions. In a leaf a private theorem counts
+  as an axiom of its type as soon as it is checked, where the single run, like Lean's kernel,
+  can still unfold its proof. A proof that needs that unfolding passes in one run and is
+  refused in every cut; `prove` says so (`Why: ...`) and names the way out: state that theorem
+  as a definition (`def`), whose value stays visible to the proofs after it. In the other
+  direction, a check that fails only where the proof of an earlier private theorem is unfolded
+  passes in a leaf and is refused in one run. What a leaf accepts in that case holds for any
+  proof of the sealed theorem, so the statement it proves is true.
+- Each leaf has its own salt. Unlike the salt of an unsplit run it is written to disk, with the
+  leaf's other files under `out/private/split/`: it has to last until the aggregator has run.

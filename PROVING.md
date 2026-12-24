@@ -86,7 +86,7 @@ The rules:
 - **`MyProof.lean` and everything else your proof needs beyond the Challenge's imports stay on
   your machine.** They are checked inside the guest and never sent.
 - **A challenge you did not write is code**: building it runs it on your machine. Read it first
-  ([Prover](README.md#prover)).
+  ([Prover](docs/prover-reference.md#prover)).
 
 **With Mathlib.** Add it to `lakefile.toml` at the tag for this Lean version. `lake update`
 then fetches its prebuilt files (about 8 GB of disk) instead of building it:
@@ -104,7 +104,7 @@ lake update
 ```
 
 On Linux, an export that fails with "failed to read file" needs a higher `vm.max_map_count`
-([Memory](README.md#memory)).
+([Memory](docs/gpu-and-memory.md#memory)).
 
 **What is public.** Everything `Challenge.lean` imports is the public environment: the verifier
 has it too, and the guest takes its declarations without checking them again. What your proof
@@ -148,10 +148,10 @@ pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lea
 ```
 
 - **On a GPU**: build `pico-lean` with the `cuda` feature and add `--gpu`, on the dry run too
-  ([GPU proving](README.md#gpu-proving)).
+  ([GPU proving](docs/gpu-and-memory.md#gpu-proving)).
 - **On a CPU**: `prove` prints the settings it chose and warns when the host has less memory
   than the run needs; `--concurrency` and `--chunk-size-log2 22` lower the peak
-  ([Memory](README.md#memory)).
+  ([Memory](docs/gpu-and-memory.md#memory)).
 - Reference times and memory are in [Expected cost](README.md#expected-cost).
 
 A run that succeeded ends with these lines, and writes two directories:
@@ -223,7 +223,7 @@ so it must be a machine you would keep `out/private` on. In the run above one `p
 all leaves used all eight cards. The plan counts each leaf for cards of 30 GiB or more unless
 `PICO_GPU_MEM=24gb` is set for the planning run; a leaf counted for the other kind of card is
 refused before it is proved, and `pico-lean prove-leaf out --leaf N --execute-only` on that
-machine counts it again ([Proofs too large for one run](README.md#proofs-too-large-for-one-run)).
+machine counts it again ([Proofs too large for one run](docs/large-proofs.md#proofs-too-large-for-one-run)).
 
 `--checker both` has no proof in several parts: such a proof is made in one run or not at all.
 
@@ -241,7 +241,7 @@ one is at fault, the message names a file under `out/private` that holds its nam
 | `native precheck accepted the proof, but for a different statement than the challenge's` | the two files do not state the same theorem, or a definition the statement uses differs between them | make the statements identical; put shared definitions in one module both import |
 | `the private export cannot be split for the guest; details in out/private/prune.log` | the log says why. `sorryAx …`: the proof uses `sorry` | finish the proof |
 | `native precheck rejected the proof (exit status: 1); details in out/private/precheck.log` | a rule of the checker, which the log gives. `private axiom`: `native_decide`, or an `axiom` of yours. `target not found`: the proof file has no theorem of that name. `inductive block not in Lean's staged form`: an inductive type in a shape the checker does not take | prompt 3 |
-| `native precheck rejected the proof (exit status: 101)`, then `The declaration whose check did not pass is named in out/private/refused-declaration.log` | the checker does not accept that declaration, although Lean does: [Other limits](README.md#security-and-limitations) lists the known cases | prompt 3, or make its module public |
+| `native precheck rejected the proof (exit status: 101)`, then `The declaration whose check did not pass is named in out/private/refused-declaration.log` | the checker does not accept that declaration, although Lean does: [Other limits](docs/security-and-limitations.md#security-and-limitations) lists the known cases | prompt 3, or make its module public |
 | the same, then `Why: …`, in a proof made in several parts | a proof unfolds the proof of an earlier private theorem, which a leaf seals once it is checked | state that theorem as a `def` (prompt 1) |
 | `the guest would run out of heap on one declaration alone: …`; the name is in `out/private/refused-declaration.log`, or in `out/private/split/failure.log` for a proof in several parts | the check of one declaration needs more than the guest's whole heap; no cut helps | make it cheaper or several declarations (prompt 2), or make its module public |
 | `one private declaration alone needs more than the … MiB of guest heap a leaf has`, or `… alone takes … units of global rows in the emulator …, and one proof has 2076672`; details in `out/private/split/failure.log` | one declaration is over a leaf's heap, or over the global rows of one proof, by itself | the same |
@@ -333,4 +333,4 @@ The default proof ends at COMPRESS, which gives no zero-knowledge guarantee. It 
 contain your Lean proof, and it shows its scale: the chunk count and other sizes, and whether
 it was made in several parts. `--groth16` or `--plonk` wraps it in an outer proof whose public
 inputs are the program id and a digest of the statement alone. Read
-[Security and limitations](README.md#security-and-limitations) before relying on either.
+[Security and limitations](docs/security-and-limitations.md#security-and-limitations) before relying on either.

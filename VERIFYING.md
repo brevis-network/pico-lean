@@ -32,7 +32,7 @@ public environment you computed, which is trusted and not re-checked.
 - **Secrecy of the proof.** COMPRESS is not zero-knowledge.
 
 The limits of each part are in the README's
-[Security and limitations](README.md#security-and-limitations).
+[Security and limitations](docs/security-and-limitations.md#security-and-limitations).
 
 ## What you need
 
@@ -223,8 +223,8 @@ Everything it prints before the JSON is the theorem's type, from your own files.
 out implicit arguments and does not expand definitions: what was proved is what your
 `Challenge.lean` and its local modules say. `verify` reads `proof.bin`, `bundle.bin` and
 `committed.bin` from the directory; `statement.json` is informational and never read. For a
-Groth16 proof see the README's [Optional Groth16 wrap](README.md#optional-groth16-wrap), and for a
-PLONK proof its [Optional PLONK wrap](README.md#optional-plonk-wrap).
+Groth16 proof see the README's [Optional Groth16 wrap](docs/wraps.md#optional-groth16-wrap), and for a
+PLONK proof its [Optional PLONK wrap](docs/wraps.md#optional-plonk-wrap).
 
 ### A proof made in several parts
 
@@ -253,13 +253,13 @@ give `$VKEY` alone; a proof made in several parts is then rejected with exit 3.
 
 The two kinds differ by one rule: in a proof made in several parts a private theorem cannot
 be unfolded by the proofs after it (README,
-[Proofs too large for one run](README.md#proofs-too-large-for-one-run)). So a proof that needs
+[Proofs too large for one run](docs/large-proofs.md#proofs-too-large-for-one-run)). So a proof that needs
 that unfolding passes in one run and is refused in several parts, and a check that fails only
 where such a proof is unfolded passes in several parts and is refused in one run. Neither makes
 a false statement accepted: what passes with the theorem sealed holds for any proof of it.
 
 A proof made with `--checker both` is for the second guest program, in which con-ron and nanoda
-must both accept (README, [Two checkers](README.md#two-checkers)). Verify it with
+must both accept (README, [Two checkers](docs/two-checkers.md#two-checkers)). Verify it with
 `--checker both` and with that guest's program id as `--vkey`: the second id of the README's
 Install section, which `pico-lean vkey --checker both` prints. Without `--checker both`,
 `verify` expects a proof of the default guest and refuses one of the second guest. The second
@@ -269,7 +269,7 @@ guest proves in one run only: there is no aggregator id to give with it.
 
 | Value | Where it comes from |
 |---|---|
-| Guest program id | The README's Install section, at a commit of this repository you trust. `pico-lean vkey` prints the id of the default guest embedded in your build, the committed `guest/elf/pico-lean-guest.elf`. To check that this ELF is what the source compiles to, rebuild it on Linux x86_64 (README, [Do I need to install Pico?](README.md#do-i-need-to-install-pico)); a build on macOS gives another id |
+| Guest program id | The README's Install section, at a commit of this repository you trust. `pico-lean vkey` prints the id of the default guest embedded in your build, the committed `guest/elf/pico-lean-guest.elf`. To check that this ELF is what the source compiles to, rebuild it on Linux x86_64 (README, [Do I need to install Pico?](docs/rebuilding-the-guests.md#do-i-need-to-install-pico)); a build on macOS gives another id |
 | Lean toolchain | `leanprover/lean4:v4.36.0` as elan downloads it from Lean's release server. `verify` requires the project's `lean-toolchain` to pin exactly this |
 | Library revisions | Your project's `lake-manifest.json`, and the compiled files Lake builds or downloads for those revisions (`lake exe cache get` for Mathlib). A downloaded cache is trusted as is. For the strictest check, build the dependencies from source and then pass `--refresh-env` (next section) |
 | `pico-lean` | Your own build of a commit you trust. `--locked` holds every crate to `Cargo.lock`; Pico is pinned by git revision in `pico-lean/Cargo.toml`. A proof from a build of another commit fails (exit 3 or 4) when the guest or the Pico revision differs |
@@ -291,7 +291,7 @@ pico-lean env-root --refresh-env Challenge.lean
 ```
 
 The root is computed once and then read from the cache (step 3 of the README's
-[Prover](README.md#prover)), whose key does not cover `.lake/packages`. Pass `--refresh-env`, to
+[Prover](docs/prover-reference.md#prover)), whose key does not cover `.lake/packages`. Pass `--refresh-env`, to
 `env-root` and to `verify` alike, whenever the files there may have changed since the root was
 stored, for example after `lake exe cache get` or after rebuilding the dependencies from source,
 and whenever you compare roots. Without the flag, the environment exported from the earlier files
