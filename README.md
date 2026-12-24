@@ -6,11 +6,12 @@ inside the Pico RISC-V guest. The prover keeps the Lean source, the proof terms 
 helper lemmas on their own machine. The verifier receives a succinct proof and a short public
 statement, and checks them against their own copy of the theorem statement.
 
-**Two kernel checkers.** `pico-lean` ships two guest programs, built on two Lean kernel checkers
-written independently of each other. The default guest checks a proof with nanoda_lib. The second
-guest, which `--checker both` selects, first checks every private declaration with
-[con-ron](https://github.com/leanprover/con-ron) and then runs the whole check of the default
-guest, so a proof passes only if both checkers accept it. See [Two checkers](#two-checkers).
+**Two kernel checkers.** `pico-lean` ships four guest programs; the two of a proof made in one
+run are built on two Lean kernel checkers written independently of each other. The default guest
+checks a proof with nanoda_lib. The second guest, which `--checker both` selects, first checks
+every private declaration with [con-ron](https://github.com/leanprover/con-ron) and then runs the
+whole check of the default guest, so a proof passes only if both checkers accept it. See
+[Two checkers](#two-checkers).
 
 ```mermaid
 flowchart LR
@@ -205,8 +206,8 @@ cd examples/quick
      --out out --execute-only
    ```
 
-   Expect "executed: 1000174 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
-   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 0.9M cycles, 1 chunk(s)".
+   Expect "executed: 998685 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.7M cycles, 1 chunk(s)".
 
 2. Full proof to COMPRESS (see Expected cost).
 
@@ -239,9 +240,9 @@ pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.
   --checker both --vkey "$(pico-lean vkey --checker both)"
 ```
 
-The first command is the dry run. Expect "executed: 3556526 cycle(s) in 1 chunk(s)" and "matches
-the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 4.7M
-cycles, 1 chunk(s)".
+The first command is the dry run. Expect "executed: 3155694 cycle(s) in 1 chunk(s)" and "matches
+the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 8.7M
+cycles, 2 chunk(s)".
 
 ## Examples
 
@@ -279,8 +280,8 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
-| `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `sum-list-reverse` | 133M (16) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `quick` | 1.0M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 96.7M (12) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 510M (62) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
@@ -295,8 +296,8 @@ before nanoda does:
 
 | Example | Default guest: cycles (2^23 chunks) | `--checker both`: cycles (2^23 chunks) |
 |---|---|---|
-| `quick` | 1.41M (1) | 3.56M (1) |
-| `sum-list-reverse` | 133M (16) | 198M (24) |
+| `quick` | 1.0M (1) | 3.16M (1) |
+| `sum-list-reverse` | 96.7M (12) | 162M (20) |
 | `ethlib-nonce-reuse` | 510M (62) | 668M (81) |
 
 Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` peaks at 42 GB,
@@ -416,14 +417,14 @@ Steps, in order:
    tracked: after changing them, pass `--refresh-env`.
 4. Split the closure for the guest and run the native precheck. It replays the check's memory
    requests through a model of the guest's allocator; if the guest would run out of heap, it
-   stops before the guest runs, and the proof is checked in several parts instead (see
-   [Proofs too large for one run](#proofs-too-large-for-one-run); with `--split never` nothing is
-   proved, and `--ignore-heap-estimate` runs the guest anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
-   time. Only the heap limit gates proving; the cycle estimate is a guide, within about 10% on
-   the examples, but large literals can be underestimated by up to about 30%. The estimate is
-   fitted to the default guest. With `--checker both` it is within 12% from 35M cycles up and up
-   to 65% too high below that, on `quick`, `sum-list-reverse` and the feature proofs, and a proof
-   of several billion cycles costs about 25% more than it shows. `--execute-only`
+   stops before the guest runs: with `--split auto` the proof is checked in several parts instead
+   (see [Proofs too large for one run](#proofs-too-large-for-one-run)), otherwise nothing is
+   proved (`--ignore-heap-estimate` runs the guest anyway). If it fits, it prints the estimated guest heap, cycles and chunks, and a rough proving
+   time. Only the heap limit gates proving; the cycle estimate is a guide, and a high one on the
+   examples (1.7M for `quick`'s 1.0M, 131M for `sum-list-reverse`'s 97M), but large literals can
+   be underestimated by up to about 30%. The estimate is fitted to the default guest. With
+   `--checker both` it is higher still (8.7M for `quick`'s 3.2M, 271M for `sum-list-reverse`'s
+   162M), and a proof of several billion cycles costs about 25% more than it shows. `--execute-only`
    prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
    minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
    proved.
@@ -889,9 +890,8 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 - A proof is not bound to a verifier, a prover or a time: whoever holds `public/` can show it to
   anyone.
 - The guest has about 1.9 GiB of memory, and one proof has a bound on its global rows: a
-  proof over either is proved in several parts with `--split`, or without it chained in
-  segments (see "Proofs too large for one run"). A single declaration over either cannot be
-  checked at all.
+  proof over either is proved in several parts with `--split` (see "Proofs too large for one
+  run"). A single declaration over either cannot be checked at all.
 - The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
   with either checker.
 - Heavy computation must go through public lemmas. A direct kernel evaluation of a curve

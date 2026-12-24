@@ -295,8 +295,9 @@ fn max_rounds(units: usize) -> usize {
 /// where `job.counter` runs the leaf's guest, and nothing else: an estimate neither cuts such
 /// a leaf nor refuses a declaration. Without a counter it is the high end of the estimate from
 /// what the native check measured. A leaf whose check is refused ends the run: a checked
-/// theorem counts as an axiom from then on in the single run and in every leaf alike, so
-/// whether a proof is accepted does not depend on where it is cut, and no other cut would pass.
+/// theorem counts as an axiom from then on in every leaf, whatever the cut (the single run
+/// does not seal), so whether a proof in several parts is accepted does not depend on where it
+/// is cut, and no other cut would pass.
 pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Checked, Failure> {
     let mut slots: Vec<Slot> = cut
         .into_iter()

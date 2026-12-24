@@ -128,6 +128,10 @@ record SP14 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 "$PL" prove-leaf "$D/out" --leaf 3 >"$D/stdout" 2>"$D/stderr"; RC=$?
 ok=0; [[ $RC != 0 ]] && grep -q 'there is no leaf 3' "$D/stderr" && ok=1
 record SP14:leaf $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+# The same number with --execute-only: refused the same way, no leaf run in the emulator.
+"$PL" prove-leaf "$D/out" --leaf 3 --execute-only >"$D/stdout" 2>"$D/stderr"; RC=$?
+ok=0; [[ $RC != 0 ]] && grep -q 'there is no leaf 3' "$D/stderr" && ! grep -q 'emulated' "$D/stderr" && ok=1
+record SP14:leaf-execute-only $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 
 # SP15: a stored split is not trusted to be the one that was written: a changed record is
 # refused when the split is read back, before anything is run or proved.

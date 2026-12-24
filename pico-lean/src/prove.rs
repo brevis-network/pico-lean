@@ -233,6 +233,10 @@ fn split_faults(faults: &[String]) -> Result<(RootFaults, Unchecked)> {
     }
 }
 
+/// Why `--groth16` and a proof in several parts are refused together.
+const GROTH16_NOT_SPLIT: &str =
+    "--groth16 cannot wrap a proof made in several parts in this version";
+
 pub fn run(mut a: ProveArgs) -> Result<()> {
     setup(a.threads, a.gpu)?;
     #[cfg(not(feature = "test-faults"))]
@@ -248,6 +252,10 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     ensure!(
         !no_expect || (a.execute_only && a.skip_precheck),
         "--fault no-expect: needs --execute-only and --skip-precheck"
+    );
+    ensure!(
+        a.split != Some(SplitMode::Always) || a.groth16.is_none(),
+        "{GROTH16_NOT_SPLIT}: leave out --groth16 or --split always"
     );
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
@@ -484,6 +492,11 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         );
     }
     if let Some(reason) = split_reason {
+        // Before the leaves are checked, which can take long: nothing is proved after it.
+        ensure!(
+            wrap.is_none(),
+            "{GROTH16_NOT_SPLIT} ({reason}). Nothing was proved"
+        );
         eprintln!("checking the proof in several parts: {reason}");
         let expected = expected.as_ref().context("no expected statement")?;
         #[cfg(feature = "test-faults")]
@@ -559,11 +572,6 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                 a.elf.is_none(),
                 "--elf names the single-run guest; a proof made in several parts uses the leaf \
                  and aggregator programs embedded in this pico-lean"
-            );
-            ensure!(
-                wrap.is_none(),
-                "--groth16 cannot wrap a proof made in several parts in this version. Nothing \
-                 was proved"
             );
             let (root_faults, unchecked) = split_faults(&a.faults)?;
             let dir = out.private("split");
@@ -1130,6 +1138,53 @@ mod tests {
         }
         std::fs::write(&path, meta).unwrap();
         super::read_export(&path).unwrap();
+    }
+
+    #[test]
+    fn groth16_with_split_always_is_refused_before_anything_is_written() {
+        use super::{ProveArgs, SplitMode, GROTH16_NOT_SPLIT};
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let args = |split, groth16: bool| ProveArgs {
+            file: None,
+            theorem: "Foo.bar".into(),
+            challenge: dir.path().join("Challenge.lean"),
+            project: None,
+            out: out.clone(),
+            gpu: cfg!(feature = "cuda"),
+            elf: None,
+            checker: crate::checker::Checker::Nanoda,
+            env_args: crate::public::EnvArgs::default(),
+            execute_only: false,
+            groth16: groth16.then(|| crate::groth16::Options {
+                keys: dir.path().join("keys"),
+                setup: false,
+            }),
+            export: None,
+            skip_precheck: false,
+            precheck_timeout: std::num::NonZeroU64::new(1).unwrap(),
+            ignore_heap_estimate: false,
+            split,
+            split_cycles: None,
+            split_heap_mib: None,
+            faults: vec![],
+            concurrency: None,
+            threads: None,
+            emulation_workers: None,
+            chunk_size_log2: None,
+        };
+        let e = super::run(args(Some(SplitMode::Always), true)).unwrap_err();
+        assert!(e.to_string().starts_with(GROTH16_NOT_SPLIT), "{e:#}");
+        assert!(!out.exists(), "refused before the output directory is made");
+        // Without --groth16, or under --split auto, the run goes on, to fail here on the
+        // missing project.
+        for a in [
+            args(Some(SplitMode::Always), false),
+            args(Some(SplitMode::Auto), true),
+        ] {
+            let e = super::run(a).unwrap_err();
+            assert!(!e.to_string().contains(GROTH16_NOT_SPLIT), "{e:#}");
+        }
     }
 
     #[test]

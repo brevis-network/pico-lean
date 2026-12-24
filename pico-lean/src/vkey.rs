@@ -30,7 +30,7 @@ pub fn vkey_of_elf(elf: &[u8]) -> Result<String> {
     Ok(vm_vk.vm_vk().digest_hex())
 }
 
-/// One of the three guest programs this binary embeds (`pico-lean/build.rs`). Each has its own
+/// One of the four guest programs this binary embeds (`pico-lean/build.rs`). Each has its own
 /// program id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Program {
@@ -272,17 +272,21 @@ mod tests {
     #[test]
     #[cfg(all(
         pico_lean_embedded_elf,
+        pico_lean_embedded_elf_both,
         pico_lean_embedded_elf_leaf,
         pico_lean_embedded_elf_agg
     ))]
-    fn the_three_embedded_programs_have_three_ids() {
-        let ids: Vec<String> = [Program::Single, Program::Leaf, Program::Agg]
+    fn the_four_embedded_programs_have_four_ids() {
+        let mut ids: Vec<String> = [Program::Single, Program::Leaf, Program::Agg]
             .iter()
             .map(|p| vkey_of_elf(p.embedded_elf().unwrap()).unwrap())
             .collect();
-        assert!(
-            ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2],
-            "{ids:?}"
-        );
+        let both = crate::checker::Checker::Both.load_elf(None).unwrap();
+        ids.push(vkey_of_elf(&both).unwrap());
+        for (i, a) in ids.iter().enumerate() {
+            for b in &ids[i + 1..] {
+                assert_ne!(a, b, "{ids:?}");
+            }
+        }
     }
 }

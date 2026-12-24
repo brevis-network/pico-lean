@@ -463,6 +463,17 @@ fn stored_root(path: &Path, bundle: &[u8], record: &[u8]) -> Result<Option<Vec<u
     Ok(Some(envelope))
 }
 
+/// `only` names leaves from 1: refuse a number this split has no leaf for, before anything runs.
+fn leaves_exist(parts: usize, only: Option<&[usize]>) -> Result<()> {
+    for &n in only.unwrap_or_default() {
+        ensure!(
+            (1..=parts).contains(&n),
+            "there is no leaf {n}: this proof has {parts}"
+        );
+    }
+    Ok(())
+}
+
 /// Run leaves of a checked split in Pico's emulator, with no proof, and count each run's
 /// global rows exactly: each leaf's guest must commit the record of its native check, and the
 /// count is kept in the leaf's directory, where [`prove_leaves`] reads it before it proves the
@@ -475,6 +486,7 @@ pub fn count_leaves(
     term: &Terminal,
 ) -> Result<()> {
     let parts = checked.leaves.len();
+    leaves_exist(parts, only)?;
     let mut stages = Stages::new(dir, "leaves, emulated");
     let emulator = leaf::Emulated::new(
         std::env::current_exe()?,
@@ -523,14 +535,7 @@ pub fn prove_leaves(
     term: &Terminal,
 ) -> Result<()> {
     let parts = checked.leaves.len();
-    if let Some(only) = only {
-        for &n in only {
-            ensure!(
-                (1..=parts).contains(&n),
-                "there is no leaf {n}: this proof has {parts}"
-            );
-        }
-    }
+    leaves_exist(parts, only)?;
     let mut stages = Stages::new(dir, "leaves");
     // The leaf program's keys are made once, and only if a leaf has to be proved.
     let mut prover: Option<LeafProver> = None;
