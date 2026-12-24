@@ -1009,7 +1009,8 @@ gives only the second guest a new id leaves them valid.
   two small examples (natively and with the guests in the emulator, no proof; needs the
   `test-faults` build; run it with `NO_SKIP=1`). `tests/run_split_prove.sh` makes real proofs of
   `examples/quick` in two leaves and gives the aggregator wrong leaf proofs (a build with
-  `test-faults` and without `cuda`; about 45 minutes on a 64-thread CPU host); its last case
+  `test-faults`; about 45 minutes on a 64-thread CPU host, or on the cards of a `cuda` build
+  with `PROVE="--gpu"`); its last case
   runs the unit tests that need real leaf proofs (`PICO_LEAN_PROVED_SPLIT`). The rules are in
   the CLI's unit tests (`split::tests`, `cutter::tests`, `leaf::tests`, `onerun::tests`). See
   "Split proofs" in the matrix.

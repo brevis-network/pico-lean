@@ -316,7 +316,8 @@ it with `NO_SKIP=1`, which makes such a case fail.
 ## Split proofs (proved)
 
 `run_split_prove.sh` makes real proofs of examples/quick in two leaves (`PL` built with
-`test-faults`, without `cuda`; about an hour on a 64-thread CPU host). Each wrong leaf proof is
+`test-faults`; about an hour on a 64-thread CPU host; with a `cuda` build, `PROVE="--gpu"`
+puts every command that plans or proves on the cards). Each wrong leaf proof is
 given to `aggregate` twice: with pico-lean's own comparison of the aggregator's claims with the
 leaf proofs, and with it off (`--fault split-unchecked:own`), where Pico's SDK has to refuse:
 when it takes a stored proof as a sub-proof, or when the guest's claims are not the sub-proofs

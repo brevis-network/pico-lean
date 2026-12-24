@@ -739,9 +739,10 @@ pub fn refuse_over_leaf_proofs(dir: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(
         proved == 0,
         "`{}` holds the proof of {proved} leaf(s) from an earlier run, and planning the split \
-         again would delete them. Nothing was changed. `pico-lean prove-leaf {out}` goes on \
+         again would delete them. Nothing was changed. `pico-lean prove-leaf {out}{}` goes on \
          with the leaves not yet proved. To plan again, give another --out or remove `{}`",
         dir.display(),
+        crate::prove::gpu_flag(),
         dir.display()
     );
     Ok(())

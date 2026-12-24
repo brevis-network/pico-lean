@@ -5,7 +5,8 @@
 # Prints one line per case: <id> <PASS|FAIL> <note>. Exit status 1 if any case fails.
 #
 # Environment:
-#   PL  pico-lean binary built with `--features test-faults`  (required)
+#   PL  pico-lean binary built with `--features test-faults` and without `cuda`: no
+#       command here is given `--gpu`                         (required)
 #   W   scratch dir                                           (default: ./split-work)
 #   NO_SKIP=1  a case the binary cannot run fails            (default: it is skipped, with a line)
 set -uo pipefail

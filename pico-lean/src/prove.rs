@@ -265,6 +265,16 @@ fn not_with_a_split(elf: bool) -> Result<()> {
     Ok(())
 }
 
+/// What a command that this tool names has to be given in this build: a build with `cuda`
+/// proves, and plans, only with `--gpu`.
+pub(crate) fn gpu_flag() -> &'static str {
+    if cfg!(feature = "cuda") {
+        " --gpu"
+    } else {
+        ""
+    }
+}
+
 /// Said before the proving starts, in GPU builds too: gnark's prover runs on the host, after
 /// the Pico proof, of one run or of the aggregator.
 fn warn_of_plonk_memory(wrap: Option<wrap::System>, mem_gib: u64) {

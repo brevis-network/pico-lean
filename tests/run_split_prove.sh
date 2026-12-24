@@ -12,10 +12,12 @@
 # was given. Nothing is proved in either case.
 #
 # Environment:
-#   PL     pico-lean built with `--features test-faults` and without `cuda`   (required)
+#   PL     pico-lean built with `--features test-faults`   (required). A build with `cuda`
+#          proves on its cards: give it `--gpu` in PROVE
 #   W      scratch dir                                    (default: ./split-prove-work)
-#   PROVE  extra arguments of every proving command, such as "--threads 64 --concurrency 2":
-#          settings that `prove`, `prove-leaf` and `aggregate` all take
+#   PROVE  extra arguments of every command that plans or proves, such as
+#          "--threads 64 --concurrency 2" or "--gpu": settings that `prove`, `prove-leaf` and
+#          `aggregate` all take
 #   OTHER_PROGRAM  optional: a command `<cmd> <bytes file> <out file>` that proves, in whitelist
 #          mode at the pinned Pico revision, a program other than the leaf that commits the bytes
 #          of the first file, and writes the root envelope (v3) of that proof to the second.
@@ -126,11 +128,11 @@ record SV4 $ok "unsplit: prove rc=$rp, verify with its own id rc=$r1, with the a
 # B: the same split planned again (other salts), leaf 1 proved.
 say "inputs: a second run of the split, and one under another public environment"
 B=$W/b/out
-prove_quick "$B" "${SPLIT[@]}" --execute-only
+prove_quick "$B" "${SPLIT[@]}" --execute-only "${PROVE[@]}"
 "$PL" prove-leaf "$B" --leaf 1 "${PROVE[@]}" >"$W/b.stdout" 2>"$W/b.stderr"; rb=$RC$?
 # C: the same split under another public environment (one more public module), leaf 1 proved.
 C=$W/c/out
-prove_quick "$C" "${SPLIT[@]}" --execute-only --public-module Std.Data.HashMap.Basic
+prove_quick "$C" "${SPLIT[@]}" --execute-only --public-module Std.Data.HashMap.Basic "${PROVE[@]}"
 "$PL" prove-leaf "$C" --leaf 1 "${PROVE[@]}" >"$W/c.stdout" 2>"$W/c.stderr"; rc_=$RC$?
 ok=0
 [[ $rb == 00 && $rc_ == 00 && -f $B/$L1/root.v3 && -f $C/$L1/root.v3 ]] &&

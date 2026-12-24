@@ -752,7 +752,10 @@ impl NoCount {
     /// it does something, and a count over the limit has no way on but another plan, which
     /// the refusal itself says.
     fn advice(self, n: usize) -> String {
-        let command = format!("`pico-lean prove-leaf <OUT> --leaf {n} --execute-only`");
+        let command = format!(
+            "`pico-lean prove-leaf <OUT> --leaf {n} --execute-only{}`",
+            crate::prove::gpu_flag()
+        );
         match self {
             NoCount::Missing => format!(
                 ". {command} runs it in the emulator and counts its global rows; --uncounted \
@@ -999,10 +1002,11 @@ pub fn aggregate(
             Ok(bytes) => roots.push(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
                 "leaf {} of {parts} has no proof yet ({} is missing): prove it first, with \
-                 `pico-lean prove-leaf <OUT> --leaf {}`",
+                 `pico-lean prove-leaf <OUT> --leaf {}{}`",
                 i + 1,
                 path.display(),
-                i + 1
+                i + 1,
+                crate::prove::gpu_flag()
             ),
             Err(e) => return Err(e).with_context(|| format!("`{}`", path.display())),
         }
