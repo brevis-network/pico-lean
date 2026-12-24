@@ -70,7 +70,7 @@ pub struct ProveArgs {
 }
 
 /// Host memory in GiB as Pico reads it (total, or the cgroup limit); 0 when unreadable.
-fn host_mem_gib() -> u64 {
+pub(crate) fn host_mem_gib() -> u64 {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     let total = sys.total_memory();
@@ -224,6 +224,7 @@ impl How {
             concurrency: self.concurrency,
             emulation_workers: self.workers,
             uncounted: false,
+            shard_gpus: false,
             unchecked,
         }
     }
@@ -1195,6 +1196,7 @@ pub fn prove_leaves_cmd(
     let term = safety::Terminal::stderr()?;
     let settings = splitprove::Settings {
         uncounted,
+        shard_gpus: true,
         ..how.split(unchecked)
     };
     if execute_only {
@@ -1213,6 +1215,9 @@ pub fn prove_leaves_cmd(
         (!only.is_empty()).then_some(&only[..]),
         &term,
     )?;
+    if splitprove::is_gpu_worker() {
+        return Ok(());
+    }
     let parts = checked.leaves.len();
     // Counted by looking at each: a file of that name is not yet a leaf's proof.
     let proved = splitprove::proved_leaves(&checked, &dir, &term)?;

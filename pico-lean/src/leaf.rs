@@ -521,8 +521,7 @@ pub trait Counter: Sync {
 const EMULATE_LOG: &str = "emulate.log";
 
 /// The embedded leaf guest in Pico's emulator, one child process per leaf, over the files the
-/// leaf's precheck was given. The emulator hands its records on one at a time
-/// (`rows::execute`), so a run holds `counters` of them and one more, whatever its length.
+/// leaf's precheck was given. Each run has the bounded record queue of `rows::execute`.
 pub struct Emulated {
     /// The `pico-lean` to run as the child.
     pub exe: PathBuf,

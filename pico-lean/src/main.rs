@@ -234,6 +234,9 @@ enum Cmd {
     /// --public-module).
     EnvRoot {
         challenge: PathBuf,
+        /// Print the root, root modules and leaf count as JSON.
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         project: Option<PathBuf>,
         #[command(flatten)]
@@ -448,6 +451,9 @@ impl HowToAggregate {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.cmd, Cmd::ProveLeaf { .. }) {
+        splitprove::end_gpu_worker_with_parent();
+    }
     safety::raise_open_file_limit();
     run(cli.cmd)
 }
@@ -587,12 +593,24 @@ fn run(cmd: Cmd) -> ExitCode {
         })(),
         Cmd::EnvRoot {
             challenge,
+            json,
             project,
             env_args,
         } => (|| {
             let project = lean::find_project(&challenge, project.as_deref())?;
             let tc = lean::Toolchain::locate(&project)?;
             let env = public::public_env(&project, &tc, &challenge, &env_args)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "root": stmt::hex32(&env.root),
+                        "modules": env.modules,
+                        "leaves": env.leaf_count(),
+                    })
+                );
+                return Ok(());
+            }
             println!("{}", stmt::hex32(&env.root));
             eprintln!(
                 "{} root module(s), {} leaves; axiom whitelist: {}",

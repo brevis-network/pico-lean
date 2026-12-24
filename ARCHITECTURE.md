@@ -110,7 +110,7 @@ expected statement.
 3. **Export the Challenge** (`public::export_challenge`).
 4. **Load the public environment** (`public::public_env`). The modules the Challenge imports, plus
    every `--public-module`, are exported in full, turned into a Merkle tree
-   (`pubenv::build_public_env_with`) and cached as `env-<key>.json` under `$PICO_LEAN_CACHE`,
+   (`pubenv::build_public_env_with`) and cached as `env-<key>.bin` under `$PICO_LEAN_CACHE`,
    `$XDG_CACHE_HOME/pico-lean` or `~/.cache/pico-lean`. The key (`public::cache_key`) covers the
    `pico-lean` binary's own hash, the toolchain, `lake-manifest.json`, the project's local modules
    and the module list. From the Challenge export and this environment, compute the expected
@@ -750,7 +750,7 @@ declarations are left out.
 ### The cache and `--refresh-env`
 
 `prove`, `verify`, `statement` and `env-root` export the public environment once and store the
-root and its leaves as `env-<key>.json` in the cache directory. The key covers the `pico-lean`
+root and its leaves as `env-<key>.bin` in the cache directory. The key covers the `pico-lean`
 binary, the toolchain's version string, the text of `lake-manifest.json`, the compiled
 project-local modules (for a `path` dependency, its Lake traces) and the list of root modules. It
 does not cover the `.olean` files under `.lake/packages`. A later run with the same key returns
@@ -814,7 +814,7 @@ root from your own Challenge, and it holds for exactly those imports, flags and 
 Challenge with one more `import` from outside the closure has another root.
 
 When two roots differ, compare the inputs in the table above first. Then compare leaves: the
-cache file `env-<key>.json` lists each one as name, key, unit digest and `axioms_ok`.
+cache file `env-<key>.bin` lists each one as name, key, unit digest and `axioms_ok`.
 
 The record does not depend on the guest program and holds no program id: a new guest leaves the
 roots as they are unless it changes the leaf encoding. It names the domain tags of the digests

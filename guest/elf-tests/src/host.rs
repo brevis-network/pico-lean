@@ -8,7 +8,8 @@ use pico_lean_statement::{
     decode_agg_request, decode_leaf_witness, decode_request, decode_witness, guest_input_elements,
     leaf_input_elements,
     pubenv::{
-        build_public_env_with, private_units, prune_for_guest, prune_for_leaf, LeafPruned, Pruned,
+        build_public_env_with, cache::PublicEnv, private_units, prune_for_guest, prune_for_leaf,
+        LeafPruned, Pruned,
     },
     AggRequest, Aggregated, AxiomSpec, Claim, EnvLeaf, Error, GuestRequest, LeafChecked,
     LeafProgram, PublicEnvTree, PublicStatement,
@@ -37,16 +38,24 @@ pub fn library(export: &[u8], private: &str) -> (PublicEnvTree, Vec<AxiomSpec>) 
     (PublicEnvTree::new(leaves).unwrap(), env.whitelist)
 }
 
-/// The public environment with the root `root`, from the files `env-*.json` that `pico-lean`
-/// keeps in its cache directory: `leaves` there is a list of (name, key, unit digest, whether
-/// the axioms the unit uses are admitted), the last three as the tree holds them.
+/// Load a public environment by root from a binary CLI cache or a legacy JSON fixture.
 pub fn cached_tree(cache: &Path, root: &[u8; 32]) -> PublicEnvTree {
     let digest =
         |hex_digest: &str| -> [u8; 32] { hex::decode(hex_digest).unwrap().try_into().unwrap() };
     for entry in std::fs::read_dir(cache).unwrap_or_else(|e| panic!("{}: {e}", cache.display())) {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if !(name.starts_with("env-") && name.ends_with(".json")) {
+        if !name.starts_with("env-") {
+            continue;
+        }
+        if name.ends_with(".bin") {
+            let env = PublicEnv::decode_bin(&std::fs::read(&path).unwrap()).unwrap();
+            if env.root == *root {
+                return env.tree().unwrap();
+            }
+            continue;
+        }
+        if !name.ends_with(".json") {
             continue;
         }
         let env: serde_json::Value =

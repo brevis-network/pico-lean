@@ -190,10 +190,9 @@ pub(crate) fn emulator_opts(chunk_size: u32) -> EmulatorOpts {
 /// of the global row count.
 ///
 /// Pico's SDK hands back no records, so this drives the VM itself, on one interpreter: it makes
-/// the records the prover's emulation makes, and it waits while `counters` threads shape the
-/// records it has handed on, so the run never holds more than `counters` of them and the one
-/// it waits to hand on. Shaping a record costs about as much as emulating it, which makes this
-/// run several times slower than `execute_chunked`.
+/// the records the prover's emulation makes, buffers up to `counters` records, and hands records
+/// to `counters` shaping threads. The run can hold those two sets of records and the one waiting
+/// to enter the buffer. Shaping a record costs about as much as emulating it.
 ///
 /// `stop_over`: a limit after which nothing more is wanted of the run. Once the records
 /// counted so far add up to more, the emulation is stopped and the result is not `complete`.

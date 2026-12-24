@@ -1189,6 +1189,12 @@ mod parse_decimal_fast_tests {
     }
 }
 
+/// Encode an NDJSON natural number in the byte order the binary export uses.
+#[cfg(feature = "lookups")]
+pub fn parse_nat_literal_bytes(s: &str) -> Result<Vec<u8>, String> {
+    Ok(parse_decimal_fast(s)?.to_bytes_le())
+}
+
 /// Needed because the lean4export format serializes nat literals as strings: 
 /// https://github.com/leanprover/lean4export/blob/ddeb0869b0b5679b0104e16291ffd929fbaa6a48/format_ndjson.md?plain=1#L186
 fn deserialize_biguint_from_string<'de, D>(deserializer: D) -> Result<BigUint, D::Error>
