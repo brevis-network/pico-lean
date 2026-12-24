@@ -74,6 +74,17 @@ echo "$VKEY"
 pico-lean vkey
 ```
 
+A proof that is too large for one run is made in several parts, and names another program, the
+aggregator (see [A proof made in several parts](#a-proof-made-in-several-parts)). Fix its id as
+well: the third id of the README's Install section, which `pico-lean vkey --program agg` prints
+for your build:
+
+```sh
+VKEY_AGG=$(grep -oE '^0x[0-9a-f]{64}$' README.md | sed -n 3p)
+echo "$VKEY_AGG"
+pico-lean vkey --program agg
+```
+
 ## Verify a shipped example
 
 [`examples/proofs.tsv`](examples/proofs.tsv) lists the examples that ship a proof in
@@ -195,15 +206,18 @@ name = "Challenge"
 roots = ["Challenge"]    # add each local module the Challenge imports
 ```
 
-When the proof comes back, set `VKEY` again as in [Install](#install) if this is a new shell, and
-verify, with the path of the directory you received and the full name of your theorem in place of
-the two below:
+When the proof comes back, set `VKEY` and `VKEY_AGG` again as in [Install](#install) if this is a
+new shell, and verify, with the path of the directory you received and the full name of your
+theorem in place of the two below:
 
 ```sh
 cd YourProject
 pico-lean verify path/to/received/public --challenge Challenge.lean \
-  --theorem Foo.my_add_comm --vkey "$VKEY"
+  --theorem Foo.my_add_comm --vkey "$VKEY" --vkey "$VKEY_AGG"
 ```
+
+Give both program ids: you need not know whether the proof was made in one run or in several
+parts.
 
 Everything it prints before the JSON is the theorem's type, from your own files. That print leaves
 out implicit arguments and does not expand definitions: what was proved is what your
@@ -212,11 +226,42 @@ out implicit arguments and does not expand definitions: what was proved is what 
 Groth16 proof see the README's [Optional Groth16 wrap](README.md#optional-groth16-wrap), and for a
 PLONK proof its [Optional PLONK wrap](README.md#optional-plonk-wrap).
 
+### A proof made in several parts
+
+One run of the guest is limited, so the prover's `pico-lean` makes a large proof in several
+parts, and decides that by itself: leaves that each check a part of the private proof, and one
+aggregator that ties them together. What you receive is still one directory, and you verify it
+with the same command.
+
+Two things differ, and `verify` handles both from the two ids you gave:
+
+- The proof names the aggregator program, not the single-run guest. `verify` accepts a proof
+  only under an id you gave, and prints the one it was accepted under (`program id of the
+  proof:`). The order of the ids does not matter.
+- The statement carries the `checker_id` of the checker that works in parts, in place of the
+  single run's; every other field is the same. `verify` holds the proof to the statement of
+  its own kind, built from your Challenge either way.
+
+The same holds for a Groth16 or a PLONK proof: give both ids there too.
+
+The aggregator's id stands for the whole of the check: it names the aggregator program and,
+through a constant of that program, the one leaf program whose proofs it claims
+(ARCHITECTURE.md, [What the aggregator's program id stands for](ARCHITECTURE.md#what-the-aggregators-program-id-stands-for)).
+Never give the leaf's id (`pico-lean vkey --program leaf`): a leaf's proof is about a part of
+the private proof, not about your theorem. If you want to accept only proofs made in one run,
+give `$VKEY` alone; a proof made in several parts is then rejected with exit 3.
+
+The two kinds accept the same proofs but for one case: in a proof made in several parts a
+private theorem cannot be unfolded by the proofs after it (README,
+[Proofs too large for one run](README.md#proofs-too-large-for-one-run)). That can make the
+prover's tool refuse a proof; it cannot make a false statement accepted.
+
 A proof made with `--checker both` is for the second guest program, in which con-ron and nanoda
 must both accept (README, [Two checkers](README.md#two-checkers)). Verify it with
 `--checker both` and with that guest's program id as `--vkey`: the second id of the README's
 Install section, which `pico-lean vkey --checker both` prints. Without `--checker both`,
-`verify` expects a proof of the default guest and refuses one of the second guest.
+`verify` expects a proof of the default guest and refuses one of the second guest. The second
+guest proves in one run only: there is no aggregator id to give with it.
 
 ## Where each trusted value comes from
 
@@ -269,8 +314,8 @@ statements (exit 5). Only exit 0 is an acceptance.
 |---|---|---|---|
 | 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; or, for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, another proof system's, or a PLONK test key without `--plonk-test-keys`) | Fix what the message names and run again |
 | 2 | `error:`, then a usage line, or `[possible values: nanoda, both]` for `--checker` | A required argument is missing or unknown, or `--checker` has an unknown value | Fix the command line |
-| 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than your `--vkey`; for Groth16 or PLONK, the proof verifies under the id of the other `--checker`'s guest | Check the id you pinned. If it is right, the proof was made by another program: reject it |
-| 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16 or PLONK, also a proof for another program id, unless that id is the other `--checker`'s guest (exit 3) | Have the directory sent again; check that both sides built the same commit |
+| 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than any `--vkey` you gave; for Groth16 or PLONK, the proof verifies under the id of another program of this build (the other `--checker`'s guest, or the aggregator of a proof made in several parts) | Check the id you pinned. If it is right, the proof was made by another program: reject it |
+| 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16 or PLONK, also a proof that verifies under none of the ids you gave (the message names each id tried), unless it verifies under the id of another program of this build (exit 3) | Have the directory sent again; check that both sides built the same commit |
 | 5 | `REJECTED: the proof is valid but proves a different statement:` | A real proof of something else. The lines that follow name each field that differs | See below |
 
 Fields named at exit 5:

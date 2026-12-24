@@ -12,7 +12,7 @@ proofs, which `run_split.sh` and `run_split_prove.sh` implement.
 | L0 | prover side: `lake build` / `leanexport` | no |
 | L1 | `pico-lean prove` native precheck | no |
 | L2 | guest: parse, Merkle / non-membership, kernel check, policy; panics, commits nothing | **yes** |
-| L3 | Pico verify inside `pico-lean verify`: bundle decode, `verify_compress`, committed-bytes binding (exit 4); with `--groth16` (or `--plonk`), gnark checks `proof.data` (`proof.plonk`) against the verifier's `--groth16-vk` (`--plonk-vk`) with `--vkey` and the committed bytes as public inputs (all exit 4, so a wrong `--vkey` is exit 4 there, not V3, except the id of the other `--checker`'s guest, which is named and is exit 3; `tests/run_groth16.sh`, `tests/run_plonk.sh`) | **yes** |
+| L3 | Pico verify inside `pico-lean verify`: bundle decode, `verify_compress`, committed-bytes binding (exit 4); with `--groth16` (or `--plonk`), gnark checks `proof.data` (`proof.plonk`) against the verifier's `--groth16-vk` (`--plonk-vk`) with `--vkey` and the committed bytes as public inputs (the proof is checked under each `--vkey` given and accepted under the one it verifies under; under none it is exit 4, not V3, except when it verifies under the id of another program of this build, the other `--checker`'s guest or the aggregator, which is named and is exit 3; `tests/run_groth16.sh`, `tests/run_plonk.sh`) | **yes** |
 | L4 | `pico-lean` statement compare: committed bytes == `PublicStatement::expected(...)` from the verifier's own Challenge + public env (`verify` exit 5; with `--execute-only` the runner compares `decode` with `statement`) | **yes** |
 | V3 | `pico-lean verify` vkey pin: bundle `vm_vk` == `--vkey` (exit 3) | **yes** |
 
@@ -264,7 +264,7 @@ in them, so "L1" here is the leaf precheck and the native aggregator walk; the l
 emulator only.
 
 `run_split.sh` drives the CLI (`PL` built with `test-faults`; several minutes). It prints one
-line per case, 34 in all. SP21 to SP30 hold behaviours of `prove-leaf`, `aggregate` and the start
+line per case, 45 in all. SP21 to SP30 hold behaviours of `prove-leaf`, `aggregate` and the start
 of `prove`; the script looks in the binary for the message of each behaviour, and a case whose
 behaviour the binary does not have prints SKIP with the reason, counted in the last line. Run
 it with `NO_SKIP=1`, which makes such a case fail.
@@ -293,21 +293,35 @@ it with `NO_SKIP=1`, which makes such a case fail.
 | SP21 | `prove-leaf --leaf 99 --execute-only` on the stored split of SP2 | examples/quick | exit 1: "there is no leaf 99: this proof has 2" |
 | SP22 | a leaf counted at 2^23, then `prove-leaf --leaf 1 --chunk-size-log2 22 --uncounted` | examples/quick | not proved, before any keygen; the refusal names counting again, not `--uncounted` |
 | SP23 | the chunk size of the plan set to 2^22 in `plan.json`; `prove-leaf --execute-only` without `--chunk-size-log2`, then with 23 | examples/quick | counted at 2^22, "the plan's", without the flag, and at 2^23 with it |
-| SP24 | `aggregate` refused (a leaf record changed by one bit) on a directory whose `public/` holds an earlier `proof.bin` and `bundle.bin`; `aggregate` on a directory without a split | examples/quick | the earlier proof files are removed and `committed.bin` stays; the directory without a stored split is left as it is |
+| SP24 | `aggregate` refused (a leaf record changed by one bit) on a directory whose `public/` holds an earlier `proof.bin` and `bundle.bin`; `aggregate` on a directory without a split | examples/quick | `public/` of the stored split is left empty (`aggregate` starts on it as `prove` does: the earlier run's files go, the statement's two with the proof); the directory without a stored split is left as it is |
 | SP25 | `private/` of a copied directory set to 0755, then `prove-leaf --execute-only` | examples/quick | `private/` is 0700 again |
 | SP26 | another process holds `private/run.lock` alone, then shared (`flock`) | examples/quick | held alone: `prove-leaf` and `aggregate` exit 1 at once with "another pico-lean is working on this output directory"; shared: `prove-leaf` runs. A SKIP line without `flock` |
-| SP27 | `--groth16` with `--split always` | examples/quick | refused from the flags: no export, no `public/` |
-| SP28 | `aggregate --gpu`, `aggregate --emulation-workers 2` | examples/quick | usage errors, exit 2 |
+| SP27 | `--groth16` with `--split always` and a `--keys` directory that does not exist | examples/quick | a wrap goes with a split: refused for the keys, before the export, and not for the split |
+| SP28 | `aggregate --gpu`, `aggregate --emulation-workers 2` | examples/quick | `--gpu` is an option of `aggregate` (exit 1 here: the build has no `cuda`, or the leaf proofs are missing); `--emulation-workers` is a usage error, exit 2 |
 | SP29 | `prove` again on a directory that holds a leaf proof | examples/quick | refused at its start, naming `prove-leaf`: the earlier `proof.bin` and the leaf proof stay, nothing is exported |
 | SP30 | a leaf counted under `PICO_GPU_MEM=24gb`, then `prove-leaf --leaf 1 --uncounted` without the variable, then counted again | examples/quick | the count says `gpu_mem=24`; at the 32 GB tier the leaf is not proved, before any keygen, and the refusal names counting again, not `--uncounted`; counted again, it says `gpu_mem=32` |
 | SP31 | a second `prove --split always --execute-only` on one output directory, with other budgets; a third over a leaf proof | examples/quick | the second plan leaves no leaf directory of the first; over a leaf proof the run is refused and removes nothing |
+| SP32 | `prove --execute-only` without `--split` | examples/quick | the tool chooses one run, on the estimate (`choice: one run, on the estimate: …`), with no count, and the dry run says that its rows were not counted, and why |
+| SP33 | the same with the limit moved for the choice alone (`--fault one-run-rows:1`) | examples/quick | several parts on the estimate, whose low end is over the limit: two leaves, the split's statement, no count of the single run |
+| SP34 | `--checker both` with that limit | examples/quick | not refused on the estimate: its guest is counted, and the refusal names the count and that there is no leaf program; nothing is committed |
+| SP35 | without `--split`, the estimate's band given so that it cannot tell (`--fault one-run-band:1:1000000000`) | examples/quick | counted in the emulator: one run by count, with the figure in the choice line, in the dry run's output and in `private/emulated.txt` (with the digests of input and program, the chunk size and the tier). The guest is not run a second time, and the cycles, chunks, committed bytes and statement are those of SP32 |
+| SP36 | the same with `--split never` and the limit at the count | examples/quick | still one run: "one run holds this proof", 100% of the limit |
+| SP37 | the same without `--split` and the limit one unit under the count | examples/quick | several parts by count: two leaves, the split's statement |
+| SP38 | the same with `--split never` | examples/quick | refused before anything is proved or committed, with the counted figure and the way out |
+| SP39 | `--split never` with no fault | examples/sum-list-reverse | one run on the estimate, no count |
+| SP40 | `--checker both` with the band given, then with the limit one unit under its count | examples/quick | counted with its own guest (another program digest and another count than SP35's); one unit under, refused with the figure |
+| SP41 | `--split never` with the limit at 1, so that even the low end of the estimate is over it | examples/sum-list-reverse | not refused on the estimate: counted, the count stopped after a few of the run's chunks (`stopped_over=1` in the kept count), refused with what was counted |
+| SP42 | `--checker both` with no fault | examples/quick | one run on the estimate, no count |
 
 ## Split proofs (proved)
 
 `run_split_prove.sh` makes real proofs of examples/quick in two leaves (`PL` built with
 `test-faults`, without `cuda`; about an hour on a 64-thread CPU host). Each wrong leaf proof is
 given to `aggregate` twice: with pico-lean's own comparison of the aggregator's claims with the
-leaf proofs, and with it off (`--fault split-unchecked:own`), where the proof system has to refuse.
+leaf proofs, and with it off (`--fault split-unchecked:own`), where Pico's SDK has to refuse:
+when it takes a stored proof as a sub-proof, or when the guest's claims are not the sub-proofs
+given, in both cases before anything is proved. No case gives Pico's circuits a wrong leaf
+proof: the SDK leaves no way to, and what the circuits refuse is held by Pico's own tests.
 
 | ID | Case | Expected |
 |---|---|---|
@@ -321,11 +335,10 @@ leaf proofs, and with it off (`--fault split-unchecked:own`), where the proof sy
 | SR3 | the two leaf proofs exchanged | refused at once, "leaf 1 of 2 … is the proof of leaf 2" |
 | SR4 | leaf 2's proof left out | refused at once, "claims 2 leaf proof(s) and 1 are given" |
 | SR5 | leaf 1's proof replaced by leaf 1's proof under another public environment (`--public-module`) | refused at once, "leaf 1 of 2 … committed another record" |
-| SR1:proved to SR5:proved | the same five with `--fault split-unchecked:own` | the aggregator's tree is proved and **its root does not verify** ("stopped at [root verify]"); no proof is written |
-| SR6:seam, SR6:tree | exchanged leaf proofs, the aggregator's own leaves given the digest the guest committed (`split-chain:guest`); then with Pico's host-side checks off too (`split-unchecked:pico`) | Pico's check of the seam refuses before the tree; without it the tree or its root does |
+| SR1:pico to SR5:pico | the same five with `--fault split-unchecked:own` | Pico's SDK refuses before anything is proved, and the message names the leaf: a proof of another program (SR1), a proof that is not of that leaf's record under this build's whitelist (SR2, SR3, SR5), a claimed leaf that no sub-proof backs (SR4); no proof is written |
 | SC | `aggregate` with no fault on the same directory | proved; `verify` accepts |
 | SV5 | a second run by its three commands: `prove --split … --execute-only`, `prove-leaf` (leaf 1 found, leaf 2 proved), `aggregate` | `verify` accepts; same `committed.bin` as SV1 |
-| SU | `cargo test --release -p pico-lean -- --ignored real_leaf_proofs` with `PICO_LEAN_PROVED_SPLIT` set to the directory of SV1 | every refusal of `check_leaf_roots` for its own reason, on real leaf proofs with one public value changed; a leaf's directory holds only its own proof; the tree stops at its claims on exchanged, missing and self-claiming leaf proofs. A SKIP line without `cargo` |
+| SU | `cargo test --release -p pico-lean -- --ignored real_leaf_proofs` with `PICO_LEAN_PROVED_SPLIT` set to the directory of SV1 | every refusal of `check_leaf_roots` for its own reason, on real leaf proofs with one public value changed; a leaf's directory holds only its own proof; Pico's SDK refuses exchanged and missing leaf proofs by leaf. A SKIP line without `cargo` |
 
 The rules themselves are tested in `cargo test -p pico-lean`, through the same host path with the
 leaf check run in-process (`split::tests`, which needs no Lean toolchain except where noted).

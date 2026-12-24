@@ -141,7 +141,7 @@ selects (see [Two checkers](#two-checkers)). `pico-lean vkey --checker both` pri
 0x6a830c575f85209f38612d3d33c32c997b608c7253f0f42775e51eda24983ecc
 ```
 
-A proof made in several parts (`prove --split`) is verified under the aggregator's id, which
+A proof made in several parts is verified under the aggregator's id, which
 `pico-lean vkey --program agg` prints (`--program leaf` prints the leaf's, which the aggregator
 claims and no verifier pins):
 
@@ -223,8 +223,8 @@ cd examples/quick
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
 prints is what drives proving time and memory. A proof too large for one run (its heap, or Pico's
-bound on the global rows of one proof) is proved in several parts with `--split auto`, to one
-proof whose program id is the aggregator's (see
+bound on the global rows of one proof) is proved in several parts, by `prove`'s own choice, to
+one proof whose program id is the aggregator's (see
 [Proofs too large for one run](#proofs-too-large-for-one-run)).
 
 For the second guest, add `--checker both` to all three commands and give `verify` the second
@@ -316,7 +316,7 @@ See [Memory](#memory).
 
 `pico-lean` ships four guest programs. Two check a proof in one run, and `--checker` selects
 one of them, on `prove`, `verify`, `statement` and `vkey`. The other two are the leaf and the
-aggregator of a proof made in several parts (`--split`, [below](#proofs-too-large-for-one-run)),
+aggregator of a proof made in several parts ([below](#proofs-too-large-for-one-run)),
 which `vkey --program` names; the verifier of such a proof pins the aggregator's id:
 
 | `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |
@@ -417,11 +417,13 @@ Steps, in order:
 4. Split the closure for the guest and run the native precheck. It replays the check's memory
    requests through a model of the guest's allocator; if the guest would run out of heap, it
    stops before the guest runs, and the proof is checked in several parts instead (see
-   [Proofs too large for one run](#proofs-too-large-for-one-run); with `--split never` nothing is
-   proved, and `--ignore-heap-estimate` runs the guest anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
-   time. The heap limit gates one run, and so do the run's global rows: where the estimate of
-   them does not say that one run holds the proof, the run is counted or the proof is checked
-   in several parts (see [Proofs too large for one run](#proofs-too-large-for-one-run)). The
+   [Proofs too large for one run](#proofs-too-large-for-one-run); with `--split never` or
+   `--checker both` nothing is proved, and `--ignore-heap-estimate` runs the guest anyway).
+   Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving time.
+   The heap limit gates one run, and so do the run's global rows. Whether one run holds them is
+   settled before anything is proved: on the estimate where it decides, and where it does not,
+   by running the guest once in the emulator, which counts them exactly (the three cases are
+   in [Proofs too large for one run](#proofs-too-large-for-one-run)). The
    cycle estimate is a guide, fitted to the default guest: guest runs above five million
    cycles have taken from 10% fewer to 13% more than predicted, smaller ones up to 19% more,
    and where the kernel computes with large numerals from less than half to a third more. With
@@ -439,7 +441,9 @@ Steps, in order:
 `--execute-only` stops after running the guest once, without proving. It writes
 `out/public/committed.bin` and `statement.json` even when the statement does not match the
 challenge's (it prints `matches the challenge's: false`), and no `proof.bin`, so its `out/public/`
-cannot be verified.
+cannot be verified. Where the run was counted in the emulator, that run is the dry run: the
+guest is not run a second time, and the line `global rows of this run: ...` gives the exact
+count. A dry run that did not count says so, and why.
 
 **Default output**
 
@@ -458,8 +462,9 @@ written there. The check is made once, at the end: it does not see what a progra
 writes afterwards. If `prove` ends with an error, do not send the directory as it is. One such
 error leaves a finished proof: other files beside the run's own in `public/`, which a file manager
 can leave too. Its message names them, says that the run's files are complete, and says how to
-finish. A proof made in several parts starts from an empty `public/` too; its files are not held
-to the check at the end.
+finish. A proof made in several parts is written and checked the same way, by `prove` and by
+`aggregate`. `aggregate` starts on `public/` as `prove` does: it removes the files an earlier run
+of this tool left there, whichever they are, and does not run while anything else is in it.
 
 The guest's own stdout/stderr goes to `out/private/prove.log`, not the terminal. `private/` holds
 your proof in clear: keep it or delete it, but never share it. `prove` makes it readable by its
@@ -474,8 +479,9 @@ or logs to the verifier.
 
 One run of the guest is limited: about 1.9 GiB of heap, and Pico's bound on the rows that tie
 the chunks of one proof together (the global rows), which this guest reaches somewhere between
-6 and 20 G cycles, depending on what the proof does. A larger proof is proved in several parts
-with `--split`: **leaves**, each a run that checks a consecutive segment of the private
+6 and 20 G cycles, depending on what the proof does. A larger proof is proved in several parts,
+which `prove` chooses by itself (the options are below): **leaves**, each a run that checks a
+consecutive segment of the private
 declarations and takes the earlier private declarations it uses as assumed, and one
 **aggregator** run that ties the leaves together and commits the statement the single run
 commits, with the split checker's `checker_id` in place of the single run's (see
@@ -490,7 +496,7 @@ id of such a proof is the aggregator's** (`pico-lean vkey --program agg`), not t
 guest's: `prove` prints it, and the verifier passes that id to `verify --vkey`. A leaf's proof
 is private, like its input: it is a proof about a part of your Lean proof.
 
-The two steps can also be run on their own, from what `prove --split ... --execute-only` (which
+The two steps can also be run on their own, from what `prove ... --execute-only` (which
 checks the parts, counts every leaf's global rows and proves nothing) or an interrupted `prove`
 stored in `out/`:
 
@@ -542,10 +548,27 @@ the GPU (`--gpu` on each command); what one build stored, the other proves from 
 
 The options of `prove` for a proof in several parts:
 
-- `--split auto`: one run when the precheck passes within the guest's heap and even the high
-  end of its estimate of the global rows is within the limit of one proof; several parts
-  otherwise. `--split never`: one run or none. `--split always`: several parts whatever the
-  size (testing).
+- Without `--split`, and with `--split auto`, `prove` chooses between one run and several parts.
+  A check that does not fit the guest's heap takes several parts. Otherwise the estimate of the
+  run's global rows decides where it can. It is a band, and there are three cases:
+  - even its high end is within the limit of one proof less a margin of 5%: one run;
+  - even its low end is over the limit: several parts;
+  - between the two, the single-run guest is run once in the emulator, which counts the rows
+    exactly, at the chunk size and for the GPU memory tier the run would be proved with. One
+    run if the count is within the limit, several parts if not.
+
+  One line, `choice: ...`, says what was chosen, which case decided, and the figures: in the
+  third case, the exact count.
+- `--split never`: one run or none. Nothing is refused on an estimate: wherever the estimate
+  does not say that one run holds the proof, the run is counted, and a count over the limit
+  ends `prove` before anything is proved, with the figure. `--checker both`, which has no leaf
+  program, is treated the same, and is counted with its own guest.
+- `--split always`: several parts whatever the size (testing).
+- The count of a single run is kept in `out/private/emulated.txt` with what it was taken on:
+  the input, the guest program, the chunk size and the memory tier. A proof in one run that had
+  a count is made only on a count of exactly that; if the cards that prove are of the other
+  tier, the run is counted again for them first. Counting takes several times as long as a dry
+  run, and stops once the count has passed the limit.
 - `--split-heap-mib N` (default 85% of the guest's heap): the heap budget of one leaf.
   `--split-cycles N` (no default): a cap on the predicted cycles of one leaf, for leaves
   smaller than the row limit allows.
@@ -803,9 +826,24 @@ Send only `public/`: `proof.plonk`, `committed.bin` and the informational `state
 
 `--plonk` wraps a proof made in one run, of either guest: with `--checker both` the commands are
 the same, with that guest's `--vkey` and `--checker both` on both sides, and one key directory
-serves both guests. `verify --plonk` takes exactly one `--vkey`, since the proof file names no
-program. A proof that takes several parts is not wrapped in this version: with `--split`,
-`--plonk` stops before any proof is made, as `--groth16` does.
+serves both guests. A proof that takes several parts is wrapped as well, with either wrap: gnark
+wraps the aggregator's proof, under the same keys, and `aggregate` takes `--groth16` or
+`--plonk` with `--keys` as `prove` does. (`--checker both` has no leaf program: its wrap is of
+one run.) The wrap circuit is the same for every program and pins the whitelist root, and the
+two public inputs of a wrapped split are the aggregator's program id and the digest of the
+bytes it committed, so the keys of one setup serve both kinds of proof.
+
+`verify --groth16` and `verify --plonk` take every `--vkey` given, as `verify` does for a
+COMPRESS proof: the wrapped proof is checked under each id in turn, and accepted under the one
+it verifies under. Give the single-run guest's id and the aggregator's, and you need not know
+whether the proof was made in one run or in several parts.
+
+**Keys of another Pico revision.** A key directory is for one whitelist root, and the root
+changes with the pinned Pico revision. With keys set up under another revision, `prove` stops
+before anything is proved (`... keys target a different Pico whitelist. Use --keys for this
+Pico revision`): set the keys up again with this build (`--setup` into a new `--keys`
+directory, for PLONK from the same SRS directory), and give the verifier the new `vk`. A proof
+wrapped under the old keys does not verify under the new `vk`, nor the other way round.
 
 **The verifier's key.** `--plonk-vk` must come from outside the proof directory. Since the
 setup is deterministic, the verifier can make it: run one `--plonk --setup` proof (of `quick`,
