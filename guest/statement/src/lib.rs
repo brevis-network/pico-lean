@@ -56,12 +56,8 @@ pub type DetMap<K, V> =
 pub type DetSet<K> =
     std::collections::HashSet<K, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 
-/// The version of the [`PublicStatement`] layout. Version 1 ended in a 32-byte
-/// `verifier_challenge`, which is gone; nothing else differs.
-pub const FORMAT_VERSION: u32 = 2;
-/// The version of the [`SegmentStatement`] layout. Version 2 carried the same 32-byte
-/// `verifier_challenge` after `axiom_whitelist_digest`; nothing else differs.
-pub const SEGMENT_FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 1;
+pub const SEGMENT_FORMAT_VERSION: u32 = 2;
 
 /// The checker the guest runs: nanoda_lib at this commit, with `vendor/PATCHES.md` applied, and
 /// this guest version. Changing either changes `checker_id`, and [`checker_id_split`] with it.

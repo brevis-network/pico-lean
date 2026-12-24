@@ -415,7 +415,7 @@ trailing bytes. Integers are little-endian, strings are a `u32` length followed 
 
 | Field | Bytes | Meaning |
 |---|---|---|
-| `format_version` | u32 | `FORMAT_VERSION`, currently 2 |
+| `format_version` | u32 | `FORMAT_VERSION`, currently 1 |
 | `checker_id` | 32 | SHA-256 of `"pico-lean/checker/v1\0"`, the nanoda commit, the patch name and `GUEST_VERSION` (`checker_id()`); for the second guest, `checker_id_both()` |
 | `lean_export_format` | string | always `"3.1.0"`, a constant, not the prover's claim |
 | `target` | string | the theorem's full name |
@@ -442,7 +442,7 @@ fresh 32-byte OS-random `chain_salt` (kept in `private/`, committed publicly onl
   private theorems' proof bodies and pruning their proof-only helpers), verifies `NewPrivate`
   declarations absent from both `public_env_root` and the running private SMT while advancing the
   SMT root to `priv_root_out`, kernel-checks all `NewPrivate` declarations, and commits a
-  `SegmentStatement` (`format_version = 3`).
+  `SegmentStatement` (`format_version = 2`).
 - Only the final segment (`is_final = true`) commits the target theorem name and
   `statement_digest`. `pico-lean verify` checks every segment's COMPRESS proof against `bundle.bin`
   (`--vkey`), enforces uniform `(checker_id, public_env_root, axiom_whitelist_digest,

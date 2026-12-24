@@ -207,7 +207,7 @@ mod tests {
             ]
         );
         assert_eq!(v["committed_hex"], hex::encode(s.encode()));
-        assert_eq!(v["format_version"], 2);
+        assert_eq!(v["format_version"], 1);
     }
 
     #[test]
