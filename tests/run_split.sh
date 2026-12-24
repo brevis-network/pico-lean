@@ -393,7 +393,7 @@ fi
 # dry run --gpu gets as far as the build (without `cuda`) or the leaf proofs, which are missing.
 if with SP28 stored; then
   D=$W/SP28; rm -rf "$D"; mkdir -p "$D"
-  "$PL" aggregate "$W/SP2/out" --gpu >/dev/null 2>"$D/stderr"; r1=$?
+  "$PL" aggregate "$W/SP2/out" --gpu >"$D/stdout" 2>"$D/stderr"; r1=$?
   "$PL" aggregate "$W/SP2/out" --emulation-workers 2 >/dev/null 2>&1; r2=$?
   ok=0
   [[ $r1 == 1 && $r2 == 2 ]] &&
@@ -536,7 +536,7 @@ auto --execute-only "${BAND[@]}" --fault "one-run-rows:$N" --split never
 ok=0
 [[ $RC == 0 && $(counted_rows "$D") == "$N" && ! -e $D/out/private/split ]] &&
   same_statement "$D" "$Q" $QT &&
-  grep -q "^one run holds this proof: .* its count in the emulator is $N units, 100% of the limit" "$D/stderr" && ok=1
+  grep -q "^one run holds this proof: .* its count in the emulator is $N units, 100% of the $N units one proof holds" "$D/stderr" && ok=1
 record SP36 $ok "rc=$RC rows=$(counted_rows "$D") at a limit of $N"
 
 # SP37: one unit under the count, the default makes several parts, by count.
@@ -612,8 +612,9 @@ record SP40 $ok "counted rc=$r1 rows=$NB (default guest $N); one unit under: rc=
 # SP43 and SP44: a declaration whose own check needs more than the guest's whole heap
 # (`Features.have_rfl_big`). No cut helps there, so it is refused as that: by the default at
 # once, without a check in several parts, and by `--split always` in the profile, which stops
-# at the declaration and does not run to the precheck's timeout. The declaration is named in a
-# private file only.
+# at the declaration and does not run to the precheck's timeout. The refusal does not name the
+# declaration: a private file does. (Here it is the theorem itself, whose name the command
+# gives and the build line repeats.)
 F=$W/Features; rm -rf "$F"; cp -r "$HERE/fixtures/lean/Features" "$F"
 alone() { # <id> <prove args...>: `prove --execute-only` of that theorem; sets RC and SECS
   D=$W/$1; rm -rf "$D"; mkdir -p "$D"; shift
@@ -623,20 +624,19 @@ alone() { # <id> <prove args...>: `prove --execute-only` of that theorem; sets R
   SECS=$((SECONDS - t0))
 }
 ALONE='^error: the guest would run out of heap on one declaration alone: its check needs at least [0-9]+ MiB of guest heap by itself, and the guest has [0-9]+ MiB\. Making the proof in several parts does not help'
+unnamed() { ! grep -E '^(error|The declaration)' "$D/stderr" | grep -q 'have_rfl_big'; }
 alone SP43
 ok=0
 [[ $RC == 1 && ! -e $D/out/private/split && ! -e $D/out/public/committed.bin ]] &&
   grep -qE "$ALONE" "$D/stderr" && ! grep -q '^choice: ' "$D/stderr" &&
-  grep -q 'have_rfl_big' "$D/out/private/refused-declaration.log" &&
-  ! grep -q 'have_rfl_big' "$D/stdout" "$D/stderr" && ok=1
+  grep -q 'have_rfl_big' "$D/out/private/refused-declaration.log" && unnamed && ok=1
 record SP43 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
 alone SP44 --split always
 ok=0
 [[ $RC == 1 && $SECS -lt 600 && ! -e $D/out/public/committed.bin ]] &&
   grep -qE "$ALONE" "$D/stderr" &&
   grep -q 'the declaration is named in .*failure.log (private)' "$D/stderr" &&
-  grep -q 'have_rfl_big' "$D/out/private/split/failure.log" &&
-  ! grep -q 'have_rfl_big' "$D/stdout" "$D/stderr" &&
+  grep -q 'have_rfl_big' "$D/out/private/split/failure.log" && unnamed &&
   ! grep -q 'timed out' "$D/stderr" && ok=1
 record SP44 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
 
