@@ -11,7 +11,7 @@ implements this table (case IDs match).
 | L0 | prover side: `lake build` / `leanexport` | no |
 | L1 | `pico-lean prove` native precheck | no |
 | L2 | guest: parse, Merkle / non-membership, kernel check, policy; panics, commits nothing | **yes** |
-| L3 | Pico verify inside `pico-lean verify`: bundle decode, `verify_compress`, committed-bytes binding (exit 4); with `--groth16`, gnark checks `proof.data` against the verifier's `--groth16-vk` with `--vkey` and the committed bytes as public inputs (all exit 4, so a wrong `--vkey` is exit 4 there, not V3, except the id of the other `--checker`'s guest, which is named and is exit 3; `tests/run_groth16.sh`) | **yes** |
+| L3 | Pico verify inside `pico-lean verify`: bundle decode, `verify_compress`, committed-bytes binding (exit 4); with `--groth16` (or `--plonk`), gnark checks `proof.data` (`proof.plonk`) against the verifier's `--groth16-vk` (`--plonk-vk`) with `--vkey` and the committed bytes as public inputs (all exit 4, so a wrong `--vkey` is exit 4 there, not V3, except the id of the other `--checker`'s guest, which is named and is exit 3; `tests/run_groth16.sh`, `tests/run_plonk.sh`) | **yes** |
 | L4 | `pico-lean` statement compare: committed bytes == `PublicStatement::expected(...)` from the verifier's own Challenge + public env (`verify` exit 5; with `--execute-only` the runner compares `decode` with `statement`) | **yes** |
 | V3 | `pico-lean verify` vkey pin: bundle `vm_vk` == `--vkey` (exit 3) | **yes** |
 
@@ -130,6 +130,8 @@ where this case is skipped.
 | N22 | witness-dumping env var set | each var in `safety.rs` + any `*DUMP*` | refused before any work | — |
 | N24 | a run whose check fails (`--skip-precheck`, full prove) | T1/NegSorryHelper.lean | — | no `proof.bin` |
 | N25 | precheck that never returns (fast) | T1/MyProof.lean + `--precheck-timeout 3 --fault precheck-hang:` (the child copies its input to stderr, then hangs) | L1: `prove` exits non-zero within 5 s of the limit and names the timeout and the flag; no `__precheck` process left; the child's output is in `private/precheck.log` only | — (time only: L2 is unaffected) |
+| N27a | a file of the prover's own in `out/public/` at the start (fast) | T1/MyProof.lean, `out/public/notes.txt` | refused before the build; the file is named and left alone | — |
+| N27b | the Challenge's build writes into `out/public/` (fast) | a copy of T1 whose Challenge ends in `#eval IO.FS.writeFile ".../out/public/built.txt" "x"` | refused at the end: the file is named in quotes, the run's own files are said to be complete, no "hand to the verifier" and nothing about sending the directory | — |
 
 Bundle offsets: bundle = magic(8) ‖ version(4) ‖ zstd(bincode fixint `MleVkBundleV3`); body = vm_vk
 `Vec<u32>` (8-byte len + 20×4) at 0, `vk_root` at 88, members len at 120, first member's first sibling at 204.

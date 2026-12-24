@@ -74,4 +74,13 @@ expect 4 "${verify[@]}" "${inputs[@]}" "${trust[@]}"
 mv "$tmp/original" "$pub/committed.bin"
 printf x >> "$pub/proof.data"
 expect 4 "${verify[@]}" "${inputs[@]}" "${trust[@]}"
+if [[ -n ${PICO_GNARK_IMAGE:-} ]]; then
+    # Docker cannot mount a path with a colon: such an --out is refused before the build, not
+    # after the proof.
+    expect 1 "$PL" prove "$tmp/prover/MyProof.lean" --theorem Quick.eq_chain \
+        --challenge "$tmp/prover/Challenge.lean" \
+        --out "$tmp/out:1" --groth16 --keys "$keys" "${ck[@]}"
+    grep -Fq -- '--out cannot be mounted' "$tmp/result" || { cat "$tmp/result" >&2; exit 1; }
+    [[ ! -e "$tmp/out:1/private/export.ndjson" ]]
+fi
 echo 'Groth16 CLI checks passed'
