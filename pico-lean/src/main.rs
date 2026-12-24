@@ -304,6 +304,14 @@ enum Cmd {
         chunk_log2: u8,
         counters: std::num::NonZeroUsize,
     },
+    /// The memory tier of the cards, learned as a process that proves leaves learns it, for a
+    /// process that keeps off the cards itself. Prints the tier in GB.
+    #[command(name = "__card-tier", hide = true)]
+    CardTier {
+        chunk_log2: u8,
+        concurrency: std::num::NonZeroUsize,
+        emulation_workers: Option<std::num::NonZeroUsize>,
+    },
     /// The single-run guest in the emulator, for its exact count of global rows. The salt is
     /// read from standard input.
     #[command(name = "__run-emulate", hide = true)]
@@ -457,14 +465,18 @@ fn main() -> ExitCode {
 fn run(cmd: Cmd) -> ExitCode {
     // A `prove-leaf` that another `pico-lean` started as the worker of one card is its child:
     // like every child it ends with its parent, first thing, before it takes a lock or starts
-    // a thread.
-    if matches!(cmd, Cmd::ProveLeaf { .. }) && splitprove::is_card_worker() {
-        precheck::end_with_parent();
-    }
+    // a thread. Whether that parent is there to take at its word, and what it said.
+    let worker = matches!(cmd, Cmd::ProveLeaf { .. }) && splitprove::is_card_worker();
+    let under_its_holder = worker && {
+        let parent_is_there = precheck::end_with_parent();
+        exclusive::told_that_the_parent_holds_out() && parent_is_there
+    };
     // One pico-lean at a time works on an output directory: held until the command ends.
     let lock = match &cmd {
         Cmd::Prove { out, .. } => exclusive::for_command(out, false, true),
         Cmd::Aggregate { out, .. } => exclusive::for_command(out, false, false),
+        // The worker of a card works under the lock of the `prove` that started it.
+        Cmd::ProveLeaf { out, .. } if worker => exclusive::for_worker(out, under_its_holder),
         Cmd::ProveLeaf { out, .. } => exclusive::for_command(out, true, false),
         _ => Ok(None),
     };
@@ -679,6 +691,11 @@ fn run(cmd: Cmd) -> ExitCode {
             chunk_log2,
             counters,
         } => leaf::emulate_in_process(&dir, chunk_log2, counters),
+        Cmd::CardTier {
+            chunk_log2,
+            concurrency,
+            emulation_workers,
+        } => splitprove::card_tier_child(chunk_log2, concurrency, emulation_workers),
         Cmd::RunEmulate {
             request,
             export,
@@ -720,6 +737,8 @@ fn workers_of(cmd: &Cmd) -> Option<Option<std::num::NonZeroUsize>> {
         Cmd::Statement { .. } => Some(None),
         // A guest in Pico's emulator, in a child process.
         Cmd::LeafEmulate { .. } | Cmd::RunEmulate { .. } => Some(None),
+        // Pico's prover, made on the cards in a child process to learn their memory tier.
+        Cmd::CardTier { .. } => Some(None),
         // Lean's files, a stored prompt, gnark, and the native checks, which run on a thread of
         // their own size.
         Cmd::EnvRoot { .. }
@@ -1373,6 +1392,8 @@ mod tests {
         );
         // The children that run a guest in the emulator, and not those of the native checks.
         assert_eq!(workers(&["__leaf-emulate", "leaf", "23", "4"]), Some(None));
+        assert_eq!(workers(&["__card-tier", "23", "4"]), Some(None));
+        assert_eq!(workers(&["__card-tier", "22", "1", "2"]), Some(None));
         let run = ["__run-emulate", "r", "e", "w", "23", "4", "nanoda", "9"];
         assert_eq!(workers(&run), Some(None));
         assert_eq!(workers(&["__leaf-precheck", "leaf", "0"]), None);

@@ -92,6 +92,7 @@ This repository is one Cargo workspace (`pico-lean`, `guest/statement`, `guest/c
 | `__profile` | internal | Hidden. The child of the profile run (`profile::profile_in_process`). |
 | `__leaf-precheck` | internal | Hidden. The child that checks one leaf under the heap model (`leaf::check_in_process`). |
 | `__leaf-emulate` | internal | Hidden. The child that runs one leaf's guest in the emulator and counts its global rows (`leaf::emulate_in_process`). |
+| `__card-tier` | internal | Hidden. The child that learns the memory tier of the cards for a process that keeps off them itself (`splitprove::card_tier_child`). |
 | `__run-emulate` | internal | Hidden. The child that runs the single-run guest in the emulator for its exact count of global rows (`onerun::emulate_in_process`). |
 
 `prove`, `verify`, `statement` and `vkey` take `--checker nanoda|both` (`checker::Checker`, default
@@ -307,7 +308,11 @@ steps also run as commands of their own (`prove-leaf`, `aggregate`).
 One `pico-lean` at a time works on an output directory (`exclusive.rs`). `prove` and
 `aggregate` hold `private/run.lock` alone; `prove-leaf` shares it with other `prove-leaf` runs
 and holds the `root.lock` of the leaf it is proving alone, so a leaf another run is proving is
-skipped. The locks are the operating system's: they go with the process, and the files stay.
+skipped. The `prove-leaf` that a `cuda` build starts for each of two or more cards is the one
+process that works on a directory another holds alone: started by a `prove`, it takes no lock
+on the directory and works under the one of that `prove`, which waits for it, and it ends
+when that `prove` does. It still holds the lock of each leaf it proves.
+The locks are the operating system's: they go with the process, and the files stay.
 On a file system without locks a run warns and goes on. A leaf's proof is written whole or
 not at all, under a temporary name first. Every `prove` removes the split an earlier run
 stored, once it has found its project and its toolchain and before it builds anything
@@ -327,6 +332,11 @@ the theorem and the statement digest of the split they work on.
   size and for this prover's memory tier, and within the limit (`leaf::count_before_proving`).
   A planning run takes the tier from `PICO_GPU_MEM`, else 32 GB; a `cuda` build that proves
   takes it from its cards, and makes its prover first, because that is what reads them.
+  A process that starts a worker for each of two or more cards, or only counts for them, does
+  not prove on the cards itself, and must leave them free: a prover keeps its memory pool on a
+  card for as long as its process lives. It asks a child for the tier (the hidden command
+  `__card-tier`, which makes the prover, prints the tier and ends), once, and each worker
+  holds its leaves' counts to the tier of its own card again.
 - *Aggregator* (`aggregate`, `prove_aggregator`). The roots are read back from their files.
   Before anything is proved, the claims the aggregator's function returns natively are held
   against each root: the leaf program's id (from the embedded leaf ELF), the SHA-256 of the

@@ -96,6 +96,8 @@ pub const ROOT: &str = "root.v3";
 /// Time and peak memory of every stage, under `private/split/`: one block per invocation.
 pub const STAGES: &str = "stages.tsv";
 const AGG_LOG: &str = "agg-prove.log";
+/// What the child that learns the cards' memory tier writes, under `private/split/`.
+const TIER_LOG: &str = "card-tier.log";
 const LEAF_LOG: &str = "prove.log";
 const AGG_REFUSED_LOG: &str = "agg-refused.log";
 
@@ -747,8 +749,13 @@ pub fn count_leaves(
         NonZeroUsize::new(4).expect("not zero"),
         at_once,
         // Counted for the tier this machine proves at. The prover a `cuda` build makes to
-        // learn it is not kept: nothing is proved here.
-        proving_tier(&mut None, settings, term, &mut stages)?,
+        // learn it is not kept: nothing is proved here. With two or more cards it is made
+        // in a child, so that nothing of it stays on a card while this process lives.
+        if cards_to_spread_over().len() >= 2 {
+            tier_of_the_cards(dir, settings, term, &mut stages)?
+        } else {
+            proving_tier(&mut None, settings, term, &mut stages)?
+        },
     );
     term.line(&format!(
         "counting for GPU cards of the {} GB tier, the one this machine proves at",
@@ -917,6 +924,146 @@ fn proving_tier(
     Ok(get_prover_hardware_config().tier())
 }
 
+/// The memory tier of the cards, for a process that will not prove on them itself: one that
+/// starts a worker for each card ([`prove_leaves`]), or that only counts for them
+/// ([`count_leaves`]). It is asked of a child.
+///
+/// Only a prover made on the cards knows their tier ([`proving_tier`]), and a prover leaves
+/// its memory pool on a card for as long as its process lives, whether the prover is dropped
+/// or not. A process that made one to learn the tier, and then started its card workers, kept
+/// most of the first card from the worker on that card. So the prover is made in a child
+/// ([`card_tier_child`]), which prints the tier and ends, and the cards' memory goes with it.
+/// This process makes no prover here and does not read Pico's hardware configuration, which
+/// latches at its first reading: a prover it makes later, as `prove` makes the aggregator's
+/// once its workers have ended, still sets that configuration from the cards.
+///
+/// The answer is held to the cards again where a proof depends on it. Each worker makes its
+/// own prover on its own card, and holds every leaf's count to the tier that prover sets
+/// before it proves the leaf (`leaf::count_before_proving`): a tier that is wrong here is a
+/// refused leaf, never a proof made at another tier than it was counted for.
+///
+/// Asked once in a process, and remembered.
+fn tier_of_the_cards(
+    dir: &Path,
+    settings: &Settings,
+    term: &Terminal,
+    stages: &mut Stages,
+) -> Result<GpuMemoryTier> {
+    static ASKED: AskedOnce = AskedOnce(OnceLock::new());
+    ASKED.get_or_ask(|| {
+        term.line(
+            "asking the cards for their memory tier in a process of its own, which gives \
+             their memory back when it ends",
+        );
+        stages.begin("memory tier of the cards");
+        let exe = std::env::current_exe()?;
+        let tier = tier_from(tier_child(&exe, settings), &dir.join(TIER_LOG));
+        stages.end_of_child();
+        tier
+    })
+}
+
+/// What a process has learned from a child: asked once, and remembered for as long as the
+/// process lives.
+struct AskedOnce(OnceLock<GpuMemoryTier>);
+
+impl AskedOnce {
+    /// The tier, from `ask` the first time and from memory afterwards. An `ask` that fails is
+    /// not remembered: the next call asks again.
+    fn get_or_ask(&self, ask: impl FnOnce() -> Result<GpuMemoryTier>) -> Result<GpuMemoryTier> {
+        if let Some(tier) = self.0.get() {
+            return Ok(*tier);
+        }
+        let tier = ask()?;
+        Ok(*self.0.get_or_init(|| tier))
+    }
+}
+
+/// The child that learns the cards' memory tier: this program, told how a leaf prover is set
+/// up here, so that it makes the prover a process that proves leaves would make.
+fn tier_child(exe: &Path, settings: &Settings) -> std::process::Command {
+    let mut child = crate::precheck::child_of_this_process(exe);
+    child
+        .arg("__card-tier")
+        .arg(settings.chunk_log2.to_string())
+        .arg(settings.concurrency.to_string());
+    if let Some(n) = settings.emulation_workers {
+        child.arg(n.to_string());
+    }
+    child.stdin(std::process::Stdio::null());
+    child
+}
+
+/// What the child that learns the tier prints before its answer, on a line of its own. In a
+/// `cuda` build the making of a prover prints lines of its own to the same output, some from
+/// the card library, whose buffer is written out only when the process ends: the answer is
+/// neither the first line nor the last. It is found by this mark.
+const CARD_TIER_MARK: &str = "pico-lean card tier: ";
+
+/// Run `child` to its end and read the tier it prints, in GB, after [`CARD_TIER_MARK`].
+/// Everything the child writes, to either output, goes to `log`, a private file, which
+/// then shows what the child said; the answer is read from there.
+fn tier_from(mut child: std::process::Command, log: &Path) -> Result<GpuMemoryTier> {
+    const WHAT: &str = "the process that asks the cards for their memory tier";
+    let cannot_write = || format!("cannot write `{}`", log.display());
+    let file = std::fs::File::create(log).with_context(cannot_write)?;
+    child.stdout(file.try_clone().with_context(cannot_write)?);
+    child.stderr(file);
+    let status = child
+        .status()
+        .with_context(|| format!("cannot start {WHAT}"))?;
+    crate::precheck::not_a_verdict(status, WHAT)?;
+    ensure!(
+        status.success(),
+        "{WHAT} failed ({status}); details in {} (private). Nothing was proved",
+        log.display()
+    );
+    let said = std::fs::read(log).with_context(|| format!("cannot read `{}`", log.display()))?;
+    tier_in(&String::from_utf8_lossy(&said)).with_context(|| {
+        format!(
+            "{WHAT} printed no tier this pico-lean knows; what it printed is in {} (private)",
+            log.display()
+        )
+    })
+}
+
+/// The tier in what the child printed: what follows the last [`CARD_TIER_MARK`], to the end
+/// of its line. Lines of anything else may stand before it and after it.
+fn tier_in(said: &str) -> Option<GpuMemoryTier> {
+    let (_, answer) = said.rsplit_once(CARD_TIER_MARK)?;
+    let gb = answer.lines().next()?.trim();
+    gb.parse().ok().and_then(leaf::tier_of_gb)
+}
+
+/// `pico-lean __card-tier <chunk log2> <concurrency> [<emulation workers>]`, the child of
+/// [`tier_of_the_cards`]: it learns the tier as a process that proves leaves does
+/// ([`proving_tier`]), prints it in GB after [`CARD_TIER_MARK`], and ends. A `cuda` build makes the leaf prover for
+/// it, and what that leaves on the cards is given back when this process ends.
+pub fn card_tier_child(
+    chunk_log2: u8,
+    concurrency: NonZeroUsize,
+    emulation_workers: Option<NonZeroUsize>,
+) -> Result<()> {
+    crate::precheck::end_with_parent();
+    let settings = Settings {
+        chunk_log2,
+        concurrency,
+        emulation_workers,
+        uncounted: false,
+        unchecked: Unchecked::default(),
+    };
+    if cfg!(feature = "cuda") {
+        LeafProver::new(&settings)?;
+    }
+    // On a line of its own, written out at once: the parent finds it by its mark.
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let tier = leaf::tier_gb(get_prover_hardware_config().tier());
+    writeln!(out, "{CARD_TIER_MARK}{tier}")?;
+    out.flush()?;
+    Ok(())
+}
+
 /// Parse `CUDA_VISIBLE_DEVICES` into individual card selectors.
 #[cfg(any(test, feature = "cuda"))]
 fn parse_cuda_visible_devices(raw: &str) -> Vec<String> {
@@ -999,18 +1146,25 @@ pub fn is_card_worker() -> bool {
 /// It is a child of this process like a check or an emulation: it is handed this process's
 /// id, and ends when this process does (`precheck::end_with_parent`, which `main` calls for
 /// a worker).
+///
+/// `holds_out_alone`: this process holds the output directory alone, as `prove` does. The
+/// worker is told so, and works under this process's lock, which would refuse it otherwise
+/// (`exclusive::for_worker`).
 fn card_worker(
     exe: &Path,
     out: &Path,
     card: &str,
     leaves: &[usize],
     settings: &Settings,
+    holds_out_alone: bool,
 ) -> std::process::Command {
     let mut cmd = crate::precheck::child_of_this_process(exe);
-    cmd.arg("prove-leaf")
-        .arg(out)
-        .arg("--gpu")
-        .arg("--chunk-size-log2")
+    cmd.arg("prove-leaf").arg(out);
+    // Without cards (`pretended_cards`) a worker proves as its build does.
+    if cfg!(feature = "cuda") {
+        cmd.arg("--gpu");
+    }
+    cmd.arg("--chunk-size-log2")
         .arg(settings.chunk_log2.to_string())
         .arg("--concurrency")
         .arg(settings.concurrency.to_string());
@@ -1025,7 +1179,73 @@ fn card_worker(
     }
     cmd.env("CUDA_VISIBLE_DEVICES", card)
         .env(LEAF_WORKER_ENV, "1");
+    // This process's own word, or none: never one that it inherited.
+    if holds_out_alone {
+        cmd.env(crate::exclusive::HELD_FOR_WORKERS_VAR, "1");
+    } else {
+        cmd.env_remove(crate::exclusive::HELD_FOR_WORKERS_VAR);
+    }
     cmd
+}
+
+/// What a card's worker wrote to stderr, read for why it failed: the last thing it wrote that
+/// names a cause. That is its last `error:` line, or the line of a panic with the line after
+/// it, which is the panic's message; a worker that wrote neither is taken at its last line.
+#[derive(Default)]
+struct WorkerSaid {
+    cause: Option<String>,
+    /// The line before was the first line of a panic: this one is its message.
+    in_panic: bool,
+    last: Option<String>,
+}
+
+impl WorkerSaid {
+    fn line(&mut self, line: &str) {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.in_panic) {
+            if let Some(cause) = &mut self.cause {
+                cause.push(' ');
+                cause.push_str(line.trim_start());
+            }
+        } else if line.starts_with("error:") {
+            self.cause = Some(line.to_string());
+        } else if line.contains("panicked at") {
+            self.cause = Some(line.to_string());
+            self.in_panic = true;
+        }
+        self.last = Some(line.to_string());
+    }
+
+    fn why(self) -> Option<String> {
+        self.cause.or(self.last)
+    }
+}
+
+/// Testing: the number of cards a `test-faults` build behaves as if it saw, so that leaf
+/// proofs are spread over workers on a machine without cards, each worker proving as the
+/// build does. `None` in any other build, and where the variable is not set.
+#[cfg(feature = "test-faults")]
+pub const PRETEND_CARDS_VAR: &str = "PICO_LEAN_PRETEND_CARDS";
+
+fn pretended_cards() -> Option<Vec<String>> {
+    #[cfg(feature = "test-faults")]
+    if let Some(cards) = std::env::var(PRETEND_CARDS_VAR)
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        return Some((0..cards).map(|card| card.to_string()).collect());
+    }
+    None
+}
+
+/// The cards this process could give a worker each: those a `cuda` build sees, none in any
+/// other build (but see [`pretended_cards`]). With fewer than two, leaves are proved, and
+/// the tier is learned, in this process.
+fn cards_to_spread_over() -> Vec<String> {
+    pretended_cards().unwrap_or_else(visible_gpu_cards)
 }
 
 /// Prove leaves of a checked split, each from the input its native check was given, held to
@@ -1052,13 +1272,12 @@ pub fn prove_leaves(
     // Multi-GPU leaf sharding: when 2+ GPUs and 2+ unproved leaves are available in a CUDA
     // build with a stored split under `<OUT>/private/split`, dispatch cycle-balanced child
     // `prove-leaf` workers pinned to one card each.
-    if cfg!(feature = "cuda")
-        && !settings.unchecked.own
+    if !settings.unchecked.own
         && std::env::var_os(LEAF_WORKER_ENV).is_none()
         && dir.join(crate::split::PLAN).is_file()
     {
         if let Some(out_root) = dir.parent().and_then(Path::parent).filter(|p| p.is_dir()) {
-            let cards = visible_gpu_cards();
+            let cards = cards_to_spread_over();
             if cards.len() >= 2 {
                 let mut pending = Vec::new();
                 for (i, done) in checked.leaves.iter().enumerate() {
@@ -1091,8 +1310,9 @@ pub fn prove_leaves(
                             ));
                         }
                     }
-                    let tier = proving_tier(&mut prover, settings, term, &mut stages)?;
-                    drop(prover.take());
+                    // No prover in this process before its workers: it would keep its
+                    // card's memory from the worker on that card.
+                    let tier = tier_of_the_cards(dir, settings, term, &mut stages)?;
                     let mut weighted = Vec::with_capacity(pending.len());
                     for &(i, n, ref leaf_dir) in &pending {
                         match leaf::count_before_proving(
@@ -1133,6 +1353,8 @@ pub fn prove_leaves(
                     }
                     let shards = shard_leaves_lpt(weighted, cards.len());
                     let exe = std::env::current_exe()?;
+                    // Told to the workers: under a `prove` they work under its lock.
+                    let holds_out_alone = crate::exclusive::holds_out_alone();
                     term.line(&format!(
                         "proving {} leaf(s) in parallel across {} GPU(s)",
                         pending.len(),
@@ -1154,21 +1376,25 @@ pub fn prove_leaves(
                                 let leaves = leaves.clone();
                                 scope.spawn(move || -> Result<()> {
                                     use std::io::{BufRead, BufReader};
-                                    let mut cmd =
-                                        card_worker(&exe, &out_root, &card, &leaves, settings);
+                                    let mut cmd = card_worker(
+                                        &exe,
+                                        &out_root,
+                                        &card,
+                                        &leaves,
+                                        settings,
+                                        holds_out_alone,
+                                    );
                                     cmd.stdin(std::process::Stdio::null())
                                         .stdout(std::process::Stdio::null())
                                         .stderr(std::process::Stdio::piped());
                                     let mut child = cmd.spawn().with_context(|| {
                                         format!("cannot spawn GPU worker on device `{card}`")
                                     })?;
-                                    let mut last_err = String::new();
+                                    let mut said = WorkerSaid::default();
                                     if let Some(stderr) = child.stderr.take() {
                                         for line in BufReader::new(stderr).lines() {
                                             let line = line?;
-                                            if line.starts_with("error:") {
-                                                last_err = line.clone();
-                                            }
+                                            said.line(&line);
                                             term.line(&format!("[gpu {card}] {line}"));
                                         }
                                     }
@@ -1186,11 +1412,7 @@ pub fn prove_leaves(
                                         status.success(),
                                         "GPU worker on device `{card}` (leaves {:?}) failed ({status}){}",
                                         leaves,
-                                        if last_err.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(": {last_err}")
-                                        }
+                                        said.why().map_or(String::new(), |why| format!(": {why}"))
                                     );
                                     Ok(())
                                 })
@@ -1797,6 +2019,184 @@ mod tests {
         assert_eq!(shard_leaves_lpt(vec![(1, 10), (2, 20)], 4).len(), 2);
     }
 
+    /// What the child that learns the cards' tier is started with: the settings of the leaf
+    /// prover, and, as every child, the id of the process that starts it.
+    /// `tests/child_parent.rs` runs the child itself.
+    #[test]
+    fn the_tier_of_the_cards_is_asked_of_a_child_of_this_process() {
+        let started = |emulation_workers: Option<usize>| {
+            let settings = Settings {
+                chunk_log2: 22,
+                concurrency: NonZeroUsize::new(2).unwrap(),
+                emulation_workers: emulation_workers.and_then(NonZeroUsize::new),
+                uncounted: false,
+                unchecked: Unchecked::default(),
+            };
+            let child = tier_child(Path::new("pico-lean"), &settings);
+            let args: Vec<String> = child
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let set: Vec<(String, Option<String>)> = child
+                .get_envs()
+                .map(|(k, v)| {
+                    let value = v.map(|v| v.to_string_lossy().into_owned());
+                    (k.to_string_lossy().into_owned(), value)
+                })
+                .collect();
+            (args, set)
+        };
+        let id = (
+            crate::precheck::PARENT_VAR.to_string(),
+            Some(std::process::id().to_string()),
+        );
+        assert_eq!(
+            started(None),
+            (
+                vec!["__card-tier".into(), "22".into(), "2".into()],
+                vec![id.clone()]
+            )
+        );
+        let args: Vec<String> = ["__card-tier", "22", "2", "3"].map(String::from).to_vec();
+        assert_eq!(started(Some(3)), (args, vec![id]));
+    }
+
+    /// The tier is what the child prints after its mark, in GB, wherever that line stands
+    /// among what a prover prints. Anything else, and a child that fails, is an error and no
+    /// tier: nothing is guessed.
+    #[test]
+    fn the_tier_is_read_from_what_the_child_prints() {
+        use GpuMemoryTier::{Tier24GB, Tier32GB};
+        // What a `cuda` build prints to standard output while it makes a prover.
+        const CPU: &str = "Check CPU DATA STRUCT";
+        const GPU: &str = "Check GPU DATA STRUCT (OSS)";
+        const OSS: &str = "OSS layout check passed: scalar widths and kb31_t verified.";
+        let answer = |gb: u64| format!("{CARD_TIER_MARK}{gb}");
+        // Those three lines before the answer.
+        let before = [CPU, GPU, OSS, &answer(32)].join("\n") + "\n";
+        assert_eq!(tier_in(&before), Some(Tier32GB));
+        // One of them after it, as a buffer written out when the process ends.
+        let after = [CPU, GPU, &answer(24), OSS].join("\n") + "\n";
+        assert_eq!(tier_in(&after), Some(Tier24GB));
+        // A line that was not ended before the answer was written.
+        assert_eq!(tier_in(&format!("{CPU}{}\n", answer(32))), Some(Tier32GB));
+        // Two answers: the last.
+        let twice = [answer(24), answer(32)].join("\n");
+        assert_eq!(tier_in(&twice), Some(Tier32GB));
+        // No marked line, though a number is there; a tier nobody knows; nothing at all.
+        assert_eq!(tier_in(&[CPU, GPU, OSS, "32"].join("\n")), None);
+        assert_eq!(tier_in(&answer(48)), None);
+        assert_eq!(tier_in(&format!("{CARD_TIER_MARK}\n32\n")), None);
+        assert_eq!(tier_in(""), None);
+
+        // The same through a child. Everything it says, on either output, is in the private
+        // log afterwards.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(TIER_LOG);
+        let sh = |script: &str| {
+            let mut child = crate::precheck::child_of_this_process(Path::new("sh"));
+            child.args(["-c", script]);
+            child
+        };
+        let says = |lines: &[&str]| {
+            let echo: Vec<String> = lines.iter().map(|l| format!("echo '{l}'")).collect();
+            echo.join("; ")
+        };
+        let prover = says(&[CPU, GPU, OSS, &answer(32)]) + "; echo keygen >&2";
+        assert_eq!(tier_from(sh(&prover), &log).unwrap(), Tier32GB);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        for line in [CPU, GPU, OSS, &answer(32), "keygen"] {
+            assert!(logged.lines().any(|l| l == line), "{line}: {logged}");
+        }
+        let late = says(&[CPU, &answer(24), OSS]);
+        assert_eq!(tier_from(sh(&late), &log).unwrap(), Tier24GB);
+        for script in [says(&[CPU, GPU, OSS]), "echo 32".into(), "true".into()] {
+            let e = tier_from(sh(&script), &log).unwrap_err().to_string();
+            assert!(e.contains("printed no tier"), "{script}: {e}");
+            assert!(e.contains(TIER_LOG) && e.contains("(private)"), "{e}");
+        }
+        // A child that fails, as one that cannot set up its prover: the error names the log,
+        // whatever the child printed before it failed.
+        let failing = says(&[&answer(32)]) + "; echo no memory >&2; exit 3";
+        let e = tier_from(sh(&failing), &log).unwrap_err().to_string();
+        assert!(e.contains("failed (exit status: 3)"), "{e}");
+        assert!(e.contains(TIER_LOG) && e.contains("(private)"), "{e}");
+        // A child that ended because its parent was gone: a failure of the tool.
+        let e = tier_from(sh("exit 77"), &log).unwrap_err();
+        assert_eq!(crate::advice::kind_of(&e), crate::advice::Kind::Other);
+        assert!(e.to_string().contains("did not run"), "{e}");
+    }
+
+    /// The reason the parent gives for a worker that failed is the cause the worker named,
+    /// not whatever it wrote last.
+    #[test]
+    fn a_failed_worker_is_reported_with_the_cause_it_named() {
+        let why = |lines: &[&str]| {
+            let mut said = WorkerSaid::default();
+            for line in lines {
+                said.line(line);
+            }
+            said.why()
+        };
+        // A refusal: the worker's `error:` line, not the advice that follows it.
+        assert_eq!(
+            why(&[
+                "leaf 2 of 4: proving",
+                "error: leaf 2 of 4 is not proved: it has no count",
+                "guide: PROVING.md, section 6",
+            ])
+            .as_deref(),
+            Some("error: leaf 2 of 4 is not proved: it has no count")
+        );
+        // A panic: where it was and what it said, not the note that ends the output.
+        assert_eq!(
+            why(&[
+                "keygen for the leaf program (whitelist mode)",
+                "thread 'main' (41) panicked at src/twiddles.rs:9:5:",
+                "failed to initialize the device: out of memory",
+                "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+            ])
+            .as_deref(),
+            Some(
+                "thread 'main' (41) panicked at src/twiddles.rs:9:5: failed to initialize the \
+                 device: out of memory"
+            )
+        );
+        // Neither: the last line it wrote. Nothing written: no reason.
+        assert_eq!(
+            why(&["keygen for the leaf program", "", "Killed"]).as_deref(),
+            Some("Killed")
+        );
+        assert_eq!(why(&[]), None);
+        assert_eq!(why(&["", "  "]), None);
+    }
+
+    /// The child is started once in a process: its answer is remembered, and a failure is
+    /// not.
+    #[test]
+    fn the_tier_of_the_cards_is_asked_once_in_a_process() {
+        use GpuMemoryTier::{Tier24GB, Tier32GB};
+        let asked = AskedOnce(OnceLock::new());
+        let mut times = 0;
+        let failed = asked.get_or_ask(|| {
+            times += 1;
+            Err(anyhow!("no card"))
+        });
+        assert!(failed.is_err());
+        let first = asked.get_or_ask(|| {
+            times += 1;
+            Ok(Tier24GB)
+        });
+        assert_eq!(first.unwrap(), Tier24GB);
+        // Not asked again, whatever a second asking would say.
+        let again = asked.get_or_ask(|| {
+            times += 1;
+            Ok(Tier32GB)
+        });
+        assert_eq!(again.unwrap(), Tier24GB);
+        assert_eq!(times, 2);
+    }
+
     /// The worker of a card is started as every child of `pico-lean` is: with the id of the
     /// process that starts it, which it ends with. `tests/child_parent.rs` runs the worker
     /// itself.
@@ -1809,51 +2209,68 @@ mod tests {
             uncounted: true,
             unchecked: Unchecked::default(),
         };
-        let worker = card_worker(
-            Path::new("pico-lean"),
-            Path::new("out"),
-            "GPU-1",
-            &[2, 5],
-            &settings,
-        );
-        let args: Vec<_> = worker.get_args().map(|a| a.to_string_lossy()).collect();
-        assert_eq!(
-            args,
-            [
-                "prove-leaf",
-                "out",
-                "--gpu",
-                "--chunk-size-log2",
-                "22",
-                "--concurrency",
-                "2",
-                "--emulation-workers",
-                "3",
-                "--uncounted",
-                "--leaf",
-                "2",
-                "--leaf",
-                "5"
-            ]
-        );
-        let mut set: Vec<(String, String)> = worker
-            .get_envs()
-            .map(|(k, v)| {
-                let value = v.expect("set, not removed").to_string_lossy().into_owned();
-                (k.to_string_lossy().into_owned(), value)
-            })
-            .collect();
-        set.sort();
-        assert_eq!(
-            set,
-            [
-                ("CUDA_VISIBLE_DEVICES".to_string(), "GPU-1".to_string()),
-                (LEAF_WORKER_ENV.to_string(), "1".to_string()),
+        // What a worker is started with, by a process that holds the output directory alone
+        // or does not: its arguments and the variables set for it.
+        let started = |holds_out_alone: bool| {
+            let worker = card_worker(
+                Path::new("pico-lean"),
+                Path::new("out"),
+                "GPU-1",
+                &[2, 5],
+                &settings,
+                holds_out_alone,
+            );
+            let args: Vec<String> = worker
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            // Each variable the command sets, with its value, or takes out (`None`).
+            let mut set: Vec<(String, Option<String>)> = worker
+                .get_envs()
+                .map(|(k, v)| {
+                    let value = v.map(|v| v.to_string_lossy().into_owned());
+                    (k.to_string_lossy().into_owned(), value)
+                })
+                .collect();
+            set.sort();
+            (args, set)
+        };
+        let word = crate::exclusive::HELD_FOR_WORKERS_VAR.to_string();
+        let (args, set) = started(false);
+        // On the card in a build that has cards; as the build proves in any other.
+        let mut expected = vec!["prove-leaf", "out"];
+        if cfg!(feature = "cuda") {
+            expected.push("--gpu");
+        }
+        expected.extend(["--chunk-size-log2", "22", "--concurrency", "2"]);
+        expected.extend(["--emulation-workers", "3", "--uncounted"]);
+        expected.extend(["--leaf", "2", "--leaf", "5"]);
+        assert_eq!(args, expected);
+        let one = Some("1".to_string());
+        let child = |told: Option<String>| {
+            let mut set = vec![
+                (
+                    "CUDA_VISIBLE_DEVICES".to_string(),
+                    Some("GPU-1".to_string()),
+                ),
+                (LEAF_WORKER_ENV.to_string(), one.clone()),
                 (
                     crate::precheck::PARENT_VAR.to_string(),
-                    std::process::id().to_string()
+                    Some(std::process::id().to_string()),
                 ),
-            ]
-        );
+                (word.clone(), told),
+            ];
+            set.sort();
+            set
+        };
+        // A process that shares its output directory, as `prove-leaf` does, has no word to
+        // give, and passes none on that it may have inherited.
+        assert_eq!(set, child(None));
+        // A process that holds the output directory alone, as `prove` does, says so to its
+        // worker, which then works under that lock (`exclusive::for_worker`). Nothing else
+        // differs.
+        let (same, told) = started(true);
+        assert_eq!(same, args);
+        assert_eq!(told, child(one.clone()));
     }
 }
