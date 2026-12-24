@@ -40,11 +40,13 @@ pub use agg_source::LEAF_ID;
 /// The chunk size `pico-lean` proves with unless told otherwise.
 pub const CHUNK_SIZE: u32 = 1 << 23;
 
-/// One of the three guest programs.
+/// One of the four guest programs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Guest {
     /// Checks a whole export in one run.
     Single,
+    /// Checks a whole export in one run with both checkers (`--checker both`).
+    Both,
     /// Checks one segment of the private declarations.
     Leaf,
     /// Claims every leaf and commits the statement.
@@ -52,11 +54,12 @@ pub enum Guest {
 }
 
 impl Guest {
-    pub const ALL: [Guest; 3] = [Guest::Single, Guest::Leaf, Guest::Agg];
+    pub const ALL: [Guest; 4] = [Guest::Single, Guest::Both, Guest::Leaf, Guest::Agg];
 
     pub fn file_name(self) -> &'static str {
         match self {
             Guest::Single => "pico-lean-guest.elf",
+            Guest::Both => "pico-lean-guest-both.elf",
             Guest::Leaf => "pico-lean-leaf.elf",
             Guest::Agg => "pico-lean-agg.elf",
         }
