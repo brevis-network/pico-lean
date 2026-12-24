@@ -190,7 +190,7 @@ script without `--check` and reinstall `pico-lean`.
 ## Quick start
 
 `examples/quick` proves a one-line theorem (`Quick.eq_chain : a = b → c = b → a = c`) through the
-whole pipeline, including a private helper lemma. Its guest run is about 1.4M cycles (one chunk),
+whole pipeline, including a private helper lemma. Its guest run is about 1.0M cycles (one chunk),
 so proving costs only the fixed overhead of a COMPRESS proof.
 
 ```sh
@@ -205,8 +205,9 @@ cd examples/quick
      --out out --execute-only
    ```
 
-   Expect "executed: 1000174 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
-   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 0.9M cycles, 1 chunk(s)".
+   Expect "executed: 998497 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.7M cycles, 1 chunk(s)"
+   and the line that states the choice, "choice: one run, on the estimate: ...".
 
 2. Full proof to COMPRESS (see Expected cost).
 
@@ -239,9 +240,9 @@ pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.
   --checker both --vkey "$(pico-lean vkey --checker both)"
 ```
 
-The first command is the dry run. Expect "executed: 3556526 cycle(s) in 1 chunk(s)" and "matches
-the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 4.7M
-cycles, 1 chunk(s)".
+The first command is the dry run. Expect "executed: 3155239 cycle(s) in 1 chunk(s)" and "matches
+the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 8.7M
+cycles, 2 chunk(s)".
 
 ## Examples
 
@@ -279,13 +280,14 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
-| `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `sum-list-reverse` | 133M (16) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `quick` | 1.00M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 96.7M (12) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 510M (62) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
 see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
-guest build with 48% (`sum-list-reverse`) to 73% (`quick`) more cycles, so they are upper bounds.
+guest build that ran more cycles on both examples, so they are upper bounds. The cycle counts of
+`ethlib-nonce-reuse`, here and below, are of an earlier guest build too.
 GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about
 85 GiB at concurrency 1. The `ethlib-nonce-reuse` GPU time includes about 2.5 minutes of first
 public-environment export and precheck.
@@ -295,8 +297,8 @@ before nanoda does:
 
 | Example | Default guest: cycles (2^23 chunks) | `--checker both`: cycles (2^23 chunks) |
 |---|---|---|
-| `quick` | 1.41M (1) | 3.56M (1) |
-| `sum-list-reverse` | 133M (16) | 198M (24) |
+| `quick` | 1.00M (1) | 3.16M (1) |
+| `sum-list-reverse` | 96.7M (12) | 162M (20) |
 | `ethlib-nonce-reuse` | 510M (62) | 668M (81) |
 
 Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` peaks at 42 GB,
@@ -610,21 +612,21 @@ $ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challen
 ...
 each leaf's guest is run in the emulator, for its exact count of global rows on GPU cards of the 32 GB tier (PICO_GPU_MEM=24gb counts for cards under 30 GiB): 8 at a time, 4 row counter(s) each
 ...
-estimate, in one run: guest heap 4 of 1909 MiB; about 131.1M cycles, 80.9M of it loading
+estimate, in one run: guest heap 3 of 1909 MiB; about 131.3M cycles, 80.9M of it loading
 split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the high end of its global rows reaches 95% of the limit, or 1622 MiB of heap, or 20.0M cycles
-  leaf 1: about 14.4M cycles (11.4M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.06% to 0.3% of the limit
-  leaf 2: about 66.2M cycles (44.1M of it loading), 9 chunk(s), guest heap 4 MiB, global rows estimated at 0.3% to 1.0% of the limit (one declaration, over the budget alone)
+  leaf 1: about 14.8M cycles (11.4M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.06% to 0.3% of the limit
+  leaf 2: about 65.2M cycles (44.1M of it loading), 9 chunk(s), guest heap 4 MiB, global rows estimated at 0.3% to 1.0% of the limit (one declaration, over the budget alone)
   ...
   aggregator: about 0.5M cycles; its proof takes about 10 s more per leaf on a CPU host
-  total: about 160.9M cycles, 110.2M of it the leaves loading their public and assumed declarations
-  cycles are predicted from the native check: guest runs have taken from 10% fewer to 13% more, and further off where the kernel computes with large numerals
+  total: about 176.0M cycles, 125.1M of it the leaves loading their public and assumed declarations
+  cycles are predicted from the native check, with constants measured on an earlier version of the checker: the present guests have run fewer on the proofs measured so far, and the emulator's count is what decides
 ...
 5 of 5 leaf input(s) reduced to what their checks look up; 0 refused when reduced
 leaf guests run in the emulator (no proof): 5 of 5
-  leaf 1: 15.2M cycles in 2 chunk(s), global rows 3856 of 2076672 (0.2%)
-  leaf 2: 65.7M cycles in 8 chunk(s), global rows 13560 of 2076672 (0.7%)
+  leaf 1: 11.3M cycles in 2 chunk(s), global rows 3344 of 2076672 (0.2%)
+  leaf 2: 51.4M cycles in 7 chunk(s), global rows 12280 of 2076672 (0.6%)
   ...
-  the most global rows of a leaf: 0.7% of the limit; cycles from -5.7% to -1.5% against the prediction
+  the most global rows of a leaf: 0.6% of the limit; cycles from -35.3% to -22.2% against the prediction
 ...
 checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced; 5 leaf guest(s) run in the emulator): they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
 ```
@@ -659,7 +661,7 @@ need, and the proof is checked as before. None is expected.
 
 Splitting costs cycles: every leaf loads the public declarations and the assumed ones it is
 given, and checks their Merkle proofs and digests again. On the example above, cut far finer than
-it needs, the five leaves take 162 M cycles against 133 M in one run. Measured on a proof of
+it needs, the five leaves take 134 M cycles against 97 M in one run. Measured on a proof of
 13,951 private declarations over Mathlib (`--split auto --execute-only` on a CPU host, 64
 minutes, 23 GiB of host memory): 31 leaves, 222.7 G cycles counted in the emulator against an
 estimated 207.9 G in one run; the largest leaf 9.7 G cycles, the most chunks of a leaf 1,184. The

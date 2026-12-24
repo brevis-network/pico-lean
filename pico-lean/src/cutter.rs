@@ -24,8 +24,9 @@ pub const DEFAULT_LEAF_HEAP_PERCENT: u64 = 85;
 /// Guest cycles of a run, from what its native check does: per byte and per request the checks
 /// make of the allocator once type checking has started, and per byte of the binary export the
 /// run loads (reading, decoding and hashing it, and checking its witness). Fitted on the guest
-/// runs of 58 leaves of one large proof (2.6 G to 8.5 G cycles each); see
-/// [`PREDICTION_SPREAD_PERCENT`].
+/// runs of 58 leaves of one large proof (2.6 G to 8.5 G cycles each), on the checker before
+/// its rewrite. They are to be fitted again: on the proofs measured so far the present guests
+/// run fewer cycles than these constants predict.
 pub const CYCLES_PER_CHECK_BYTE: f64 = 3.57;
 pub const CYCLES_PER_CHECK_REQUEST: f64 = 1_329.0;
 pub const CYCLES_PER_EXPORT_BYTE: f64 = 1_225.0;
@@ -36,7 +37,9 @@ pub const CHECK_HEAP_FACTOR: f64 = 1.10;
 /// Fitted on 58 measured leaves of one large proof.
 pub const LOAD_HEAP_PER_EXPORT_BYTE: f64 = 15.0;
 pub const LOAD_HEAP_PER_DECLARATION: f64 = 8_500.0;
-/// How far the guest's true cycles have been from the predicted ones, in percent, over the
+/// How far the guest's true cycles were from the predicted ones on the checker the model was
+/// fitted to, in percent: what the test of the fit's own data holds. It says nothing of the
+/// present checker, and nothing is decided or printed from it. Over the
 /// runs above five million cycles that were measured in the emulator and whose work is not
 /// mostly arithmetic on large numerals: the 58 leaves of the fit, 73 other leaves of the same
 /// proof, that proof in one run (280 G cycles), and 20 single runs of other proofs (9 M to
@@ -44,6 +47,7 @@ pub const LOAD_HEAP_PER_DECLARATION: f64 = 8_500.0;
 /// million cycles have taken up to 19% more. Where the kernel computes with large numerals
 /// the prediction is further off, in both directions: multiplying numbers of 100,000 bytes
 /// took 32% more, and adding or xoring them took less than half.
+#[cfg(test)]
 pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-10, 13);
 /// The aggregator's run, measured on the aggregator guest: a fixed part, per leaf (one claim,
 /// which the SDK folds into the chain digest in software), and per entry of the lists it walks
@@ -742,11 +746,14 @@ pub fn describe(
         millions(total),
         millions(loading)
     ));
-    out.push(format!(
-        "  cycles are predicted from the native check: guest runs have taken from {}% fewer to \
-         {}% more, and further off where the kernel computes with large numerals",
-        -PREDICTION_SPREAD_PERCENT.0, PREDICTION_SPREAD_PERCENT.1
-    ));
+    // No figure: the constants are of the earlier checker, and how far the present guests
+    // are from them is not measured widely enough to print.
+    out.push(
+        "  cycles are predicted from the native check, with constants measured on an earlier \
+         version of the checker: the present guests have run fewer on the proofs measured so \
+         far, and the emulator's count is what decides"
+            .to_string(),
+    );
     out
 }
 
@@ -1428,7 +1435,13 @@ pub(crate) mod tests {
             "{}",
             lines[4]
         );
-        assert!(lines[5].contains("10% fewer to 13% more"), "{}", lines[5]);
+        // No figure of how far the prediction is off: none is known for this checker.
+        assert!(
+            lines[5].contains("constants measured on an earlier version of the checker")
+                && !lines[5].contains('%'),
+            "{}",
+            lines[5]
+        );
         assert!(lines.iter().all(|l| !l.contains("u0") && !l.contains("u1")));
 
         // A leaf of several units that is over the budget is not "one declaration": it was
