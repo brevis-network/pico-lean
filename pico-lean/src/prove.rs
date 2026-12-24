@@ -141,13 +141,18 @@ struct How {
 }
 
 impl How {
+    /// `planned`: the chunk size a stored split was planned at. Its leaves were counted at
+    /// that size and are proved only at it, so it comes before this host's default.
     fn resolve(
         concurrency: Option<std::num::NonZeroUsize>,
         emulation_workers: Option<std::num::NonZeroUsize>,
         chunk_size_log2: Option<u8>,
+        planned: Option<u8>,
     ) -> Result<Self> {
         let mem_gib = host_mem_gib();
-        let chunk_log2 = chunk_size_log2.unwrap_or_else(|| default_chunk_log2(mem_gib));
+        let chunk_log2 = chunk_size_log2
+            .or(planned)
+            .unwrap_or_else(|| default_chunk_log2(mem_gib));
         let (concurrency, origin) = match (concurrency, std::env::var("PROVE_CONCURRENCY")) {
             (Some(n), _) => (n, String::new()),
             // The SDK always passes its own concurrency down, so the variable is applied here.
@@ -172,10 +177,11 @@ impl How {
         };
         let line = format!(
             "settings: concurrency {concurrency}{origin}, chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
-            match chunk_size_log2 {
-                Some(_) => String::new(),
-                None if chunk_log2 < 23 => format!(" (for {mem_gib} GiB RAM)"),
-                None => " (default)".to_string(),
+            match (chunk_size_log2, planned) {
+                (Some(_), _) => String::new(),
+                (None, Some(_)) => " (the plan's)".to_string(),
+                (None, None) if chunk_log2 < 23 => format!(" (for {mem_gib} GiB RAM)"),
+                (None, None) => " (default)".to_string(),
             },
             rayon::current_num_threads(),
             workers.map_or("Pico default".to_string(), |n| n.to_string())
@@ -411,7 +417,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     if a.elf.is_some() {
         a.checker.refuse_the_other_guest(&elf)?;
     }
-    let how = How::resolve(a.concurrency, a.emulation_workers, a.chunk_size_log2)?;
+    let how = How::resolve(a.concurrency, a.emulation_workers, a.chunk_size_log2, None)?;
     let chunk_log2 = how.chunk_log2;
     if a.split.is_some() {
         ensure!(
@@ -858,12 +864,23 @@ impl StoredArgs {
             self.concurrency,
             self.emulation_workers,
             self.chunk_size_log2,
+            planned_chunk_log2(&Layout::new(&self.out).private("split")),
         )?;
         let out = Layout::new(&self.out);
         let dir = out.private("split");
         let checked = split::load(&dir, how.chunk_log2)?;
         Ok((out, dir, checked, how))
     }
+}
+
+/// The chunk size a stored split was planned at, from its plan. `None` where the plan does not
+/// say, or names a size this pico-lean does not prove at.
+fn planned_chunk_log2(dir: &Path) -> Option<u8> {
+    let plan = std::fs::read(dir.join(split::PLAN)).ok()?;
+    let plan: serde_json::Value = serde_json::from_slice(&plan).ok()?;
+    u8::try_from(plan["chunk_log2"].as_u64()?)
+        .ok()
+        .filter(|log2| (22..=23).contains(log2))
 }
 
 /// `pico-lean prove-leaf`: prove leaves of a checked split from their stored inputs, each to
@@ -1316,6 +1333,39 @@ mod tests {
             [k(0), k(24), k(94), k(95), k(920)],
             [23, small, small, 23, 23]
         );
+    }
+
+    /// A stored split is proved at the chunk size it was planned at, whatever this host's RAM
+    /// would choose, unless the command says another.
+    #[test]
+    fn a_stored_split_keeps_the_chunk_size_of_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = |text: &str| std::fs::write(dir.path().join(crate::split::PLAN), text).unwrap();
+        assert_eq!(super::planned_chunk_log2(dir.path()), None);
+        for (text, planned) in [
+            (r#"{"chunk_log2": 22, "leaves": []}"#, Some(22)),
+            (r#"{"chunk_log2": 23}"#, Some(23)),
+            (r#"{"chunk_log2": 21}"#, None),
+            (r#"{"leaves": []}"#, None),
+            ("not a plan", None),
+        ] {
+            plan(text);
+            assert_eq!(super::planned_chunk_log2(dir.path()), planned, "{text}");
+        }
+        let how = |flag, planned| super::How::resolve(None, None, flag, planned).unwrap();
+        for planned in [22, 23] {
+            let from_plan = how(None, Some(planned));
+            assert_eq!(from_plan.chunk_log2, planned);
+            assert!(
+                from_plan.line.contains("(the plan's)"),
+                "{}",
+                from_plan.line
+            );
+        }
+        let asked = how(Some(22), Some(23));
+        assert_eq!(asked.chunk_log2, 22);
+        assert!(!asked.line.contains("plan"), "{}", asked.line);
+        assert!(!how(None, None).line.contains("plan"));
     }
 
     #[test]

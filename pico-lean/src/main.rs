@@ -293,7 +293,8 @@ struct HowToProve {
     /// Emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
     #[arg(long, value_name = "N")]
     emulation_workers: Option<std::num::NonZeroUsize>,
-    /// Instructions per chunk, as a power of two: 23 or 22 [default: from RAM].
+    /// Instructions per chunk, as a power of two: 23 or 22 [default: the size the split was
+    /// planned at, which is the size its leaves were counted at].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
     chunk_size_log2: Option<u8>,
     /// Testing (`test-faults` builds only): give the aggregator other leaf proofs than it
