@@ -111,8 +111,8 @@ enum Cmd {
         /// Run the guest even when the precheck estimates it would run out of heap.
         #[arg(long)]
         ignore_heap_estimate: bool,
-        /// Check, and prove, in several parts, to one proof: `auto` when one run would not fit,
-        /// `never` (one run or nothing), or `always` (testing). With --execute-only the parts
+        /// Check, and prove, in several parts, to one proof: `auto` when one run would not fit
+        /// (the default), `never` (one run or nothing), or `always` (testing). With --execute-only the parts
         /// are checked natively and stored, for `prove-leaf` and `aggregate`.
         #[arg(long, value_enum, value_name = "WHEN", conflicts_with = "checker")]
         split: Option<prove::SplitMode>,

@@ -393,14 +393,14 @@ if with SP28 stored; then
   record SP28 $ok "aggregate --gpu rc=$r1, --emulation-workers rc=$r2"
 fi
 
-# SP29: a repeated `prove --split auto` over the leaf proofs of an earlier
+# SP29: a repeated `prove` over the leaf proofs of an earlier
 # run is refused at its start: public/ keeps the proof it holds, and nothing is exported.
 if with SP29 stored replan; then
   D=$W/SP29; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
   echo "a leaf proof" >"$D/out/$L1/root.v3"; echo earlier >"$D/out/public/proof.bin"
   rm -f "$D/out/private/export.ndjson"
   (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean --out "$D/out" \
-    --split auto --execute-only) >"$D/stdout" 2>"$D/stderr"; RC=$?
+    --execute-only) >"$D/stdout" 2>"$D/stderr"; RC=$?
   ok=0
   [[ $RC == 1 && -e $D/out/public/proof.bin && -e $D/out/$L1/root.v3 && ! -e $D/out/private/export.ndjson ]] &&
     grep -q 'holds the proof of 1 leaf(s) from an earlier run' "$D/stderr" && grep -q 'prove-leaf' "$D/stderr" && ok=1

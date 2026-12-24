@@ -269,6 +269,8 @@ fn not_with_a_split(elf: bool, groth16: bool) -> Result<()> {
 
 pub fn run(mut a: ProveArgs) -> Result<()> {
     setup(a.threads, a.gpu)?;
+    // From here on `a.split` is what decides, given or not.
+    a.split = chosen_split(a.split, a.checker);
     // A run that may plan a split would clear the leaf proofs an earlier run left here. Asked
     // before `public/` is emptied and before the export, not where the plan starts.
     if matches!(a.split, Some(SplitMode::Auto | SplitMode::Always)) {
@@ -299,7 +301,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         matches!(a.split, Some(SplitMode::Auto | SplitMode::Always))
             || (a.split_cycles.is_none() && a.split_heap_mib.is_none()),
         "--split-cycles and --split-heap-mib are the budgets of a leaf, and this run makes no \
-         leaves: pass them with --split auto or --split always"
+         leaves (--split never and --checker both make none)"
     );
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
@@ -1140,6 +1142,17 @@ fn explain_refusal(e: anyhow::Error, r: &Refused<'_>, sealed: bool) -> anyhow::E
 const DEF_OF_A_PROPOSITION: &str = "Lean's linter warns about a `def` whose type is a \
     proposition; `set_option linter.defProp false` silences the warning.";
 
+/// What decides between one run and several parts. Without `--split` the tool chooses, as
+/// `--split auto` does, for the default checker. `None` where there is nothing to choose:
+/// `--checker both` has no leaf program, so its proof is one run or none.
+fn chosen_split(split: Option<SplitMode>, checker: Checker) -> Option<SplitMode> {
+    match split {
+        Some(mode) => Some(mode),
+        None if checker == Checker::Nanoda => Some(SplitMode::Auto),
+        None => None,
+    }
+}
+
 /// What `--split` makes of the precheck's answer on one run: the reason the proof is made in
 /// several parts, or the warning for a proof that may not fit one run and is not allowed
 /// several.
@@ -1319,8 +1332,21 @@ mod tests {
         super::read_export(&path).unwrap();
     }
 
-    /// The budgets of a leaf are refused where no leaf is made: without `--split`, and with
-    /// `--split never`. They would do nothing there, without a word.
+    /// Without `--split` the default checker's proof is made in one run or in several parts,
+    /// as the precheck says. Nothing is chosen where there are no leaves to choose.
+    #[test]
+    fn without_split_the_tool_chooses_for_the_default_checker() {
+        use super::{chosen_split, SplitMode};
+        use crate::checker::Checker::{Both, Nanoda};
+        assert_eq!(chosen_split(None, Nanoda), Some(SplitMode::Auto));
+        assert_eq!(chosen_split(None, Both), None);
+        for mode in [SplitMode::Auto, SplitMode::Never, SplitMode::Always] {
+            assert_eq!(chosen_split(Some(mode), Nanoda), Some(mode));
+        }
+    }
+
+    /// The budgets of a leaf are refused where no leaf is made: with `--split never` and with
+    /// `--checker both`. They would do nothing there, without a word.
     #[test]
     fn leaf_budgets_are_refused_where_no_leaf_is_made() {
         let args = |split, cycles: Option<u64>, heap_mib: Option<u64>| super::ProveArgs {
@@ -1349,17 +1375,23 @@ mod tests {
             chunk_size_log2: None,
         };
         let refusal = |a| format!("{:#}", super::run(a).unwrap_err());
-        for split in [None, Some(super::SplitMode::Never)] {
-            for (cycles, heap_mib) in [(Some(1_000_000), None), (None, Some(100))] {
-                let e = refusal(args(split, cycles, heap_mib));
-                assert!(e.starts_with("--split-cycles and --split-heap-mib"), "{e}");
-            }
+        for (cycles, heap_mib) in [(Some(1_000_000), None), (None, Some(100))] {
+            let e = refusal(args(Some(super::SplitMode::Never), cycles, heap_mib));
+            assert!(e.starts_with("--split-cycles and --split-heap-mib"), "{e}");
+            let both = super::ProveArgs {
+                checker: crate::checker::Checker::Both,
+                ..args(None, cycles, heap_mib)
+            };
+            let e = refusal(both);
+            assert!(e.starts_with("--split-cycles and --split-heap-mib"), "{e}");
         }
         // Where leaves are made, and where no budget is given, the run gets as far as looking
         // for the project, which is not there.
         for (split, cycles) in [
             (Some(super::SplitMode::Auto), Some(1_000_000)),
             (Some(super::SplitMode::Always), Some(1_000_000)),
+            // Without `--split` the tool chooses, and may make leaves.
+            (None, Some(1_000_000)),
             (None, None),
         ] {
             let e = refusal(args(split, cycles, None));
