@@ -132,7 +132,7 @@ impl Case {
                 .spawn_scoped(scope, || {
                     let mut profile = Profile::default();
                     Lookups::new(declarations).record(|| {
-                        stmt::check_export_binary_observed(
+                        stmt::check_export_binary_sealed_observed(
                             &self.request,
                             &binary,
                             &self.witness,
@@ -188,7 +188,21 @@ impl Case {
         }
     }
 
-    /// The statement of the unsplit check, encoded; a refusal as its message.
+    /// What every split of this case commits, encoded: the statement the verifier expects for
+    /// the target, under the split checker's identity. The single run commits the same bytes
+    /// under its own identity where it accepts the proof.
+    fn split_statement(&self) -> Result<Vec<u8>, String> {
+        stmt::PublicStatement::expected(
+            &self.guest_export,
+            &self.request.target,
+            self.request.public_env_root,
+            &self.request.axiom_whitelist,
+        )
+        .map(|s| s.with_split_checker().encode())
+        .map_err(|e| e.to_string())
+    }
+
+    /// The statement of the single run, encoded; a refusal as its message.
     fn unsplit(&self) -> Result<Vec<u8>, String> {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -299,11 +313,17 @@ fn trace<T: Send, E: Send>(
 }
 
 impl Case {
-    /// The unsplit check, followed.
+    /// The single check with a checked theorem sealed, as the profile run and every leaf check
+    /// it, followed.
     fn trace(&self) -> (Trace, bool) {
         let binary = stmt::encode_export(&self.guest_export).unwrap();
         trace(&names_of(&self.guest_export), |observe| {
-            stmt::check_export_binary_observed(&self.request, &binary, &self.witness, observe)
+            stmt::check_export_binary_sealed_observed(
+                &self.request,
+                &binary,
+                &self.witness,
+                observe,
+            )
         })
     }
 
@@ -361,11 +381,11 @@ fn reduced_leaves_check_as_the_unsplit_run(name: &str, case: &Case) -> usize {
     leaves
 }
 
-/// Every cut of [`cuts_of`]: each must be accepted with the statement of the unsplit check.
-/// Returns the number of splits tried.
+/// Every cut of [`cuts_of`]: each must be accepted with the single run's statement under the
+/// split checker. Returns the number of splits tried.
 fn every_cut_agrees(name: &str, case: &Case) -> usize {
     let want = case
-        .unsplit()
+        .split_statement()
         .unwrap_or_else(|e| panic!("{name}: unsplit: {e}"));
     let cuts = cuts_of(case.units());
     for c in &cuts {
@@ -392,7 +412,7 @@ fn every_cut_agrees(name: &str, case: &Case) -> usize {
 }
 
 #[test]
-fn every_cut_of_the_tracked_fixtures_gives_the_unsplit_statement() {
+fn every_cut_of_the_tracked_fixtures_gives_the_split_statement() {
     let chain = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
     assert!(chain.units() >= 15, "{} units", chain.units());
     let mut tried = every_cut_agrees("Chain", &chain);
@@ -413,7 +433,7 @@ fn every_cut_of_the_tracked_fixtures_gives_the_unsplit_statement() {
 /// The examples and the test projects, from their generated exports: the proof's export with
 /// everything outside the project's namespace public.
 #[test]
-fn every_cut_of_the_examples_and_test_projects_gives_the_unsplit_statement() {
+fn every_cut_of_the_examples_and_test_projects_gives_the_split_statement() {
     let cases = [
         ("EX-quick-MyProof.ndjson", "Quick", "Quick.eq_chain"),
         (
@@ -494,7 +514,7 @@ fn the_table_of_a_real_export_estimates_what_each_leaf_loads() {
 #[test]
 fn a_cut_from_budgets_is_checked_like_any_other() {
     let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
-    let want = case.unsplit().unwrap();
+    let want = case.split_statement().unwrap();
     // A cycle budget just above what loading the whole public environment costs: a few units
     // a leaf.
     let whole = cutter::estimate(
@@ -527,12 +547,12 @@ fn a_cut_from_budgets_is_checked_like_any_other() {
 }
 
 #[test]
-fn a_proof_that_unfolds_an_earlier_private_theorem_is_refused_whole_and_in_every_cut() {
+fn a_proof_that_unfolds_an_earlier_private_theorem_passes_one_run_and_is_refused_in_every_cut() {
     // `depth_zero` checks only while the proof of the private theorem `reach_zero` can be
-    // unfolded. A checked theorem counts as an axiom from then on, in the single run and in
-    // every leaf, so the proof is refused however it is cut.
+    // unfolded. The single run unfolds it, as Lean's kernel does. In a leaf a checked theorem
+    // counts as an axiom from then on, so the proof is refused however it is cut.
     let case = Case::new(&tracked("split", "Unfold"), &["Priv"], "Priv.target");
-    assert!(case.unsplit().is_err());
+    assert!(case.unsplit().is_ok());
     for cut in 1..case.units() {
         let refused = case.split(&[cut], &InProcess).unwrap_err();
         assert!(
@@ -568,7 +588,7 @@ fn loaded(case: &Case, split: &Checked) -> (u64, usize) {
 }
 
 #[test]
-fn leaves_given_only_what_their_checks_look_up_give_the_unsplit_statement() {
+fn leaves_given_only_what_their_checks_look_up_give_the_split_statement() {
     // Every cut again, with every leaf reduced to what the profile saw its checks look up, the
     // target's statement apart. `every_cut_agrees` requires that no leaf had to be given its
     // whole reach: each reduced leaf passed its own check. And each reduced leaf is followed
@@ -636,11 +656,12 @@ fn leaves_given_only_what_their_checks_look_up_give_the_unsplit_statement() {
 }
 
 #[test]
-fn a_reduced_leaf_refuses_the_declaration_the_unsplit_run_refuses() {
-    // The same argument on a refusal. The unsplit check refuses `depth_zero` (it needs the
-    // proof of a checked theorem). A leaf that ends with it, given only what the unsplit run's
-    // checks looked up, what the refused check had looked up included, checks the declarations
-    // before it the same way and refuses the same one at the same point.
+fn a_reduced_leaf_refuses_the_declaration_a_sealed_run_refuses() {
+    // The same argument on a refusal. A run that seals refuses `depth_zero` (it needs the proof
+    // of a checked theorem; the single run does not seal, and accepts it). A leaf that ends
+    // with it, given only what that run's checks looked up, what the refused check had looked
+    // up included, checks the declarations before it the same way and refuses the same one at
+    // the same point.
     let case = Case::new(&tracked("split", "Unfold"), &["Priv"], "Priv.target");
     let (whole, accepted) = case.trace();
     assert!(!accepted);
@@ -688,7 +709,7 @@ fn a_reduced_leaf_refuses_the_declaration_the_unsplit_run_refuses() {
 #[test]
 fn a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_reach() {
     let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target").by_lookups();
-    let want = case.unsplit().unwrap();
+    let want = case.split_statement().unwrap();
     let cut = case.units() / 2;
     // The table forgets everything the second leaf's checks look up: its reduced export holds
     // its own declarations and nothing else, and its check cannot pass.
@@ -891,7 +912,7 @@ impl Runner for HeapFor {
 #[test]
 fn a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused() {
     let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
-    let want = case.unsplit().unwrap();
+    let want = case.split_statement().unwrap();
     let split = case.split(&[], &HeapFor(3)).unwrap();
     assert_eq!(split.statement.encode(), want);
     assert!(split.leaves.iter().all(|l| l.units.len() <= 3));
@@ -941,7 +962,7 @@ impl Runner for Measures {
 #[test]
 fn a_leaf_measured_over_the_row_limit_is_cut_again() {
     let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
-    let want = case.unsplit().unwrap();
+    let want = case.split_statement().unwrap();
     // A limit that a leaf of one unit meets as measured (its checks request 75 MB, and its
     // export is a few kilobytes) and a leaf of two (175 MB) does not.
     let model = case.built.model;
@@ -996,7 +1017,7 @@ impl Counter for Counts {
 #[test]
 fn the_emulators_count_decides_a_cut_and_a_refusal() {
     let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
-    let want = case.unsplit().unwrap();
+    let want = case.split_statement().unwrap();
     let n = case.units();
     let counts = Counts(Mutex::new(Vec::new()));
     let split_with = |case: &Case, counts: &Counts| {

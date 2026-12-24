@@ -38,7 +38,7 @@ fn cuts_of(n: usize) -> Vec<Vec<usize>> {
             state = state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            if (state >> 33) % one_in == 0 {
+            if (state >> 33).is_multiple_of(one_in) {
                 pick.push(c);
             }
         }

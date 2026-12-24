@@ -22,8 +22,8 @@ pub use canon::{axiom_whitelist_digest, name_key_of_str, parse_export_binary};
 pub use canon::{axiom_whitelist_from, encode_export, export_format_version, parse_export};
 #[cfg(feature = "host")]
 pub use checker::{
-    build_leaf_witness, check_export_binary_observed, check_leaf_ndjson, check_leaf_observed,
-    passes_without_sealing, UNFOLDING_ADVICE,
+    build_leaf_witness, check_export_binary_observed, check_export_binary_sealed_observed,
+    check_leaf_ndjson, check_leaf_observed, passes_without_sealing, UNFOLDING_ADVICE,
 };
 #[cfg(feature = "host")]
 pub use checker::{

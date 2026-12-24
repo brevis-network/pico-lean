@@ -1307,6 +1307,18 @@ pub fn check_export_binary_observed(
     check_unsplit(request, export_bin, witness, false, observe)
 }
 
+/// [`check_export_binary_observed`] with a checked theorem sealed from then on, as a leaf seals
+/// it: the single run that refuses what every leaf refuses, for tests.
+#[cfg(feature = "host")]
+pub fn check_export_binary_sealed_observed(
+    request: &GuestRequest,
+    export_bin: &[u8],
+    witness: &PublicWitness,
+    observe: &mut dyn FnMut(CheckEvent),
+) -> Result<PublicStatement, Error> {
+    check_unsplit(request, export_bin, witness, true, observe)
+}
+
 /// The single run made of the shared steps. The default guest runs [`check_export_binary`]
 /// instead, which must do the same thing (`legacy.rs` holds the two to each other and to the
 /// check before the steps); this is the host's form of it, for the profile run and for

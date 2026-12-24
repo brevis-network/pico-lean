@@ -263,8 +263,10 @@ pub fn run(
     Profile::read(out)
 }
 
-/// The child: the unsplit check under the allocator model without a limit, measured around each
-/// private declaration; the profile goes to `out`, the lookups of every check beside it.
+/// The child: the single check with a checked theorem sealed from then on, as every leaf checks,
+/// under the allocator model without a limit, measured around each private declaration; the
+/// profile goes to `out`, the lookups of every check beside it. So a proof the leaves would
+/// refuse is refused here, before anything is cut.
 pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &Path) -> Result<()> {
     // One witness entry per declaration name, and at most one row per private name. Counted, and
     // the rows and the recorder reserved, before the model starts.
@@ -287,7 +289,7 @@ pub fn profile_in_process(export: &Path, request: &Path, witness: &Path, out: &P
         let request = stmt::decode_request(&std::fs::read(request)?)?;
         let witness = stmt::decode_witness(&std::fs::read(witness)?)?;
         let statement = lookups.record(|| {
-            stmt::check_export_binary_observed(&request, &export, &witness, &mut |event| {
+            stmt::check_export_binary_sealed_observed(&request, &export, &witness, &mut |event| {
                 progress.follow(event);
                 let now = heapsim::mark();
                 match event {

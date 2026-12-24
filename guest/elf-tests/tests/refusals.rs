@@ -113,13 +113,13 @@ fn a_leaf_input_the_native_check_refuses_is_refused_by_the_leaf_elf() {
     });
 }
 
-/// A proof that checks only if the proof of an earlier private theorem is unfolded. The guests
-/// treat a checked theorem as an axiom of its type from then on, so the checker refuses this
-/// proof (a panic natively, a failed run in the guest) in one piece as well as cut after the
-/// theorem, in a leaf and in the single run. With the theorem stated as a definition the same
-/// proof is accepted.
+/// A proof that checks only if the proof of an earlier private theorem is unfolded. The single
+/// run unfolds it, as Lean's kernel does, and accepts the proof. The leaf treats a checked
+/// theorem as an axiom of its type from then on, so it refuses this proof (a panic natively, a
+/// failed run in the guest) in one piece as well as cut after the theorem. With the theorem
+/// stated as a definition the leaf accepts the same proof.
 #[test]
-fn a_proof_that_unfolds_a_private_theorem_is_refused_by_the_elfs() {
+fn a_proof_that_unfolds_a_private_theorem_is_refused_by_the_leaf_elf_alone() {
     let case = Case::fixture("Unfold", "Priv.target");
     for (what, units) in [
         ("the whole proof in one leaf", 0..case.units.len()),
@@ -131,11 +131,7 @@ fn a_proof_that_unfolds_a_private_theorem_is_refused_by_the_elfs() {
         let inputs = case.leaf_input(&case.leaf(&units), &salt_of(&units));
         leaf_refuses(what, &inputs);
     }
-    case.single_native().expect_err("the single run, natively");
-    refuses(
-        emulate(&elfs().single, &case.single_input()),
-        "the single-run ELF",
-    );
+    single_both_ways(&case);
 
     let case = Case::fixture("UnfoldDef", "Priv.target");
     let units = 0..case.units.len();

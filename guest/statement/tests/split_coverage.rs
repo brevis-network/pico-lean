@@ -823,11 +823,16 @@ fn axiom_case(export: &[u8], w: Vec<AxiomSpec>) -> Case {
 fn the_axioms_a_leaf_admits_are_the_ones_it_commits() {
     let (export, spec) = with_public_axiom(None);
     let case = axiom_case(&export, vec![spec.clone()]);
-    let want = PublicStatement::expected(&export, "Priv.target", case.tree.root(), &[spec.clone()])
-        .unwrap();
+    let want = PublicStatement::expected(
+        &export,
+        "Priv.target",
+        case.tree.root(),
+        std::slice::from_ref(&spec),
+    )
+    .unwrap();
     assert_eq!(
         want.axiom_whitelist_digest,
-        axiom_whitelist_digest(&[spec.clone()])
+        axiom_whitelist_digest(std::slice::from_ref(&spec))
     );
     assert_ne!(want.axiom_whitelist_digest, axiom_whitelist_digest(&[]));
     assert_eq!(case.unsplit().unwrap(), want);
@@ -930,7 +935,7 @@ fn a_leafs_salt_and_checker_id_reach_its_record() {
         for (i, r) in runs.iter().enumerate() {
             let a = aggregate(
                 &table,
-                &AggRequest::from_leaves(row, &case.request, &[r.clone()]),
+                &AggRequest::from_leaves(row, &case.request, std::slice::from_ref(r)),
             )
             .unwrap();
             assert_eq!(
