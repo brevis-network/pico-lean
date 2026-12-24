@@ -181,7 +181,7 @@ cd examples/quick
      --out out --execute-only
    ```
 
-   Expect "executed: 843983 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+   Expect "executed: 843893 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
    after the precheck estimate
    and the line that states the choice, "choice: one run, on the estimate: ...".
 
@@ -216,7 +216,7 @@ pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.
   --checker both --vkey "$(pico-lean vkey --checker both)"
 ```
 
-The first command is the dry run. Expect "executed: 2997419 cycle(s) in 1 chunk(s)" and
+The first command is the dry run. Expect "executed: 2997329 cycle(s) in 1 chunk(s)" and
 "matches the challenge's: true", after the precheck estimate.
 
 ## Examples
@@ -257,7 +257,7 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
 | `quick` | 0.84M (1) | 2 min 53 s, 20 GiB (192-core server); an earlier guest: ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `sum-list-reverse` | 83.0M (10) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 81.6M (10) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 | `elliptic-logarithm-search` | 208.5G (24,938), in 20 leaves (its README) | - | 8 GPUs: ~3 h 44 min end to end, 75 GiB host (its README) | 16 s, 2.9 GB |
 
@@ -278,7 +278,7 @@ before nanoda does:
 | Example | Default guest: cycles (2^23 chunks) | `--checker both`: cycles (2^23 chunks) |
 |---|---|---|
 | `quick` | 0.84M (1) | 3.00M (1) |
-| `sum-list-reverse` | 83.0M (10) | 148M (18) |
+| `sum-list-reverse` | 81.6M (10) | 147M (18) |
 | `ethlib-nonce-reuse` | 279M (34) | 439M (54) |
 
 Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` took 3 min 12 s

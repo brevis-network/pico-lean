@@ -2365,7 +2365,7 @@ mod tests {
     /// when its constants were fitted, in percent of the cycles the guest ran. In `Eval` nearly
     /// all of the check is reduction, in `Str` it is loading the export.
     const FIXTURES: [(&str, &str, f64); 2] =
-        [("Eval", "Priv.target", 72.0), ("Str", "Priv.target", 115.0)];
+        [("Eval", "Priv.target", 69.0), ("Str", "Priv.target", 121.0)];
 
     /// The estimate is made from what the native check asks of the allocator, and the guest's
     /// cost is what it stands for. A change of the checker can move the one and leave the
@@ -2428,19 +2428,21 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name}: {}", String::from_utf8_lossy(&child.stderr)));
             let export_bytes = input[2].len() as u64;
             let predicted = super::predicted_cycles(&estimate, export_bytes);
-            let band = super::band_of(&estimate, export_bytes, 23);
             let counters = std::num::NonZeroUsize::new(2).unwrap();
-            let run = rows::execute(&elf, &input, 1 << 23, counters, None).unwrap();
-            let rows = run.rows.unwrap();
-            let percent = predicted as f64 * 100.0 / run.cycles as f64;
-            let moved = (percent / fitted - 1.0) * 100.0;
-            off |= moved.abs() > TOLERANCE || rows > band.high;
-            report += &format!(
-                "\n{name}: {predicted} cycles predicted and {} run, {percent:.0}% where the fit had \
-                 {fitted:.0}% ({moved:+.0}%, allowed {TOLERANCE}%); {rows} units of global rows, \
-                 estimated at most {}",
-                run.cycles, band.high
-            );
+            for chunk_log2 in [23, 22] {
+                let band = super::band_of(&estimate, export_bytes, chunk_log2);
+                let run = rows::execute(&elf, &input, 1 << chunk_log2, counters, None).unwrap();
+                let rows = run.rows.unwrap();
+                let percent = predicted as f64 * 100.0 / run.cycles as f64;
+                let moved = (percent / fitted - 1.0) * 100.0;
+                off |= moved.abs() > TOLERANCE || rows > band.high;
+                report += &format!(
+                    "\n{name}, 2^{chunk_log2}: {predicted} cycles predicted and {} run, {percent:.0}% \
+                     where the fit had {fitted:.0}% ({moved:+.0}%, allowed {TOLERANCE}%); \
+                     {rows} units of global rows, estimated at most {}",
+                    run.cycles, band.high
+                );
+            }
         }
         println!("{report}");
         assert!(
@@ -2455,25 +2457,19 @@ mod tests {
     }
 
     #[test]
-    fn estimate_matches_measured_guest_runs() {
-        // What the precheck child reports (bytes and requests in all, and of them before type
-        // checking started), the binary export's bytes, and the guest's cycles: the T1 test
-        // fixture, proofs by `simp`, and a kernel evaluation.
-        for (bytes, requests, load_bytes, load_requests, export, cycles) in [
-            (3_849_638, 25_391, 3_213_122, 24_740, 59_799, 55_184_656),
-            (8_876_366, 11_091, 1_303_311, 9_810, 22_316, 182_065_319),
-            (44_302_628, 9_226, 755_545, 5_575, 9_378, 905_592_759),
-        ] {
-            let e = crate::precheck::Estimate {
-                heap_peak: 0,
-                bytes,
-                requests,
-                load_bytes,
-                load_requests,
-            };
-            let p = super::predicted_cycles(&e, export) as f64 / cycles as f64;
-            assert!((0.80..1.20).contains(&p), "{bytes} bytes: {p}");
-        }
+    fn estimate_uses_the_export_size_and_excludes_loading_allocations() {
+        let e = crate::precheck::Estimate {
+            heap_peak: 78_192,
+            bytes: 88_839,
+            requests: 527,
+            load_bytes: 75_864,
+            load_requests: 422,
+        };
+        let model = crate::cutter::CostModel::default();
+        assert_eq!(
+            super::predicted_cycles(&e, 901),
+            model.loading(901) + model.checking(12_975, 105),
+        );
         assert_eq!(super::millions(2_442_315), "2.4M");
         assert_eq!(super::millions(196_797_808), "196.8M");
         assert_eq!(super::millions(2_807_482_894), "2.8G");

@@ -128,6 +128,8 @@ A split run:
    cut: `prove` stops, and its name is in `out/private/split/failure.log`;
 6. runs the aggregator's check over the leaves and requires the Challenge's statement.
 
+An example from an earlier guest build:
+
 ```
 $ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challenge.lean \
     --out out --split always --split-cycles 20000000 --execute-only
