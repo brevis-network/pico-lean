@@ -13,9 +13,9 @@
     ]
   },
   "recorded": {
-    "date": "2026-12-23",
-    "platform": "Linux x86_64 (Ubuntu 24.04)",
-    "libraries": "Mathlib and its dependencies from `lake exe cache get`, EthLib built from source. Building every library from source (check.py --libs source) gives the same roots."
+    "date": "2026-12-24",
+    "platform": "Linux x86_64",
+    "libraries": "Mathlib and its dependencies from `lake exe cache get`; EthLib, and the public modules of the two developments (`Review.formal.ProblemStatement`; `ECSolve.Specification` with the 49 modules it imports), built from source. For the five entries up to ethlib-nonce-reuse, building every library from source (check.py --libs source) gave the same roots."
   },
   "environments": [
     {
@@ -121,6 +121,65 @@
       "leaves": 305326,
       "root": "0x0500bfcde198c14e0be717f63de982ffdb430c530b7522965354cbf3520c80d5",
       "command": "cd examples/ethlib-nonce-reuse && lake exe cache get && pico-lean env-root --refresh-env NonceReuseCost/Challenge.lean"
+    },
+    {
+      "name": "elliptic-logarithm-search",
+      "project": "examples/elliptic-logarithm-search",
+      "challenge": "EllipticLogarithmSearch/Challenge.lean",
+      "public_modules": [
+        "Mathlib"
+      ],
+      "modules": [
+        "Init",
+        "Mathlib",
+        "Review.formal.ProblemStatement"
+      ],
+      "packages": {
+        "ellipticlogarithms": "4f2c31a6caff4e01aa1ec20039cde663f291e6ee",
+        "mathlib": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+        "plausible": "054b228ce0ac61d767c6e71ba73a24728f191b72",
+        "LeanSearchClient": "4fb58e749ef3fc0395fe274f6cab70c2ea85f1c9",
+        "importGraph": "8370c640afcd1cc3fb1cb9bf1560cc66eafee5e0",
+        "proofwidgets": "2f0f3520daeac2d9310ff25b7a877a0e5cdaa203",
+        "aesop": "66ff77cf0c4c898799e4b94d14db55f7a02d0c5a",
+        "Qq": "ff055a2fcc835935e0ae607339b455a5f5896b4b",
+        "batteries": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
+        "Cli": "50810f72af7618bee62fe9800dc26e806c188703"
+      },
+      "local_sources": {},
+      "leaves": 739190,
+      "root": "0x21a0bbf7c0318dd50213fffa6efd4efec341a4d9d26d28490ab2fc4de09a3941",
+      "command": "cd examples/elliptic-logarithm-search && lake exe cache get && pico-lean env-root --refresh-env EllipticLogarithmSearch/Challenge.lean --public-module Mathlib"
+    },
+    {
+      "name": "ecdlp-sqrt12-search",
+      "project": "examples/ecdlp-sqrt12-search",
+      "challenge": "EcdlpSqrt12Search/Challenge.lean",
+      "public_modules": [
+        "Mathlib",
+        "ECSolve.Specification"
+      ],
+      "modules": [
+        "ECSolve.Specification",
+        "Init",
+        "Mathlib"
+      ],
+      "packages": {
+        "sqrt12": "30646b1695ea31e5bffc44a536a6e082d227e490",
+        "mathlib": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+        "plausible": "054b228ce0ac61d767c6e71ba73a24728f191b72",
+        "LeanSearchClient": "4fb58e749ef3fc0395fe274f6cab70c2ea85f1c9",
+        "importGraph": "8370c640afcd1cc3fb1cb9bf1560cc66eafee5e0",
+        "proofwidgets": "2f0f3520daeac2d9310ff25b7a877a0e5cdaa203",
+        "aesop": "66ff77cf0c4c898799e4b94d14db55f7a02d0c5a",
+        "Qq": "ff055a2fcc835935e0ae607339b455a5f5896b4b",
+        "batteries": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
+        "Cli": "50810f72af7618bee62fe9800dc26e806c188703"
+      },
+      "local_sources": {},
+      "leaves": 742826,
+      "root": "0x40a037bd864ccdc8a357a4ea9daf5f3f9c858f90561356cc1d3a8c755b977414",
+      "command": "cd examples/ecdlp-sqrt12-search && lake exe cache get && pico-lean env-root --refresh-env EcdlpSqrt12Search/Challenge.lean --public-module Mathlib --public-module ECSolve.Specification"
     }
   ]
 }

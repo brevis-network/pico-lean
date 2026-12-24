@@ -16,7 +16,8 @@ holds; it shows what pico-lean does with a development of this size.
 ## What the verifier sees
 
 The public environment is Mathlib and `ECSolve.Specification`
-(`--public-module Mathlib --public-module ECSolve.Specification`). That module imports 49
+(`--public-module Mathlib --public-module ECSolve.Specification`), about 743,000 leaves in all
+(`env-roots/roots.json` records its root). That module imports 49
 modules of the development, so the verifier builds 50 of its 547 modules and takes their
 theorems as true. The statement itself uses declarations of only 4 of the 50
 (`ECSolve.Specification`, `PrimaryInput`, `PrimaryVector`, `PrimaryDense`, about 1,000 lines:

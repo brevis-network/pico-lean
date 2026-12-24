@@ -34,8 +34,11 @@ nothing. The entry must exist with its name, project, challenge, public_modules 
 names of local_sources.
 
 Needs elan with the pinned Lean toolchain, python3 and network access. `--core` takes about 3
-minutes and 2 GB of memory. The whole record takes about 13 minutes, 9 GB of disk and 5 GB of
-memory; on Linux, importing Mathlib also needs vm.max_map_count well above 65530 (see README.md).
+minutes and 2 GB of memory. The whole record takes about 22 minutes, 24 GB of disk and 16 GB of
+memory on a 124-core server, 7 to 9 minutes of it each of the two entries on all of Mathlib
+(`elliptic-logarithm-search`, `ecdlp-sqrt12-search`); the other five take about 6 minutes there
+(13 minutes when first recorded), 9 GB of disk and 5 GB of memory. On Linux, importing Mathlib
+also needs vm.max_map_count well above 65530 (see README.md).
 Without `--work` the work directory is a new one under the system's temporary directory (TMPDIR),
 which some systems hold in memory. It is removed on success and stays behind otherwise, also
 after an interrupt.
@@ -420,7 +423,7 @@ def main():
                          "get`, as the record did (default). source: build every library from "
                          "source, with Lake's artifact cache off (about 14 minutes on 32 "
                          "cores for the EthLib entry, which reaches about 1,800 Mathlib "
-                         "modules)")
+                         "modules; the two entries on all of Mathlib build all of it)")
     ap.add_argument("--record", default=os.path.join(HERE, "roots.json"), metavar="FILE",
                     help="another record of the same format; its project paths are relative "
                          "to the repository root")
