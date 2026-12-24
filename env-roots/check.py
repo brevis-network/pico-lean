@@ -423,7 +423,7 @@ def main():
                     help="cache: fetch Mathlib's prebuilt .olean files with `lake exe cache "
                          "get`, as the record did (default). source: build every library from "
                          "source, with Lake's artifact cache off (about 14 minutes on 32 "
-                         "cores for the EthLib entries, which reach about 1,800 Mathlib "
+                         "cores for the EthLib entry, which reaches about 1,800 Mathlib "
                          "modules)")
     ap.add_argument("--record", default=os.path.join(HERE, "roots.json"), metavar="FILE",
                     help="another record of the same format; its project paths are relative "

@@ -595,7 +595,7 @@ takes about 5 minutes on one core and 3 GB of memory.
 
 ### Recorded roots
 
-[`env-roots/roots.json`](env-roots/roots.json) records, for each shipped example and for Lean
+[`env-roots/roots.json`](env-roots/roots.json) records, for each example and for Lean
 core alone, the inputs above (toolchain and its commit, root modules, package revisions, hashes
 of the project-local modules and of their lakefile), the leaf count, the root, and the command
 that gives it. `python3 env-roots/check.py` recomputes every entry from a clean copy of the
@@ -777,8 +777,8 @@ id:
 A new program id also invalidates the example proofs shipped in `examples/*/proof/public`, each of
 which is bound to the id it was made under. Regenerate them in the same change, with a `pico-lean`
 that embeds the new guest: `examples/regen-proofs.sh` proves every example listed in
-`examples/proofs.tsv` and replaces its proof. With a CUDA build, `PL_PROVE_ARGS=--gpu` makes the
-four proofs in about 10 minutes on one card. A shipped proof also goes stale when its example's
+`examples/proofs.tsv` and replaces its proof. With a CUDA build, `PL_PROVE_ARGS=--gpu` makes
+both proofs in about two minutes on one card. A shipped proof also goes stale when its example's
 Challenge, another `.lean` file beside it except the proof file, its lakefile, `lean-toolchain` or
 `lake-manifest.json` changes: `proofs.tsv` records a digest of those files for each proof, and the
 script writes it. `cargo test` fails when the id or any of those files changed. The matrix cases

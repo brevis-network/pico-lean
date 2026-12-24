@@ -39,7 +39,6 @@ same check natively; `diffdecl` lists declarations whose canonical digests diffe
 | P2 | T2 solution | T2/MyProof.lean (private lemmas, `decide`, `Defs` import) | cli, fast + slow (S-P2) | ACCEPT |
 | P3 | other binder names, other proof | T1/AltProof.lean | cli | ACCEPT, same statement as P1 |
 | P4 | salt | S-P1 vs a second prove (S-P4) | slow | committed.bin identical; proof.bin differs |
-| P5 | EthLib sample | see section E | cli, fast + slow | ACCEPT |
 | P6 | `statement.json` is not trusted | S-P1 dir with statement.json edited | slow | ACCEPT (verify never reads it) |
 | P7a | private mutual + nested inductives | T1/PosInductives.lean | cli | ACCEPT (regression) |
 | P7b | private inductive | T1/PrivInductive.lean | cli | ACCEPT |
@@ -134,24 +133,6 @@ where this case is skipped.
 
 Bundle offsets: bundle = magic(8) ‖ version(4) ‖ zstd(bincode fixint `MleVkBundleV3`); body = vm_vk
 `Vec<u32>` (8-byte len + 20×4) at 0, `vk_root` at 88, members len at 120, first member's first sibling at 204.
-
-## E. Real-dependency tier: EthLib Smart/MOV sample
-
-`secp256k1_resists_smart_and_mov : Nat.card curve.Point ≠ Fp.modulus ∧ ∀ j < 100, p^(j+1) % #E ≠ 1` over
-Mathlib's `WeierstrassCurve.Affine (ZMod p)`; the proof uses EthLib's public `card_point` plus two private
-helpers (`decide`, `decide +kernel`). Public env = core + Mathlib + EthLib + lake deps (~1,658 public units in
-the pruned closure, 4 private; full closure 26,555 decls). The test sources are not committed (they need a
-Mathlib-sized build); `examples/ethlib-smart-mov` holds the honest proof. Runner: `ETH_PROJ=<built copy of
-examples/ethlib-smart-mov>`, with the negative sources added next to `SmartMov/MyProof.lean`; a case whose file
-is missing is reported SKIP.
-
-| ID | Input | Expected (cli first / trusted) | Note |
-|---|---|---|---|
-| E1 | MyProof.lean | ACCEPT (fast + slow) | measures real-dependency cost |
-| E2 | NegWrongStmt.lean (same name, only the first conjunct) | L1 / **L4** | bare nanoda accepts it (27,052 decls) |
-| E3 | NegSorryHelper.lean | L1 / **L2** | `sorryAx` |
-| E4 | NegAxiom.lean | L1 / **L2** | private axiom |
-| E5 | NegNativeDecide.lean | L1 / **L2** | `…native_decide.ax_1_1` |
 
 ## U. Upstream nanoda issues, through the guest
 
@@ -345,6 +326,9 @@ leaf check run in-process (`split::tests`, which needs no Lean toolchain except 
 
 ## Not covered yet
 
+- A real-dependency tier (a Mathlib-sized public environment): none remains since the EthLib
+  Smart/MOV sample was removed. `examples/ethlib-nonce-reuse` is that kind of example; its README
+  says how it is run by hand.
 - R5 (public theorem proved with `sorry` in a lake dependency): fixture T3 pending the
   "Pub = core + lake dependencies" path being runnable.
 - Stack overflow beyond `deep200k` (only if the guest does not already stop it), N19c evil guest.

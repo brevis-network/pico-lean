@@ -251,18 +251,19 @@ All under `examples/`. Each is a lake project with `Challenge.lean` and `MyProof
 |---|---|---|---|
 | `quick` | `Quick.eq_chain` | Lean core | Smallest end-to-end run: a private helper, a public theorem loaded by Merkle proof |
 | `sum-list-reverse` | `Bar.sumList_reverse` | Lean core | A public definition shared through `Defs.lean`, private lemmas, `decide` |
-| `ethlib-smart-mov` | `secp256k1_resists_smart_and_mov` | EthLib, Mathlib | secp256k1 is not anomalous, and its embedding degree exceeds 100 |
 | `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost` | EthLib, Mathlib | One procedure of at most 7 scalar-field operations returns the private key from any two valid ECDSA signatures that share a nonce and sign different message hashes. The procedure model `Prog`, with its value and cost, is public in `Defs.lean`, so the verifier needs that file too |
 
-`quick`, `sum-list-reverse`, `ethlib-nonce-reuse` and `ethlib-smart-mov` ship a proof of their
-theorem in `proof/public/`, which [VERIFYING.md](VERIFYING.md) verifies without proving anything.
+`quick` and `sum-list-reverse` ship a proof of their theorem in `proof/public/`, which
+[VERIFYING.md](VERIFYING.md) verifies without proving anything. Only the examples that depend on
+Lean core alone ship a proof: every change of the guest program makes them again, and those two are
+cheap to remake. An example with external dependencies, such as `ethlib-nonce-reuse`, comes as
+source only, with a README that says how to prove and verify it.
 
-The EthLib examples download Mathlib's prebuilt files: run `lake exe cache get` in the example
-first (about 9 GB of disk per example). Only the ~40 EthLib modules the example imports are then
-built from source, in under a minute. On Linux, raise the open-file limit first
-(`ulimit -n 65536`); with the common default of 1024, `cache get` fails with "No file descriptors
-available (os error 24)". Their sources live in a subdirectory, so from the root of the checkout
-the commands are, for example:
+`ethlib-nonce-reuse` downloads Mathlib's prebuilt files: run `lake exe cache get` in the example
+first (about 9 GB of disk). Only the ~40 EthLib modules it imports are then built from source, in
+under a minute. On Linux, raise the open-file limit first (`ulimit -n 65536`); with the common
+default of 1024, `cache get` fails with "No file descriptors available (os error 24)". Its sources
+live in a subdirectory, so from the root of the checkout the commands are:
 
 ```sh
 cd examples/ethlib-nonce-reuse
@@ -272,10 +273,6 @@ pico-lean prove NonceReuseCost/MyProof.lean --theorem nonceReuse_gives_key_cost 
   --challenge NonceReuseCost/Challenge.lean --out out --execute-only
 ```
 
-In `ethlib-smart-mov` the group order comes from EthLib's public theorem `card_point`, which is
-trusted like the rest of the public environment, and "embedding degree > 100" rules out MOV/Frey–Rück
-reductions with k ≤ 100 only.
-
 ## Expected cost
 
 Reference values measured on a shared machine; expect them to vary. `-` means not measured yet.
@@ -284,15 +281,14 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 |---|---|---|---|---|
 | `quick` | 1.41M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
 | `sum-list-reverse` | 133M (16) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
-| `ethlib-smart-mov` | 580M (71) | - | ~5.5 min, 37 GB / 29 GB | ~9 s, 2.7 GB |
 | `ethlib-nonce-reuse` | 510M (62) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 
 Machines: CPU on a 124-core x86 server at concurrency 4 (now the default only from 284 GiB of RAM;
 see [Memory](#memory)); GPU on an RTX 5090 32 GB. The prove times and memory come from an earlier
 guest build with 48% (`sum-list-reverse`) to 73% (`quick`) more cycles, so they are upper bounds.
 GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with concurrency, about
-85 GiB at concurrency 1. The EthLib GPU times include about 2.5 minutes of first public-environment
-export and precheck.
+85 GiB at concurrency 1. The `ethlib-nonce-reuse` GPU time includes about 2.5 minutes of first
+public-environment export and precheck.
 
 With `--checker both` the guest runs longer, because con-ron checks every private declaration
 before nanoda does:
@@ -301,15 +297,14 @@ before nanoda does:
 |---|---|---|
 | `quick` | 1.41M (1) | 3.56M (1) |
 | `sum-list-reverse` | 133M (16) | 198M (24) |
-| `ethlib-smart-mov` | 580M (71) | 847M (102) |
 | `ethlib-nonce-reuse` | 510M (62) | 668M (81) |
 
 Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` peaks at 42 GB,
 against 33 GB with the default guest.
 
 Verify times assume the public environment is cached. The first run for a project also builds that
-cache: under a minute and about 1 GB for Lean core only; a few minutes and about 5 GB for each
-EthLib example (about 310,000 public leaves: EthLib plus the Mathlib modules its Challenge
+cache: under a minute and about 1 GB for Lean core only; a few minutes and about 5 GB for
+`ethlib-nonce-reuse` (about 305,000 public leaves: EthLib plus the Mathlib modules its Challenge
 imports). [VERIFYING.md](VERIFYING.md) has the verifier's costs.
 
 On a 24 GB Apple Silicon Mac, use `--execute-only` and `verify` only. A full proof needs a Linux
@@ -721,7 +716,7 @@ CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 A 32 GB card fits every example above (29 GB used). Other cards are untested.
 
 With `--checker both` the card's use is the same, 29 GB, on `quick`, `sum-list-reverse` and
-`ethlib-nonce-reuse`; `ethlib-smart-mov` with it was not proved on a GPU.
+`ethlib-nonce-reuse`.
 
 ### Memory
 
