@@ -373,8 +373,8 @@ pub fn prune_for_leaf(
 ///   `List.cons` are names of the export, used or not. The unsplit export holds every such
 ///   declaration the proof's export has ([`prune_for_guest`]), and so does every leaf, by the
 ///   rule above. Not covered: a special name that the unsplit export holds only inside other
-///   names or terms, with no declaration. A public environment that passes `pico-lean env`
-///   declares them all.
+///   names or terms, with no declaration. A public environment that `pico-lean env-root`
+///   accepts declares them all ([`build_public_env_with`], `strict`).
 ///
 /// A check that starts from the same two performs the same computation and ends the same way.
 /// Nothing the guest accepts depends on how the host arrived at `wanted`.
