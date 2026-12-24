@@ -18,7 +18,9 @@ use pico_lean_statement::{
 };
 
 fn export(name: &str) -> Option<Vec<u8>> {
-    let dir = PathBuf::from(std::env::var_os("PICO_LEAN_EXPORTS")?);
+    let dir = std::env::var_os("PICO_LEAN_EXPORTS")
+        .expect("set PICO_LEAN_EXPORTS to the directory tests/scripts/gen_exports.sh wrote");
+    let dir = PathBuf::from(dir);
     Some(std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}")))
 }
 
@@ -40,6 +42,7 @@ fn library(solution: &[u8], ns: &str) -> (PublicEnvTree, Vec<pico_lean_statement
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn root_is_deterministic_and_blocks_share_one_digest() {
     let Some(e) = export("T1-solution.ndjson") else {
         return;
@@ -63,6 +66,7 @@ fn root_is_deterministic_and_blocks_share_one_digest() {
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn unclean_leaves_stay_in_the_tree() {
     // sorryAx is never admitted; it and the helper proved with it stay as unloadable leaves, so
     // their names cannot be reused privately.
@@ -82,6 +86,7 @@ fn unclean_leaves_stay_in_the_tree() {
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn membership_and_non_membership_verify_and_reject_tampering() {
     let Some(e) = export("T2-solution.ndjson") else {
         return;
@@ -178,23 +183,25 @@ fn prune_and_check(sample: &str, ns: &str, target: &str) {
         target: target.into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [7; 32],
     };
     let st = check_export(&req, &pruned.export, &pruned.witness).unwrap();
     assert_eq!(st.public_env_root, tree.root());
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn pruned_t1_passes_the_guest_check() {
     prune_and_check("T1", "Foo", "Foo.my_add_comm");
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn pruned_t2_passes_the_guest_check() {
     prune_and_check("T2", "Bar", "Bar.sumList_reverse");
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn prune_refuses_unclean_public_dependencies() {
     // Library that declares sorryAx: it is an unloadable leaf, so the host refuses up front.
     let (Some(sol), Some(bad)) = (
@@ -216,12 +223,12 @@ fn prune_refuses_unclean_public_dependencies() {
         target: "Foo.my_add_comm".into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [7; 32],
     };
     assert!(check_export(&req, &pruned.export, &pruned.witness).is_err());
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn library_from_another_export_still_matches() {
     // The exporter shares expressions up to binder info, so the same declaration can carry
     // different binder info in different exports; digests must not depend on it.
@@ -236,7 +243,6 @@ fn library_from_another_export_still_matches() {
         target: "Foo.my_add_comm".into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [7; 32],
     };
     check_export(&req, &pruned.export, &pruned.witness).unwrap();
 }

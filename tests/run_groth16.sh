@@ -27,7 +27,6 @@ expect() {
 mkdir "$tmp/prover" "$tmp/verifier"
 cp "$quick"/{lean-toolchain,lakefile.toml,Challenge.lean,MyProof.lean} "$tmp/prover/"
 cp "$quick"/{lean-toolchain,lakefile.toml,Challenge.lean} "$tmp/verifier/"
-vc=$(printf '42%.0s' {1..32})
 checker=${PL_CHECKER:-nanoda}
 other=both; [[ $checker == both ]] && other=nanoda
 ck=(--checker "$checker")
@@ -37,7 +36,7 @@ pub="$tmp/out/public"
 mkdir -p "$pub"
 touch "$pub/proof.bin" "$pub/bundle.bin"
 "$PL" prove "$tmp/prover/MyProof.lean" --theorem Quick.eq_chain \
-    --challenge "$tmp/prover/Challenge.lean" --verifier-challenge "$vc" \
+    --challenge "$tmp/prover/Challenge.lean" \
     --out "$tmp/out" --groth16 "${key_args[@]}" "${ck[@]}"
 [[ $(LC_ALL=C ls -A1 "$pub") == $'committed.bin\nproof.data\nstatement.json' ]]
 cp "$keys/vk" "$tmp/trusted-vk"
@@ -46,7 +45,7 @@ verify_own=("${verify[@]}" "${ck[@]}")
 verify_other=("${verify[@]}" --checker "$other")
 verify=("${verify_own[@]}")
 trust=(--groth16 --groth16-vk "$tmp/trusted-vk")
-inputs=(--vkey "$vk" --verifier-challenge "$vc")
+inputs=(--vkey "$vk")
 
 # Check the published file alone. No prover-supplied JSON or key should decide acceptance.
 echo '{}' > "$pub/inputs.json"
@@ -59,15 +58,14 @@ if [[ -n ${PICO_GNARK_IMAGE:-} ]]; then
     grep -Fq '(exit code 125)' "$tmp/result" || { cat "$tmp/result" >&2; exit 1; }
 fi
 expect 1 "${verify[@]}" "${inputs[@]}"
-expect 4 "${verify[@]}" "${trust[@]}" --vkey "$(printf '11%.0s' {1..32})" --verifier-challenge "$vc"
+expect 4 "${verify[@]}" "${trust[@]}" --vkey "$(printf '11%.0s' {1..32})"
 # The proof verified as the other guest: with that guest's id it verifies under another program's
 # id, which the message names (exit 3); with its own id, --vkey and --checker disagree (exit 1).
-expect 3 "${verify_other[@]}" "${trust[@]}" --vkey "$other_vk" --verifier-challenge "$vc"
+expect 3 "${verify_other[@]}" "${trust[@]}" --vkey "$other_vk"
 grep -Fq "the proof verifies under the id of this build's \`--checker $checker\` guest" "$tmp/result" \
     || { cat "$tmp/result" >&2; exit 1; }
 expect 1 "${verify_other[@]}" "${inputs[@]}" "${trust[@]}"
 grep -Fq -- '--vkey and --checker disagree' "$tmp/result" || { cat "$tmp/result" >&2; exit 1; }
-expect 5 "${verify[@]}" "${trust[@]}" --vkey "$vk" --no-verifier-challenge
 cp "$tmp/trusted-vk" "$pub/vk"
 expect 1 "${verify[@]}" "${inputs[@]}" --groth16 --groth16-vk "$pub/vk"
 cp "$pub/committed.bin" "$tmp/original"

@@ -57,7 +57,7 @@ proofs are the default guest's: these cases verify them without `--checker`, wha
 
 | ID | Check | Expected |
 |---|---|---|
-| EP:\<example\> | `verify` the shipped proof against the example's own Challenge, with the listed verifier challenge and the program id the README states | ACCEPT (V3: the guest and its id changed and the proofs were not regenerated) |
+| EP:\<example\> | `verify` the shipped proof against the example's own Challenge, with the program id the README states | ACCEPT (V3: the guest and its id changed and the proofs were not regenerated) |
 
 An example with lake dependencies that are not fetched is reported SKIP. `cargo test` covers every
 listed proof without Lean (`shipped_example_proofs_verify_under_the_readme_program_id`): the proof
@@ -129,9 +129,6 @@ where this case is skipped.
 | N21a | replay: T1 proof vs T2 Challenge | S-P1 + T2/Challenge.lean | — | **L4** (target) |
 | N21b | replay: same target name, other statement | S-P1 + T1/ChallengeAlt.lean (`a * b = b * a`) | — | **L4** |
 | N22 | witness-dumping env var set | each var in `safety.rs` + any `*DUMP*` | refused before any work | — |
-| V1 | committed verifier challenge ≠ the verifier's (fast: execute with nonce A, statement with nonce B) | T1/MyProof.lean | — | **L4** |
-| V2 | verify S-P1 with another `--challenge` | S-P1 | — | **L4** (exit 5) |
-| V3 | `prove --no-verifier-challenge` | T1/MyProof.lean, slow | — | warning mentions replay; committed `verifier_challenge` = 32 zero bytes; verifies only against zeros (nonzero → exit 5) |
 | N24 | a run whose check fails (`--skip-precheck`, full prove) | T1/NegSorryHelper.lean | — | no `proof.bin` |
 | N25 | precheck that never returns (fast) | T1/MyProof.lean + `--precheck-timeout 3 --fault precheck-hang:` (the child copies its input to stderr, then hangs) | L1: `prove` exits non-zero within 5 s of the limit and names the timeout and the flag; no `__precheck` process left; the child's output is in `private/precheck.log` only | — (time only: L2 is unaffected) |
 
@@ -267,13 +264,86 @@ of a private theorem unfolded).
 `guest/statement/tests/upstream` that Lean's kernel refuses, runs with a public environment, and
 the corpus tests over a directory of exports.
 
+## Split proofs (native)
+
+A proof too large for one run of the guest is checked as several leaves and one aggregator
+(`prove --split`). These cases check a split natively: every leaf's check and the aggregator's
+function run as host code, the same code the leaf and aggregator guests run. No proof is made
+in them, so "L1" here is the leaf precheck and the native aggregator walk; the leaf guests run in the
+emulator only.
+
+`run_split.sh` drives the CLI (`PL` built with `test-faults`):
+
+| ID | Case | Input | Expected |
+|---|---|---|---|
+| SP1 | `--split always` on a proof that fits one leaf | examples/quick | 1 leaf; committed statement == `statement` |
+| SP2 | a cap on cycles below one declaration (`--split-cycles 1000000`) | examples/quick | 2 leaves, each one declaration over the cap alone; same statement |
+| SP3 | a small cap (`--split-cycles 20000000`) | examples/sum-list-reverse | 2 or more leaves; same statement |
+| SP4 | every two-leaf cut, and one unit a leaf (`--fault split-at:<positions>`) | examples/sum-list-reverse | every cut accepted with the same statement |
+| SP5 | the same split twice | examples/sum-list-reverse | same `committed.bin`, another leaf record (fresh salt per leaf) |
+| SP6 | a leaf's witness changed after the host built it (`--fault leaf-witness-flip:0`) | examples/sum-list-reverse | **the leaf's check** refuses it (the error is in that leaf's `precheck.log`); no `committed.bin` |
+| SP8 | private names on the terminal in every run of this table | — | none |
+| SP9 | a proof that needs the proof of an earlier private theorem unfolded, in one run (`--split never`) and in several parts (`--split always`) | `guest/statement/tests/split/Unfold.lean` as a project | one run accepts it with the expected statement (the single run does not seal); in several parts exit 1 from the native check: the terminal says why and what to do (state that theorem as a definition; the linter option), and names no declaration; `private/refused-declaration.log` names the proof that failed |
+| SP10 | the same proof with that theorem stated as a definition, one unit a leaf | `split/UnfoldDef.lean` as a project | accepted, same statement |
+| SP12 | the leaf guests of SP3 in the emulator | examples/sum-list-reverse | every leaf's guest ran, committed the record of its native check, and left its exact count of global rows in its directory (`emulated.txt`, with the chunk size and the digest of its input) and in `plan.json` |
+| SP11 | every leaf given everything its units reach (`--fault split-whole-reach:`), against leaves given only what their checks look up (SP4) | examples/sum-list-reverse | same statement; the reduced leaves load fewer public declarations; the run's summary counts 6 of 6 inputs reduced and 0 refused when reduced (0 of 6 reduced under the fault) |
+| SP13 | the stored split of SP2 through the leaf guest in the emulator (`prove-leaf --execute-only`) | examples/quick | every leaf commits the record of its native check |
+| SP14 | `aggregate` on a split whose leaves have no proof; `prove-leaf --leaf 3` on two leaves | examples/quick | refused at once: "leaf 1 of 2 has no proof yet", with the command that proves it; "there is no leaf 3"; no `proof.bin` |
+| SP15 | a stored leaf record changed by one bit, then `prove-leaf` | examples/quick | refused when the split is read back |
+| SP16 | a stored leaf whose count of global rows was deleted, then `prove-leaf` | examples/quick | refused before any keygen: the leaf has no count; `--execute-only` counts it again |
+
+## Split proofs (proved)
+
+`run_split_prove.sh` makes real proofs of examples/quick in two leaves (`PL` built with
+`test-faults`, without `cuda`; about an hour on a 64-thread CPU host). Each wrong leaf proof is
+given to `aggregate` twice: with pico-lean's own comparison of the aggregator's claims with the
+leaf proofs, and with it off (`--fault split-unchecked:own`), where the proof system has to refuse.
+
+| ID | Case | Expected |
+|---|---|---|
+| SV1 | `prove --split always --split-cycles 1000000` | proved in 2 leaf proofs and an aggregator proof; `verify` with the aggregator's id accepts |
+| SV2 | `verify` of that proof with the single-run guest's id, with the leaf's id, with the single-run and the aggregator's ids together | exit 3, exit 3, exit 0 |
+| SV3 | `prove-leaf` on the finished run | both leaf proofs found and verified, nothing proved |
+| SV4 | the unsplit proof of the same theorem (`--split never`) | the same `committed.bin` but for `checker_id`; `verify` with the aggregator's id exits 3 |
+| SX1 | the split proof's files, and the unsplit proof's, laid out as a chain of one segment (`public/segments/0000/`) | refused: under the proof's own id exit 5, "committed bytes"; under the other id exit 3 |
+| SX2 | a chained proof (sum-list-reverse without `--split`, `--segment-chunks 9`: 2 segments); one segment's files in the place of a proof in one piece | the chain verifies under the single-run id (exit 0), not the aggregator's (exit 3); the segment alone exits 5 |
+| SR1 | leaf 1's proof replaced by a proof of another program that committed leaf 1's record (needs `OTHER_PROGRAM`) | refused at once, "leaf 1 of 2 … a proof of another program" |
+| SR2 | leaf 1's proof replaced by leaf 1's proof of a second run of the same split (other salts) | refused at once, "leaf 1 of 2 … committed another record" |
+| SR3 | the two leaf proofs exchanged | refused at once, "leaf 1 of 2 … is the proof of leaf 2" |
+| SR4 | leaf 2's proof left out | refused at once, "claims 2 leaf proof(s) and 1 are given" |
+| SR5 | leaf 1's proof replaced by leaf 1's proof under another public environment (`--public-module`) | refused at once, "leaf 1 of 2 … committed another record" |
+| SR1:proved to SR5:proved | the same five with `--fault split-unchecked:own` | the aggregator's tree is proved and **its root does not verify** ("stopped at [root verify]"); no proof is written |
+| SR6:seam, SR6:tree | exchanged leaf proofs, the aggregator's own leaves given the digest the guest committed (`split-chain:guest`); then with Pico's host-side checks off too (`split-unchecked:pico`) | Pico's check of the seam refuses before the tree; without it the tree or its root does |
+| SC | `aggregate` with no fault on the same directory | proved; `verify` accepts |
+| SV5 | a second run by its three commands: `prove --split … --execute-only`, `prove-leaf` (leaf 1 found, leaf 2 proved), `aggregate` | `verify` accepts; same `committed.bin` as SV1 |
+
+The rules themselves are tested in `cargo test -p pico-lean`, through the same host path with the
+leaf check run in-process (`split::tests`, which needs no Lean toolchain except where noted):
+
+| Test | What it holds |
+|---|---|
+| `every_cut_of_the_tracked_fixtures_gives_the_split_statement` | every two-leaf cut, one unit a leaf, and a new leaf at every second and every third unit, of `guest/statement/tests/split/Chain`, of `split/W` (accepted because a checked theorem is an axiom from then on) and of the two accepted `upstream/staged_*` exports |
+| `every_cut_of_the_examples_and_test_projects_gives_the_split_statement` | the same for both small examples, T1 (three variants), T2 and T2dup, from the exports `scripts/gen_exports.sh` writes (`PICO_LEAN_EXPORTS`; skipped when unset) |
+| `a_proof_that_unfolds_an_earlier_private_theorem_is_refused_in_every_cut` | `split/Unfold`: accepted by the single check and refused by every two-leaf cut, with the failing declaration's name in the private part only; `passes_without_sealing` says the advice applies |
+| `leaves_given_only_what_their_checks_look_up_give_the_split_statement` | every cut again with each leaf reduced to the declarations the profile saw its checks look up (and what the target's statement reaches): same statement, no reduced leaf refused, shorter assumed lists. And every such leaf followed with the checker's recorder: its check of each declaration returns as the unsplit check's does, having looked up the same declarations (the leaves of a cut, in order, give the unsplit run's list of declarations and lookups) |
+| `a_reduced_leaf_refuses_the_declaration_a_sealed_run_refuses` | `split/Unfold`, which a check that seals refuses at one declaration (the single run does not seal, and accepts it): a reduced leaf that ends with it accepts the declarations before it with the same lookups as the whole run and refuses the same declaration, having looked up the same ones |
+| `a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_reach` | a table damaged so that a leaf's reduced input lacks what it needs: the leaf is refused by its own check, run again with its whole reach, counted (`refused_when_reduced`, `plan.json`) and reported with a warning; the undamaged run reports 0 |
+| `a_tampered_leaf_input_is_refused_by_the_leaf_check` | a flipped Merkle sibling, a trailing byte, a missing witness entry: refused by `check_leaf`, with the host sending the input unexamined |
+| `a_declaration_passed_off_as_assumed_is_refused_by_the_aggregator` | a leaf told that a declaration it should check is assumed passes its own check and is refused by `aggregate` |
+| `the_aggregator_and_the_claims_refuse_lists_and_orders_no_leaf_run_gave` | a shortened list, swapped leaves, a dropped target leaf, another salt |
+| `a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused`, `a_leaf_measured_over_the_row_limit_is_cut_again` | the re-cut after a leaf precheck, and the refusal when one declaration alone is over a limit |
+| `cutter::tests` | the cutting rule on hand-made tables: a leaf filled to the row limit less the margin, the heap budget and the optional cap on cycles, the cost of loaded interfaces, shared terms, a reference priced at the width of the leaf's own tables, refusals by name, and that every unit is in exactly one leaf |
+| `cutter::tests::the_fitted_model_predicts_measured_guest_runs`, `prove::tests::estimate_matches_measured_guest_runs` | the cycle model against 24 guest runs measured in the emulator (1.4 M to 280 G cycles): from 10% fewer to 13% more cycles than predicted above five million cycles; and against five runs of arithmetic on large numerals, where it is known to be off by up to a factor of two |
+| `the_emulators_count_decides_a_cut_and_a_refusal`, `a_leaf_whose_guest_disagrees_with_its_native_check_ends_the_run` | with a counter in place of the emulator: a leaf over the row limit by its count is cut until every leaf is within it, the counter is given each leaf's native record, one declaration alone over the limit is refused by name on the count, and a guest that does not commit the native record ends the run |
+| `leaf::tests::a_stored_count_admits_its_own_input_at_its_chunk_size_within_the_limit` | the count kept in a leaf's directory admits the leaf for proving only for the input it was taken on, at the chunk size it was taken at, and within the limit |
+
 ## Leak checks
 
 | ID | Check | Expected |
 |---|---|---|
 | X1 | stdout + stderr of every `prove` (all cases), after removing the text of the runner's own `--fault` arguments (which name private declarations on purpose) | no private name (`helper`, `sumList_append`, `small_fact`, `_private`, `Tok`, `evil…`) |
 | X2 | `out/public/` of S-P1 | exactly `proof.bin bundle.bin committed.bin statement.json`; no private name inside |
-| X3 | committed bytes | decode to the 8 `PublicStatement` fields, no trailing bytes, so no salt (unit test `public_statement_round_trips_and_rejects_trailing_bytes`, not the runner) |
+| X3 | committed bytes | decode to the 7 `PublicStatement` fields, no trailing bytes, so no salt (unit test `public_statement_round_trips_and_rejects_trailing_bytes`, not the runner) |
 
 ## Not covered yet
 

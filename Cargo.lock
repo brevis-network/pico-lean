@@ -2696,6 +2696,7 @@ dependencies = [
  "libc",
  "pico-lean-conron",
  "pico-lean-statement",
+ "pico-mle-core",
  "pico-prover",
  "pico-verifier",
  "pico-vm",
@@ -2714,6 +2715,21 @@ version = "0.1.0"
 dependencies = [
  "con-ron-core",
  "pico-lean-statement",
+ "sha2",
+]
+
+[[package]]
+name = "pico-lean-elf-tests"
+version = "0.1.0"
+dependencies = [
+ "elf",
+ "hex",
+ "log",
+ "pico-lean-statement",
+ "pico-mle-core",
+ "pico-prover",
+ "pico-vm",
+ "serde_json",
  "sha2",
 ]
 

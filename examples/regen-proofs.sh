@@ -81,7 +81,7 @@ record_inputs() { # example digest
     mv "$tmp" "$LIST"
 }
 
-while IFS=$'\t' read -r -u 3 example theorem challenge proof vc _; do
+while IFS=$'\t' read -r -u 3 example theorem challenge proof _; do
     [[ -z $example || $example == \#* ]] && continue
     if [[ $# -gt 0 ]] && ! printf '%s\n' "$@" | grep -xF -- "$example" >/dev/null; then continue; fi
     dest=$HERE/$example/proof/public
@@ -97,16 +97,16 @@ while IFS=$'\t' read -r -u 3 example theorem challenge proof vc _; do
     if [[ -n ${PL_RECHECK:-} ]]; then
         echo "== $example: verifying the shipped proof of $theorem ($(date -u +%FT%TZ))"
         (cd "$HERE/$example" && "$PL" verify "$dest" --theorem "$theorem" \
-            --challenge "$challenge" --verifier-challenge "$vc" --vkey "$VKEY") | tail -1
+            --challenge "$challenge" --vkey "$VKEY") | tail -1
         record_inputs "$example" "$(inputs_digest "$example" "$proof")"
         continue
     fi
     work=$(mktemp -d "${TMPDIR:-/tmp}/pico-lean-regen.XXXXXXXX")
     echo "== $example: proving $theorem ($(date -u +%FT%TZ))"
     (cd "$HERE/$example" && "$PL" prove "$proof" --theorem "$theorem" --challenge "$challenge" \
-        --verifier-challenge "$vc" --out "$work/out" ${PROVE_ARGS[@]+"${PROVE_ARGS[@]}"})
+        --out "$work/out" ${PROVE_ARGS[@]+"${PROVE_ARGS[@]}"})
     (cd "$HERE/$example" && "$PL" verify "$work/out/public" --theorem "$theorem" \
-        --challenge "$challenge" --verifier-challenge "$vc" --vkey "$VKEY") >"$work/verify.out"
+        --challenge "$challenge" --vkey "$VKEY") >"$work/verify.out"
     tail -1 "$work/verify.out"
     rm -rf "$dest"
     mkdir -p "$dest"

@@ -21,6 +21,10 @@ pico-lean-statement = { path = "../guest/statement" }
 pico-lean-conron = { path = "../guest/conron" }
 # Same build as pico-prover's, for `riscv_vm_vk_for_elf` (the guest id without proving keygen).
 pico-vm = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false, features = ["rayon", "strict"] }
+# Same build as pico-vm's (no feature of its own): the RISC-V machine's parameters, which
+# Pico's count of a chunk's cross-chunk rows takes (`rows.rs`), and the field and engine traits
+# of the aggregator's tree (`aggtree.rs`).
+pico-mle-core = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590", default-features = false }
 
 anyhow = "1.0.100"
 clap = { version = "4.5.13", features = ["derive"] }

@@ -75,6 +75,8 @@ pub struct Stats {
     pub heap_peak: u64,
     /// Bytes requested by alloc and realloc: a measure of the checker's work.
     pub bytes: u64,
+    /// How many requests those were.
+    pub requests: u64,
 }
 
 struct Model {
@@ -90,6 +92,14 @@ struct Model {
     last: usize,
     last_end: u64,
     bytes: u64,
+    requests: u64,
+    /// Bytes requested and not freed yet, and their highest value since the last [`mark`].
+    live: u64,
+    live_peak: u64,
+    /// The stack of the thread being profiled, as `(lowest address, highest address)`, and the
+    /// lowest address a request came from since the last [`mark`]. `(0, 0)`: not tracked.
+    stack: (usize, usize),
+    stack_low: usize,
 }
 
 impl Model {
@@ -104,6 +114,23 @@ impl Model {
             last: 0,
             last_end: 0,
             bytes: 0,
+            requests: 0,
+            live: 0,
+            live_peak: 0,
+            stack: (0, 0),
+            stack_low: usize::MAX,
+        }
+    }
+
+    /// Count a request of `size` bytes (`freed` of them given back by a realloc), made by code
+    /// whose stack pointer is about `sp`.
+    fn requested(&mut self, size: usize, freed: usize, sp: usize) {
+        self.bytes += size as u64;
+        self.requests += 1;
+        self.live = (self.live + size as u64).saturating_sub(freed as u64);
+        self.live_peak = self.live_peak.max(self.live);
+        if sp >= self.stack.0 && sp < self.stack.1 && sp < self.stack_low {
+            self.stack_low = sp;
         }
     }
 
@@ -297,8 +324,9 @@ unsafe impl GlobalAlloc for GuestHeapModel {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = HostAllocator.alloc(layout);
         if ON.load(Ordering::Relaxed) && !p.is_null() {
+            let sp = stack_pointer();
             let (ok, limit) = with_model(|m| {
-                m.bytes += layout.size() as u64;
+                m.requested(layout.size(), 0, sp);
                 (
                     !m.on || m.alloc(layout.size(), layout.align(), p as usize),
                     m.limit,
@@ -315,8 +343,9 @@ unsafe impl GlobalAlloc for GuestHeapModel {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let p = HostAllocator.alloc_zeroed(layout);
         if ON.load(Ordering::Relaxed) && !p.is_null() {
+            let sp = stack_pointer();
             let (ok, limit) = with_model(|m| {
-                m.bytes += layout.size() as u64;
+                m.requested(layout.size(), 0, sp);
                 (
                     !m.on || m.alloc(layout.size(), layout.align(), p as usize),
                     m.limit,
@@ -333,6 +362,7 @@ unsafe impl GlobalAlloc for GuestHeapModel {
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         if ON.load(Ordering::Relaxed) {
             with_model(|m| {
+                m.live = m.live.saturating_sub(layout.size() as u64);
                 if m.on {
                     m.dealloc(layout.size(), p as usize);
                 }
@@ -345,8 +375,9 @@ unsafe impl GlobalAlloc for GuestHeapModel {
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let q = HostAllocator.realloc(p, layout, new_size);
         if ON.load(Ordering::Relaxed) && !q.is_null() {
+            let sp = stack_pointer();
             let (ok, limit) = with_model(|m| {
-                m.bytes += new_size as u64;
+                m.requested(new_size, layout.size(), sp);
                 (
                     !m.on
                         || m.realloc(
@@ -367,6 +398,61 @@ unsafe impl GlobalAlloc for GuestHeapModel {
     }
 }
 
+/// An address in the caller's stack frame: how deep the stack is where a request is made.
+#[inline(always)]
+fn stack_pointer() -> usize {
+    let here = 0u8;
+    std::hint::black_box(&here) as *const u8 as usize
+}
+
+/// The model's counters at one moment of a profile run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mark {
+    /// Bytes requested so far, and in how many requests.
+    pub bytes: u64,
+    pub requests: u64,
+    /// The model's bump pointer: the guest heap taken so far.
+    pub bump: u64,
+    /// Bytes requested and not freed.
+    pub live: u64,
+    /// The highest `live` since the mark before this one.
+    pub live_peak: u64,
+    /// The deepest stack a request came from since the mark before this one, in bytes below the
+    /// top of the tracked thread's stack; 0 when no stack is tracked or nothing was requested.
+    pub stack: u64,
+}
+
+/// Read the counters and start the peaks (`live_peak`, `stack`) again. Allocates nothing.
+pub fn mark() -> Mark {
+    with_model(|m| {
+        let mark = Mark {
+            bytes: m.bytes,
+            requests: m.requests,
+            bump: m.bump,
+            live: m.live,
+            live_peak: m.live_peak,
+            stack: if m.stack_low == usize::MAX {
+                0
+            } else {
+                (m.stack.1 - m.stack_low) as u64
+            },
+        };
+        m.live_peak = m.live;
+        m.stack_low = usize::MAX;
+        mark
+    })
+}
+
+/// Track the stack depth of the calling thread, whose stack is `size` bytes: requests made from
+/// its stack count towards [`Mark::stack`]. Call on that thread, near the top of its stack.
+pub fn track_stack(size: usize) {
+    let top = stack_pointer();
+    with_model(|m| {
+        m.stack = (top.saturating_sub(size), top + 1);
+        m.stack_low = usize::MAX;
+    });
+}
+
 /// Start the model with a guest heap of `limit` bytes (0: no limit). Call once, in the child.
 pub fn start(limit: u64) {
     with_model(|m| {
@@ -384,6 +470,7 @@ pub fn stop() -> Stats {
         Stats {
             heap_peak: m.bump,
             bytes: m.bytes,
+            requests: m.requests,
         }
     })
 }
@@ -508,6 +595,36 @@ mod tests {
     }
 
     #[test]
+    fn live_bytes_follow_requests_and_frees_and_keep_their_peak() {
+        let mut m = Model::new();
+        m.requested(100, 0, 0);
+        m.requested(50, 0, 0);
+        assert_eq!((m.bytes, m.live, m.live_peak), (150, 150, 150));
+        assert_eq!(m.requests, 2);
+        // A realloc from 50 to 80 bytes requests 80 and gives 50 back.
+        m.requested(80, 50, 0);
+        assert_eq!((m.bytes, m.live, m.live_peak), (230, 180, 180));
+        m.live = m.live.saturating_sub(100);
+        m.requested(10, 0, 0);
+        assert_eq!((m.live, m.live_peak), (90, 180));
+    }
+
+    #[test]
+    fn the_deepest_request_inside_the_tracked_stack_is_kept() {
+        let mut m = Model::new();
+        m.stack = (1000, 2001);
+        m.requested(1, 0, 1500);
+        m.requested(1, 0, 1800);
+        assert_eq!(m.stack_low, 1500);
+        // Requests from other threads' stacks do not count.
+        m.requested(1, 0, 999);
+        m.requested(1, 0, 2001);
+        assert_eq!(m.stack_low, 1500);
+        m.requested(1, 0, 1000);
+        assert_eq!(m.stack_low, 1000);
+    }
+
+    #[test]
     fn new_memory_is_aligned_as_the_guest_aligns_it() {
         let mut m = Model::new();
         assert!(m.alloc(8, 8, 1));
@@ -516,15 +633,28 @@ mod tests {
     }
 
     #[test]
-    fn heap_size_of_the_shipped_guest() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../guest/elf/pico-lean-guest.elf");
-        let Ok(elf) = std::fs::read(p) else { return };
-        // `_heap_start` 0x2ce050 to `_heap_end` 0x777f0000 in the shipped ELF.
-        assert_eq!(guest_heap_bytes(&elf).unwrap(), 0x777f_0000 - 0x2c_e050);
-        // Program headers past the end of the file are an error, not a panic.
-        let mut bad = elf[..64].to_vec();
-        bad[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(guest_heap_bytes(&bad).is_err());
+    fn heap_size_of_the_shipped_guests() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../guest/elf");
+        for name in [
+            "pico-lean-guest.elf",
+            "pico-lean-leaf.elf",
+            "pico-lean-agg.elf",
+        ] {
+            let Ok(elf) = std::fs::read(dir.join(name)) else {
+                continue;
+            };
+            // The heap runs from `_heap_start`, where the image ends (2 to 4 MiB up), to
+            // `_heap_end` 0x777f0000. `guest/elf-tests` holds each ELF's `_heap_start` to the end
+            // of its image, so no address of one build is written here.
+            let heap = guest_heap_bytes(&elf).unwrap();
+            assert!(
+                (0x777f_0000 - 0x40_0000..=0x777f_0000 - 0x20_0000).contains(&heap),
+                "{name}: {heap:#x}"
+            );
+            // Program headers past the end of the file are an error, not a panic.
+            let mut bad = elf[..64].to_vec();
+            bad[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(guest_heap_bytes(&bad).is_err());
+        }
     }
 }

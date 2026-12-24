@@ -1,0 +1,11 @@
+[package]
+name = "pico-lean-leaf"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pico guest: checks one segment of a Lean export's private declarations and commits a leaf record"
+
+# A member of the `guest/` workspace: its profile (overflow checks) and its `sha2` patch apply.
+[dependencies]
+pico-sdk.workspace = true
+pico-lean-statement.workspace = true

@@ -45,10 +45,7 @@ To verify a proof, starting with the example proofs shipped in this repository, 
 
 ## How it works
 
-1. The prover and the verifier agree on `Challenge.lean` (the theorem statement with proof `sorry`)
-   and the verifier picks a random 32-byte **verifier challenge** (`openssl rand -hex 32`). The
-   proof commits that value, so it was made after the verifier chose it and is not an older proof
-   replayed. It does not name who made it.
+1. The prover and the verifier agree on `Challenge.lean` (the theorem statement with proof `sorry`).
 2. The prover runs `pico-lean prove`. It builds the project with `lake`, exports the theorem and its
    dependency closure with Lean's built-in `leanexport`, and splits that closure. Declarations of
    the **public environment** (see below) keep only what the guest needs (types, definition
@@ -86,10 +83,10 @@ would name that module:
 ```sh
 pico-lean prove NonceReuseCost/MyProof.lean --theorem nonceReuse_gives_key_cost \
   --challenge NonceReuseCost/Challenge.lean \
-  --public-module EthLib.Some.Other.Module --verifier-challenge 0x<hex from the verifier> --out out
+  --public-module EthLib.Some.Other.Module --out out
 pico-lean verify out/public --theorem nonceReuse_gives_key_cost \
   --challenge NonceReuseCost/Challenge.lean \
-  --public-module EthLib.Some.Other.Module --vkey 0x… --verifier-challenge 0x<same hex>
+  --public-module EthLib.Some.Other.Module --vkey 0x…
 ```
 
 ## Prerequisites
@@ -132,7 +129,7 @@ The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest
 Its program id is:
 
 ```
-0x1181cc5c6703f06149fdce1536e912c80a87a47428e1fe666dc2b1c05a77206f
+0x76c843f16d81cba21344d89a70352a0c39625b130729bc9d68d87c1b3b332033
 ```
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
@@ -141,16 +138,27 @@ It also embeds the second guest, `guest/elf/pico-lean-guest-both.elf`, which `--
 selects (see [Two checkers](#two-checkers)). `pico-lean vkey --checker both` prints its program id:
 
 ```
-0x132e03236d35aba0443545276cdf083c478faf727dc8fc9b6deb7d4753245b6a
+0x4f9823bb745456840e3d45d65639d98224f2c5c276d3b36d71b333a91a619ffc
+```
+
+A proof made in several parts (`prove --split`) is verified under the aggregator's id, which
+`pico-lean vkey --program agg` prints (`--program leaf` prints the leaf's, which the aggregator
+claims and no verifier pins):
+
+```
+0x0520c8b75647a5ca734227324852b4960dabef9b497220501aaf364d65d377f5
 ```
 
 ### Do I need to install Pico?
 
-No, not to prove or verify: the Pico SDK is linked into `pico-lean`, and the guest ELF is embedded.
+No, not to prove or verify: the Pico SDK is linked into `pico-lean`, and the guest ELFs are embedded.
 
-You need Pico's CLI and guest toolchain only to rebuild the guest ELF from source, for example to
-confirm that the committed ELF and its program id match the source. The guest needs the CLI from
-the pinned Pico revision and its guest toolchain `pico-4e34c34`.
+You need Pico's CLI and guest toolchain only to rebuild the guest ELFs from source, for example to
+confirm that the committed ELFs and their program ids match the source. There are four, in
+`guest/elf/`: `pico-lean-guest.elf`, which checks a proof in one run, `pico-lean-guest-both.elf`,
+the guest of `--checker both`, and the two programs of a proof made in several parts,
+`pico-lean-leaf.elf` and `pico-lean-agg.elf`. They need the CLI from the pinned Pico revision and
+its guest toolchain `pico-4e34c34`.
 
 `cargo pico install` deletes every other Pico guest toolchain under `~/.pico/toolchains`,
 whatever `RUSTUP_HOME` is. If you use other Pico versions, back that directory up first.
@@ -159,26 +167,25 @@ whatever `RUSTUP_HOME` is. If you use other Pico versions, back that directory u
 cargo install --locked --git https://github.com/brevis-network/pico --rev 88ae199c9d32494f54891139645dc21a36092590 pico-cli
 cargo pico install
 
-cd guest
-cargo pico build
-pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf
-
-cd both
-cargo pico build
-pico-lean vkey --elf elf/riscv64im-pico-zkvm-elf
+guest/build-elfs.sh --check        # rebuilds the four ELFs; fails if one differs from the committed file,
+                                   # then runs the tests of the ELFs (a few minutes)
+pico-lean vkey                     # the id of the default guest
+pico-lean vkey --checker both      # of the second guest
+pico-lean vkey --program leaf      # and of the other two (`--program agg`)
 ```
 
-`cargo pico build` writes `elf/riscv64im-pico-zkvm-elf`, and `pico-lean vkey --elf` must print the
-id above (Linux x86_64). The last three lines do the same for the second guest, in `guest/both`:
-the build writes `elf/riscv64im-pico-zkvm-elf` there, and `vkey --elf` must print the second id
-above. With `--elf`, `vkey` also says on stderr which of the two embedded guests the file is, if
-either.
+The script builds the leaf first, writes its program id into the aggregator's source
+(`guest/agg/src/leaf_id.rs`; the aggregator accepts proofs of that program only), then builds the
+aggregator, the single-run guest and the second guest. It asks `pico-lean vkey --elf` for the id,
+so install `pico-lean` first. With `--check` it also fails if that id or `guest/Cargo.lock` is not
+the committed one. In both modes it ends with `cargo test --release -p pico-lean-elf-tests`. With
+`--elf`, `vkey` says on stderr which of the two embedded single-run guests the file is, if either.
 
-The guest depends on `pico-sdk` by git revision, so the ELF does not depend on where the checkout
-lives. The second guest takes `con-ron-core` by git revision in the same way. The committed ELF
-reproduces byte for byte on Linux x86_64; a build on macOS currently gives
-a different ELF and program id, so check reproducibility on Linux. To use a rebuilt ELF, copy it over `elf/pico-lean-guest.elf` and reinstall `pico-lean`.
-The same holds for the second guest and `elf/pico-lean-guest-both.elf`.
+The guests depend on `pico-sdk` by git revision, so the ELFs do not depend on where the checkout
+lives or on the Cargo home; the second guest takes `con-ron-core` by git revision in the same way.
+The committed ELFs reproduce byte for byte on Linux x86_64; a build on macOS currently gives
+different ELFs and program ids, so check reproducibility on Linux. To use rebuilt ELFs, run the
+script without `--check` and reinstall `pico-lean`.
 
 ## Quick start
 
@@ -188,17 +195,14 @@ so proving costs only the fixed overhead of a COMPRESS proof.
 
 ```sh
 cd examples/quick
-VC=0x$(openssl rand -hex 32)
 ```
-
-`VC` is the verifier's challenge; here you play both sides.
 
 1. Dry run: build, export, native check, guest execution. No proof. Under a minute the first
    time (the public environment is exported and cached), a few seconds afterwards.
 
    ```sh
    pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-     --verifier-challenge $VC --out out --execute-only
+     --out out --execute-only
    ```
 
    Expect "executed: 1000174 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
@@ -207,33 +211,35 @@ VC=0x$(openssl rand -hex 32)
 2. Full proof to COMPRESS (see Expected cost).
 
    ```sh
-   pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-     --verifier-challenge $VC --out out
+   pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean --out out
    ```
 
 3. Verify, as the verifier would, from Challenge.lean and out/public only.
 
    ```sh
    pico-lean verify out/public --theorem Quick.eq_chain --challenge Challenge.lean \
-     --verifier-challenge $VC --vkey "$(pico-lean vkey)"
+     --vkey "$(pico-lean vkey)"
    ```
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
-prints is what drives proving time and memory. Proofs that exceed a single run's cross-chunk
-Global LogUp or guest heap budget automatically split into a chained sequence of COMPRESS
-segment proofs under `out/public/segments/` (controlled by `--segment-chunks`, default `450`;
-`pico-lean verify out/public ...` verifies the whole chain in one command).
+prints is what drives proving time and memory. A proof too large for one run (its heap, or Pico's
+bound on the global rows of one proof) is proved in several parts with `--split auto`, to one
+proof whose program id is the aggregator's (see
+[Proofs too large for one run](#proofs-too-large-for-one-run)). Without `--split`, such a proof
+is chained into a sequence of COMPRESS segment proofs under `out/public/segments/` instead
+(`--segment-chunks`, default `450`; `pico-lean verify out/public ...` verifies the whole chain in
+one command).
 
 For the second guest, add `--checker both` to all three commands and give `verify` the second
 program id:
 
 ```sh
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --out out-both --checker both --execute-only
+  --out out-both --checker both --execute-only
 pico-lean prove MyProof.lean --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --out out-both --checker both
+  --out out-both --checker both
 pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.lean \
-  --verifier-challenge $VC --checker both --vkey "$(pico-lean vkey --checker both)"
+  --checker both --vkey "$(pico-lean vkey --checker both)"
 ```
 
 The first command is the dry run. Expect "executed: 3556526 cycle(s) in 1 chunk(s)" and "matches
@@ -263,11 +269,10 @@ the commands are, for example:
 
 ```sh
 cd examples/ethlib-nonce-reuse
-VC=0x$(openssl rand -hex 32)
 ulimit -n 65536
 lake exe cache get
 pico-lean prove NonceReuseCost/MyProof.lean --theorem nonceReuse_gives_key_cost \
-  --challenge NonceReuseCost/Challenge.lean --verifier-challenge $VC --out out --execute-only
+  --challenge NonceReuseCost/Challenge.lean --out out --execute-only
 ```
 
 In `ethlib-smart-mov` the group order comes from EthLib's public theorem `card_point`, which is
@@ -317,13 +322,23 @@ See [Memory](#memory).
 
 ## Two checkers
 
-`pico-lean` ships two guest programs. `--checker` selects one, on `prove`, `verify`, `statement`
-and `vkey`:
+`pico-lean` ships four guest programs. Two check a proof in one run, and `--checker` selects
+one of them, on `prove`, `verify`, `statement` and `vkey`. The other two are the leaf and the
+aggregator of a proof made in several parts (`--split`, [below](#proofs-too-large-for-one-run)),
+which `vkey --program` names; the verifier of such a proof pins the aggregator's id:
 
 | `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |
 |---|---|---|---|
-| `nanoda` (default) | nanoda | `0x1181cc5c6703f06149fdce1536e912c80a87a47428e1fe666dc2b1c05a77206f` | `0x52cadc7602b03c34ef083b97cf21683d15c1f52fd5ab8d03b505b52505ad5f18` |
-| `both` | con-ron and nanoda | `0x132e03236d35aba0443545276cdf083c478faf727dc8fc9b6deb7d4753245b6a` | `0x61b04ccb9324c84f84d1c59d1107255f7c346858eb27a21c8a8e85a87c4efd54` |
+| `nanoda` (default) | nanoda | `0x76c843f16d81cba21344d89a70352a0c39625b130729bc9d68d87c1b3b332033` | `0x52cadc7602b03c34ef083b97cf21683d15c1f52fd5ab8d03b505b52505ad5f18` |
+| `both` | con-ron and nanoda | `0x4f9823bb745456840e3d45d65639d98224f2c5c276d3b36d71b333a91a619ffc` | `0x61b04ccb9324c84f84d1c59d1107255f7c346858eb27a21c8a8e85a87c4efd54` |
+| `--split` (`vkey --program leaf`) | nanoda, with a checked private theorem sealed from then on | `0x652efed20d542b90767f85f475f0dedb4dd41a7248f8599338f7a508470cf6ce` | none: a leaf commits the record of its check |
+| `--split` (`vkey --program agg`) | each leaf it claims, with the id above | `0x0520c8b75647a5ca734227324852b4960dabef9b497220501aaf364d65d377f5` | `0x7fc57b5857059e57a84d775e7072a037c7a898d70ad43d2c640de686ba360d4d` |
+
+A proof made in several parts commits the statement the single run commits for the same
+theorem, with the last `checker_id` in place of the first: the leaf seals a checked private
+theorem, and the single run does not, so the two are not the same check. A cut refuses more
+than one run does, and nothing else: a proof that unfolds an earlier private theorem's proof
+(see "Proofs too large for one run").
 
 The second guest first checks every private declaration, and every `Quot` record of the export,
 with [con-ron](https://github.com/leanprover/con-ron), a Lean kernel checker written independently
@@ -383,8 +398,7 @@ MyProject/
 
 ```sh
 cd MyProject
-pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean \
-  --verifier-challenge 0x<32 bytes from the verifier> --out out
+pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean --out out
 ```
 
 Building the Challenge runs its code on your machine: Lean executes `#eval`, `initialize`, custom
@@ -410,8 +424,9 @@ Steps, in order:
    tracked: after changing them, pass `--refresh-env`.
 4. Split the closure for the guest and run the native precheck. It replays the check's memory
    requests through a model of the guest's allocator; if the guest would run out of heap, it
-   stops before the guest runs, and nothing is proved (`--ignore-heap-estimate` runs the guest
-   anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
+   stops before the guest runs, and the proof is checked in several parts instead (see
+   [Proofs too large for one run](#proofs-too-large-for-one-run); with `--split never` nothing is
+   proved, and `--ignore-heap-estimate` runs the guest anyway). Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving
    time. Only the heap limit gates proving; the cycle estimate is a guide, within about 10% on
    the examples, but large literals can be underestimated by up to about 30%. The estimate is
    fitted to the default guest. With `--checker both` it is within 12% from 35M cycles up and up
@@ -428,9 +443,7 @@ Steps, in order:
 `--execute-only` stops after running the guest once, without proving. It writes
 `out/public/committed.bin` and `statement.json` even when the statement does not match the
 challenge's (it prints `matches the challenge's: false`), and no `proof.bin`, so its `out/public/`
-cannot be verified. `--no-verifier-challenge`
-commits an all-zero challenge instead and prints a warning: such a proof can be replayed by anyone
-who holds it.
+cannot be verified.
 
 **Default output**
 
@@ -442,10 +455,157 @@ out/private/   exports, guest input, lake/precheck/prove logs          <- never 
 `statement.json` is informational; `verify` ignores it.
 
 The guest's own stdout/stderr goes to `out/private/prove.log`, not the terminal. `private/` holds
-your proof in clear: keep it or delete it, but never share it. The salt is not written anywhere.
+your proof in clear: keep it or delete it, but never share it. The salt of an unsplit run is not
+written anywhere.
 Errors from building, exporting or splitting your proof, the precheck and the guest can quote
 private source or declarations; they go only to the logs in `private/`. Do not forward error output
 or logs to the verifier.
+
+### Proofs too large for one run
+
+One run of the guest is limited: about 1.9 GiB of heap, and Pico's bound on the rows that tie
+the chunks of one proof together (the global rows), which this guest reaches somewhere between
+6 and 20 G cycles, depending on what the proof does. A larger proof is proved in several parts
+with `--split`: **leaves**, each a run that checks a consecutive segment of the private
+declarations and takes the earlier private declarations it uses as assumed, and one
+**aggregator** run that ties the leaves together and commits the statement the single run
+commits, with the split checker's `checker_id` in place of the single run's (see
+[Two checkers](#two-checkers)). The result is one proof, verified in one step: this is the way
+to prove a large proof. `prove` without `--split` keeps the older way, a chain of segment
+proofs, described at the end of this section.
+
+`prove` checks all parts first (below), runs each leaf's guest in the emulator for its exact
+count of global rows, then proves them: every leaf to a proof of its
+own, kept in the leaf's directory under `out/private/split/`, and the aggregator over those
+proofs, to COMPRESS. `public/` then holds the same files as for an unsplit proof. **The program
+id of such a proof is the aggregator's** (`pico-lean vkey --program agg`), not the single-run
+guest's: `prove` prints it, and the verifier passes that id to `verify --vkey`. A leaf's proof
+is private, like its input: it is a proof about a part of your Lean proof.
+
+The two steps can also be run on their own, from what `prove --split ... --execute-only` (which
+stops after the native checks) or an interrupted `prove` stored in `out/`:
+
+```sh
+pico-lean prove-leaf out     # every leaf that has no proof yet; --leaf N for one leaf
+pico-lean aggregate out      # the aggregator over the stored leaf proofs; writes out/public
+```
+
+A leaf that already has its proof is skipped, so `prove-leaf` goes on where a run stopped, and
+leaves can be proved one at a time and in any order. A leaf is proved only with its count of
+global rows, taken at the chunk size it is proved with and within the limit of one proof
+(`prove-leaf --execute-only` counts again; `--uncounted` proves a leaf that has no count). Before the aggregator is proved, each
+stored leaf proof is held to what the aggregator will claim: a missing, stale or foreign file
+is refused in seconds, by leaf. Not in this version: `--groth16` for a proof made in several
+parts. A build with `cuda` proves the leaves (`prove-leaf --gpu`) and not the aggregator, which
+a build without `cuda` proves from the same files.
+
+- `--split auto`: one run when the precheck passes within the guest's heap and even the high
+  end of its estimate of the global rows is within the limit of one proof; several parts
+  otherwise. `--split never`: one run or none. `--split always`: several parts whatever the
+  size (testing). `--split` and `--segment-chunks` exclude each other.
+- `--split-heap-mib N` (default 85% of the guest's heap): the heap budget of one leaf.
+  `--split-cycles N` (no default): a cap on the predicted cycles of one leaf, for leaves
+  smaller than the row limit allows.
+
+A split run:
+
+1. checks the whole proof natively once more, as the leaves check it (a checked private theorem
+   sealed from then on), without a heap limit and on a deep stack. It measures every private
+   declaration and records which declarations each check looks up (so it needs host memory
+   beyond the guest's 1.9 GiB). A proof that needs a private theorem's proof unfolded is refused
+   here, with the advice;
+2. cuts the private declarations, in the order they are checked, into consecutive leaves. A
+   leaf is filled until the high end of its estimated global rows reaches 95% of the limit, or
+   its heap budget. A leaf's cost includes loading the public and assumed declarations it is
+   given, so cutting finer than the limits need costs cycles;
+3. prints the plan: per leaf its estimated cycles, chunks, guest heap and global rows. No name
+   and no count of declarations is printed; the cut is in `out/private/split/plan.json`;
+4. builds every leaf's input: its own declarations, and of all the others only those its
+   checks looked up in step 1 (and, for the leaf that proves the theorem, those its statement
+   needs). It runs the leaf's check natively on that input under the guest's heap, several
+   leaves at a time;
+5. with `--execute-only`, runs every leaf's guest in the emulator on the same input. The guest
+   must commit what the native check returned, and the run gives the leaf's **exact** global
+   row count. A leaf over the limit is cut in two and both halves go through steps 4 and 5
+   again. One declaration that is over the limit alone cannot be proved in any cut: `prove`
+   stops, and its name is in `out/private/split/failure.log`;
+6. runs the aggregator's check over the leaves and requires the Challenge's statement.
+
+```
+$ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challenge.lean \
+    --out out --split always --split-cycles 20000000 --execute-only
+estimate, in one run: guest heap 4 of 1909 MiB; about 131.1M cycles, 80.9M of it loading
+split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the high end of its global rows reaches 95% of the limit, or 1622 MiB of heap, or 20.0M cycles
+  leaf 1: about 11.4M cycles (8.3M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.05% to 0.3% of the limit
+  leaf 2: about 63.6M cycles (41.5M of it loading), 8 chunk(s), guest heap 4 MiB, global rows estimated at 0.3% to 1.0% of the limit (one declaration, over the budget alone)
+  ...
+  aggregator: about 0.5M cycles; its proof takes about 10 s more per leaf on a CPU host
+  total: about 160.9M cycles, 110.2M of it the leaves loading their public and assumed declarations
+  cycles are predicted from the native check: guest runs have taken from 10% fewer to 13% more, and further off where the kernel computes with large numerals
+5 of 5 leaf input(s) reduced to what their checks look up; 0 refused when reduced
+leaf guests run in the emulator (no proof): 5 of 5
+  leaf 1: 12.4M cycles in 2 chunk(s), global rows 3344 of 2076672 (0.2%)
+  leaf 2: 63.4M cycles in 8 chunk(s), global rows 13240 of 2076672 (0.6%)
+  ...
+  the most global rows of a leaf: 0.6% of the limit; cycles from -1.4% to +2.4% against the prediction
+...
+checked in 5 leaf run(s) and an aggregator run, natively (0 refused when reduced; 5 leaf guest(s) run in the emulator): they accept a statement for `Bar.sumList_reverse`; matches the challenge's: true
+```
+
+**The estimate plans, the emulator decides.** The global rows of a run follow from the shapes
+of its chunks, and no figure the native check gives bounds them: per million cycles they have
+been measured from about 100 to over 300 units, and the cycle prediction has an error of its
+own. So the plan's figures are estimates, and nothing is refused on them. The count of step 5
+is Pico's own, taken at the chunk size the proof will use (`--chunk-size-log2`; a run takes
+more rows at 2^22 than at 2^23), and it is kept in each leaf's directory with the input it
+was taken on. Emulating a leaf with the count is slower than emulating it alone; it needs no
+GPU, and a host emulates as many leaves at once as it has 16 GiB of memory for.
+
+**What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
+what its checks look up. That is the prover's choice of input, as the whole export is. It
+cannot make a false statement accepted: the leaf guest binds every declaration it is given,
+by a Merkle proof, by the list of what it assumes, or by its own check, and the aggregator
+holds the lists together. The leaves this tool writes accept exactly what one run accepts: a
+check that finds every declaration it found in the single run does what it did there, and the
+leaf's own check on the reduced input runs before anything is proved. The run's summary
+counts the leaves that were refused when reduced; none is expected.
+
+Splitting costs cycles: every leaf loads the public declarations and the assumed ones it is
+given, and checks their Merkle proofs and digests again. On the example above, cut far finer than
+it needs, the five leaves take 162 M cycles against 133 M in one run. Measured on a proof of
+13,951 private declarations over Mathlib (`--split auto --execute-only` on a CPU host, 64
+minutes, 23 GiB of host memory): 31 leaves, 222.7 G cycles counted in the emulator against an
+estimated 207.9 G in one run; the largest leaf 9.7 G cycles, the most chunks of a leaf 1,184. The
+same proof on the earlier, recursive checker took 176.1 G cycles in 32 leaves of at most 5.97 G
+(about 712 chunks): this version's checker costs about 26% more cycles per declaration, in one
+run as in a split. The row estimate of step 2 was calibrated on that earlier checker and runs
+high on this one (leaves planned at 95% of the limit counted at most 66%), so leaves come out
+larger in cycles than planned; `--split-cycles 6000000000` keeps every leaf at about 750 chunks
+or fewer, as that earlier run's were. Recalibrating the estimate for this checker is left to do.
+
+What the cut cannot do:
+
+- A declaration that alone needs more than the guest's heap, or more global rows than one
+  proof has, cannot be proved in any cut. `prove` stops with its name in a private log
+  (`out/private/split/refusal.log` for the heap, which is estimated before the leaves are
+  built; `failure.log` for the rows, which the emulator counts).
+- A cut refuses more than one run does, in one case. In a leaf a private theorem counts as an
+  axiom of its type as soon as it is checked, where the single run, like Lean's kernel, can
+  still unfold its proof. A proof that needs that unfolding passes in one run and is refused in
+  every cut; `prove` says so (`Why: ...`) and names the way out: state that theorem as a
+  definition (`def`), whose value stays visible to the proofs after it. Nothing a cut accepts
+  is refused in one run.
+- Each leaf has its own salt. Unlike the salt of an unsplit run it is written to disk, with the
+  leaf's other files under `out/private/split/`: it has to last until the aggregator has run.
+
+**Chained segments (without `--split`).** A proof over the limits of one run is otherwise proved
+as a chain of COMPRESS segment proofs under `out/public/segments/`, each segment carrying the
+root of the private environment it leaves to the next (`--segment-chunks`, default 450 chunks
+per segment; `0` disables the chaining). The verifier checks every segment's proof and the links
+between them in one `verify` command, under the single-run guest's program id: N segments, N
+proofs verified. `verify` tells the two layouts apart by the files in `public/`, and refuses the
+files of one in the place of the other. The chain stays for now; whether it is kept once proofs
+in several parts have been used for a while is open, and a new proof should use `--split`.
 
 ### Optional Groth16 wrap
 
@@ -502,13 +662,12 @@ proving. gnark also checks the circuit digest. A matching guest id alone is insu
 when moving between Pico revisions.
 
 ```sh
-VC=$(openssl rand -hex 32)
 VK=$(pico-lean vkey)
 KEYS="$PWD/out-test-keys"
 pico-lean prove MyProof.lean --challenge Challenge.lean --theorem Quick.eq_chain \
-  --verifier-challenge "$VC" --out out --groth16 --keys "$KEYS" --setup
+  --out out --groth16 --keys "$KEYS" --setup
 pico-lean verify out/public --challenge Challenge.lean --theorem Quick.eq_chain \
-  --verifier-challenge "$VC" --vkey "$VK" --groth16 --groth16-vk "$KEYS/vk"
+  --vkey "$VK" --groth16 --groth16-vk "$KEYS/vk"
 ```
 
 **Local setup is for tests only.** A party that controls setup can forge proofs. For a real
@@ -520,7 +679,7 @@ Send only `public/`, containing `proof.data`, `committed.bin` and the informatio
 `statement.json`. The wrap files live in a temporary directory under `private/` and gnark's
 proving log stays there. The verifier constructs its own gnark inputs from the pinned guest
 id and committed bytes, verifies the proof, then checks those bytes against its own Lean
-statement and verifier challenge. Neither mode falls back to the other.
+statement. Neither mode falls back to the other.
 
 The slow test uses separate prover and verifier projects. It creates disposable keys by
 default or reuses the key directory passed as its first argument. To test Docker from the
@@ -628,13 +787,10 @@ Other commands:
 
 | Command | Prints |
 |---|---|
-| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--verifier-challenge 0x…] [--public-module M]... [--checker both]` | expected PublicStatement |
+| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--public-module M]... [--checker both \| --split]` | expected PublicStatement |
 | `pico-lean env-root Challenge.lean [--public-module M]...` | the public-environment root |
 | `pico-lean vkey [--elf path \| --checker both]` | the guest program id |
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
-
-Without `--verifier-challenge`, `statement` uses an all-zero challenge (as `--no-verifier-challenge`
-does).
 
 ## Security and limitations
 
@@ -643,7 +799,10 @@ round polynomials unmasked. The COMPRESS proof does not contain the Lean proof a
 RISC-V cells, but there is no argument that nothing can be extracted from it. It reveals at least:
 
 - **Scale.** Its public values carry the chunk count, final pc, memory high-water marks and a global
-  row count: roughly how large and how hard to check the private proof is. Nothing pads this.
+  row count: roughly how large and how hard to check the private proof is. Nothing pads this. A
+  proof made in several parts shows that it was (its program id is the aggregator's) and, in the
+  aggregator's memory high-water mark, the byte length of the aggregator's input: roughly the
+  number of private declarations and the length of their names, not the number of parts.
 - **Guess confirmation.** A deterministic commitment to the execution trace is public. Without a
   salt, anyone holding a candidate proof could re-run it and confirm it is the one used. Every
   `prove` mixes a fresh 32-byte salt into the guest input to prevent this (by design; not tested).
@@ -705,9 +864,16 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 **Other limits.**
 
 - Lean v4.36.0 only (export format exactly 3.1.0); other toolchains are refused.
-- Public theorems are loaded **without their proofs**. A private proof that depends on unfolding a
-  public theorem (for example `decide`/`rfl` through well-founded recursion that must reduce an
-  `Acc` proof) fails to check.
+- Public theorems are used **without their proofs**: a public theorem is loaded as an axiom of
+  its type. A private proof that depends on unfolding the proof of a public theorem (for example
+  `decide`/`rfl` through well-founded recursion that must reduce an `Acc` proof) fails to check,
+  although Lean's kernel accepts it. In a proof made in several parts (`--split`) a private
+  theorem counts as an axiom of its type too, from the moment it is checked, so such a proof
+  fails there even when the theorem is private; in one run it passes. If the theorem is one of
+  yours, state it as a definition (`def`): a definition's value stays visible to the proofs
+  after it. Lean's linter then suggests `theorem`; `set_option linter.defProp false` silences
+  it. When this is why a split is refused, `prove` says so (`Why: ...`); a refusal in one run
+  or in several parts names the declaration that failed in `out/private/refused-declaration.log`.
 - Some honest proofs are rejected because of open nanoda bugs that make it panic on valid input:
   [nanoda_lib#102](https://github.com/ammkrn/nanoda_lib/issues/102) (projection `t.1` out of a
   single-constructor inductive family with indices),
@@ -738,10 +904,12 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
   must elaborate identically on both sides. Put anything non-trivial in a module both sides import
   (as `sum-list-reverse` does with `Defs.lean`): a recursive definition written in two files gets different
   auxiliary names, and an honest proof is rejected.
-- A proof is bound to one verifier challenge, not to a prover identity: whoever holds `public/` can
-  show it to the verifier who chose that challenge, and a proof made with `--no-verifier-challenge`
-  can be shown to anyone.
-- The guest has about 1.9 GiB of memory: very large proof closures cannot be checked.
+- A proof is not bound to a verifier, a prover or a time: whoever holds `public/` can show it to
+  anyone.
+- The guest has about 1.9 GiB of memory, and one proof has a bound on its global rows: a
+  proof over either is proved in several parts with `--split`, or without it chained in
+  segments (see "Proofs too large for one run"). A single declaration over either cannot be
+  checked at all.
 - The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
   with either checker.
 - Heavy computation must go through public lemmas. A direct kernel evaluation of a curve

@@ -19,11 +19,13 @@ pub use crate::merkle::{
 use crate::{
     axiom_whitelist_digest,
     canon::{name_key_of_str, parse_export, strip_unsafe, whitelist_of, Analysis, Kind},
-    chain_commitment, checker_id, encode_export, encode_segment_request, encode_segment_witness,
+    chain_commitment,
+    checker::build_leaf_witness,
+    checker_id, encode_export, encode_segment_request, encode_segment_witness,
     priv_env::{priv_key, PrivEnvTree},
-    AxiomSpec, Digest32, Error, GuestRequest, PublicWitness, SegmentRequest, SegmentStatement,
-    SegmentWitness, DEFAULT_AXIOMS, KERNEL_NAMES, LEAN_EXPORT_FORMAT, NEVER_ADMITTED,
-    SEGMENT_FORMAT_VERSION,
+    AxiomSpec, Digest32, Error, GuestRequest, LeafWitness, PublicWitness, SegmentRequest,
+    SegmentStatement, SegmentWitness, DEFAULT_AXIOMS, KERNEL_NAMES, LEAN_EXPORT_FORMAT,
+    NEVER_ADMITTED, SEGMENT_FORMAT_VERSION,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -280,6 +282,182 @@ pub fn prune_for_guest(full_closure_export: &[u8], tree: &PublicEnvTree) -> Resu
 
     let export = rewrite(full_closure_export, &keep_key)?;
     Ok(Pruned { export, witness })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pruning for one leaf of a proof that is proved in several parts (untrusted host code; the
+// leaf re-verifies its export, and the aggregator ties the leaves together). A reference for
+// the tests and for the host: it cuts where it is told to, and knows nothing of costs.
+
+/// One private unit of an export: a declaration, or an inductive block with all its members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateUnit {
+    /// The names of its declarations, in export order.
+    pub names: Vec<String>,
+    pub keys: Vec<Vec<u8>>,
+}
+
+/// Which units of an analysed export are public as the guest will see them (every name in the
+/// tree with this unit's digest and a clean axiom closure), and the private ones in checked
+/// order, which is export order.
+fn split_units(a: &Analysis, tree: &PublicEnvTree) -> (Vec<bool>, Vec<usize>) {
+    let public: Vec<bool> = a
+        .units
+        .iter()
+        .map(|&(s, e, digest)| {
+            (s..e).all(|i| {
+                tree.get(&a.keys[i])
+                    .is_some_and(|l| l.digest == digest && l.axioms_ok)
+            })
+        })
+        .collect();
+    let mut private: Vec<usize> = (0..a.units.len()).filter(|&u| !public[u]).collect();
+    private.sort_by_key(|&u| a.units[u].0);
+    (public, private)
+}
+
+/// The private units of an export, in the order the guest checks them. A proof may be cut
+/// between any two of them: a leaf establishes a range of this list.
+pub fn private_units(export: &[u8], tree: &PublicEnvTree) -> Result<Vec<PrivateUnit>, Error> {
+    let a = Analysis::new(&parse_export(export)?)?;
+    let (_, private) = split_units(&a, tree);
+    Ok(private
+        .into_iter()
+        .map(|u| {
+            let (s, e, _) = a.units[u];
+            PrivateUnit {
+                names: a.names[s..e].to_vec(),
+                keys: a.keys[s..e].to_vec(),
+            }
+        })
+        .collect())
+}
+
+pub struct LeafPruned {
+    pub export: Vec<u8>,
+    pub witness: LeafWitness,
+}
+
+/// The export and witness of the leaf that establishes the private units `units` (a range of
+/// [`private_units`]) of `export`, which is a guest export as [`prune_for_guest`] writes it.
+///
+/// The units of the range are kept whole. Of everything they reach, only what stating it needs
+/// is kept, as [`prune_for_guest`] does for public units: an earlier private unit becomes an
+/// assumed one, present through its interface, and a kept theorem that is not established here
+/// has its value replaced by its type. A unit of the range that needs a later private unit is
+/// an error of the export.
+pub fn prune_for_leaf(
+    export: &[u8],
+    tree: &PublicEnvTree,
+    units: std::ops::Range<usize>,
+) -> Result<LeafPruned, Error> {
+    prune_leaf(export, tree, units, None)
+}
+
+/// [`prune_for_leaf`], keeping of what the range's units reach only the units that have a name
+/// key in `wanted`. A dropped private unit is not assumed by the leaf: it is in neither its
+/// export nor its witness, so not in its assumed list.
+///
+/// Which declarations a leaf is given is the prover's choice of input, as the whole export is.
+/// The choice cannot make a false statement accepted: the guest binds every declaration it is
+/// given (a Merkle proof, the assumed list, or its own check) whatever else is absent, and a
+/// declaration that is absent is at most a constant the checker never opens, so what checks
+/// without it holds whatever its value. The choice can change which proofs are accepted, but
+/// only for inputs this tool does not write: a leaf that lacks a definition some check would
+/// unfold can pass where the whole environment makes the checker refuse.
+///
+/// What makes the tool's own leaves agree with the single run is the `wanted` it passes: every
+/// declaration that each check of the leaf looked up in the unsplit run ([`lookup`]). A check
+/// that finds in the leaf every declaration it found there, and none it did not, performs the
+/// same computation and ends the same way. Nothing the guest accepts depends on how the host
+/// arrived at `wanted`.
+pub fn prune_for_leaf_keeping(
+    export: &[u8],
+    tree: &PublicEnvTree,
+    units: std::ops::Range<usize>,
+    wanted: &HashSet<Vec<u8>>,
+) -> Result<LeafPruned, Error> {
+    prune_leaf(export, tree, units, Some(wanted))
+}
+
+/// The recorder of the checker's environment lookups, for a profile run on the host.
+pub use nanoda_lib::lookup;
+
+fn prune_leaf(
+    export: &[u8],
+    tree: &PublicEnvTree,
+    units: std::ops::Range<usize>,
+    wanted: Option<&HashSet<Vec<u8>>>,
+) -> Result<LeafPruned, Error> {
+    let a = Analysis::new(&parse_export(export)?)?;
+    let (public, private) = split_units(&a, tree);
+    if units.start > units.end || units.end > private.len() {
+        return Err(Error::Policy(format!(
+            "no private units {units:?}: the export has {}",
+            private.len()
+        )));
+    }
+    let n = a.units.len();
+    let mut rank = vec![usize::MAX; n];
+    for (r, &u) in private.iter().enumerate() {
+        rank[u] = r;
+    }
+    let established = |u: usize| !public[u] && units.contains(&rank[u]);
+
+    let mut keep = vec![false; n];
+    let mut stack: Vec<usize> = private[units.clone()].to_vec();
+    for k in KERNEL_NAMES {
+        if let Some(i) = a.find_key(&name_key_of_str(k)) {
+            stack.push(a.unit_of[i]);
+        }
+    }
+    while let Some(u) = stack.pop() {
+        if keep[u] {
+            continue;
+        }
+        if !public[u] && rank[u] >= units.end {
+            return Err(Error::Policy(format!(
+                "{} is needed before the leaf that establishes it",
+                a.names[a.units[u].0]
+            )));
+        }
+        keep[u] = true;
+        let (deps, missing) = unit_deps(&a, u, established(u));
+        if missing {
+            return Err(Error::Policy(format!(
+                "{} refers to a constant missing from the export",
+                a.names[a.units[u].0]
+            )));
+        }
+        stack.extend(deps.into_iter().filter(|&d| !keep[d]));
+    }
+
+    if let Some(wanted) = wanted {
+        for u in 0..n {
+            if keep[u] && !established(u) {
+                let (s, e, _) = a.units[u];
+                keep[u] = a.keys[s..e].iter().any(|k| wanted.contains(k));
+            }
+        }
+    }
+
+    // Per kept name: whether its theorem value is replaced by a placeholder.
+    let mut keep_key: HashMap<Vec<u8>, bool> = HashMap::new();
+    let mut assumed = HashSet::new();
+    for u in (0..n).filter(|&u| keep[u]) {
+        let (s, e, _) = a.units[u];
+        for key in &a.keys[s..e] {
+            keep_key.insert(key.clone(), !established(u));
+            if !public[u] && !established(u) {
+                assumed.insert(key.clone());
+            }
+        }
+    }
+    drop(a);
+
+    let export = rewrite(export, &keep_key)?;
+    let witness = build_leaf_witness(tree, &export, &assumed)?;
+    Ok(LeafPruned { export, witness })
 }
 
 // NDJSON names, enough to recompute structured keys of declaration records.
@@ -563,7 +741,7 @@ fn remap_decl(b: &mut Value, map: &dyn Fn(Tab, u64) -> u64) {
 }
 
 /// Keep the decl lines whose (first) name key is in `keep_key`, everything they reference, and
-/// renumber. Public theorems get `value := type`.
+/// renumber. A kept theorem whose flag is set gets `value := type`.
 fn rewrite(clean: &[u8], keep_key: &HashMap<Vec<u8>, bool>) -> Result<Vec<u8>, Error> {
     let lines: Vec<&[u8]> = clean
         .split(|&b| b == b'\n')
@@ -1091,7 +1269,6 @@ pub fn slice_pruned_export_by_ranges(
             target: seg_target.clone(),
             axiom_whitelist: base_request.axiom_whitelist.clone(),
             public_env_root: base_request.public_env_root,
-            verifier_challenge: base_request.verifier_challenge,
             chain_salt,
             priv_root_in,
             priv_root_out,
@@ -1108,7 +1285,6 @@ pub fn slice_pruned_export_by_ranges(
             statement_digest: seg_stmt_digest,
             public_env_root: base_request.public_env_root,
             axiom_whitelist_digest: whitelist_digest,
-            verifier_challenge: base_request.verifier_challenge,
             chain_commitment: chain_comm,
             priv_root_in,
             priv_root_out,

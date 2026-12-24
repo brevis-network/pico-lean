@@ -16,8 +16,7 @@ zero-knowledge), from the command line. You need no prover, no GPU and no Pico i
 2. `proof.bin` is a valid Pico proof that this program ran to completion and committed the bytes in
    `committed.bin`;
 3. those bytes equal, byte for byte, the statement your own machine computes from your
-   `Challenge.lean`, your `--theorem`, your `--verifier-challenge` and the public environment your
-   own Lean exports. The public environment is made of the modules your Challenge imports and
+   `Challenge.lean`, your `--theorem` and the public environment your own Lean exports. The public environment is made of the modules your Challenge imports and
    any you add with `--public-module`; a proof uses them without proving them.
 
 Together: someone holds a Lean proof of the theorem as your Challenge states it. The checker
@@ -85,7 +84,6 @@ From the root of the checkout:
 ```sh
 cd examples/quick
 pico-lean verify proof/public --challenge Challenge.lean --theorem Quick.eq_chain \
-  --verifier-challenge 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --vkey "$VKEY"
 ```
 
@@ -97,7 +95,7 @@ theorem Quick.eq_chain : forall {α : Sort u} (a b c : α), Eq a b → Eq c b �
 {
   …
   "target": "Quick.eq_chain",
-  "verifier_challenge": "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  …
 }
 VERIFIED: `Quick.eq_chain` has a proof accepted by the pinned checker
 ```
@@ -108,7 +106,6 @@ The second example:
 ```sh
 cd ../sum-list-reverse
 pico-lean verify proof/public --challenge Challenge.lean --theorem Bar.sumList_reverse \
-  --verifier-challenge 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --vkey "$VKEY"
 ```
 
@@ -147,7 +144,6 @@ ulimit -n 65536
 lake exe cache get
 pico-lean verify proof/public --challenge NonceReuseCost/Challenge.lean \
   --theorem nonceReuse_gives_key_cost \
-  --verifier-challenge 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --vkey "$VKEY"
 ```
 
@@ -160,7 +156,6 @@ cd ../ethlib-smart-mov
 mkdir -p .lake && ln -s ../../ethlib-nonce-reuse/.lake/packages .lake/packages
 pico-lean verify proof/public --challenge SmartMov/Challenge.lean \
   --theorem secp256k1_resists_smart_and_mov \
-  --verifier-challenge 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --vkey "$VKEY"
 ```
 
@@ -177,7 +172,6 @@ difference can make verification fail.
 | The `--public-module` list (usually empty) | Each module on it joins the public environment wholesale. You decide the list; add only modules you have locally and trust |
 | The guest program id (`--vkey`) | It names the program that checked the proof. Take it from a source you trust, never from the prover or from an ELF the prover sent |
 | The `pico-lean` commit | Both sides build from the same commit. A prover on another one may run another guest or another Pico revision; the proof is then rejected (exit 3 or 4) after all the proving is done |
-| A challenge value of your choosing (`--verifier-challenge`) | Draw 32 fresh random bytes for each request. The proof commits them, so it was made after you chose them and is not an old proof replayed. A proof made with `--no-verifier-challenge` can be shown to anyone |
 
 Write the Challenge and its local modules yourself, or read them as you would a contract: a
 definition the statement uses can change what it says, and a theorem in a local module is accepted
@@ -218,8 +212,7 @@ received and the full name of your theorem in place of the two below:
 ```sh
 cd YourProject
 pico-lean verify path/to/received/public --challenge Challenge.lean \
-  --theorem Foo.my_add_comm \
-  --verifier-challenge "$(cat challenge-value)" --vkey "$VKEY"
+  --theorem Foo.my_add_comm --vkey "$VKEY"
 ```
 
 Everything it prints before the JSON is the theorem's type, from your own files. That print leaves
@@ -298,7 +291,6 @@ Fields named at exit 5:
 - `public_env_root`: the public environments differ. Compare with the prover: toolchain,
   `lake-manifest.json`, the Challenge's imports and the local modules among them, the
   `--public-module` list, the `pico-lean` commit, and the platform the libraries were built on.
-- `verifier_challenge`: the proof was not made for the value you passed: a wrong value, or a replay.
 - `axiom_whitelist_digest`: the prover gave the guest another list of admitted axioms than the
   three above. Reject it.
 - `checker_id`, `lean_export_format`, or `committed bytes` with `undecodable`: the guest behind

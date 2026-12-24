@@ -37,3 +37,8 @@ serde = { version = "1.0.228", features = ["derive"] }
 name = "nanoda_bin"
 path = "src/main.rs"
 bench = false
+
+[features]
+# Host builds only: record which declarations a check looks up (`src/lookup.rs`). The guest is
+# built without it.
+lookups = []

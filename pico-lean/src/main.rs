@@ -3,18 +3,30 @@
 //! without the Lean proof leaving the prover's machine. The default COMPRESS proof is not
 //! zero-knowledge. See README.md.
 
+mod aggtree;
 mod checker;
+mod cutter;
 mod gnark_build;
 mod groth16;
 mod heapsim;
 mod layout;
+mod leaf;
 mod lean;
 mod precheck;
 mod pretty;
+mod profile;
 mod prove;
 mod public;
+// The whole file of the precheck's estimate and count of the global rows, which is a change of
+// its own: what this build does not call yet (the count a proof publishes, the note for a
+// refusal) is called where that change lands.
+#[allow(dead_code)]
+mod rows;
 mod safety;
+mod split;
+mod splitprove;
 mod stmt;
+mod table;
 mod verify;
 mod vkey;
 mod witness;
@@ -40,28 +52,6 @@ struct Cli {
     cmd: Cmd,
 }
 
-/// The verifier's challenge, committed in the proof so it cannot be presented to anyone else.
-/// Required by `prove` and `verify`; `statement` defaults to zeros.
-#[derive(clap::Args, Debug)]
-#[group(id = "verifier-challenge", multiple = false)]
-struct ChallengeArg {
-    /// 32 bytes of hex chosen by the verifier (e.g. `openssl rand -hex 32`).
-    #[arg(long, value_name = "HEX32")]
-    verifier_challenge: Option<String>,
-    /// Use an all-zero challenge: the proof can then be replayed by anyone who holds it.
-    #[arg(long)]
-    no_verifier_challenge: bool,
-}
-
-impl ChallengeArg {
-    fn resolve(&self) -> Result<Option<[u8; 32]>> {
-        self.verifier_challenge
-            .as_deref()
-            .map(public::decode32)
-            .transpose()
-    }
-}
-
 /// Which checker the guest runs; prover and verifier must choose the same one.
 #[derive(clap::Args, Debug)]
 struct CheckerArg {
@@ -75,7 +65,6 @@ struct CheckerArg {
 enum Cmd {
     /// Check natively, then prove to COMPRESS (default, not zero-knowledge) or Groth16. Writes
     /// <out>/public (hand to the verifier) and <out>/private (never share).
-    #[command(mut_group("verifier-challenge", |g| g.required(true)))]
     Prove {
         /// The Lean file holding the proof (inside a lake project).
         #[arg(required_unless_present = "export")]
@@ -125,11 +114,28 @@ enum Cmd {
         /// Run the guest even when the precheck estimates it would run out of heap.
         #[arg(long)]
         ignore_heap_estimate: bool,
+        /// Check, and prove, in several parts, to one proof: `auto` when one run would not fit,
+        /// `never` (one run or nothing), or `always` (testing). Without it a proof that does not
+        /// fit one run is chained in segments (`--segment-chunks`; the two exclude each other).
+        /// With --execute-only the parts are checked natively and stored, for `prove-leaf` and
+        /// `aggregate`.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "WHEN",
+            conflicts_with_all = ["checker", "segment_chunks"]
+        )]
+        split: Option<prove::SplitMode>,
+        /// A cap on the predicted guest cycles of one part [default: none: a part is filled
+        /// toward Pico's limit of global rows].
+        #[arg(long, value_name = "CYCLES")]
+        split_cycles: Option<std::num::NonZeroU64>,
+        /// Budget of guest heap per part, in MiB [default: 85% of the guest's heap].
+        #[arg(long, value_name = "MIB")]
+        split_heap_mib: Option<std::num::NonZeroU64>,
         /// Testing (`test-faults` builds only): corrupt the guest input, `<kind>:<arg>`.
         #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
         faults: Vec<String>,
-        #[command(flatten)]
-        challenge_arg: ChallengeArg,
         /// Chunk proofs in flight at once; lower means less peak memory
         /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM; see the README].
         #[arg(long, value_name = "N")]
@@ -149,8 +155,35 @@ enum Cmd {
         #[arg(long, value_name = "CHUNKS", default_value_t = prove::DEFAULT_SEGMENT_CHUNKS)]
         segment_chunks: u64,
     },
+    /// Prove leaves of a proof made in several parts, from the inputs a `prove --split` run
+    /// stored in <OUT>. A leaf that already has its proof is skipped: run it again after a stop.
+    ProveLeaf {
+        /// The --out directory of the `prove --split` run.
+        out: PathBuf,
+        /// The leaf to prove, counted from 1 as the plan prints them (repeatable)
+        /// [default: every leaf].
+        #[arg(long = "leaf", value_name = "N")]
+        leaves: Vec<std::num::NonZeroUsize>,
+        /// Run the leaves in the emulator, no proof: counts each run's global rows exactly and
+        /// keeps the count with the leaf, where proving reads it.
+        #[arg(long, conflicts_with = "uncounted")]
+        execute_only: bool,
+        /// Prove a leaf whose global rows were not counted in the emulator. A run over the
+        /// limit of one proof then fails only at its end.
+        #[arg(long)]
+        uncounted: bool,
+        #[command(flatten)]
+        how: HowToProve,
+    },
+    /// Make the proof of a proof made in several parts from the leaf proofs stored in <OUT>:
+    /// proves the aggregator over them and writes <OUT>/public.
+    Aggregate {
+        /// The --out directory of the `prove --split` run.
+        out: PathBuf,
+        #[command(flatten)]
+        how: HowToProve,
+    },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
-    #[command(mut_group("verifier-challenge", |g| g.required(true)))]
     Verify {
         public_dir: PathBuf,
         #[arg(long)]
@@ -160,9 +193,11 @@ enum Cmd {
         theorem: String,
         #[arg(long)]
         project: Option<PathBuf>,
-        /// Expected guest program id, from a trusted `pico-lean vkey` or the README.
-        #[arg(long)]
-        vkey: String,
+        /// Expected guest program id, from a trusted `pico-lean vkey` or the README. Repeatable:
+        /// the proof must name one of the ids given (the single-run guest's, and the
+        /// aggregator's for a proof made in several parts).
+        #[arg(long = "vkey", required = true, value_name = "VKEY")]
+        vkeys: Vec<String>,
         /// Require a Groth16 proof. Never fall back to COMPRESS.
         #[arg(long, requires = "groth16_vk")]
         groth16: bool,
@@ -173,11 +208,8 @@ enum Cmd {
         checker_arg: CheckerArg,
         #[command(flatten)]
         env_args: public::EnvArgs,
-        #[command(flatten)]
-        challenge_arg: ChallengeArg,
     },
-    /// Print the PublicStatement a correct proof of the theorem commits (with an all-zero
-    /// verifier challenge unless --verifier-challenge is given).
+    /// Print the PublicStatement a correct proof of the theorem commits.
     Statement {
         challenge: PathBuf,
         #[arg(long)]
@@ -186,10 +218,12 @@ enum Cmd {
         project: Option<PathBuf>,
         #[command(flatten)]
         checker_arg: CheckerArg,
+        /// The statement a proof made in several parts (`prove --split`) commits: the same,
+        /// under the split checker's identity.
+        #[arg(long, conflicts_with = "checker")]
+        split: bool,
         #[command(flatten)]
         env_args: public::EnvArgs,
-        #[command(flatten)]
-        challenge_arg: ChallengeArg,
     },
     /// Print the public environment root: the closure of the Challenge's imports (plus any
     /// --public-module).
@@ -202,11 +236,16 @@ enum Cmd {
     },
     /// Print the guest program id (vkey) verifiers pin: the whitelist-mode `vm_vk` digest of the ELF.
     Vkey {
-        /// An ELF to print the id of, instead of the embedded guest `--checker` selects.
-        #[arg(long, conflicts_with = "checker")]
+        /// An ELF to print the id of, instead of the embedded program `--checker` or `--program`
+        /// selects.
+        #[arg(long, conflicts_with_all = ["checker", "program"])]
         elf: Option<PathBuf>,
         #[command(flatten)]
         checker_arg: CheckerArg,
+        /// Which embedded program: the single-run guest of `--checker`, or the leaf or the
+        /// aggregator of a proof made in several parts, which exist for the default checker only.
+        #[arg(long, value_enum, default_value = "single", conflicts_with = "checker")]
+        program: vkey::Program,
     },
     /// Decode a committed.bin into PublicStatement JSON.
     Decode { committed: PathBuf },
@@ -219,7 +258,73 @@ enum Cmd {
         heap_limit: u64,
         #[arg(value_enum)]
         checker: Checker,
+        /// Where to keep the index of the declaration in check.
+        progress: Option<PathBuf>,
     },
+    #[command(name = "__unsealed", hide = true)]
+    Unsealed {
+        export: PathBuf,
+        request: PathBuf,
+        witness: PathBuf,
+    },
+    #[command(name = "__profile", hide = true)]
+    Profile {
+        export: PathBuf,
+        request: PathBuf,
+        witness: PathBuf,
+        out: PathBuf,
+    },
+    #[command(name = "__leaf-precheck", hide = true)]
+    LeafPrecheck {
+        dir: PathBuf,
+        /// The leaf guest's heap in bytes; 0 for no limit.
+        heap_limit: u64,
+    },
+    #[command(name = "__leaf-emulate", hide = true)]
+    LeafEmulate {
+        dir: PathBuf,
+        chunk_log2: u8,
+        counters: std::num::NonZeroUsize,
+    },
+}
+
+/// How `prove-leaf` and `aggregate` prove: the settings of `prove`.
+#[derive(clap::Args, Debug)]
+struct HowToProve {
+    /// Prove on the GPU (needs a build with `--features cuda`).
+    #[arg(long)]
+    gpu: bool,
+    /// Chunk proofs in flight at once; lower means less peak memory
+    /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM].
+    #[arg(long, value_name = "N")]
+    concurrency: Option<std::num::NonZeroUsize>,
+    /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
+    #[arg(long, value_name = "N")]
+    threads: Option<std::num::NonZeroUsize>,
+    /// Emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
+    #[arg(long, value_name = "N")]
+    emulation_workers: Option<std::num::NonZeroUsize>,
+    /// Instructions per chunk, as a power of two: 23 or 22 [default: from RAM].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(22..=23))]
+    chunk_size_log2: Option<u8>,
+    /// Testing (`test-faults` builds only): give the aggregator other leaf proofs than it
+    /// claims, or leave out host-side checks, `<kind>:<arg>`.
+    #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
+    faults: Vec<String>,
+}
+
+impl HowToProve {
+    fn stored(self, out: PathBuf) -> prove::StoredArgs {
+        prove::StoredArgs {
+            out,
+            gpu: self.gpu,
+            concurrency: self.concurrency,
+            threads: self.threads,
+            emulation_workers: self.emulation_workers,
+            chunk_size_log2: self.chunk_size_log2,
+            faults: self.faults,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -237,27 +342,21 @@ fn run(cmd: Cmd) -> ExitCode {
             challenge,
             theorem,
             project,
-            vkey,
+            vkeys,
             groth16: _,
             groth16_vk,
             checker_arg,
             env_args,
-            challenge_arg,
         } => {
-            let verifier_challenge = match challenge_arg.resolve() {
-                Ok(c) => c,
-                Err(e) => return failure(e),
-            };
             return verify_cmd(verify::VerifyArgs {
                 public_dir,
                 challenge,
                 project,
-                vkey,
+                vkeys,
                 groth16_vk,
                 theorem,
                 checker: checker_arg.checker,
                 env_args,
-                verifier_challenge,
             });
         }
         Cmd::Prove {
@@ -278,57 +377,70 @@ fn run(cmd: Cmd) -> ExitCode {
             skip_precheck,
             precheck_timeout,
             ignore_heap_estimate,
+            split,
+            split_cycles,
+            split_heap_mib,
             faults,
-            challenge_arg,
             concurrency,
             threads,
             emulation_workers,
             chunk_size_log2,
             segment_chunks,
-        } => challenge_arg.resolve().and_then(|verifier_challenge| {
-            prove::run(prove::ProveArgs {
-                verifier_challenge,
-                concurrency,
-                threads,
-                emulation_workers,
-                chunk_size_log2,
-                segment_chunks,
-                file,
-                theorem,
-                challenge,
-                project,
-                out,
-                gpu,
-                elf,
-                checker: checker_arg.checker,
-                env_args,
-                execute_only,
-                groth16: keys.map(|keys| groth16::Options { keys, setup }),
-                export,
-                skip_precheck,
-                precheck_timeout,
-                ignore_heap_estimate,
-                faults,
-            })
+        } => prove::run(prove::ProveArgs {
+            concurrency,
+            threads,
+            emulation_workers,
+            chunk_size_log2,
+            segment_chunks,
+            file,
+            theorem,
+            challenge,
+            project,
+            out,
+            gpu,
+            elf,
+            checker: checker_arg.checker,
+            env_args,
+            execute_only,
+            groth16: keys.map(|keys| groth16::Options { keys, setup }),
+            export,
+            skip_precheck,
+            precheck_timeout,
+            ignore_heap_estimate,
+            split,
+            split_cycles,
+            split_heap_mib,
+            faults,
         }),
+        Cmd::ProveLeaf {
+            out,
+            leaves,
+            execute_only,
+            uncounted,
+            how,
+        } => prove::prove_leaves_cmd(how.stored(out), &leaves, execute_only, uncounted),
+        Cmd::Aggregate { out, how } => prove::aggregate_cmd(how.stored(out)),
         Cmd::Statement {
             challenge,
             theorem,
             project,
             checker_arg,
+            split,
             env_args,
-            challenge_arg,
         } => (|| {
-            let verifier_challenge = challenge_arg.resolve()?.unwrap_or_default();
             let e = public::expectation(
                 &challenge,
                 project.as_deref(),
                 &theorem,
                 &env_args,
-                verifier_challenge,
                 checker_arg.checker,
             )?;
-            print_statement(&e.statement)
+            let statement = if split {
+                e.statement.with_split_checker()
+            } else {
+                e.statement
+            };
+            print_statement(&statement)
         })(),
         Cmd::EnvRoot {
             challenge,
@@ -351,9 +463,16 @@ fn run(cmd: Cmd) -> ExitCode {
             );
             Ok(())
         })(),
-        Cmd::Vkey { elf, checker_arg } => (|| {
+        Cmd::Vkey {
+            elf,
+            checker_arg,
+            program,
+        } => (|| {
             let given = elf.is_some();
-            let elf = checker_arg.checker.load_elf(elf.as_deref())?;
+            let elf = match program {
+                vkey::Program::Single => checker_arg.checker.load_elf(elf.as_deref())?,
+                other => other.embedded_elf()?.to_vec(),
+            };
             let vkey = vkey::vkey_of_elf(&elf)?;
             println!("{vkey}");
             eprintln!("(BN254 form: {})", vkey::vkey_hash_bn254(&vkey)?);
@@ -385,7 +504,32 @@ fn run(cmd: Cmd) -> ExitCode {
             witness,
             heap_limit,
             checker,
-        } => precheck::check_in_process(&export, &request, &witness, heap_limit, checker),
+            progress,
+        } => precheck::check_in_process(
+            &export,
+            &request,
+            &witness,
+            heap_limit,
+            checker,
+            progress.as_deref(),
+        ),
+        Cmd::Unsealed {
+            export,
+            request,
+            witness,
+        } => precheck::unsealed_in_process(&export, &request, &witness),
+        Cmd::Profile {
+            export,
+            request,
+            witness,
+            out,
+        } => profile::profile_in_process(&export, &request, &witness, &out),
+        Cmd::LeafPrecheck { dir, heap_limit } => leaf::check_in_process(&dir, heap_limit),
+        Cmd::LeafEmulate {
+            dir,
+            chunk_log2,
+            counters,
+        } => leaf::emulate_in_process(&dir, chunk_log2, counters),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -407,14 +551,12 @@ fn print_statement(s: &stmt::PublicStatement) -> Result<()> {
 }
 
 fn verify_cmd(args: verify::VerifyArgs) -> ExitCode {
-    if args.verifier_challenge.is_none() {
-        eprintln!("warning: expecting a zero verifier challenge: this proof may be a replay");
-    }
     let checker = args.checker;
     match verify::run(args) {
         Ok(v) => {
             println!("theorem {} : {}", v.statement.target, v.target_type);
             print_statement(&v.statement).unwrap();
+            println!("program id of the proof: {}", v.vkey);
             println!(
                 "VERIFIED: `{}` has a proof accepted by {}",
                 v.statement.target,
@@ -437,7 +579,7 @@ mod tests {
         Cli::try_parse_from(std::iter::once("pico-lean").chain(args.iter().copied()))
     }
 
-    const CH: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";
+    const ID: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";
 
     #[test]
     fn prove_args() {
@@ -449,81 +591,36 @@ mod tests {
             "--challenge",
             "Challenge.lean",
         ];
-        let c = parse(&[&base[..], &["--verifier-challenge", CH]].concat()).unwrap();
+        let c = parse(&base).unwrap();
         match c.cmd {
             Cmd::Prove {
                 file,
                 out,
                 gpu,
                 execute_only,
-                challenge_arg,
+                precheck_timeout,
                 ..
             } => {
                 assert_eq!(file.unwrap(), PathBuf::from("MyProof.lean"));
                 assert_eq!(out, PathBuf::from("pico-lean-out"));
                 assert!(!gpu && !execute_only);
-                assert_eq!(challenge_arg.resolve().unwrap(), Some([1; 32]));
+                assert_eq!(precheck_timeout.get(), 1800);
             }
             other => panic!("{other:?}"),
         }
-        let c = parse(
-            &[
-                &base[..],
-                &["--no-verifier-challenge", "--concurrency", "1"],
-            ]
-            .concat(),
-        )
-        .unwrap();
-        let Cmd::Prove {
-            concurrency,
-            precheck_timeout,
-            ..
-        } = &c.cmd
-        else {
+        let c = parse(&[&base[..], &["--concurrency", "1"]].concat()).unwrap();
+        let Cmd::Prove { concurrency, .. } = &c.cmd else {
             panic!()
         };
         assert_eq!(concurrency.map(|n| n.get()), Some(1));
-        assert_eq!(precheck_timeout.get(), 1800);
-        assert!(parse(
-            &[
-                &base[..],
-                &["--no-verifier-challenge", "--concurrency", "0"]
-            ]
-            .concat()
-        )
-        .is_err());
+        assert!(parse(&[&base[..], &["--concurrency", "0"]].concat()).is_err());
         // Only the two chunk sizes the whitelist ladder fits.
         for (k, ok) in [("21", false), ("22", true), ("23", true), ("24", false)] {
-            let args = [
-                &base[..],
-                &["--no-verifier-challenge", "--chunk-size-log2", k],
-            ]
-            .concat();
+            let args = [&base[..], &["--chunk-size-log2", k]].concat();
             assert_eq!(parse(&args).is_ok(), ok, "--chunk-size-log2 {k}");
         }
-        let Cmd::Prove { challenge_arg, .. } = c.cmd else {
-            panic!()
-        };
-        assert_eq!(challenge_arg.resolve().unwrap(), None);
-        // Exactly one of the two challenge flags.
-        assert!(parse(&base).is_err());
-        assert!(parse(
-            &[
-                &base[..],
-                &["--verifier-challenge", CH, "--no-verifier-challenge"]
-            ]
-            .concat()
-        )
-        .is_err());
-        // A malformed challenge parses but does not resolve.
-        let c = parse(&[&base[..], &["--verifier-challenge", "0x12"]].concat()).unwrap();
-        let Cmd::Prove { challenge_arg, .. } = c.cmd else {
-            panic!()
-        };
-        assert!(challenge_arg.resolve().is_err());
         // The file may be replaced by --export, but one of them is required.
-        let nc = "--no-verifier-challenge";
-        assert!(parse(&["prove", "--theorem", "T", "--challenge", "C.lean", nc]).is_err());
+        assert!(parse(&["prove", "--theorem", "T", "--challenge", "C.lean"]).is_err());
         parse(&[
             "prove",
             "--theorem",
@@ -532,27 +629,84 @@ mod tests {
             "C.lean",
             "--export",
             "e.ndjson",
-            nc,
         ])
         .unwrap();
         // --theorem and --challenge are required.
-        assert!(parse(&["prove", "MyProof.lean", "--challenge", "C.lean", nc]).is_err());
-        assert!(parse(&["prove", "MyProof.lean", "--theorem", "T", nc]).is_err());
+        assert!(parse(&["prove", "MyProof.lean", "--challenge", "C.lean"]).is_err());
+        assert!(parse(&["prove", "MyProof.lean", "--theorem", "T"]).is_err());
+    }
+
+    #[test]
+    fn split_flags() {
+        let base = ["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"];
+        type Flags = (Option<prove::SplitMode>, Option<u64>, Option<u64>);
+        let split = |opts: &[&str]| -> Result<Flags, clap::Error> {
+            match parse(&[&base[..], opts].concat())?.cmd {
+                Cmd::Prove {
+                    split,
+                    split_cycles,
+                    split_heap_mib,
+                    ..
+                } => Ok((
+                    split,
+                    split_cycles.map(|n| n.get()),
+                    split_heap_mib.map(|n| n.get()),
+                )),
+                other => panic!("{other:?}"),
+            }
+        };
+        use prove::SplitMode::{Always, Auto, Never};
+        assert_eq!(split(&[]).unwrap(), (None, None, None));
+        assert_eq!(split(&["--split", "never"]).unwrap().0, Some(Never));
+        assert_eq!(split(&["--split", "always"]).unwrap().0, Some(Always));
+        assert_eq!(split(&["--split", "auto"]).unwrap().0, Some(Auto));
+        assert!(split(&["--split", "sometimes"]).is_err());
+        assert!(split(&["--split", "auto", "--checker", "both"]).is_err());
+        assert!(split(&["--split", "auto", "--segment-chunks", "3"]).is_err());
+        assert!(split(&["--split", "never", "--segment-chunks", "0"]).is_err());
+        // `statement --split` prints what such a proof commits; it is the default checker's.
+        let statement =
+            |opts: &[&str]| parse(&[&["statement", "C.lean", "--theorem", "T"][..], opts].concat());
+        assert!(matches!(
+            statement(&["--split"]).unwrap().cmd,
+            Cmd::Statement { split: true, .. }
+        ));
+        assert!(statement(&["--split", "--checker", "both"]).is_err());
+        assert_eq!(
+            split(&["--split-cycles", "20000000", "--split-heap-mib", "512"]).unwrap(),
+            (None, Some(20_000_000), Some(512))
+        );
+        assert!(split(&["--split-cycles", "0"]).is_err());
+        assert!(split(&["--split-heap-mib", "0"]).is_err());
+    }
+
+    #[test]
+    fn no_command_takes_a_verifier_challenge() {
+        let commands: [&[&str]; 3] = [
+            &["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"],
+            &[
+                "verify",
+                "public",
+                "--theorem",
+                "T",
+                "--challenge",
+                "C.lean",
+                "--vkey",
+                ID,
+            ],
+            &["statement", "C.lean", "--theorem", "T"],
+        ];
+        for base in commands {
+            parse(base).unwrap();
+            assert!(parse(&[base, &["--verifier-challenge", ID]].concat()).is_err());
+            assert!(parse(&[base, &["--no-verifier-challenge"]].concat()).is_err());
+        }
     }
 
     /// `--checker` defaults to the default guest everywhere, and takes only the two names.
     #[test]
     fn the_checker_is_nanoda_unless_asked() {
-        let nc = "--no-verifier-challenge";
-        let prove = [
-            "prove",
-            "P.lean",
-            "--theorem",
-            "T",
-            "--challenge",
-            "C.lean",
-            nc,
-        ];
+        let prove = ["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"];
         let checker_of = |extra: &[&str]| match parse(&[&prove[..], extra].concat()).unwrap().cmd {
             Cmd::Prove { checker_arg, .. } => checker_arg.checker,
             other => panic!("{other:?}"),
@@ -571,7 +725,6 @@ mod tests {
             "C.lean",
             "--vkey",
             "00",
-            nc,
         ];
         for (args, expected) in [
             (vec![], Checker::Nanoda),
@@ -604,15 +757,7 @@ mod tests {
         let prove = |opts: &[&str]| {
             parse(
                 &[
-                    &[
-                        "prove",
-                        "P.lean",
-                        "--theorem",
-                        "T",
-                        "--challenge",
-                        "C.lean",
-                        "--no-verifier-challenge",
-                    ][..],
+                    &["prove", "P.lean", "--theorem", "T", "--challenge", "C.lean"][..],
                     opts,
                 ]
                 .concat(),
@@ -635,8 +780,7 @@ mod tests {
                         "--challenge",
                         "C.lean",
                         "--vkey",
-                        CH,
-                        "--no-verifier-challenge",
+                        ID,
                     ][..],
                     opts,
                 ]
@@ -649,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_needs_vkey_challenge_file_and_verifier_challenge() {
+    fn verify_needs_vkey_challenge_file_and_theorem() {
         let ok = [
             "verify",
             "out/public",
@@ -660,68 +804,25 @@ mod tests {
             "--vkey",
             "0x00",
         ];
-        // --theorem is required.
-        assert!(parse(&[
-            "verify",
-            "out/public",
-            "--challenge",
-            "C.lean",
-            "--vkey",
-            "0x00",
-            "--no-verifier-challenge"
-        ])
-        .is_err());
-        parse(&[&ok[..], &["--verifier-challenge", CH]].concat()).unwrap();
-        parse(&[&ok[..], &["--no-verifier-challenge"]].concat()).unwrap();
-        assert!(parse(&ok).is_err());
-        assert!(parse(&[
-            "verify",
-            "out/public",
-            "--challenge",
-            "C.lean",
-            "--no-verifier-challenge"
-        ])
-        .is_err());
-        assert!(parse(&[
-            "verify",
-            "out/public",
-            "--vkey",
-            "0x00",
-            "--no-verifier-challenge"
-        ])
-        .is_err());
+        parse(&ok).unwrap();
+        // --vkey can be given more than once: the proof must name one of the ids.
+        let c = parse(&[&ok[..], &["--vkey", "0x01"]].concat()).unwrap();
+        let Cmd::Verify { vkeys, .. } = &c.cmd else {
+            panic!()
+        };
+        assert_eq!(vkeys, &["0x00", "0x01"]);
+        // Each of --theorem, --vkey and --challenge is required.
+        for missing in ["--theorem", "--vkey", "--challenge"] {
+            let at = ok.iter().position(|a| *a == missing).unwrap();
+            let mut args = ok.to_vec();
+            args.drain(at..at + 2);
+            assert!(parse(&args).is_err(), "verify without {missing}");
+        }
     }
 
     #[test]
     fn other_subcommands() {
         parse(&["statement", "C.lean", "--theorem", "T"]).unwrap();
-        parse(&[
-            "statement",
-            "C.lean",
-            "--theorem",
-            "T",
-            "--no-verifier-challenge",
-        ])
-        .unwrap();
-        assert!(parse(&[
-            "statement",
-            "C.lean",
-            "--theorem",
-            "T",
-            "--verifier-challenge",
-            CH,
-            "--no-verifier-challenge"
-        ])
-        .is_err());
-        parse(&[
-            "statement",
-            "C.lean",
-            "--theorem",
-            "T",
-            "--verifier-challenge",
-            CH,
-        ])
-        .unwrap();
         assert!(parse(&["env-root"]).is_err());
         parse(&["env-root", "C.lean", "--project", "p"]).unwrap();
         let c = parse(&[
@@ -739,6 +840,12 @@ mod tests {
         assert_eq!(env_args.public_modules, ["A.B", "C"]);
         parse(&["vkey"]).unwrap();
         parse(&["vkey", "--elf", "g.elf"]).unwrap();
+        for program in ["single", "leaf", "agg"] {
+            parse(&["vkey", "--program", program]).unwrap();
+        }
+        assert!(parse(&["vkey", "--program", "other"]).is_err());
+        assert!(parse(&["vkey", "--program", "leaf", "--elf", "g.elf"]).is_err());
+        assert!(parse(&["vkey", "--program", "leaf", "--checker", "both"]).is_err());
         parse(&["decode", "committed.bin"]).unwrap();
         assert!(parse(&["statement", "C.lean"]).is_err());
     }

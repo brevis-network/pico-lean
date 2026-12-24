@@ -109,7 +109,6 @@ fn run_bytes(export: Vec<u8>, target: &str) -> Result<(), Error> {
             target,
             axiom_whitelist: vec![],
             public_env_root: tree.root(),
-            verifier_challenge: [0; 32],
         };
         check_export(&req, &export, &w).map(|_| ())
     })
@@ -550,7 +549,6 @@ fn private_inductives_from_lean_pass_the_guest_check() {
             target: "Foo.my_add_comm".into(),
             axiom_whitelist: env.whitelist,
             public_env_root: tree.root(),
-            verifier_challenge: [0; 32],
         };
         std::thread::Builder::new()
             .stack_size(256 << 20)

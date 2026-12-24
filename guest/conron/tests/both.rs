@@ -39,7 +39,6 @@ fn request(target: &str, tree: &PublicEnvTree) -> GuestRequest {
         target: target.into(),
         axiom_whitelist: vec![],
         public_env_root: tree.root(),
-        verifier_challenge: [0; 32],
     }
 }
 
@@ -403,7 +402,6 @@ fn pruned(export: &[u8], target: &str) -> (PublicEnvTree, GuestRequest, Vec<u8>,
         target: target.into(),
         axiom_whitelist: env.whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [0; 32],
     };
     (tree, request, pruned.export, pruned.witness)
 }

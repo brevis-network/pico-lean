@@ -32,12 +32,6 @@ RESULTS=$W/results.txt; : >"$RESULTS"
 PRIVATE_RE='helper|sumList_append|small_fact|_private|Tok\b|evil'
 FAILS=0
 
-# Verifier challenge (nonce committed in PublicStatement).
-NONCE_FLAG=--verifier-challenge; NO_NONCE_FLAG=--no-verifier-challenge
-NONCE=0x$(printf '5a%.0s' {1..32}); NONCE2=0x$(printf 'a5%.0s' {1..32}); ZERO=0x$(printf '00%.0s' {1..32})
-nonce_args() { printf '%s\n%s\n' "$NONCE_FLAG" "${1:-$NONCE}"; }   # usage: mapfile -t a < <(nonce_args X)
-STMT_NONCE=   # set per case to make the expected statement use another nonce
-
 want() { [[ $1 =~ $ONLY ]] && { [[ $TIER == all || $TIER == "$2" ]]; }; }
 
 record() { # id expected observed note
@@ -79,13 +73,12 @@ exec_case() {
   local id=$1 exp=$2 proj=$3 thm=$4 chal=$5; shift 6
   want "$id" fast || return 0
   local d=$W/$id; rm -rf "$d"; mkdir -p "$d"
-  local na sa; mapfile -t na < <(nonce_args); mapfile -t sa < <(nonce_args "${STMT_NONCE:-$NONCE}")
-  (cd "$proj" && "$PL" prove ${CK[@]+"${CK[@]}"} "$@" --theorem "$thm" --challenge "$chal" "${na[@]}" --project "$proj" \
+  (cd "$proj" && "$PL" prove ${CK[@]+"${CK[@]}"} "$@" --theorem "$thm" --challenge "$chal" --project "$proj" \
       --out "$d/out" --execute-only) >"$d/stdout" 2>"$d/stderr"
   local rc=$? obs
   if [[ $rc == 0 && -f $d/out/public/committed.bin ]]; then
     "$PL" decode "$d/out/public/committed.bin" | norm_json >"$d/got.json" 2>>"$d/stderr"
-    (cd "$proj" && "$PL" statement ${CK[@]+"${CK[@]}"} "$chal" --theorem "$thm" "${sa[@]}" --project "$proj") | norm_json >"$d/want.json" 2>>"$d/stderr"
+    (cd "$proj" && "$PL" statement ${CK[@]+"${CK[@]}"} "$chal" --theorem "$thm" --project "$proj") | norm_json >"$d/want.json" 2>>"$d/stderr"
     if [[ -s $d/want.json ]] && cmp -s "$d/got.json" "$d/want.json"; then obs=ACCEPT
     elif [[ -s $d/want.json ]]; then obs=L4
     else obs=COMMIT; fi   # guest accepted and committed; no Challenge statement to compare with (U / arena cases)
@@ -269,8 +262,6 @@ cmp_case C17 ACCEPT    simple_nanoda          comm
 cmp_case C18 ACCEPT    simple_nanoda_compat   comm
 cmp_case C19 "L1|L2"   simple_nanoda_mismatch comm
 cmp_case C20 ACCEPT    theorem_hole_issue     hw
-# ---- verifier challenge (fast): committed nonce differs from the one the verifier expects
-STMT_NONCE=$NONCE2 src V1 L4 "$T1" $A1 Challenge.lean MyProof.lean; STMT_NONCE=
 # ---- EthLib sample: ETH_PROJ = a built copy of examples/ethlib-smart-mov; the negative sources
 # (SmartMov/Neg*.lean, see MATRIX.md "E") are not committed, so a case whose file is missing SKIPs.
 eth() { if [[ -z ${ETH_PROJ:-} ]]; then want "$1" fast && record "$1" "$2" SKIP "ETH_PROJ unset"; return; fi
@@ -285,7 +276,7 @@ eth E5 "L1|H" NegNativeDecide.lean
 if want N22 fast; then
   for v in MLE_REC_EMULATE_DUMP DEBUG_MEMORY_EVENTS LOG_SYSCALLS MLE_RECORD_DIGEST RUST_LOG MY_DUMP_DIR; do
     d=$W/N22-$v; rm -rf "$d"; mkdir -p "$d"
-    (cd "$T1" && env "$v=1" "$PL" prove ${CK[@]+"${CK[@]}"} "$T1/MyProof.lean" --theorem $A1 --challenge Challenge.lean $(nonce_args) \
+    (cd "$T1" && env "$v=1" "$PL" prove ${CK[@]+"${CK[@]}"} "$T1/MyProof.lean" --theorem $A1 --challenge Challenge.lean \
         --project "$T1" --out "$d/out" --execute-only) >"$d/stdout" 2>"$d/stderr"; rc=$?
     if [[ $rc != 0 ]] && grep -q "$v" "$d/stderr" && [[ ! -e $d/out/public ]]; then obs=REFUSED; else obs=RAN; fi
     record "N22:$v" REFUSED "$obs" "rc=$rc"
@@ -295,7 +286,7 @@ fi
 # ---- a precheck that never returns is stopped at its deadline (N25) ---------------------------------
 if want N25 fast; then
   d=$W/N25; rm -rf "$d"; mkdir -p "$d"; limit=3
-  (cd "$T1" && timeout 300 "$PL" prove ${CK[@]+"${CK[@]}"} "$T1/MyProof.lean" --theorem $A1 --challenge Challenge.lean $(nonce_args) \
+  (cd "$T1" && timeout 300 "$PL" prove ${CK[@]+"${CK[@]}"} "$T1/MyProof.lean" --theorem $A1 --challenge Challenge.lean \
       --project "$T1" --out "$d/out" --execute-only --precheck-timeout $limit --fault precheck-hang:) \
       >"$d/stdout" 2>"$d/stderr"; rc=$?; end=$(date +%s)
   # request.bin is written just before the precheck starts; it exists only if the run got that far
@@ -317,16 +308,14 @@ mem_gate() { # wait until MemAvailable > MIN_AVAIL_GB (default 250) before a COM
   local need=${MIN_AVAIL_GB:-250} a
   while a=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo); [[ $a -le $need ]]; do
     echo "mem gate: MemAvailable ${a} GB <= ${need} GB, waiting" >&2; sleep 60; done; }
-prove_full() { # id project theorem file [nonce-args...] → $W/<id>/out
+prove_full() { # id project theorem file → $W/<id>/out
   local d=$W/$1 p=$2 t=$3 f=$4; shift 4; rm -rf "$d"; mkdir -p "$d"; mem_gate
-  local na; if [[ $# -gt 0 ]]; then na=("$@"); else mapfile -t na < <(nonce_args); fi
-  (cd "$p" && /usr/bin/time -v "$PL" prove ${CK[@]+"${CK[@]}"} "$p/$f" --theorem "$t" --challenge Challenge.lean "${na[@]}" --project "$p" \
+  (cd "$p" && /usr/bin/time -v "$PL" prove ${CK[@]+"${CK[@]}"} "$p/$f" --theorem "$t" --challenge Challenge.lean --project "$p" \
      --out "$d/out" ${PL_PROVE_ARGS:-}) >"$d/stdout" 2>"$d/stderr"; echo $?; }
-verify_case() { # id expected public-dir project challenge theorem vkey [nonce-args...]
-  local id=$1 exp=$2 pub=$3 proj=$4 chal=$5 thm=$6 vk=$7; shift 7
+verify_case() { # id expected public-dir project challenge theorem vkey
+  local id=$1 exp=$2 pub=$3 proj=$4 chal=$5 thm=$6 vk=$7
   local d=$W/$id; mkdir -p "$d"
-  local na; if [[ $# -gt 0 ]]; then na=("$@"); else mapfile -t na < <(nonce_args); fi
-  (cd "$proj" && "$PL" verify ${CK[@]+"${CK[@]}"} "$pub" --challenge "$chal" "${na[@]}" --theorem "$thm" --project "$proj" --vkey "$vk") \
+  (cd "$proj" && "$PL" verify ${CK[@]+"${CK[@]}"} "$pub" --challenge "$chal" --theorem "$thm" --project "$proj" --vkey "$vk") \
      >"$d/vstdout" 2>"$d/vstderr"; local rc=$?
   local obs; case $rc in 0) obs=ACCEPT ;; 3) obs=V3 ;; 4) obs=V4 ;; 5) obs=V5 ;; *) obs=ERR ;; esac
   record "$id" "$exp" "$obs" "rc=$rc $(tail -1 "$d/vstderr" | cut -c1-140)"
@@ -347,12 +336,12 @@ has_packages() { [[ -f $1 ]] && python3 -I -c 'import json,sys; sys.exit(not jso
 # The shipped proofs are the default guest's: they are verified as such, without --checker, whichever guest
 # PL_CHECKER selects for the other cases.
 CK_EP=(${CK[@]+"${CK[@]}"}); CK=()
-while IFS=$'\t' read -r -u 3 ex thm chal _ vc _; do
+while IFS=$'\t' read -r -u 3 ex thm chal _ _; do
   [[ -z $ex || $ex == \#* ]] && continue
   want "EP:$ex" fast || continue
   if has_packages "$EXAMPLES/$ex/lake-manifest.json" && [[ ! -d $EXAMPLES/$ex/.lake/packages ]]; then
     record "EP:$ex" ACCEPT SKIP "lake dependencies not fetched (run \`lake exe cache get\` in examples/$ex)"; continue; fi
-  verify_case "EP:$ex" ACCEPT "$EXAMPLES/$ex/proof/public" "$EXAMPLES/$ex" "$chal" "$thm" "$README_VK" "$NONCE_FLAG" "$vc"
+  verify_case "EP:$ex" ACCEPT "$EXAMPLES/$ex/proof/public" "$EXAMPLES/$ex" "$chal" "$thm" "$README_VK"
 done 3<"$EXAMPLES/proofs.tsv"
 CK=(${CK_EP[@]+"${CK_EP[@]}"})
 
@@ -393,7 +382,7 @@ if [[ $TIER == slow || $TIER == all ]] && [[ P1 =~ $ONLY || N1 =~ $ONLY || . == 
   grep -q "this build's \`--checker ${PL_CHECKER:-nanoda}\` guest" "$W/N26a/vstderr" && obs=named || obs=unnamed
   record N26a:names named "$obs"
   mkdir -p "$W/N26b"
-  (cd "$T1" && "$PL" verify "${CK[@]}" "$P" --challenge Challenge.lean $(nonce_args) --theorem $A1 --project "$T1" --vkey "$VK") \
+  (cd "$T1" && "$PL" verify "${CK[@]}" "$P" --challenge Challenge.lean --theorem $A1 --project "$T1" --vkey "$VK") \
      >"$W/N26b/vstdout" 2>"$W/N26b/vstderr"; rc=$?
   if [[ $rc == 1 ]] && grep -q -- '--vkey and --checker disagree' "$W/N26b/vstderr"; then obs=ARGS; else obs="rc=$rc"; fi
   record N26b ARGS "$obs" "$(tail -1 "$W/N26b/vstderr" | cut -c1-140)"
@@ -408,14 +397,6 @@ if [[ $TIER == slow || $TIER == all ]] && [[ P1 =~ $ONLY || N1 =~ $ONLY || . == 
   verify_case N21a V5 "$P" "$T2" Challenge.lean $A2 "$VK"
   verify_case N21b V5 "$P" "$T1" ChallengeAlt.lean $A1 "$VK"
   verify_case N21c "V5|ERR" "$P" "$T1" Challenge.lean Foo.my_add_comm_wrong "$VK"   # wrong --theorem
-  # V2/V3: verifier challenge
-  verify_case V2 V5 "$P" "$T1" Challenge.lean $A1 "$VK" "$NONCE_FLAG" "$NONCE2"
-  rc=$(prove_full S-V3 "$T1" $A1 MyProof.lean "$NO_NONCE_FLAG"); record S-V3prove 0 "$rc"
-  grep -qiE 'replay' "$W/S-V3/stderr" "$W/S-V3/stdout" && obs=warned || obs=silent; record V3:warning warned "$obs"
-  "$PL" decode "$W/S-V3/out/public/committed.bin" | grep -qE '"?verifier_challenge"?[^0-9a-f]*(0x)?(00){32}|\[(0, ){31}0\]' && obs=zero || obs=nonzero
-  record V3:committed zero "$obs"
-  verify_case V3:zero ACCEPT "$W/S-V3/out/public" "$T1" Challenge.lean $A1 "$VK" "$NONCE_FLAG" "$ZERO"
-  verify_case V3:nonce V5 "$W/S-V3/out/public" "$T1" Challenge.lean $A1 "$VK" "$NONCE_FLAG" "$NONCE"
   # P4 salt: a second proof of T1
   rc=$(prove_full S-P4 "$T1" $A1 MyProof.lean); record S-P4prove 0 "$rc"
   cmp -s "$P/committed.bin" "$W/S-P4/out/public/committed.bin" && obs=same || obs=differ; record P4:committed same "$obs"
@@ -426,7 +407,7 @@ if [[ $TIER == slow || $TIER == all ]] && [[ P1 =~ $ONLY || N1 =~ $ONLY || . == 
   verify_case N17b "V4|V5" "$W/N17b" "$T1" Challenge.lean $A1 "$VK"
   # N24: a failed check yields no verifiable proof (full prove, precheck skipped)
   d=$W/N24; rm -rf "$d"; mkdir -p "$d"; mem_gate
-  (cd "$T1" && "$PL" prove ${CK[@]+"${CK[@]}"} "$T1/NegSorryHelper.lean" --theorem $A1 --challenge Challenge.lean $(nonce_args) --project "$T1" \
+  (cd "$T1" && "$PL" prove ${CK[@]+"${CK[@]}"} "$T1/NegSorryHelper.lean" --theorem $A1 --challenge Challenge.lean --project "$T1" \
      --out "$d/out" --skip-precheck ${PL_PROVE_ARGS:-}) >"$d/stdout" 2>"$d/stderr"; rc=$?
   [[ $rc != 0 && ! -e $d/out/public/proof.bin ]] && obs=NOPROOF || obs=PROOF
   record N24 NOPROOF "$obs" "rc=$rc"

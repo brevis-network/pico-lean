@@ -431,7 +431,6 @@ pub fn expectation(
     project: Option<&Path>,
     target: &str,
     env_args: &EnvArgs,
-    verifier_challenge: [u8; 32],
     checker: Checker,
 ) -> Result<Expectation> {
     let project = lean::find_project(challenge, project)?;
@@ -449,12 +448,7 @@ pub fn expectation(
     // Kept only when the build failed, for the path the error names.
     std::fs::remove_file(&log).ok();
     let env = public_env(&project, &tc, challenge, env_args)?;
-    let statement = checker.stamp(expected_statement(
-        &challenge_export,
-        target,
-        &env,
-        verifier_challenge,
-    )?);
+    let statement = checker.stamp(expected_statement(&challenge_export, target, &env)?);
     Ok(Expectation {
         challenge_export,
         statement,
@@ -482,7 +476,6 @@ pub fn expected_statement(
     challenge_export: &[u8],
     target: &str,
     env: &PublicEnv,
-    verifier_challenge: [u8; 32],
 ) -> Result<PublicStatement> {
     let format = stmt::export_format_version(challenge_export)?;
     ensure!(
@@ -500,14 +493,8 @@ pub fn expected_statement(
         bad.len(),
         bad.first().map(String::as_str).unwrap_or_default()
     );
-    PublicStatement::expected(
-        challenge_export,
-        target,
-        env.root,
-        &env.axiom_whitelist,
-        verifier_challenge,
-    )
-    .map_err(|e| anyhow::anyhow!("challenge: {e}"))
+    PublicStatement::expected(challenge_export, target, env.root, &env.axiom_whitelist)
+        .map_err(|e| anyhow::anyhow!("challenge: {e}"))
 }
 
 /// Appends `.ext` to a module path. `with_extension` would replace the last dot-separated part of

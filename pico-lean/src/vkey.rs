@@ -30,6 +30,84 @@ pub fn vkey_of_elf(elf: &[u8]) -> Result<String> {
     Ok(vm_vk.vm_vk().digest_hex())
 }
 
+/// One of the three guest programs this binary embeds (`pico-lean/build.rs`). Each has its own
+/// program id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Program {
+    /// The guest that checks a whole proof in one run.
+    Single,
+    /// The leaf of a proof made in several parts: it checks one segment.
+    Leaf,
+    /// The aggregator of a proof made in several parts: it claims every leaf and commits the
+    /// statement. Its id is the one a verifier of such a proof pins.
+    Agg,
+}
+
+impl Program {
+    /// The file of `guest/elf/` this program is built into.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Program::Single => "pico-lean-guest.elf",
+            Program::Leaf => "pico-lean-leaf.elf",
+            Program::Agg => "pico-lean-agg.elf",
+        }
+    }
+
+    /// The ELF embedded at build time (`pico-lean/build.rs`, one cfg per file).
+    pub fn embedded_elf(self) -> Result<&'static [u8]> {
+        let elf: Option<&'static [u8]> = match self {
+            Program::Single => {
+                #[cfg(pico_lean_embedded_elf)]
+                {
+                    Some(include_bytes!(env!("PICO_LEAN_GUEST_ELF")))
+                }
+                #[cfg(not(pico_lean_embedded_elf))]
+                {
+                    None
+                }
+            }
+            Program::Leaf => {
+                #[cfg(pico_lean_embedded_elf_leaf)]
+                {
+                    Some(include_bytes!(env!("PICO_LEAN_LEAF_ELF")))
+                }
+                #[cfg(not(pico_lean_embedded_elf_leaf))]
+                {
+                    None
+                }
+            }
+            Program::Agg => {
+                #[cfg(pico_lean_embedded_elf_agg)]
+                {
+                    Some(include_bytes!(env!("PICO_LEAN_AGG_ELF")))
+                }
+                #[cfg(not(pico_lean_embedded_elf_agg))]
+                {
+                    None
+                }
+            }
+        };
+        elf.ok_or_else(|| {
+            anyhow::anyhow!(
+                "this pico-lean was built without the guest ELF guest/elf/{}; pass --elf",
+                self.file_name()
+            )
+        })
+    }
+}
+
+/// The leaf's program id as the aggregator's source holds it, word for word: the file the
+/// aggregator compiles. The aggregator claims leaf proofs under this id and no other.
+#[cfg(all(
+    test,
+    pico_lean_embedded_elf,
+    pico_lean_embedded_elf_leaf,
+    pico_lean_embedded_elf_agg
+))]
+mod agg_source {
+    include!("../../guest/agg/src/leaf_id.rs");
+}
+
 /// The same id in the wrap circuit's / on-chain `vkey_hash` spelling (`ProgramId::vkey_hash`):
 /// the 8 words packed base 2^31, first word most significant, as 32 big-endian bytes.
 pub fn vkey_hash_bn254(vkey: &str) -> Result<String> {
@@ -68,7 +146,6 @@ pub fn statement_json(s: &PublicStatement, vkey: Option<&str>) -> serde_json::Va
         "statement_digest": stmt::hex32(&s.statement_digest),
         "public_env_root": stmt::hex32(&s.public_env_root),
         "axiom_whitelist_digest": stmt::hex32(&s.axiom_whitelist_digest),
-        "verifier_challenge": stmt::hex32(&s.verifier_challenge),
         "committed_hex": hex::encode(s.encode()),
     });
     if let Some(k) = vkey {
@@ -91,7 +168,6 @@ pub fn segment_statement_json(s: &stmt::SegmentStatement) -> serde_json::Value {
         "statement_digest": stmt::hex32(&s.statement_digest),
         "public_env_root": stmt::hex32(&s.public_env_root),
         "axiom_whitelist_digest": stmt::hex32(&s.axiom_whitelist_digest),
-        "verifier_challenge": stmt::hex32(&s.verifier_challenge),
         "chain_commitment": stmt::hex32(&s.chain_commitment),
         "priv_root_in": stmt::hex32(&s.priv_root_in),
         "priv_root_out": stmt::hex32(&s.priv_root_out),
@@ -102,6 +178,37 @@ pub fn segment_statement_json(s: &stmt::SegmentStatement) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statement_json_has_the_fields_of_the_statement() {
+        let s = PublicStatement {
+            format_version: stmt::FORMAT_VERSION,
+            checker_id: [1; 32],
+            lean_export_format: "3.1.0".into(),
+            target: "Foo.t".into(),
+            statement_digest: [2; 32],
+            public_env_root: [3; 32],
+            axiom_whitelist_digest: [4; 32],
+        };
+        let v = statement_json(&s, None);
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "axiom_whitelist_digest",
+                "checker_id",
+                "committed_hex",
+                "format_version",
+                "lean_export_format",
+                "public_env_root",
+                "statement_digest",
+                "target",
+            ]
+        );
+        assert_eq!(v["committed_hex"], hex::encode(s.encode()));
+        assert_eq!(v["format_version"], 1);
+    }
 
     #[test]
     fn vkey_spellings() {
@@ -147,6 +254,53 @@ mod tests {
         assert_eq!(
             super::vkey_hash_bn254(&v).unwrap(),
             format!("0x{}", hex::encode(want))
+        );
+    }
+
+    /// The eight words of a printed id.
+    #[cfg(all(
+        pico_lean_embedded_elf,
+        pico_lean_embedded_elf_leaf,
+        pico_lean_embedded_elf_agg
+    ))]
+    fn words(vkey: &str) -> [u32; 8] {
+        let bytes = hex::decode(&vkey[2..]).unwrap();
+        std::array::from_fn(|i| u32::from_be_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+    }
+
+    /// The aggregator claims leaves under the id its source holds, and the leaf this binary
+    /// proves with is the embedded leaf ELF: the two must be one program, or no proof made in
+    /// several parts closes. `guest/build-elfs.sh` writes the constant from the leaf ELF.
+    #[test]
+    #[cfg(all(
+        pico_lean_embedded_elf,
+        pico_lean_embedded_elf_leaf,
+        pico_lean_embedded_elf_agg
+    ))]
+    fn the_aggregator_source_holds_the_id_of_the_embedded_leaf() {
+        let leaf = vkey_of_elf(Program::Leaf.embedded_elf().unwrap()).unwrap();
+        assert_eq!(
+            agg_source::LEAF_ID,
+            words(&leaf),
+            "guest/agg/src/leaf_id.rs is not the embedded leaf ELF's id {leaf}: run \
+             guest/build-elfs.sh"
+        );
+    }
+
+    #[test]
+    #[cfg(all(
+        pico_lean_embedded_elf,
+        pico_lean_embedded_elf_leaf,
+        pico_lean_embedded_elf_agg
+    ))]
+    fn the_three_embedded_programs_have_three_ids() {
+        let ids: Vec<String> = [Program::Single, Program::Leaf, Program::Agg]
+            .iter()
+            .map(|p| vkey_of_elf(p.embedded_elf().unwrap()).unwrap())
+            .collect();
+        assert!(
+            ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2],
+            "{ids:?}"
         );
     }
 }

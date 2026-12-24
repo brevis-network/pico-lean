@@ -19,3 +19,5 @@ pub mod tc;
 mod tests;
 pub mod unique_hasher;
 pub mod util;
+#[cfg(feature = "lookups")]
+pub mod lookup;

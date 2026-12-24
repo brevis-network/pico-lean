@@ -1,12 +1,17 @@
-//! Native tests on the T1/T2 exports. Set `PICO_LEAN_EXPORTS` to the directory holding
-//! `T1-solution.ndjson` etc. (`tests/scripts/gen_exports.sh` writes them); tests that need them
-//! skip when it is unset.
+//! Native tests on the T1/T2 exports. The tests that need them are ignored by default: set
+//! `PICO_LEAN_EXPORTS` to the directory holding `T1-solution.ndjson` etc.
+//! (`tests/scripts/gen_exports.sh` writes them) and run the tests with `-- --include-ignored`.
+//! Run without the directory, they fail.
 
 use super::*;
 use crate::{
     canon::{encode_export, name_key_of_str, parse_export, parse_export_binary, Analysis, Kind},
     merkle::{verify_non_membership, EnvLeaf, PublicEnvTree},
 };
+
+/// What a test that needs the exports says when it is run without them.
+const NEEDS_EXPORTS: &str =
+    "set PICO_LEAN_EXPORTS to the directory tests/scripts/gen_exports.sh wrote";
 
 fn exports_dir() -> Option<std::path::PathBuf> {
     let p = std::path::PathBuf::from(std::env::var_os("PICO_LEAN_EXPORTS")?);
@@ -87,7 +92,6 @@ fn request(f: &Fixture) -> GuestRequest {
         target: f.target.into(),
         axiom_whitelist: f.w.clone(),
         public_env_root: f.tree.root(),
-        verifier_challenge: [7; 32],
     }
 }
 
@@ -98,9 +102,10 @@ fn run(f: &Fixture, export: Vec<u8>) -> Result<PublicStatement, Error> {
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn statement_digest_matches_between_challenge_and_solution() {
     for t in ["T1", "T2"] {
-        let Some(f) = fixture(t) else { return };
+        let f = fixture(t).expect(NEEDS_EXPORTS);
         let sol = statement_digest(&load(&format!("{t}-solution")).unwrap(), f.target).unwrap();
         let chal = statement_digest(&f.challenge, f.target).unwrap();
         let wrong = statement_digest(&load(&format!("{t}-wrongstmt")).unwrap(), f.target).unwrap();
@@ -115,30 +120,31 @@ fn statement_digest_matches_between_challenge_and_solution() {
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn solutions_check_and_commit_the_expected_bytes() {
     for t in ["T1", "T2"] {
-        let Some(f) = fixture(t) else { return };
+        let f = fixture(t).expect(NEEDS_EXPORTS);
         let got = run(&f, load(&format!("{t}-solution")).unwrap()).unwrap();
-        let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32])
-            .unwrap();
+        let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w).unwrap();
         assert_eq!(got.encode(), want.encode(), "{t}");
         assert_eq!(PublicStatement::decode(&got.encode()).unwrap(), got);
     }
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn wrong_statement_checks_but_commits_other_bytes() {
-    let Some(f) = fixture("T1") else { return };
+    let f = fixture("T1").expect(NEEDS_EXPORTS);
     let got = run(&f, load("T1-wrongstmt").unwrap()).unwrap();
-    let want =
-        PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w, [7; 32]).unwrap();
+    let want = PublicStatement::expected(&f.challenge, f.target, f.tree.root(), &f.w).unwrap();
     assert_ne!(got.encode(), want.encode());
 }
 
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn negative_variants_are_rejected() {
     for t in ["T1", "T2"] {
-        let Some(f) = fixture(t) else { return };
+        let f = fixture(t).expect(NEEDS_EXPORTS);
         for v in ["sorryhelper", "axiom", "nativedecide"] {
             let r = run(&f, load(&format!("{t}-{v}")).unwrap());
             assert!(
@@ -152,8 +158,9 @@ fn negative_variants_are_rejected() {
 /// A public unit whose proof uses a non-whitelisted axiom cannot be loaded. Quot.sound is
 /// left out of the whitelist, so units depending on it get axioms_ok = false.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn unclean_public_unit_is_not_loadable() {
-    let Some(mut f) = fixture("T1") else { return };
+    let mut f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     let w = axiom_whitelist_from(&solution, &["propext"]).unwrap();
     f.tree = tree_from(&solution, &w, &[]);
@@ -163,8 +170,9 @@ fn unclean_public_unit_is_not_loadable() {
 
 /// The target may not be taken from the public environment.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn public_target_is_rejected() {
-    let Some(f) = fixture("T1") else { return };
+    let f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     let ef = parse_export(&solution).unwrap();
     let a = Analysis::new(&ef).unwrap();
@@ -183,7 +191,6 @@ fn public_target_is_rejected() {
         target: f.target.into(),
         axiom_whitelist: f.w.clone(),
         public_env_root: tree.root(),
-        verifier_challenge: [7; 32],
     };
     let r = big_stack(move || check_export(&req, &solution, &w));
     assert!(matches!(r, Err(Error::Policy(_))), "{r:?}");
@@ -191,8 +198,9 @@ fn public_target_is_rejected() {
 
 /// A kernel-special name (Nat.gcd's whole Nat block here: `Nat`) may not be private.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn private_kernel_name_is_rejected() {
-    let Some(mut f) = fixture("T1") else { return };
+    let mut f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     f.tree = tree_from(&solution, &f.w, &["Nat"]);
     let r = run(&f, solution);
@@ -201,8 +209,9 @@ fn private_kernel_name_is_rejected() {
 
 /// Claiming a private unit public, a partly public block, or dropping entries fails.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn witness_tampering_is_rejected() {
-    let Some(f) = fixture("T1") else { return };
+    let f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     let good = build_witness(&f.tree, &solution).unwrap();
     let req = request(&f);
@@ -285,12 +294,56 @@ fn public_statement_round_trips_and_rejects_trailing_bytes() {
         statement_digest: [1; 32],
         public_env_root: [2; 32],
         axiom_whitelist_digest: [3; 32],
-        verifier_challenge: [4; 32],
     };
     let mut b = s.encode();
     assert_eq!(PublicStatement::decode(&b).unwrap(), s);
     b.push(0);
     assert!(PublicStatement::decode(&b).is_err());
+}
+
+/// The request lost its last field, the verifier challenge, and nothing else: the new encoding
+/// is the old one without its last 32 bytes, and the decoder refuses the old one.
+#[test]
+fn request_layout_is_the_old_one_without_the_challenge() {
+    #[derive(serde::Serialize)]
+    struct OldRequest {
+        target: String,
+        axiom_whitelist: Vec<AxiomSpec>,
+        public_env_root: Digest32,
+        verifier_challenge: Digest32,
+    }
+    let req = GuestRequest {
+        target: "Foo.bar".into(),
+        axiom_whitelist: vec![AxiomSpec {
+            name: "propext".into(),
+            digest: [3; 32],
+        }],
+        public_env_root: [9; 32],
+    };
+    let old = bincode::serialize(&OldRequest {
+        target: req.target.clone(),
+        axiom_whitelist: req.axiom_whitelist.clone(),
+        public_env_root: req.public_env_root,
+        verifier_challenge: [8; 32],
+    })
+    .unwrap();
+    let new = bincode::serialize(&req).unwrap();
+    assert_eq!(old.len(), new.len() + 32);
+    assert_eq!(old[..new.len()], new[..]);
+    assert_eq!(old[new.len()..], [8; 32]);
+    assert_eq!(decode_request(&new).unwrap(), req);
+    assert!(matches!(decode_request(&old), Err(Error::Decode(_))));
+
+    // The layout itself: lengths and counts as u64, digests as raw bytes.
+    let mut want = Vec::new();
+    want.extend_from_slice(&7u64.to_le_bytes());
+    want.extend_from_slice(b"Foo.bar");
+    want.extend_from_slice(&1u64.to_le_bytes());
+    want.extend_from_slice(&7u64.to_le_bytes());
+    want.extend_from_slice(b"propext");
+    want.extend_from_slice(&[3; 32]);
+    want.extend_from_slice(&[9; 32]);
+    assert_eq!(new, want);
 }
 
 #[test]
@@ -299,7 +352,6 @@ fn guest_input_round_trips() {
         target: "A.b".into(),
         axiom_whitelist: vec![],
         public_env_root: [9; 32],
-        verifier_challenge: [8; 32],
     };
     let w = PublicWitness::default();
     let els = guest_input_elements(&[7; 32], &req, META, &w).unwrap();
@@ -320,7 +372,6 @@ fn a_request_with_trailing_bytes_is_refused() {
             digest: [3; 32],
         }],
         public_env_root: [9; 32],
-        verifier_challenge: [8; 32],
     };
     let b = bincode::serialize(&req).unwrap();
     assert_eq!(decode_request(&b).unwrap(), req);
@@ -543,9 +594,13 @@ fn binary_decoder_refuses_malformed_input() {
 #[test]
 #[ignore]
 fn stack_probe() {
-    let size: usize = std::env::var("PROBE_STACK").unwrap().parse().unwrap();
+    // A probe for a person to run, not a test: nothing to do unless it is asked for.
+    let Ok(size) = std::env::var("PROBE_STACK") else {
+        return;
+    };
+    let size: usize = size.parse().unwrap();
     for t in ["T1", "T2"] {
-        let Some(f) = fixture(t) else { return };
+        let f = fixture(t).expect(NEEDS_EXPORTS);
         let export = load(&format!("{t}-solution")).unwrap();
         let w = build_witness(&f.tree, &export).unwrap();
         let req = request(&f);
@@ -579,7 +634,6 @@ fn unsafe_marker_is_rejected() {
         target: "A.b".into(),
         axiom_whitelist: vec![],
         public_env_root: [0; 32],
-        verifier_challenge: [0; 32],
     };
     let export = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
 {"def":{"name":1,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"unsafe"}}
@@ -678,8 +732,18 @@ fn empty_non_membership_is_bound_to_the_root() {
         &name_key_of_str("b"),
         &forged
     ));
-    // The same forgery through the whole check: a witness claiming an empty tree.
-    let Some(f) = fixture("T1") else { return };
+}
+
+/// The same forgery through the whole check: a witness claiming an empty tree.
+#[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
+fn an_empty_tree_claimed_by_the_witness_is_refused_by_the_check() {
+    use crate::merkle::NonMembershipProof;
+    let forged = NonMembershipProof {
+        left: None,
+        right: None,
+    };
+    let f = fixture("T1").expect(NEEDS_EXPORTS);
     let solution = load("T1-solution").unwrap();
     let ef = parse_export(&solution).unwrap();
     let a = Analysis::new(&ef).unwrap();
@@ -730,9 +794,10 @@ fn name_keys_follow_lean_escapes() {
 
 /// Every printed name reads back to its own key.
 #[test]
+#[ignore = "needs PICO_LEAN_EXPORTS"]
 fn display_names_read_back_to_their_keys() {
     for t in ["T1-solution", "T2-solution"] {
-        let Some(e) = load(t) else { return };
+        let e = load(t).expect(NEEDS_EXPORTS);
         let ef = parse_export(&e).unwrap();
         let a = Analysis::new(&ef).unwrap();
         for (n, k) in a.names.iter().zip(&a.keys) {
@@ -796,7 +861,7 @@ fn expected_refuses_sorry_ax_by_key() {
         name: "notSorry".into(),
         digest: a.decl_digests[i],
     }];
-    let r = PublicStatement::expected(e, "t", [0; 32], &w, [0; 32]);
+    let r = PublicStatement::expected(e, "t", [0; 32], &w);
     assert!(
         matches!(&r, Err(Error::Policy(m)) if m.contains("sorryAx")),
         "{r:?}"
@@ -952,7 +1017,6 @@ fn deep_expressions_check_on_1mib_stack() {
         target: "target".into(),
         axiom_whitelist: whitelist,
         public_env_root: pub_tree.root(),
-        verifier_challenge: [0x42; 32],
     };
 
     // Execute full guest streaming check (`parse_export_binary` -> drop -> `check_parsed_export_raw_witness`)
@@ -968,7 +1032,7 @@ fn deep_expressions_check_on_1mib_stack() {
         .unwrap()
         .join()
         .unwrap();
-    assert_eq!(stmt.verifier_challenge, [0x42; 32]);
+    assert_eq!(stmt.target, "target");
 }
 
 /// Zero-copy raw-witness verification must match `decode_witness` + `check_export_binary` on valid
@@ -1013,7 +1077,6 @@ fn streaming_raw_witness_matches_decoded_witness_checks() {
         target: "t".into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [0x99; 32],
     };
 
     // Valid run commits identical PublicStatement bytes.
@@ -1150,7 +1213,6 @@ fn segmented_private_env_chaining_end_to_end_and_security() {
         target: "target".into(),
         axiom_whitelist: whitelist,
         public_env_root: tree.root(),
-        verifier_challenge: [0xAB; 32],
     };
 
     // Baseline single-segment execution for exact statement comparison.
@@ -1367,7 +1429,6 @@ fn segmented_private_inductive_after_private_def() {
         target: "target".into(),
         axiom_whitelist: vec![],
         public_env_root: tree.root(),
-        verifier_challenge: [0x5A; 32],
     };
 
     // Baseline single-segment execution + profiled per-unit costs.

@@ -11,10 +11,10 @@ A prover wants to convince a verifier that a Lean 4 theorem, whose statement the
 proof, without handing over the proof. The prover runs a Lean kernel checker
 ([nanoda_lib](https://github.com/ammkrn/nanoda_lib)) on the proof inside a Pico RISC-V guest
 program. The guest succeeds only if the proof checks, and then commits a short `PublicStatement`
-(theorem name, digest of its statement, root of the public environment, axiom whitelist, the
-verifier's challenge). Pico turns that run into a succinct proof. The verifier checks the proof,
-recomputes the `PublicStatement` it expects from **its own** copy of the challenge, and accepts only
-if the committed bytes are exactly those.
+(theorem name, digest of its statement, root of the public environment, axiom whitelist). Pico
+turns that run into a succinct proof. The verifier checks the proof, recomputes the
+`PublicStatement` it expects from **its own** copy of the challenge, and accepts only if the
+committed bytes are exactly those.
 
 There are two guest programs. The default one is described first. The second
 (`--checker both`) also runs [con-ron](https://github.com/leanprover/con-ron) and commits only if
@@ -39,7 +39,7 @@ flowchart LR
     V2["own Challenge.lean export<br/>+ own public env root<br/>→ PublicStatement::expected"] --> V3["committed bytes ==<br/>expected.encode() ?"]
   end
   P6 -- "public/: proof + committed.bin" --> V1
-  C(["agreed: Challenge.lean, theorem name,<br/>--public-module list, verifier challenge,<br/>guest program id"]) -.-> Prover
+  C(["agreed: Challenge.lean, theorem name,<br/>--public-module list,<br/>guest program id"]) -.-> Prover
   C -.-> Verifier
 ```
 
@@ -55,20 +55,21 @@ prover.
 | `pico-lean/` | The host CLI. Builds and exports Lean, prepares guest input, runs the precheck, drives the Pico prover, and verifies. Links Pico's prover (`sdk/prover`), verifier and VM by git revision (`pico-lean/Cargo.toml`). |
 | `guest/statement/` | `pico-lean-statement`: the code **shared by the guest and the host**. Export parsing (through nanoda), canonical digests, the public-environment Merkle tree, the checking procedure `check_export`, guest I/O types and the `PublicStatement` encoding. |
 | `guest/src/main.rs` | The guest program: about 20 lines that read the input, call `check_export`, and commit or panic. |
+| `guest/leaf/`, `guest/agg/` | The two programs of a proof made in several parts, each as thin: the leaf checks one segment of the private declarations (`check_leaf`) and commits a leaf record; the aggregator walks the leaves' lists (`aggregate`), claims every leaf's record and commits the statement. |
 | `guest/vendor/nanoda_lib/` | Vendored nanoda_lib at `7aa17cf`, with the one patch in [`guest/vendor/PATCHES.md`](guest/vendor/PATCHES.md). |
-| `guest/elf/pico-lean-guest.elf` | The prebuilt guest; `pico-lean/build.rs` embeds it into the CLI. |
+| `guest/elf/` | The four prebuilt guests (`pico-lean-guest.elf`, `pico-lean-guest-both.elf`, `pico-lean-leaf.elf`, `pico-lean-agg.elf`); `pico-lean/build.rs` embeds them into the CLI. `guest/build-elfs.sh` builds them. |
 | `guest/both/` | The second guest program, a member of the guest workspace: the same 20 lines, calling `check_export_binary_both`. |
 | `guest/conron/` | `pico-lean-conron`: con-ron driven the tool's way (`driver.rs`), a reader of the binary export for it (`frontend.rs`), and the check of the second guest. Shared by that guest and the host. |
 | `con-ron-core` (not in the tree) | A git dependency of `guest/conron`, pinned to commit `204009c` of [con-ron](https://github.com/leanprover/con-ron) and used unmodified. |
-| `guest/elf/pico-lean-guest-both.elf` | The prebuilt second guest, embedded into the CLI as well. |
+| `guest/elf-tests/` | Tests of the single-run, leaf and aggregator ELFs: their ids, how they halt, and runs in Pico's emulator against the native checks. |
 | `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. Those listed in `proofs.tsv` also ship a proof in `proof/public/`, made by `regen-proofs.sh`. |
 | `env-roots/` | The recorded public-environment roots of the examples (`roots.json`) and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
 | `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 test, Lean fixtures and export generators. |
 | `bench/` | Phase-by-phase measurement of one sample ([`bench/README.md`](bench/README.md)). |
 
-This repository is one Cargo workspace (`pico-lean`, `guest/statement` and `guest/conron`); the
-guests are a separate workspace (`guest`, with `guest/both` as a member), each built with
-`cargo pico build` from its own directory.
+This repository is one Cargo workspace (`pico-lean`, `guest/statement`, `guest/conron` and
+`guest/elf-tests`); the guests are a workspace of their own, `guest/` (with `guest/both`,
+`guest/leaf` and `guest/agg` as members), built with `cargo pico build` by `guest/build-elfs.sh`.
 
 ### CLI subcommands (`pico-lean/src/main.rs`)
 
@@ -118,12 +119,107 @@ expected statement.
    running at `--precheck-timeout` (default 30 minutes) is killed and `prove` fails. It must
    produce exactly the expected statement. Its output is a cycle and chunk estimate (from the bytes the
    check allocates and the size of the binary export). It is only a
-   time saver: the prover controls it, so nothing relies on it.
+   time saver: the prover controls it, so nothing relies on it. When the check refuses the proof,
+   `prove` asks once more whether the same check accepts it with checked theorems left as
+   theorems (`passes_without_sealing`, host builds only) and, if so, prints the statement crate's
+   advice; the declaration whose check was running goes to `private/refused-declaration.log`.
+   The profile run, the precheck and the leaf checks call the statement crate's functions, so
+   they seal a checked theorem exactly when the guests do: never in the single run, and in a
+   leaf by a constant of that crate (`LEAF_SEALS_CHECKED_THEOREMS`), part of the split
+   checker's identity; the host has no copy of it.
 7. **Prove** with a fresh 32-byte salt from the OS RNG, in Pico whitelist mode
    (`Prover::builder(..).shipped_whitelist()`). Default: `prove_to(.., Phase::Compress)`, then a
    self-check with `pico_verifier::verify_compress`. With `--groth16`: `prove_evm`, then gnark
    (`groth16::Plan::prove`) and a self-check of the proof file. Either way the committed bytes
    must equal the expected statement before anything is written to `public/`.
+
+**In several parts** (`--split`, `split::run`). When one run of the guest does not fit (the
+precheck ends over the guest's heap, or the estimate of the run's global rows reaches past the
+limit of one proof), step 6's precheck is replaced by these, all native and all untrusted:
+
+- *Profile* (`profile.rs`). The unsplit check once more in a child, without a heap limit and on
+  a deep stack. Through the observer the statement crate gives host builds
+  (`check_export_binary_observed`) it reads the allocator model's counters around the check of
+  every private declaration: bytes requested and in how many requests, live bytes and their
+  peak, the model's bump pointer, the stack depth. The observer is told an index only, so the
+  run requests what the guest requests. The same run records, per check, which declarations
+  the checker looked up in its environment: a recorder in the vendored nanoda
+  (`guest/vendor/nanoda_lib/src/lookup.rs`) that exists in host builds only (the feature
+  `lookups`, which the statement crate's `host` feature turns on and a build for the guest's
+  target refuses), is told the index of a declaration the environment has just found, and is
+  read by nothing in the checker.
+- *Table* (`table.rs`). Per unit of the guest export: what the profile measured, the units it
+  refers to (from `Analysis`), the units its checks looked up, and what it adds to an export.
+  The export's names, levels and expressions are one graph, so a term shared by several
+  declarations counts once per leaf. A record's size is kept without its references to other
+  records: a reference is an index, written in as many bytes as it needs, and a leaf's tables
+  are numbered afresh, so the same reference is shorter in a leaf than in the whole export.
+- *Cut* (`cutter.rs`, pure). Walk the private units in checked order with a current leaf; a unit
+  joins it while the high end of the leaf's estimated global rows stays within Pico's limit
+  less a margin (`ROW_MARGIN_PERCENT`), its estimated heap within the heap budget, and its
+  predicted cycles within `--split-cycles` when that is set. The estimate counts the leaf's
+  own units whole and the interface of every public and assumed unit it is given. Cycles are
+  predicted from the bytes of the leaf's export and from the bytes and requests its checks
+  made of the allocator in the profile run (`CostModel`), and the rows from the cycles
+  (`rows.rs`). A unit over a budget alone gets a leaf of its own; one over the whole heap, or
+  whose rows are over the limit even at the low end of the estimate, is refused.
+- *Leaves* (`leaf.rs`). For each leaf, `pubenv::prune_for_leaf_keeping` writes its export and
+  `LeafWitness`: the leaf's own units whole, and of the other units only those its checks
+  looked up in the profile run, plus, in the leaf that establishes the target, those the
+  target's statement reaches. `check_leaf`, the code the leaf guest runs, is run on exactly
+  the leaf's four input vectors in a child under the heap model. It returns the leaf's
+  173-byte record and the two lists the record commits to. A leaf over the heap or measured
+  over the row limit is cut in two. A leaf whose check is refused ends the run
+  (`split::check`): a checked theorem is an axiom from then on in every leaf, so no other cut
+  would pass. The single run does not seal, so a proof refused only for this reason passes in
+  one run, which the advice says.
+
+  What a leaf is given is the prover's choice of input, as the whole export is. It cannot make
+  a false statement accepted: the guest binds every declaration it is given, and one that is
+  absent is at most a constant the checker never opens. It can change which proofs are
+  accepted, but only for inputs this tool does not write. The tool's leaves agree with a
+  sealed single run because a check that finds in its leaf every declaration it found in that
+  run, and none it did not, performs the same computation; the tests follow every leaf of
+  every cut of the fixtures and examples with the recorder and require the same lookups and
+  the same outcome, declaration by declaration. The leaf's own check on the reduced input is
+  the gate before any proof. Should it refuse, the leaf is run once more with everything its
+  units reach, and the run counts such leaves and warns (`Checked::refused_when_reduced`):
+  none is expected. What could make a guest run differ from the native check of the same
+  bytes is what could make it differ from today's precheck: the stack and heap limits, and
+  the build.
+- *Aggregator* (`split::aggregate`). `aggregate`, the code the aggregator guest runs, walks the
+  leaves' lists. Its claims are compared with the SHA-256 of the records the leaf runs returned,
+  which stands natively for Pico checking each claim against a leaf proof, and its statement
+  with the expected one.
+
+`split::run` ends with the checked split (`Checked`: every leaf's input is rebuilt by
+`LeafInput::build`, the aggregator's input is `Checked::request`). Files, all under
+`private/split/`: `profile.txt`, `plan.json` (the cut, estimates and measurements),
+`agg-request.bin`, `statement.bin` (the statement the aggregator must commit, held to the
+Challenge's when the split was checked), and per leaf a directory `leaf-<first>-<end>/` with
+its four input vectors (`salt.bin`, `request.bin`, `export.bin`, `witness.bin`), `record.bin`,
+`lists.bin` and `precheck.log`.
+
+**The proofs of a split** (`splitprove.rs`). `split::load` reads a stored split back, so the two
+steps also run as commands of their own (`prove-leaf`, `aggregate`).
+
+- *Leaves* (`prove_leaves`, `prove_leaf`). The leaf program, whitelist mode, on the four stored
+  vectors, with Pico's SDK to its complete combine root; the committed bytes must be the record
+  of the native check. The root is kept as `leaf-<first>-<end>/root.v3` (the SDK's v3 envelope).
+  A leaf whose directory holds a root that verifies with its record is not proved again.
+- *Aggregator* (`aggregate`, `prove_aggregator`). The roots are read back from their files.
+  Before anything is proved, the claims the aggregator's function returns natively are held
+  against each root: the leaf program's id (from the embedded leaf ELF), the SHA-256 of the
+  record, completeness, no claim of its own, the shipped whitelist root, and verification under
+  the leaf program's identity. Then the aggregator guest is proved with one deferred node per
+  leaf root at the head of its tree, combined and compressed (`aggtree.rs`, from `pico-vm`'s
+  machines, because the pinned SDK has no entry point for a guest that claims other proofs).
+  The digest of the claims the guest commits must be the one the roots rebuild, before and
+  after proving; the committed bytes must be the native statement; the bundle must name the
+  embedded aggregator; and `pico_verifier::verify_compress` must accept the three files before
+  they are written to `public/`.
+
+`private/split/stages.tsv` records the seconds and the peak resident memory of every stage.
 
 Output that can quote private source never reaches the terminal: the private `lake build` log, the
 export and pruning errors (`prove::private_error`), the precheck child's stderr, the guest's
@@ -169,7 +265,10 @@ binary form, and the `PublicWitness`. `check_export_binary` then:
    and no type of the block may stand inside an index of a type of the block;
 5. requires the target to be a private theorem and computes its statement digest;
 6. turns public theorems into axioms of the same type (their proofs are never used), then
-   type-checks every private declaration with nanoda, in export order.
+   type-checks every private declaration with nanoda, in export order. A checked private
+   theorem stays a theorem, so a later proof may unfold its proof; a leaf of a proof made in
+   several parts seals it instead (`LEAF_SEALS_CHECKED_THEOREMS`, part of the split checker's
+   identity `checker_id_split`; the README lists this among the limits of `--split`).
 
 Any failure panics, so the run exits non-zero and no proof exists. On success the guest commits
 `PublicStatement::encode()`. The salt is read and never committed: it only makes the execution
@@ -302,7 +401,7 @@ Four byte vectors, read in order with `read_vec` (`lib.rs`, `guest_input_element
 | # | Content | Encoding |
 |---|---|---|
 | 1 | salt | 32 random bytes |
-| 2 | `GuestRequest { target, axiom_whitelist, public_env_root, verifier_challenge }` | bincode |
+| 2 | `GuestRequest { target, axiom_whitelist, public_env_root }` | bincode |
 | 3 | the pruned Lean export, format 3.1.0 | nanoda's binary form (`NDBX` `01`): the NDJSON records in order, without keys, decimal numbers or explicit table indices (`parser/binary.rs`) |
 | 4 | `PublicWitness { leaf_count, public: [(key, MembershipProof)], private: [(key, NonMembershipProof)] }` | `PLW\x01`, then little-endian integers, `u32` counts and lengths, raw 32-byte digests; trailing bytes refused (`encode_witness`) |
 
@@ -323,7 +422,6 @@ trailing bytes. Integers are little-endian, strings are a `u32` length followed 
 | `statement_digest` | 32 | digest of the theorem's type and of every unit that type reaches (`Analysis::statement`) |
 | `public_env_root` | 32 | root of the public-environment Merkle tree |
 | `axiom_whitelist_digest` | 32 | digest of the admitted axioms, each by name and declaration digest |
-| `verifier_challenge` | 32 | the verifier's nonce, or zeros with `--no-verifier-challenge` |
 
 ### Segmented private-environment chaining (`SegmentStatement`, `priv_env.rs`)
 
@@ -348,7 +446,7 @@ fresh 32-byte OS-random `chain_salt` (kept in `private/`, committed publicly onl
 - Only the final segment (`is_final = true`) commits the target theorem name and
   `statement_digest`. `pico-lean verify` checks every segment's COMPRESS proof against `bundle.bin`
   (`--vkey`), enforces uniform `(checker_id, public_env_root, axiom_whitelist_digest,
-  verifier_challenge, chain_commitment)`, verifies `priv_root_0 == [0; 32]` and
+  chain_commitment)`, verifies `priv_root_0 == [0; 32]` and
   `seg[i].priv_root_out == seg[i+1].priv_root_in`, and matches the final segment against the
   verifier's expected `PublicStatement`.
 
@@ -390,9 +488,10 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 |---|---|
 | `Challenge.lean` and any project-local module it imports | `MyProof.lean` and the proof terms |
 | theorem name, `--public-module` list, toolchain and dependency revisions | private helper lemmas and definitions |
-| the verifier challenge | the exports in `private/`, the guest input |
-| the guest program id | the salt (never written to disk) |
-| the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | logs, which can quote private source |
+| the guest program id | the exports in `private/`, the guest input |
+| the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | the salt (never written to disk; a leaf's salt is, under `private/split/`) |
+| | logs, which can quote private source |
+| | for a split: the cut, the exact number of private declarations, every leaf's record and lists |
 
 COMPRESS is not zero-knowledge: its public values reveal the chunk count and other size
 information. See the README's "Security and limitations" for what leaks.
@@ -456,10 +555,10 @@ the `Lean` namespace (mostly Lean's own elaborator and compiler) and 1,362 in `E
 | The tree builder: which records enter, and the axiom whitelist behind `axioms_ok` | host-only code of the same crate (`pubenv.rs`, `strip_unsafe` in `canon.rs`, the axiom list in `lib.rs`). A change there can move the root without a new guest program id |
 
 The root does not depend on the rest of `Challenge.lean` (the theorem and its local definitions
-are in the statement digest instead), on `MyProof.lean`, on the verifier challenge or on the
-guest program. Nor does it depend on where the project and its packages sit on disk or on how
-many cores build them. Mathlib's cache and a source build give the same root as long as the cache
-serves what the sources build ([Determinism](#determinism)).
+are in the statement digest instead), on `MyProof.lean` or on the guest program. Nor does it
+depend on where the project and its packages sit on disk or on how many cores build them.
+Mathlib's cache and a source build give the same root as long as the cache serves what the
+sources build ([Determinism](#determinism)).
 
 The root changes without any change to the mathematics when:
 
@@ -584,6 +683,14 @@ recorded one.
 | `pico-lean/src/public.rs` | the public environment and its cache, Challenge export, `expected_statement` |
 | `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lean --deps`, `leanexport` |
 | `pico-lean/src/precheck.rs` | the native precheck child and its estimate |
+| `pico-lean/src/profile.rs` | the profile child: the unsplit check measured per private declaration |
+| `pico-lean/src/table.rs` | the cutter's table from the guest export and a profile |
+| `pico-lean/src/cutter.rs` | cutting the private units into leaves under budgets (pure), the plan as printed |
+| `pico-lean/src/leaf.rs` | a leaf's input, and the native run of its check (child or in-process) |
+| `pico-lean/src/split.rs` | the split check: leaves, re-cuts, the aggregator's walk; `--split` on the command line; a stored split read back |
+| `pico-lean/src/splitprove.rs` | the proofs of a split: a leaf to its root, the checks of stored leaf proofs against the aggregator's claims, the aggregator; `prove-leaf`, `aggregate` |
+| `pico-lean/src/aggtree.rs` | the proof of a guest that claims other proofs, from `pico-vm`'s machines: deferred nodes, combine, compress |
+| `pico-lean/src/rows.rs` | Pico's limit on global rows and an estimate of a run's count |
 | `pico-lean/src/heapsim.rs` | global allocator that models the guest heap in the precheck child |
 | `pico-lean/src/groth16.rs` | gnark backend (binary or Docker), setup-key checks, Groth16 verify |
 | `pico-lean/src/gnark_build.rs` | default `pico-gnark`: from `PATH`, or built once from the linked Pico source and cached |
@@ -596,28 +703,104 @@ recorded one.
 | `pico-lean/src/checker.rs` | `--checker`: which embedded ELF, which native check, which `checker_id` |
 | `guest/statement/src/lib.rs` | constants (`checker_id`, axioms, kernel names), I/O types, `PublicStatement` |
 | `guest/statement/src/canon.rs` | export parsing (binary in the guest, NDJSON on the host), canonical digests, units, statement digest, whitelist digest |
-| `guest/statement/src/checker.rs` | `check_export_binary` (the guest's check), `check_block_staging`, `build_witness` |
+| `guest/statement/src/checker.rs` | `check_export_binary` (the guest's check), `check_leaf` (a leaf's), `check_block_staging`, `build_witness` |
+| `guest/statement/src/split.rs` | the leaf record and witness, the list commitments, `aggregate` (the aggregator's walk) |
 | `guest/statement/src/merkle.rs` | the public-environment tree, membership and non-membership proofs |
-| `guest/statement/src/pubenv.rs` | building the tree from a full export; `prune_for_guest` (host only) |
+| `guest/statement/src/pubenv.rs` | building the tree from a full export; `prune_for_guest`, `prune_for_leaf` (host only) |
 | `guest/vendor/nanoda_lib/src/parser/binary.rs` | the binary export encoder (host) and decoder (guest) |
-| `guest/src/main.rs` | guest entry point |
+| `guest/src/main.rs`, `guest/leaf/src/main.rs`, `guest/agg/src/main.rs` | entry points of the single-run guest, the leaf and the aggregator |
 | `guest/both/src/main.rs` | entry point of the second guest |
+| `guest/agg/src/leaf_id.rs` | the leaf's program id, as the aggregator holds it |
+| `guest/statement/src/split.rs` | a proof in several parts: the leaf record, the lists that tie the leaves, `aggregate` |
 | `guest/conron/src/lib.rs` | `check_export_binary_both`, `checker_id_both` |
 | `guest/conron/src/driver.rs` | con-ron's stages, the jobs of private records, the pin-list argument (`GATED_NAMES`) |
 | `guest/conron/src/frontend.rs` | the binary export decoded into con-ron's records |
 
 ## Changing the guest
 
-The program id is a function of the guest ELF, and the ELF contains `guest/src`, all of
-`guest/statement` the guest links (shared with the host; host-only code sits behind the crate's
-default `host` feature, which the guest build turns off), the vendored nanoda and the pinned `pico-sdk`. It also
-includes the patched `sha2` fork named in `guest/Cargo.toml`. Any change there, even one that only
-moves lines (panic locations are compiled in), can give a new program id that every verifier must
-re-pin: always rebuild and re-check the id. A
-change to what the guest accepts should also bump `GUEST_VERSION` (or `NANODA_PATCH` for a nanoda
-change), which changes `checker_id` and so the committed statement. After rebuilding, copy the ELF
-over `guest/elf/pico-lean-guest.elf` and update the id in the README; see the README's "Do I need to
-install Pico?" for the build and reproducibility notes.
+There are four guest programs, each an ELF in `guest/elf/` with its own program id: the
+single-run guest (`guest/src`), the second guest of `--checker both` (`guest/both`), and the
+leaf (`guest/leaf`) and the aggregator (`guest/agg`) of a proof made in several parts. They are
+the members of the `guest/` workspace, so one profile (with `overflow-checks`) and one patched
+`sha2` build all four.
+
+A program id is a function of the ELF, and an ELF contains its `main`, all of `guest/statement`
+it links (shared with the host; host-only code sits behind the crate's default `host` feature,
+which the guest build turns off), the vendored nanoda, the pinned `pico-sdk` and the patched
+`sha2` fork named in `guest/Cargo.toml`. Any change there, even one that only moves lines (panic
+locations are compiled in), can give new program ids that every verifier must re-pin: always
+rebuild and re-check the ids.
+
+A change to what a guest accepts should also change `checker_id`, and with it the committed
+statement. `checker_id` is the hash of the nanoda commit, `NANODA_PATCH` and `GUEST_VERSION`:
+bump `GUEST_VERSION`, or `NANODA_PATCH` for a nanoda change. The leaf and the aggregator commit
+`checker_id_split` instead: the hash of the same nanoda commit and patch, of `SPLIT_VERSION`
+and of the sealing setting (`LEAF_SEALS_CHECKED_THEOREMS`), so a change to the leaf's check
+bumps `SPLIT_VERSION`. The aggregator commits the statement the single-run guest commits for
+the same theorem, under that identity. The second guest has `checker_id_both`.
+
+Rebuild with `guest/build-elfs.sh` (see the README's "Do I need to install Pico?"). It keeps the
+order the programs need: the leaf; its program id, written into `guest/agg/src/leaf_id.rs`; the
+aggregator, which claims leaf proofs under that id and no other; the single-run guest; the
+second guest. So a change that moves the leaf's id moves the aggregator's as well. Commit the
+ELFs together with `leaf_id.rs`, reinstall `pico-lean`, and update the ids in the README.
+`guest/build-elfs.sh --check` fails if the committed files are not what the source builds to,
+and a test of the CLI (`vkey.rs`) and one of `guest/elf-tests` fail if the constant is not the
+id of the committed leaf ELF.
+
+The script ends, in both modes, with the tests of the ELFs it built:
+
+```sh
+cargo test --release -p pico-lean-elf-tests
+```
+
+They read the single-run, leaf and aggregator ELFs as the prover decodes them and run them in
+Pico's emulator, without a proof, against the native checks: every leaf of every cut of a fixture commits the record of
+the native `check_leaf`; the aggregator commits the statement the single-run guest commits, under
+`checker_id_split`, and the digest of its claims is the fold of the leaf ELF's own runs; inputs the native checks
+refuse end with a non-zero exit code.
+
+### What the aggregator's program id stands for
+
+A verifier of a proof made in several parts pins one program id, the aggregator's, and compares
+the committed statement. Neither it nor the proof system's verifier looks at the leaves. That
+every leaf was checked rests on two properties of the aggregator program, which is why the id
+has to be the id of this program and of no other:
+
+- **The leaf's id is a constant of its source.** A claim names a program and the SHA-256 of
+  what a run of it committed. If the id came from the input, a prover could name a program
+  that commits anything.
+- **It ends through the SDK's halt.** `verify_pico_proof` checks nothing when it runs. It
+  folds the claim into a digest, and Pico checks the claims of a run only against the digest
+  the run commits when it halts, which the SDK's halt does (`entrypoint!` and a normal return;
+  a refusal is a panic, which halts with a non-zero exit code and proves nothing). A program
+  that committed its statement and halted without committing that digest would get a valid
+  proof, with a digest of zero and none of its claims checked, and nothing a verifier reads
+  would show it.
+
+`guest/agg/src/main.rs` has no `unsafe` code and no other way to end. Both properties are
+properties of the ELF, which a new toolchain or SDK can change with no change of the source,
+and no later step would show the loss. So `guest/elf-tests` holds the ELF to them, with two
+tests that cover different halves, and both are the condition for publishing an aggregator
+id:
+
+- **`tests/halt.rs` reads the ELF.** The `COMMIT`, `COMMIT_DEFERRED_PROOFS` and `HALT` ecalls
+  exist only as one straight run of eight, eight and one inside the SDK's halt, and no jump,
+  call, branch or code address in the data leads into that run. This establishes one thing:
+  a run that commits its output and halts has also committed a digest of claims. It does not
+  establish that the digest is the one the claims were folded into, nor that `main` makes
+  its claims at all: an aggregator that committed eight zero words, or whose `main` skipped
+  its loop of claims, passes it. `tests/controls.rs` applies the check to copies of the
+  aggregator ELF with a few instructions overwritten, each of which it must refuse; two of
+  them run in the emulator to a successful halt with the honest statement and no digest of
+  claims, which is the program the check is there to exclude.
+- **The emulated chain test runs the ELF** (`tests/emulated.rs`, and
+  `the_aggregator_elf_claims_each_leaf_once_and_in_order` in `tests/refusals.rs`). The digest
+  the aggregator ELF commits at its halt must be the fold, in leaf order, of the leaf ELF's id
+  with the SHA-256 of what each leaf ELF run committed. This is what shows that the digest
+  holds the claims, each once and in order, under the id of the committed leaf.
+
+`guest/build-elfs.sh` ends with both, so that a rebuild cannot pass without them.
 
 A new program id also invalidates the example proofs shipped in `examples/*/proof/public`, each of
 which is bound to the id it was made under. Regenerate them in the same change, with a `pico-lean`
@@ -673,6 +856,9 @@ gives only the second guest a new id leaves them valid.
   `pico-lean` built with `--features test-faults` (below). `PL_CHECKER=both` runs the same cases,
   except EP, against the second guest.
 - **Accepted proofs, per checker:** `tests/run_features.sh` (dry runs only).
+- **Split proofs:** `tests/run_split.sh` drives `prove --split always --execute-only` on the two
+  small examples (natively; needs the `test-faults` build); the rules are in the CLI's unit tests
+  (`split::tests`, `cutter::tests`). See "Split proofs" in the matrix.
 - **Groth16:** `tests/run_groth16.sh` (slow; builds `pico-gnark` unless a backend is set).
 - **Recorded roots:** `python3 env-roots/check.py` recomputes every root in
   `env-roots/roots.json` from a clean copy of its project. It needs a `pico-lean` installed from
@@ -699,6 +885,11 @@ the feature, `--fault` is hidden and refused. The kinds (`witness.rs`):
 | `forge-env:<ndjson>` | build a consistent forged public environment (the real leaves with their own flags, plus every declaration of the given export marked axiom-clean) before pruning |
 | `force-private:<name>` / `force-public:<name>` | skip pruning and host policy; send the whole export with the named declarations forced private (empty proof) or public (real path) |
 | `precheck-hang:` | make the precheck child echo its input to its log and never return, to exercise `--precheck-timeout` |
+| `split-at:<p>,<q>,...` | check the proof in several parts with a new leaf at each of these positions of the private units, whatever the budgets say |
+| `leaf-witness-flip:<p>` | flip a byte of the witness of the leaf that starts at position `p`, after the host built it |
+| `leaf-root:<n>=<file>`, `leaf-roots-swap:<n>,<m>`, `leaf-root-drop:<n>` | give the aggregator this file as the proof of leaf `n`, two leaf proofs exchanged, or one left out |
+| `split-unchecked:own`, `split-unchecked:pico` | leave out pico-lean's comparison of the aggregator's claims with the leaf proofs, so that a wrong leaf proof reaches Pico; with `pico`, Pico's host-side checks too, so that it reaches the circuits |
+| `split-chain:guest` | give the aggregator's own leaves the digest the guest committed, not the one the deferred nodes end on |
 
 Combined with `--export <ndjson> --skip-precheck --execute-only`, these drive the "B" and "G" cases
 of the matrix.

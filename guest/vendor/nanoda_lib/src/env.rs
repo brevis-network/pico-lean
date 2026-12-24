@@ -267,7 +267,7 @@ impl<'x, 'a: 'x> Env<'x, 'a> {
     /// Get a declaration, bypassing the temporary extension, only searching in
     /// the persistent set of declarations.
     pub fn get_old_declar(&self, n: &NamePtr<'a>) -> Option<&Declar<'a>> { 
-        let (idx, _, v) = self.declars.get_full(n)?;
+        let (idx, _, v) = self.declars.get_full(n)?; #[cfg(feature = "lookups")] crate::lookup::note(idx);
         if idx < self.cutoff {
             Some(v)
         } else {
