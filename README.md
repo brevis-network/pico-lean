@@ -571,10 +571,17 @@ leaf's own check on the reduced input runs before anything is proved. The run's 
 counts the leaves that were refused when reduced; none is expected.
 
 Splitting costs cycles: every leaf loads the public declarations and the assumed ones it is
-given, and checks their Merkle proofs and digests again. On the example above, cut far finer
-than it needs, the five leaves take 162 M cycles against 133 M in one run. A proof of 13,000
-private declarations over Mathlib is planned as 46 leaves and an estimated 337 G cycles
-against 281 G in one run, 38% of them loading.
+given, and checks their Merkle proofs and digests again. On the example above, cut far finer than
+it needs, the five leaves take 162 M cycles against 133 M in one run. Measured on a proof of
+13,951 private declarations over Mathlib (`--split auto --execute-only` on a CPU host, 64
+minutes, 23 GiB of host memory): 31 leaves, 222.7 G cycles counted in the emulator against an
+estimated 207.9 G in one run; the largest leaf 9.7 G cycles, the most chunks of a leaf 1,184. The
+same proof on the earlier, recursive checker took 176.1 G cycles in 32 leaves of at most 5.97 G
+(about 712 chunks): this version's checker costs about 26% more cycles per declaration, in one
+run as in a split. The row estimate of step 2 was calibrated on that earlier checker and runs
+high on this one (leaves planned at 95% of the limit counted at most 66%), so leaves come out
+larger in cycles than planned; `--split-cycles 6000000000` keeps every leaf at about 750 chunks
+or fewer, as that earlier run's were. Recalibrating the estimate for this checker is left to do.
 
 What the cut cannot do:
 
