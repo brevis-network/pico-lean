@@ -134,6 +134,8 @@ pub struct Unchecked {
 
 pub struct Input<'a> {
     pub elf: &'a [u8],
+    /// The program id the caller expects of `elf`: held to the keys as soon as they are made.
+    pub program: [u32; 8],
     /// The guest's input: one element per `read_vec`.
     pub stdin: &'a [&'a [u8]],
     /// The complete roots the guest claims, in the order of its claims.
@@ -236,6 +238,10 @@ fn run(input: &Input<'_>, stage: &mut dyn FnMut(&'static str, String)) -> Result
         .ok_or_else(|| anyhow!("the machine has no program"))?;
     let vm_vk = RiscvVmVk::from_identity(machine.vk(), &identity);
     let program_id = vm_vk.digest().map(|word| word.as_canonical_u32());
+    ensure!(
+        program_id == input.program,
+        "the ELF is not the program the caller expects: its keys give another program id"
+    );
 
     // ── The guest's run ─────────────────────────────────────────────────────────────────────
     stage(EMULATION, String::new());
@@ -572,5 +578,29 @@ mod tests {
         let two = fold_claims([(&a, &x), (&a, &y)]);
         assert_ne!(two, one);
         assert_ne!(two, fold_claims([(&a, &y), (&a, &x)]));
+    }
+
+    /// The program is held to the id the caller expects when its keys are made: before its
+    /// guest is run, and long before anything is proved.
+    #[test]
+    #[cfg(pico_lean_embedded_elf)]
+    fn another_program_than_expected_stops_at_keygen() {
+        let input = Input {
+            elf: crate::vkey::Program::Agg.embedded_elf().unwrap(),
+            program: [0; 8],
+            stdin: &[],
+            sub_proofs: &[],
+            chunk_size: 1 << 23,
+            concurrency: NonZeroUsize::MIN,
+            unchecked: Unchecked::default(),
+        };
+        let mut stages = Vec::new();
+        let stopped = prove(&input, &mut |name, _| stages.push(name))
+            .err()
+            .expect("stopped");
+        assert_eq!(stopped.stage, KEYGEN);
+        assert_eq!(stages, [KEYGEN]);
+        let why = stopped.error.to_string();
+        assert!(why.contains("not the program the caller expects"), "{why}");
     }
 }

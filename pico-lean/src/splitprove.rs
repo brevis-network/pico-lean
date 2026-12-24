@@ -320,6 +320,7 @@ pub fn prove_aggregator(
     let output = aggtree::prove(
         &aggtree::Input {
             elf: Program::Agg.embedded_elf()?,
+            program: id_words(&vm_vk(Program::Agg)?),
             stdin: &[request],
             sub_proofs: &roots,
             chunk_size: 1 << settings.chunk_log2,
