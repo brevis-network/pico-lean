@@ -76,7 +76,7 @@ inputs_digest() { # example proof-file
 record_inputs() { # example digest
     local tmp
     tmp=$(mktemp "$LIST.XXXXXX")
-    awk -F'\t' -v OFS='\t' -v ex="$1" -v d="$2" '$1 == ex { $6 = d } { print }' "$LIST" >"$tmp"
+    awk -F'\t' -v OFS='\t' -v ex="$1" -v d="$2" '$1 == ex { $5 = d } { print }' "$LIST" >"$tmp"
     chmod 644 "$tmp"
     mv "$tmp" "$LIST"
 }

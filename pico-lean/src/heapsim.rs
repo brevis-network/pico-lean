@@ -475,11 +475,6 @@ pub fn stop() -> Stats {
     })
 }
 
-/// Cumulative bytes requested so far while the model is active (does not allocate).
-pub fn current_bytes() -> u64 {
-    with_model(|m| m.bytes)
-}
-
 /// The guest's heap size for `elf`: from the end of its image (`_heap_start`, right after
 /// `.bss`) to Pico's fixed `HEAP_END`.
 pub fn guest_heap_bytes(elf: &[u8]) -> anyhow::Result<u64> {

@@ -157,24 +157,6 @@ pub fn statement_json(s: &PublicStatement, vkey: Option<&str>) -> serde_json::Va
     v
 }
 
-/// A chained [`stmt::SegmentStatement`] as JSON (for `pico-lean decode`).
-pub fn segment_statement_json(s: &stmt::SegmentStatement) -> serde_json::Value {
-    serde_json::json!({
-        "format_version": s.format_version,
-        "checker_id": stmt::hex32(&s.checker_id),
-        "lean_export_format": s.lean_export_format,
-        "is_final": s.is_final,
-        "target": s.target,
-        "statement_digest": stmt::hex32(&s.statement_digest),
-        "public_env_root": stmt::hex32(&s.public_env_root),
-        "axiom_whitelist_digest": stmt::hex32(&s.axiom_whitelist_digest),
-        "chain_commitment": stmt::hex32(&s.chain_commitment),
-        "priv_root_in": stmt::hex32(&s.priv_root_in),
-        "priv_root_out": stmt::hex32(&s.priv_root_out),
-        "committed_hex": hex::encode(s.encode()),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

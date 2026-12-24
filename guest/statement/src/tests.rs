@@ -1148,197 +1148,13 @@ fn streaming_raw_witness_matches_decoded_witness_checks() {
 }
 
 #[test]
-fn segmented_private_env_chaining_end_to_end_and_security() {
-    // Public: P : Prop, Q : Prop, p : P, p_to_q : P -> Q
-    // Seg 0 private: helper0 : P := p; lem0 : P := helper0
-    // Seg 1 private: priv_id : Q -> Q := fun x => x; lem1 : Q := p_to_q lem0
-    // Seg 2 private (final): target : Q := priv_id lem1
-    let e = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
-{"in":1,"str":{"pre":0,"str":"P"}}
-{"in":2,"str":{"pre":0,"str":"Q"}}
-{"in":3,"str":{"pre":0,"str":"p"}}
-{"in":4,"str":{"pre":0,"str":"p_to_q"}}
-{"in":5,"str":{"pre":0,"str":"x"}}
-{"in":6,"str":{"pre":0,"str":"helper0"}}
-{"in":7,"str":{"pre":0,"str":"lem0"}}
-{"in":8,"str":{"pre":0,"str":"priv_id"}}
-{"in":9,"str":{"pre":0,"str":"lem1"}}
-{"in":10,"str":{"pre":0,"str":"target"}}
-{"ie":0,"sort":0}
-{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
-{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}
-{"const":{"name":1,"us":[]},"ie":1}
-{"const":{"name":2,"us":[]},"ie":2}
-{"forallE":{"binderInfo":"default","body":2,"name":5,"type":1},"ie":3}
-{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":1}}
-{"axiom":{"isUnsafe":false,"levelParams":[],"name":4,"type":3}}
-{"const":{"name":3,"us":[]},"ie":4}
-{"const":{"name":4,"us":[]},"ie":5}
-{"def":{"all":[6],"hints":{"regular":1},"levelParams":[],"name":6,"safety":"safe","type":1,"value":4}}
-{"const":{"name":6,"us":[]},"ie":6}
-{"thm":{"all":[7],"levelParams":[],"name":7,"type":1,"value":6}}
-{"const":{"name":7,"us":[]},"ie":7}
-{"forallE":{"binderInfo":"default","body":2,"name":5,"type":2},"ie":8}
-{"bvar":0,"ie":9}
-{"ie":10,"lam":{"binderInfo":"default","body":9,"name":5,"type":2}}
-{"def":{"all":[8],"hints":{"regular":1},"levelParams":[],"name":8,"safety":"safe","type":8,"value":10}}
-{"const":{"name":8,"us":[]},"ie":11}
-{"app":{"arg":7,"fn":5},"ie":12}
-{"thm":{"all":[9],"levelParams":[],"name":9,"type":2,"value":12}}
-{"const":{"name":9,"us":[]},"ie":13}
-{"app":{"arg":13,"fn":11},"ie":14}
-{"thm":{"all":[10],"levelParams":[],"name":10,"type":2,"value":14}}
-"#;
-
-    let ef = parse_export(e).unwrap();
-    let a = Analysis::new(&ef).unwrap();
-    let pub_names = ["P", "Q", "p", "p_to_q"];
-    let whitelist = crate::canon::whitelist_of(&a, &pub_names).unwrap();
-    let leaves: Vec<EnvLeaf> = pub_names
-        .iter()
-        .map(|&s| {
-            let k = name_key_of_str(s);
-            let idx = a.find_key(&k).unwrap();
-            EnvLeaf {
-                name: s.into(),
-                key: k,
-                digest: a.unit_digest(idx),
-                axioms_ok: true,
-            }
-        })
-        .collect();
-    let tree = PublicEnvTree::new(leaves).unwrap();
-    let pruned = crate::pubenv::prune_for_guest(e, &tree).unwrap();
-    let base_req = GuestRequest {
-        target: "target".into(),
-        axiom_whitelist: whitelist,
-        public_env_root: tree.root(),
-    };
-
-    // Baseline single-segment execution for exact statement comparison.
-    let single_stmt = check_export(&base_req, &pruned.export, &pruned.witness).unwrap();
-
-    // Slice the 5 private units (`helper0`, `lem0`, `priv_id`, `lem1`, `target`) into 3 segments:
-    // [0..2) -> [2..4) -> [4..5).
-    let salt = [0x77u8; 32];
-    let segs = crate::pubenv::slice_pruned_export_by_ranges(
-        &pruned.export,
-        &tree,
-        &[(0, 2), (2, 4), (4, 5)],
-        salt,
-        &base_req,
-    )
-    .unwrap();
-    assert_eq!(segs.len(), 3);
-    assert_eq!(segs[0].request.priv_root_in, crate::EMPTY_PRIV_ROOT);
-    assert_eq!(segs[0].request.priv_root_out, segs[1].request.priv_root_in);
-    assert_eq!(segs[1].request.priv_root_out, segs[2].request.priv_root_in);
-
-    // Proof-only private `helper0` (used solely inside `lem0`'s proof) must be pruned away from
-    // segments 1 and 2, because `lem0` enters segments 1+ as a verified prior-private theorem!
-    let helper0_key = name_key_of_str("helper0");
-    for s in &segs[1..] {
-        assert!(!s.witness.prior_private.iter().any(|(k, _)| k == &helper0_key));
-        assert!(!s.witness.new_private.iter().any(|(k, _, _)| k == &helper0_key));
-    }
-
-    // Run every segment through the exact guest request/witness decode & check path.
-    let mut committed = Vec::new();
-    for (idx, seg) in segs.iter().enumerate() {
-        let decoded_req = crate::decode_any_request(&seg.request_bytes).unwrap();
-        assert_eq!(decoded_req, crate::AnyRequest::Segment(seg.request.clone()));
-
-        let mut trailing_req = seg.request_bytes.clone();
-        trailing_req.push(0);
-        assert!(crate::decode_any_request(&trailing_req).is_err());
-
-        let decoded_wit = crate::decode_segment_witness(&seg.witness_bytes).unwrap();
-        assert_eq!(decoded_wit, seg.witness);
-
-        let (seg_ef, fmt) = parse_export_binary(&seg.export_bin).unwrap();
-        let out = crate::check_any_parsed_export_raw_witness(
-            &decoded_req,
-            seg_ef,
-            &fmt,
-            seg.witness_bytes.clone(),
-        )
-        .unwrap();
-        assert_eq!(
-            out.encode(),
-            seg.expected_statement.encode(),
-            "segment {idx}"
-        );
-        let roundtrip = crate::SegmentStatement::decode(&out.encode()).unwrap();
-        assert_eq!(roundtrip, seg.expected_statement);
-        committed.push(roundtrip);
-    }
-
-    assert!(!committed[0].is_final && committed[0].target.is_empty());
-    assert!(!committed[1].is_final && committed[1].target.is_empty());
-    assert!(committed[2].is_final);
-    assert_eq!(committed[2].target, single_stmt.target);
-    assert_eq!(committed[2].statement_digest, single_stmt.statement_digest);
-    assert_eq!(committed[2].public_env_root, single_stmt.public_env_root);
-
-    // Negative cases:
-    // 1. Wrong chain_salt in segment 1 must fail witness verification against `priv_root_in`.
-    let mut bad_salt_req = segs[1].request.clone();
-    bad_salt_req.chain_salt[0] ^= 1;
-    assert!(matches!(
-        crate::check_segment_export_binary(
-            &bad_salt_req,
-            &segs[1].export_bin,
-            segs[1].witness_bytes.clone()
-        ),
-        Err(Error::Witness(_))
-    ));
-
-    // 2. Wrong priv_root_out must fail.
-    let mut bad_out_req = segs[0].request.clone();
-    bad_out_req.priv_root_out[0] ^= 1;
-    assert!(matches!(
-        crate::check_segment_export_binary(
-            &bad_out_req,
-            &segs[0].export_bin,
-            segs[0].witness_bytes.clone()
-        ),
-        Err(Error::Witness(_))
-    ));
-
-    // 3. Replaying segment 0's `NewPrivate` insertions on top of `priv_root_1` (duplicate private
-    //    declaration shadowing attack) must be rejected!
-    let mut replay_req = segs[0].request.clone();
-    replay_req.priv_root_in = segs[0].request.priv_root_out;
-    assert!(matches!(
-        crate::check_segment_export_binary(
-            &replay_req,
-            &segs[0].export_bin,
-            segs[0].witness_bytes.clone()
-        ),
-        Err(Error::Witness(_))
-    ));
-
-    // 4. Non-final segment carrying a non-empty target must be rejected.
-    let mut bad_target_req = segs[0].request.clone();
-    bad_target_req.target = "target".into();
-    assert!(matches!(
-        crate::check_segment_export_binary(
-            &bad_target_req,
-            &segs[0].export_bin,
-            segs[0].witness_bytes.clone()
-        ),
-        Err(Error::Policy(_))
-    ));
-}
-
-#[test]
-fn segmented_private_inductive_after_private_def() {
-    // Regression test for mixed singleton + multi-declaration inductive units across segments:
+fn units_follow_declaration_order_with_mixed_inductives_and_defs() {
+    // Regression test for mixed singleton + multi-declaration inductive units:
     // - Public: `True` inductive block (`True`, `True.intro`, `True.rec`)
-    // - Segment 0 private: `def PrivProp : Prop := True`
-    // - Segment 1 private: `inductive Wrap : Type | mk : PrivProp -> Wrap` (declared AFTER
-    //   `PrivProp` and depending directly on `PrivProp`)
-    // - Segment 2 private (final): `theorem target : True := Wrap.rec (fun _ => True) id (Wrap.mk True.intro)`
+    // - Private: `def PrivProp : Prop := True`
+    // - Private: `inductive Wrap : Type | mk : PrivProp -> Wrap` (declared AFTER `PrivProp` and
+    //   depending directly on `PrivProp`)
+    // - Private: `theorem target : True := Wrap.rec (fun _ => True) id (Wrap.mk True.intro)`
     let e = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
 {"in":1,"str":{"pre":0,"str":"True"}}
 {"in":2,"str":{"pre":1,"str":"intro"}}
@@ -1431,53 +1247,14 @@ fn segmented_private_inductive_after_private_def() {
         public_env_root: tree.root(),
     };
 
-    // Baseline single-segment execution + profiled per-unit costs.
     let single_bin = encode_export(&pruned.export).unwrap();
     let single_wit = crate::encode_witness(&pruned.witness);
     let (single_ef, single_fmt) = parse_export_binary(&single_bin).unwrap();
-    let (single_out, unit_costs) = crate::check_any_parsed_export_raw_witness_profiled(
-        &crate::AnyRequest::Single(base_req.clone()),
-        single_ef,
-        &single_fmt,
-        single_wit,
-        Some(&|| 100),
-    )
-    .unwrap();
-    assert_eq!(unit_costs.len(), 3);
-
-    // Slice into 3 segments ([0..1) = PrivProp, [1..2) = Wrap block, [2..3) = target) via `plan_segments`.
-    let salt = [0x33u8; 32];
-    let segs = crate::pubenv::plan_segments(
-        &pruned.export,
-        &tree,
-        &[10, 10, 10],
-        10,
-        salt,
-        &base_req,
-    )
-    .unwrap();
-    assert_eq!(segs.len(), 3);
-    assert_eq!(segs[1].witness.new_private.len(), 3); // Wrap, Wrap.mk, Wrap.rec
-    assert_eq!(segs[2].witness.prior_private.len(), 4); // PrivProp + Wrap, Wrap.mk, Wrap.rec
-
-    let mut committed = Vec::new();
-    for (idx, seg) in segs.iter().enumerate() {
-        let req = crate::decode_any_request(&seg.request_bytes).unwrap();
-        let (seg_ef, fmt) = parse_export_binary(&seg.export_bin).unwrap();
-        let out = crate::check_any_parsed_export_raw_witness(
-            &req,
-            seg_ef,
-            &fmt,
-            seg.witness_bytes.clone(),
-        )
-        .unwrap();
-        assert_eq!(out.encode(), seg.expected_statement.encode(), "seg {idx}");
-        committed.push(crate::SegmentStatement::decode(&out.encode()).unwrap());
-    }
-    let single_stmt = match single_out {
-        crate::CheckedOutput::Single(s) => s,
-        _ => panic!("expected single statement"),
-    };
-    assert!(committed[2].is_final);
-    assert_eq!(committed[2].statement_digest, single_stmt.statement_digest);
+    let stmt =
+        crate::check_parsed_export_raw_witness(&base_req, single_ef, &single_fmt, single_wit)
+            .unwrap();
+    assert_eq!(
+        stmt,
+        check_export(&base_req, &pruned.export, &pruned.witness).unwrap()
+    );
 }

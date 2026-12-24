@@ -129,7 +129,7 @@ The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest
 Its program id is:
 
 ```
-0x76c843f16d81cba21344d89a70352a0c39625b130729bc9d68d87c1b3b332033
+0x7eaf5ce02b0898643f68f6b46ff03d2e3f1763e94b3a85ea1c6fbb345bee6e83
 ```
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
@@ -138,7 +138,7 @@ It also embeds the second guest, `guest/elf/pico-lean-guest-both.elf`, which `--
 selects (see [Two checkers](#two-checkers)). `pico-lean vkey --checker both` prints its program id:
 
 ```
-0x4f9823bb745456840e3d45d65639d98224f2c5c276d3b36d71b333a91a619ffc
+0x57d9a06b5b66edc52c6dc02452466ee40fea7edd264e5c523a54a85e7dcfd5be
 ```
 
 A proof made in several parts (`prove --split`) is verified under the aggregator's id, which
@@ -146,7 +146,7 @@ A proof made in several parts (`prove --split`) is verified under the aggregator
 claims and no verifier pins):
 
 ```
-0x0520c8b75647a5ca734227324852b4960dabef9b497220501aaf364d65d377f5
+0x036d5ec96e4a0be8463d61356bf3989d1b6dc2ff5c20c0133c336510002d14bb
 ```
 
 ### Do I need to install Pico?
@@ -225,10 +225,7 @@ Run step 1 before any proof: it confirms the guest accepts your proof, and the c
 prints is what drives proving time and memory. A proof too large for one run (its heap, or Pico's
 bound on the global rows of one proof) is proved in several parts with `--split auto`, to one
 proof whose program id is the aggregator's (see
-[Proofs too large for one run](#proofs-too-large-for-one-run)). Without `--split`, such a proof
-is chained into a sequence of COMPRESS segment proofs under `out/public/segments/` instead
-(`--segment-chunks`, default `450`; `pico-lean verify out/public ...` verifies the whole chain in
-one command).
+[Proofs too large for one run](#proofs-too-large-for-one-run)).
 
 For the second guest, add `--checker both` to all three commands and give `verify` the second
 program id:
@@ -329,10 +326,10 @@ which `vkey --program` names; the verifier of such a proof pins the aggregator's
 
 | `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |
 |---|---|---|---|
-| `nanoda` (default) | nanoda | `0x76c843f16d81cba21344d89a70352a0c39625b130729bc9d68d87c1b3b332033` | `0x52cadc7602b03c34ef083b97cf21683d15c1f52fd5ab8d03b505b52505ad5f18` |
-| `both` | con-ron and nanoda | `0x4f9823bb745456840e3d45d65639d98224f2c5c276d3b36d71b333a91a619ffc` | `0x61b04ccb9324c84f84d1c59d1107255f7c346858eb27a21c8a8e85a87c4efd54` |
-| `--split` (`vkey --program leaf`) | nanoda, with a checked private theorem sealed from then on | `0x652efed20d542b90767f85f475f0dedb4dd41a7248f8599338f7a508470cf6ce` | none: a leaf commits the record of its check |
-| `--split` (`vkey --program agg`) | each leaf it claims, with the id above | `0x0520c8b75647a5ca734227324852b4960dabef9b497220501aaf364d65d377f5` | `0x7fc57b5857059e57a84d775e7072a037c7a898d70ad43d2c640de686ba360d4d` |
+| `nanoda` (default) | nanoda | `0x7eaf5ce02b0898643f68f6b46ff03d2e3f1763e94b3a85ea1c6fbb345bee6e83` | `0x5184c959555e1023cf918bc866799612530d59893fe6a5fb2402732d7134800a` |
+| `both` | con-ron and nanoda | `0x57d9a06b5b66edc52c6dc02452466ee40fea7edd264e5c523a54a85e7dcfd5be` | `0xb8e1d78b39158093353284d9ac539d0c2ba7b05e270fa41e1ffbe916ec98a480` |
+| `--split` (`vkey --program leaf`) | nanoda, with a checked private theorem sealed from then on | `0x0d8b7df057bfe7d0201cc0c11655273577464b9921cf1bd9492b88c86bb319a5` | none: a leaf commits the record of its check |
+| `--split` (`vkey --program agg`) | each leaf it claims, with the id above | `0x036d5ec96e4a0be8463d61356bf3989d1b6dc2ff5c20c0133c336510002d14bb` | `0x7fc57b5857059e57a84d775e7072a037c7a898d70ad43d2c640de686ba360d4d` |
 
 A proof made in several parts commits the statement the single run commits for the same
 theorem, with the last `checker_id` in place of the first: the leaf seals a checked private
@@ -471,8 +468,7 @@ declarations and takes the earlier private declarations it uses as assumed, and 
 **aggregator** run that ties the leaves together and commits the statement the single run
 commits, with the split checker's `checker_id` in place of the single run's (see
 [Two checkers](#two-checkers)). The result is one proof, verified in one step: this is the way
-to prove a large proof. `prove` without `--split` keeps the older way, a chain of segment
-proofs, described at the end of this section.
+to prove a large proof.
 
 `prove` checks all parts first (below), runs each leaf's guest in the emulator for its exact
 count of global rows, then proves them: every leaf to a proof of its
@@ -502,7 +498,7 @@ a build without `cuda` proves from the same files.
 - `--split auto`: one run when the precheck passes within the guest's heap and even the high
   end of its estimate of the global rows is within the limit of one proof; several parts
   otherwise. `--split never`: one run or none. `--split always`: several parts whatever the
-  size (testing). `--split` and `--segment-chunks` exclude each other.
+  size (testing).
 - `--split-heap-mib N` (default 85% of the guest's heap): the heap budget of one leaf.
   `--split-cycles N` (no default): a cap on the predicted cycles of one leaf, for leaves
   smaller than the row limit allows.
@@ -597,15 +593,6 @@ What the cut cannot do:
   is refused in one run.
 - Each leaf has its own salt. Unlike the salt of an unsplit run it is written to disk, with the
   leaf's other files under `out/private/split/`: it has to last until the aggregator has run.
-
-**Chained segments (without `--split`).** A proof over the limits of one run is otherwise proved
-as a chain of COMPRESS segment proofs under `out/public/segments/`, each segment carrying the
-root of the private environment it leaves to the next (`--segment-chunks`, default 450 chunks
-per segment; `0` disables the chaining). The verifier checks every segment's proof and the links
-between them in one `verify` command, under the single-run guest's program id: N segments, N
-proofs verified. `verify` tells the two layouts apart by the files in `public/`, and refuses the
-files of one in the place of the other. The chain stays for now; whether it is kept once proofs
-in several parts have been used for a while is open, and a new proof should use `--split`.
 
 ### Optional Groth16 wrap
 
