@@ -607,4 +607,78 @@ mod tests {
         let why = stopped.error.to_string();
         assert!(why.contains("not the program the caller expects"), "{why}");
     }
+
+    /// The tree's own comparison of the sub-proofs with the digest the guest committed, on the
+    /// leaf proofs of a real split (`PICO_LEAN_PROVED_SPLIT`: the `--out` directory of a
+    /// finished `prove --split` of two or more leaves made with the embedded guests). Each case
+    /// stops before anything is proved.
+    #[test]
+    #[ignore = "needs PICO_LEAN_PROVED_SPLIT"]
+    fn real_leaf_proofs_the_tree_refuses_what_the_guest_does_not_claim() {
+        use crate::vkey::{vkey_of_elf, Program};
+        let Some(out) = std::env::var_os("PICO_LEAN_PROVED_SPLIT") else {
+            eprintln!(
+                "not run: PICO_LEAN_PROVED_SPLIT has to name the --out directory of a finished \
+                 `prove --split` of two or more leaves"
+            );
+            return;
+        };
+        let dir = std::path::PathBuf::from(out).join("private/split");
+        let checked = crate::split::load(&dir, 23).unwrap();
+        let request = checked.request.encode();
+        let roots = || -> Vec<ProofWithVk> {
+            checked
+                .leaves
+                .iter()
+                .map(|l| {
+                    let file = crate::leaf::leaf_dir(&dir, &l.units).join(crate::splitprove::ROOT);
+                    let envelope = std::fs::read(file).unwrap();
+                    pico_verifier::envelope::decode_root_proof_v3(&envelope).unwrap()
+                })
+                .collect()
+        };
+        let elf = Program::Agg.embedded_elf().unwrap();
+        let id = hex::decode(&vkey_of_elf(elf).unwrap()[2..]).unwrap();
+        let program: [u32; 8] =
+            std::array::from_fn(|i| u32::from_be_bytes(id[i * 4..i * 4 + 4].try_into().unwrap()));
+        let stopped = |sub_proofs: &[ProofWithVk]| {
+            let input = Input {
+                elf,
+                program,
+                stdin: &[&request],
+                sub_proofs,
+                chunk_size: 1 << 23,
+                concurrency: NonZeroUsize::MIN,
+                unchecked: Unchecked::default(),
+            };
+            let stopped = prove(&input, &mut |_, _| {}).err().expect("stopped");
+            (stopped.stage, stopped.error.to_string())
+        };
+
+        // Another order than the guest claims them in.
+        let mut exchanged = roots();
+        exchanged.swap(0, 1);
+        let (stage, why) = stopped(&exchanged);
+        assert_eq!(stage, CLAIMS, "{why}");
+        assert!(why.contains("is not the one the"), "{why}");
+        // One left out.
+        let mut fewer = roots();
+        fewer.pop();
+        let (stage, why) = stopped(&fewer);
+        assert_eq!(stage, CLAIMS, "{why}");
+        assert!(why.contains("is not the one the"), "{why}");
+        // A sub-proof that claims proofs itself: the claims still fold to the guest's digest,
+        // and the node could take one level only.
+        let mut nested = roots();
+        let values = nested[1]
+            .0
+            .public_values
+            .iter_mut()
+            .find(|set| recursion_public_values(&[set.to_vec()]).is_ok())
+            .expect("a root has the recursion's public values");
+        values[RECURSION_PUBLIC_VALUES_COL_MAP.deferred_proofs_digest[0]] += Kb::ONE;
+        let (stage, why) = stopped(&nested);
+        assert_eq!(stage, CLAIMS, "{why}");
+        assert!(why.contains("sub-proof 1 claims proofs itself"), "{why}");
+    }
 }
