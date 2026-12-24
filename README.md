@@ -419,6 +419,9 @@ Steps, in order:
    stops before the guest runs, and the proof is checked in several parts instead (see
    [Proofs too large for one run](#proofs-too-large-for-one-run); with `--split never` or
    `--checker both` nothing is proved, and `--ignore-heap-estimate` runs the guest anyway).
+   One case is refused at once in every mode: a single declaration whose own check needs
+   more than the whole heap, which no cut can help (see
+   [Security and limitations](#security-and-limitations)).
    Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving time.
    The heap limit gates one run, and so do the run's global rows. Whether one run holds them is
    settled before anything is proved: on the estimate where it decides, and where it does not,
@@ -675,7 +678,8 @@ What the cut cannot do:
 - A declaration that alone needs more than the guest's heap, or more global rows than one
   proof has, cannot be proved in any cut. `prove` stops with its name in
   `out/private/split/failure.log`. Neither is decided on an estimate: the heap by the
-  declaration's own check under the heap model, the rows by the emulator's count.
+  declaration's own check under the heap model (already in the profile of step 1, which stops
+  at a declaration whose check alone passes a whole heap), the rows by the emulator's count.
 - A cut refuses more than one run does, in one case. In a leaf a private theorem counts as an
   axiom of its type as soon as it is checked, where the single run, like Lean's kernel, can
   still unfold its proof. A proof that needs that unfolding passes in one run and is refused in
@@ -1149,9 +1153,14 @@ COMPRESS, Groth16 or PLONK proof. Pico's raw RISC-V proofs do not check the exit
   with either checker.
 - Heavy computation must go through public lemmas. A direct kernel evaluation of a curve
   multiplication needs over 5 GiB under the guest's allocator, and a leaf has the same
-  1.9 GiB as a single run. The precheck finds that one run does not fit; the proof is then
-  checked in several parts, where the declaration runs out of heap in a leaf of its own, and
-  nothing is proved. With `--split never` the precheck ends the run.
+  1.9 GiB as a single run. The precheck measures this: when the check of one declaration by
+  itself moves the guest's allocator through more than the whole heap, `prove` stops at once,
+  in every mode, says so with the two figures, and names the declaration in
+  `out/private/refused-declaration.log` (with `--split always`, in
+  `out/private/split/failure.log`). No cut helps there: the proof has to change. A
+  declaration that stays under the heap by itself and still does not fit a leaf of its own,
+  because of what the leaf loads beside it, is found later, by that leaf's check, which ends
+  the run with the same file.
 - Pin the exact Pico revision. COMPRESS verification checks the whitelist shipped with the
   verifier. Groth16 and PLONK verification use the whitelist bound into the circuit behind the
   trusted `--groth16-vk` or `--plonk-vk`. The verifier must independently select the key for the

@@ -122,7 +122,13 @@ expected statement.
    and the witness in a fixed layout (see [Guest input](#guest-input)), written to `private/`.
    **Native precheck** (`precheck::run`). Runs the guest's `check_export_binary` natively on those
    exact bytes in a child process (nanoda can panic or exit on bad input), with a model of the guest's allocator
-   (`heapsim`) that stops the child with exit 75 if the guest would run out of heap. A child still
+   (`heapsim`) that stops the child with exit 75 if the guest would run out of heap. The model
+   also notes where its bump pointer stood when the check of a declaration began: when the run
+   passes the heap inside a check, that check goes on, and if it moves the pointer by a whole
+   heap from its mark the child ends with exit 76 instead. That is one declaration which no
+   run could hold, whatever the cut: a measurement and a lower bound, refused at once in every
+   mode (`precheck::OneDeclarationOverHeap`), with the declaration named in a private file.
+   The profile of a split, which has no limit on the run, makes the same test. A child still
    running at `--precheck-timeout` (default 30 minutes) is killed and `prove` fails. It must
    produce exactly the expected statement. Its output is a cycle and chunk estimate (from the bytes the
    check allocates and the size of the binary export). It is only a

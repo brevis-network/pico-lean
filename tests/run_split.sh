@@ -609,6 +609,37 @@ ok=0
   grep -q 'there is no leaf program for the second checker' "$D/stderr" && ok=1
 record SP40 $ok "counted rc=$r1 rows=$NB (default guest $N); one unit under: rc=$RC"
 
+# SP43 and SP44: a declaration whose own check needs more than the guest's whole heap
+# (`Features.have_rfl_big`). No cut helps there, so it is refused as that: by the default at
+# once, without a check in several parts, and by `--split always` in the profile, which stops
+# at the declaration and does not run to the precheck's timeout. The declaration is named in a
+# private file only.
+F=$W/Features; rm -rf "$F"; cp -r "$HERE/fixtures/lean/Features" "$F"
+alone() { # <id> <prove args...>: `prove --execute-only` of that theorem; sets RC and SECS
+  D=$W/$1; rm -rf "$D"; mkdir -p "$D"; shift
+  local t0=$SECONDS
+  (cd "$F" && "$PL" prove MyProof.lean --theorem Features.have_rfl_big --challenge Challenge.lean \
+      --out "$D/out" --execute-only --precheck-timeout 600 "$@") >"$D/stdout" 2>"$D/stderr"; RC=$?
+  SECS=$((SECONDS - t0))
+}
+ALONE='^error: the guest would run out of heap on one declaration alone: its check needs at least [0-9]+ MiB of guest heap by itself, and the guest has [0-9]+ MiB\. Making the proof in several parts does not help'
+alone SP43
+ok=0
+[[ $RC == 1 && ! -e $D/out/private/split && ! -e $D/out/public/committed.bin ]] &&
+  grep -qE "$ALONE" "$D/stderr" && ! grep -q '^choice: ' "$D/stderr" &&
+  grep -q 'have_rfl_big' "$D/out/private/refused-declaration.log" &&
+  ! grep -q 'have_rfl_big' "$D/stdout" "$D/stderr" && ok=1
+record SP43 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
+alone SP44 --split always
+ok=0
+[[ $RC == 1 && $SECS -lt 600 && ! -e $D/out/public/committed.bin ]] &&
+  grep -qE "$ALONE" "$D/stderr" &&
+  grep -q 'the declaration is named in .*failure.log (private)' "$D/stderr" &&
+  grep -q 'have_rfl_big' "$D/out/private/split/failure.log" &&
+  ! grep -q 'have_rfl_big' "$D/stdout" "$D/stderr" &&
+  ! grep -q 'timed out' "$D/stderr" && ok=1
+record SP44 $ok "rc=$RC in $SECS s $(grep -E '^error' "$D/stderr" | cut -c1-70)"
+
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""
 for d in "$W"/SP*; do clean "$d" || leaks="$leaks $(basename "$d")"; done

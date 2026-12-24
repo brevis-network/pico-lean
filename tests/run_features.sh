@@ -56,7 +56,9 @@ bitvec                     accept          accept
 #   heap    the check of one declaration takes more than the guest's heap. `have_rfl_big` is a
 #           `have` proved by `rfl` and used at a large term
 #           (https://github.com/leanprover/con-leche/issues/25): nanoda keeps the comparison on
-#           its heap.
+#           its heap. The command here is the plain one, under which a proof that is only too
+#           large for one run is made in several parts and not refused: so for the default
+#           guest this row is held to the refusal of one declaration alone, which no cut helps.
 #   stack   the checker overflows its stack: con-ron on the same proof.
 #   defeq   nanoda's `assertion failed: self.def_eq(u, v)`. `have_eta` is a `have` whose declared
 #           type differs from its value's type by structure eta.
@@ -83,6 +85,12 @@ while read -r thm want_nanoda want_both; do
       got=accept
     elif grep -q 'the guest would run out of heap' "$out.log"; then
       got=refuse:heap
+      # Under the default a run over the heap is a refusal only for one declaration alone, and
+      # then at once: not after a check in several parts was tried.
+      if [[ $checker == nanoda ]] && { ! grep -q 'on one declaration alone' "$out.log" ||
+          [[ -e $out/private/split ]]; }; then
+        got=ERROR
+      fi
     elif grep -q 'native precheck rejected the proof' "$out.log"; then
       got=refuse:other
       for reason in conron stack defeq; do

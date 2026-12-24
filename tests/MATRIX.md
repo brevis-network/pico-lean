@@ -264,7 +264,7 @@ in them, so "L1" here is the leaf precheck and the native aggregator walk; the l
 emulator only.
 
 `run_split.sh` drives the CLI (`PL` built with `test-faults`; several minutes). It prints one
-line per case, 45 in all. SP21 to SP30 hold behaviours of `prove-leaf`, `aggregate` and the start
+line per case, 47 in all. SP21 to SP30 hold behaviours of `prove-leaf`, `aggregate` and the start
 of `prove`; the script looks in the binary for the message of each behaviour, and a case whose
 behaviour the binary does not have prints SKIP with the reason, counted in the last line. Run
 it with `NO_SKIP=1`, which makes such a case fail.
@@ -312,6 +312,8 @@ it with `NO_SKIP=1`, which makes such a case fail.
 | SP40 | `--checker both` with the band given, then with the limit one unit under its count | examples/quick | counted with its own guest (another program digest and another count than SP35's); one unit under, refused with the figure |
 | SP41 | `--split never` with the limit at 1, so that even the low end of the estimate is over it | examples/sum-list-reverse | not refused on the estimate: counted, the count stopped after a few of the run's chunks (`stopped_over=1` in the kept count), refused with what was counted |
 | SP42 | `--checker both` with no fault | examples/quick | one run on the estimate, no count |
+| SP43 | `prove --execute-only` on a theorem with one declaration whose own check needs more than the guest's whole heap | fixtures/lean/Features (`have_rfl_big`) | refused at once as "one declaration alone", with the two figures; no check in several parts; the declaration named in `private/refused-declaration.log` only |
+| SP44 | the same with `--split always` | fixtures/lean/Features (`have_rfl_big`) | the profile stops at that declaration and does not run to the precheck's timeout; the same message; the declaration named in `private/split/failure.log` only |
 
 ## Split proofs (proved)
 
