@@ -569,26 +569,17 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             let dir = out.private("split");
             how.announce(true);
             eprintln!(
-                "proving {parts} leaf proof(s), then the aggregator's over them. Each leaf's \
-                 proof is kept under {} (private, like the Lean proof: never share it). If \
-                 this run stops, `pico-lean prove-leaf {out_dir}` goes on with the leaves not \
-                 yet proved, and `pico-lean aggregate {out_dir}` makes the proof from them",
-                dir.display(),
-                out_dir = a.out.display()
+                "{}",
+                proving_plan(parts, &dir, &a.out, cfg!(feature = "cuda"))
             );
             let term = safety::Terminal::stderr()?;
             let settings = how.split(unchecked);
             splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
-            if cfg!(feature = "cuda") {
-                // Not a success: `public/` is empty until the aggregator is proved.
-                bail!(
-                    "the {parts} leaf proof(s) are made, but this GPU build does not make the \
-                     aggregator's proof, so `{}` holds no proof yet. Finish with `pico-lean \
-                     aggregate {}` from a pico-lean built without `cuda`",
-                    a.out.join("public").display(),
-                    a.out.display()
-                );
-            }
+            // Not a success in a GPU build: `public/` holds no proof, and a script that goes
+            // on after exit code 0 would hand on an empty directory.
+            // SDK-ENTRY-POINT: this stop goes when the SDK proves the aggregator, on the cards
+            // too.
+            aggregator_follows(cfg!(feature = "cuda"), parts, &out.public, &a.out)?;
             let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term)?;
             return finish_split(&out, &proof, expected, parts);
         }
@@ -725,6 +716,53 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     Ok(())
 }
 
+/// The command that makes the proof from the stored leaf proofs, as the user of this build has
+/// to be told it: a build with `cuda` proves the leaves and not the aggregator.
+fn aggregate_command(out: &Path, cuda: bool) -> String {
+    let command = format!("`pico-lean aggregate {}`", out.display());
+    if cuda {
+        format!("{command} from a pico-lean built without `cuda`")
+    } else {
+        command
+    }
+}
+
+/// What `prove` says before it proves a split: what this build will make, where the leaf proofs
+/// are kept, and how to go on after a stop.
+fn proving_plan(parts: usize, dir: &Path, out: &Path, cuda: bool) -> String {
+    let what = if cuda {
+        format!(
+            "proving {parts} leaf proof(s). This GPU build makes the leaf proofs only, and ends \
+             with an error when they are made: the aggregator's proof over them, and with it \
+             the proof in public/, is made afterwards"
+        )
+    } else {
+        format!("proving {parts} leaf proof(s), then the aggregator's over them")
+    };
+    format!(
+        "{what}. Each leaf's proof is kept under {} (private, like the Lean proof: never share \
+         it). If this run stops, `pico-lean prove-leaf {}` goes on with the leaves not yet \
+         proved, and {} makes the proof from them",
+        dir.display(),
+        out.display(),
+        aggregate_command(out, cuda)
+    )
+}
+
+/// Whether this build goes on to the aggregator once every leaf is proved. A `cuda` build does
+/// not, and for `prove` that is an error although the leaves are made: there is no proof in
+/// `public/` yet.
+fn aggregator_follows(cuda: bool, parts: usize, public: &Path, out: &Path) -> Result<()> {
+    ensure!(
+        !cuda,
+        "the {parts} leaf proof(s) are made and kept, but {} holds no proof yet: this GPU build \
+         does not make the aggregator's proof. Finish with {}",
+        public.display(),
+        aggregate_command(out, true)
+    );
+    Ok(())
+}
+
 /// A fresh proof made in several parts: checked as a verifier will check it, then written to
 /// `public/` with the last lines of `prove`.
 fn finish_split(
@@ -851,8 +889,8 @@ pub fn prove_leaves_cmd(
         dir.display(),
         if proved == parts {
             format!(
-                ": `pico-lean aggregate {}` makes the proof",
-                a.out.display()
+                ": {} makes the proof",
+                aggregate_command(&a.out, cfg!(feature = "cuda"))
             )
         } else {
             String::new()
@@ -1115,6 +1153,34 @@ fn write_statement_json(out: &Layout, s: &PublicStatement, vkey: Option<&str>) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_gpu_build_is_told_where_the_aggregator_is_proved() {
+        use std::path::Path;
+        let (dir, out) = (Path::new("out/private/split"), Path::new("out"));
+        // A CPU build proves everything, and its lines name the one command.
+        let cpu = super::proving_plan(3, dir, out, false);
+        assert!(cpu.contains("then the aggregator's over them"), "{cpu}");
+        assert!(cpu.contains("`pico-lean prove-leaf out` goes on"), "{cpu}");
+        assert!(cpu.contains("and `pico-lean aggregate out` makes"), "{cpu}");
+        assert!(!cpu.contains("cuda") && !cpu.contains("GPU"), "{cpu}");
+        // A GPU build makes the leaf proofs only: it never promises the aggregator's proof,
+        // and never names `aggregate` without saying which build runs it.
+        let gpu = super::proving_plan(3, dir, out, true);
+        assert!(gpu.contains("makes the leaf proofs only"), "{gpu}");
+        assert!(!gpu.contains("then the aggregator's over them"), "{gpu}");
+        let command = super::aggregate_command(out, true);
+        assert!(command.ends_with("built without `cuda`"), "{command}");
+        assert!(gpu.contains(&command), "{gpu}");
+        // Its `prove` does not end in success: there is no proof to hand on.
+        let public = Path::new("out/public");
+        super::aggregator_follows(false, 3, public, out).unwrap();
+        let end = super::aggregator_follows(true, 3, public, out)
+            .unwrap_err()
+            .to_string();
+        assert!(end.contains("out/public holds no proof yet"), "{end}");
+        assert!(end.ends_with(&command), "{end}");
+    }
+
     #[test]
     fn an_export_without_a_meta_line_is_refused() {
         let dir = tempfile::tempdir().unwrap();
