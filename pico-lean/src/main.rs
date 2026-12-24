@@ -19,6 +19,7 @@ mod pretty;
 mod profile;
 mod prove;
 mod public;
+mod refused;
 mod rows;
 mod safety;
 mod split;
