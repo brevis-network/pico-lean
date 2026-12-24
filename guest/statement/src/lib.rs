@@ -33,9 +33,9 @@ pub use checker::{
 };
 pub use merkle::{EnvLeaf, MembershipProof, NeighborProof, NonMembershipProof, PublicEnvTree};
 pub use split::{
-    aggregate, decode_agg_request, decode_leaf_witness, leaf_id_is_canonical, list_digest,
-    split_context, AggLeaf, AggRequest, Aggregated, Claim, LeafProgram, LeafRecord, LeafWitness,
-    ListEntry, ListKind, TargetReport, LEAF_RECORD_LEN,
+    aggregate, aggregate_raw, decode_agg_request, decode_leaf_witness, leaf_id_is_canonical,
+    list_digest, split_context, AggLeaf, AggRequest, Aggregated, Claim, LeafProgram, LeafRecord,
+    LeafWitness, ListEntry, ListKind, TargetReport, LEAF_RECORD_LEN,
 };
 #[cfg(feature = "host")]
 pub use split::{encode_leaf_witness, AggWork, LeafWork};

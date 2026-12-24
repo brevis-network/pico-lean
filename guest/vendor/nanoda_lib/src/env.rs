@@ -1,7 +1,18 @@
 use crate::util::{ExprPtr, FxHashMap, FxIndexMap, LevelsPtr, NamePtr};
 use std::sync::Arc;
 use serde::Deserialize;
-use std::collections::HashSet;
+
+/// Allocation-free set equality for small `NamePtr` slices (used in inductive `aux_data_ck`).
+#[inline]
+fn same_name_set<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+}
+
+/// Allocation-free subset check for small `NamePtr` slices.
+#[inline]
+fn is_name_subset<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    a.iter().all(|x| b.contains(x))
+}
 
 /// Reducibility hints accompany definitions; used to determine how
 /// to unfold expressions in order to most efficiently proceed.
@@ -91,11 +102,11 @@ impl<'a> InductiveData<'a> {
         self.num_params == temp.num_params &&
         self.num_indices == temp.num_indices &&
         self.is_nested == temp.is_nested &&
-        (self.all_ctor_names.iter().collect::<HashSet<_>>() == temp.all_ctor_names.iter().collect::<HashSet<_>>()) &&
+        same_name_set(&self.all_ctor_names, &temp.all_ctor_names) &&
         if temp.is_nested {
-            self.all_ind_names.iter().collect::<HashSet<_>>().is_subset(&temp.all_ind_names.iter().collect::<HashSet<_>>())
+            is_name_subset(&self.all_ind_names, &temp.all_ind_names)
         } else {
-            self.all_ind_names.iter().collect::<HashSet<_>>() == temp.all_ind_names.iter().collect::<HashSet<_>>()
+            same_name_set(&self.all_ind_names, &temp.all_ind_names)
         }
     }
 }
@@ -160,7 +171,7 @@ impl<'a> RecursorData<'a> {
         self.num_minors == other.num_minors &&
         self.is_k == other.is_k &&
         self.info.name == other.info.name &&
-        (self.all_inductives.iter().collect::<HashSet<_>>() == other.all_inductives.iter().collect::<HashSet<_>>())
+        same_name_set(&self.all_inductives, &other.all_inductives)
     }
 }
 
@@ -209,6 +220,107 @@ pub enum EnvLimit<'a> {
     PpUnlimited
 }
 
+/// Compact declaration table for an `ExportFile`: stores `(NamePtr, Declar)` in export order
+/// and maps `ExportFile` `NamePtr::idx()` -> declaration index in a flat `Vec<u32>` (`u32::MAX`
+/// when absent), giving `O(1)` 1-load lookups in `Env::get_old_declar` with no hash table.
+#[derive(Debug, Clone)]
+pub struct DeclarTable<'a> {
+    entries: Vec<(NamePtr<'a>, Declar<'a>)>,
+    by_export_name: Vec<u32>,
+}
+
+impl<'a> DeclarTable<'a> {
+    pub fn with_capacity(declars: usize, names: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(declars),
+            by_export_name: vec![u32::MAX; names],
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn insert(&mut self, name: NamePtr<'a>, declar: Declar<'a>) -> Option<Declar<'a>> {
+        debug_assert!(!name.is_tc(), "ExportFile declaration name must live in ExportFile DAG");
+        let nidx = name.idx();
+        if nidx >= self.by_export_name.len() {
+            self.by_export_name.resize(nidx + 1, u32::MAX);
+        }
+        let slot = self.by_export_name[nidx];
+        if slot != u32::MAX {
+            let old = std::mem::replace(&mut self.entries[slot as usize].1, declar);
+            Some(old)
+        } else {
+            let idx = u32::try_from(self.entries.len()).expect("DeclarTable exceeds u32 capacity");
+            self.entries.push((name, declar));
+            self.by_export_name[nidx] = idx;
+            None
+        }
+    }
+
+    #[inline]
+    pub fn get_index_of(&self, n: &NamePtr<'a>) -> Option<usize> {
+        if n.is_tc() {
+            return None;
+        }
+        let idx = *self.by_export_name.get(n.idx())?;
+        if idx == u32::MAX { None } else { Some(idx as usize) }
+    }
+
+    #[inline]
+    pub fn get(&self, n: &NamePtr<'a>) -> Option<&Declar<'a>> {
+        let idx = self.get_index_of(n)?;
+        Some(&self.entries[idx].1)
+    }
+
+    #[inline]
+    pub fn get_full(&self, n: &NamePtr<'a>) -> Option<(usize, &NamePtr<'a>, &Declar<'a>)> {
+        let idx = self.get_index_of(n)?;
+        let (k, v) = &self.entries[idx];
+        Some((idx, k, v))
+    }
+
+    #[inline]
+    pub fn get_index(&self, idx: usize) -> Option<(&NamePtr<'a>, &Declar<'a>)> {
+        self.entries.get(idx).map(|(k, v)| (k, v))
+    }
+
+    #[inline]
+    pub fn get_index_mut(&mut self, idx: usize) -> Option<(&NamePtr<'a>, &mut Declar<'a>)> {
+        self.entries.get_mut(idx).map(|(k, v)| (&*k, v))
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&NamePtr<'a>, &Declar<'a>)> + '_ {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &NamePtr<'a>> + '_ {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &Declar<'a>> + '_ {
+        self.entries.iter().map(|(_, v)| v)
+    }
+}
+
+impl<'a> std::ops::Index<usize> for DeclarTable<'a> {
+    type Output = Declar<'a>;
+    #[inline]
+    fn index(&self, idx: usize) -> &Declar<'a> {
+        &self.entries[idx].1
+    }
+}
+
 /// A Lean environment, which consists of a set of declarations that my have a temporary
 /// extension, and some notation items. The temporary extensions are used to acommodate
 /// the specialization process needed for checking nested inductives.
@@ -216,7 +328,7 @@ pub enum EnvLimit<'a> {
 /// When a tyep checker looks up a declaration in the environment, it will check the temporary
 /// extension first if there is one, then fall back to the persistent map.
 pub struct Env<'x, 'a: 'x> {
-    declars: &'a FxIndexMap<NamePtr<'a>, Declar<'a>>,
+    declars: &'a DeclarTable<'a>,
     /// Used for checking nested inductives.
     temp_declars: Option<&'x FxIndexMap<NamePtr<'a>, Declar<'a>>>,
     #[allow(dead_code)]
@@ -232,14 +344,14 @@ pub(crate) type NotationMap<'a> = FxHashMap<NamePtr<'a>, Notation<'a>>;
 
 impl<'x, 'a: 'x> Env<'x, 'a> {
     /// Create a new environment (without any temporary extension)
-    pub fn new(declars: &'a DeclarMap<'a>, notation: &'a NotationMap<'a>, limit: EnvLimit<'a>) -> Self {
+    pub fn new(declars: &'a DeclarTable<'a>, notation: &'a NotationMap<'a>, limit: EnvLimit<'a>) -> Self {
         Self::new_w_temp_ext(declars, None, notation, limit)
     }
 
     /// Create a new environment that includes some temporary extension; the temporary
     /// extension is used for checking nested inductives.
     pub fn new_w_temp_ext(
-        declars: &'a DeclarMap<'a>,
+        declars: &'a DeclarTable<'a>,
         temp_declars: Option<&'x DeclarMap<'a>>,
         notation: &'a NotationMap<'a>,
         limit: EnvLimit<'a>

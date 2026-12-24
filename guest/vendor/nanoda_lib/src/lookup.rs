@@ -14,14 +14,17 @@ use std::cell::Cell;
 #[cfg(target_os = "zkvm")]
 compile_error!("the feature `lookups` is for host builds: the guest is built without it");
 
-/// Records the declarations looked up on one thread, by their index in the export. Lookups come
-/// in batches: [`Lookups::take`] hands out a batch and starts the next.
+/// Records the declarations looked up on one thread, by their index in the export, and counts
+/// host-side `TypeChecker::eval` steps. Lookups come in batches: [`Lookups::take`] hands out a
+/// batch and starts the next.
 pub struct Lookups {
     /// Per declaration: the number of the batch that looked it up last.
     seen: Vec<u32>,
     batch: u32,
     /// The declarations of the current batch, each once, in the order first looked up.
     found: Vec<u32>,
+    /// Number of `TypeChecker::eval` loop steps observed in the current batch.
+    eval_steps: u64,
 }
 
 thread_local! {
@@ -32,7 +35,12 @@ impl Lookups {
     /// For an export of at most `declarations` declarations. All memory is taken here, so that
     /// recording never reaches the allocator.
     pub fn new(declarations: usize) -> Self {
-        Self { seen: vec![0; declarations], batch: 1, found: Vec::with_capacity(declarations) }
+        Self {
+            seen: vec![0; declarations],
+            batch: 1,
+            found: Vec::with_capacity(declarations),
+            eval_steps: 0,
+        }
     }
 
     /// Run `f` with every environment lookup it makes on this thread recorded.
@@ -54,6 +62,11 @@ impl Lookups {
         &self.found
     }
 
+    /// The `TypeChecker::eval` steps recorded in the current batch so far.
+    pub fn pending_steps(&self) -> u64 {
+        self.eval_steps
+    }
+
     /// Give `each` the declarations looked up since the last call, each once, and start the next
     /// batch. For the code being recorded (an observer of the check): outside [`Lookups::record`]
     /// `each` is not called.
@@ -66,10 +79,39 @@ impl Lookups {
                 let lookups = unsafe { &mut *active };
                 each(&lookups.found);
                 lookups.found.clear();
+                lookups.eval_steps = 0;
                 lookups.batch += 1;
             }
         })
     }
+
+    /// Like [`Lookups::take`], also passing the number of `TypeChecker::eval` steps in the batch.
+    pub fn take_with_steps(each: impl FnOnce(&[u32], u64)) {
+        ACTIVE.with(|a| {
+            let active = a.get();
+            if !active.is_null() {
+                // SAFETY: as in `take`.
+                let lookups = unsafe { &mut *active };
+                each(&lookups.found, lookups.eval_steps);
+                lookups.found.clear();
+                lookups.eval_steps = 0;
+                lookups.batch += 1;
+            }
+        })
+    }
+}
+
+/// Record one `TypeChecker::eval` frame step (host-only, compiled out in guest builds).
+#[inline]
+pub(crate) fn note_step() {
+    ACTIVE.with(|a| {
+        let active = a.get();
+        if !active.is_null() {
+            // SAFETY: as in `take`.
+            let lookups = unsafe { &mut *active };
+            lookups.eval_steps = lookups.eval_steps.saturating_add(1);
+        }
+    })
 }
 
 /// A declaration was found at `index` of the export.

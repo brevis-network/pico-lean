@@ -32,8 +32,9 @@ use crate::{
     canon::{name_key_of_str, parse_export_binary, Analysis, GuestDigests, GuestIndex, Kind},
     checker_id,
     merkle::{
-        verify_membership, verify_membership_raw, verify_non_membership, verify_non_membership_raw,
-        MembershipProof, NonMembershipProof, RawNeighbor,
+        verify_membership, verify_membership_raw, verify_non_membership,
+        verify_non_membership_raw_cached, MembershipProof, NeighborCache, NonMembershipProof,
+        RawNeighbor,
     },
     split::{
         list_digest, split_context, LeafRecord, LeafWitness, ListEntry, ListHasher, ListKind,
@@ -221,12 +222,13 @@ where
                 }
             }
             // Names the kernel treats specially may only come from the public environment.
-            let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
-            for (i, &is_public) in public.iter().enumerate() {
-                if !is_public && kernel.contains(index.key(i)) {
-                    return Err(Error::Policy(
-                        "a kernel-special name is declared privately".into(),
-                    ));
+            for s in KERNEL_NAMES {
+                if let Some(i) = index.find_key(&name_key_of_str(s)) {
+                    if !public[i] {
+                        return Err(Error::Policy(
+                            "a kernel-special name is declared privately".into(),
+                        ));
+                    }
                 }
             }
 
@@ -260,11 +262,12 @@ where
         }
     }
 
-    // Type-check every private declaration in export order (an inductive checks its block).
+    // Type-check every private declaration in export order (an inductive checks its block),
+    // reusing one checking workspace across declarations.
+    let mut ws = ef.new_workspace();
     for (i, &is_pub) in public.iter().enumerate() {
         if !is_pub {
-            let (_, d) = ef.declars.get_index(i).unwrap();
-            ef.check_declar(d);
+            ef.check_declar_at(i, &mut ws);
         }
     }
 
@@ -358,22 +361,27 @@ fn read_raw_path<'a>(r: &mut Reader<'a>) -> Result<(u64, usize, &'a [u8]), Error
     Ok((index, n, siblings_bytes))
 }
 
-fn read_raw_neighbor<'a>(r: &mut Reader<'a>) -> Result<Option<RawNeighbor<'a>>, Error> {
+fn read_raw_neighbor<'a>(r: &mut Reader<'a>) -> Result<Option<(RawNeighbor<'a>, &'a [u8])>, Error> {
     if !r.flag()? {
         return Ok(None);
     }
+    let start = r.pos;
     let key = r.byte_slice()?;
     let digest = r.digest_ref()?;
     let axioms_ok = r.flag()?;
     let (index, siblings_count, siblings_bytes) = read_raw_path(r)?;
-    Ok(Some(RawNeighbor {
-        key,
-        digest,
-        axioms_ok,
-        index,
-        siblings_count,
-        siblings_bytes,
-    }))
+    let raw = &r.b[start..r.pos];
+    Ok(Some((
+        RawNeighbor {
+            key,
+            digest,
+            axioms_ok,
+            index,
+            siblings_count,
+            siblings_bytes,
+        },
+        raw,
+    )))
 }
 
 fn verify_raw_witness(
@@ -450,6 +458,7 @@ fn verify_raw_witness(
     let mut public = vec![false; num_decls];
     let mut used_pub = 0usize;
     let mut used_priv = 0usize;
+    let mut neighbor_cache = NeighborCache::new();
 
     for (u, &(s_u32, e_u32)) in index.units.iter().enumerate() {
         let (s, e) = (s_u32 as usize, e_u32 as usize);
@@ -493,7 +502,14 @@ fn verify_raw_witness(
                 };
                 let left = read_raw_neighbor(&mut pr)?;
                 let right = read_raw_neighbor(&mut pr)?;
-                if !verify_non_membership_raw(root, leaf_count, index.key(i), left, right) {
+                if !verify_non_membership_raw_cached(
+                    root,
+                    leaf_count,
+                    index.key(i),
+                    left,
+                    right,
+                    &mut neighbor_cache,
+                ) {
                     return Err(Error::Witness(
                         "a private declaration's name is in the public environment".into(),
                     ));
@@ -611,6 +627,7 @@ fn verify_raw_leaf_witness(
     let mut used_pub = 0usize;
     let mut used_assumed = 0usize;
     let mut used_est = 0usize;
+    let mut neighbor_cache = NeighborCache::new();
 
     for (u, &(s_u32, e_u32)) in index.units.iter().enumerate() {
         let (s, e) = (s_u32 as usize, e_u32 as usize);
@@ -661,7 +678,14 @@ fn verify_raw_leaf_witness(
                 };
                 let left = read_raw_neighbor(&mut pr)?;
                 let right = read_raw_neighbor(&mut pr)?;
-                if !verify_non_membership_raw(root, leaf_count, index.key(i), left, right) {
+                if !verify_non_membership_raw_cached(
+                    root,
+                    leaf_count,
+                    index.key(i),
+                    left,
+                    right,
+                    &mut neighbor_cache,
+                ) {
                     return Err(Error::Witness(
                         "a private declaration's name is in the public environment".into(),
                     ));
@@ -716,12 +740,13 @@ fn check_leaf_rules_indexed(
             _ => {}
         }
     }
-    let kernel: DetSet<Vec<u8>> = KERNEL_NAMES.iter().map(|s| name_key_of_str(s)).collect();
-    for (i, c) in class.iter().enumerate().take(index.len()) {
-        if *c != Class::Public && kernel.contains(index.key(i)) {
-            return Err(Error::Policy(
-                "a kernel-special name is declared privately".into(),
-            ));
+    for s in KERNEL_NAMES {
+        if let Some(i) = index.find_key(&name_key_of_str(s)) {
+            if class[i] != Class::Public {
+                return Err(Error::Policy(
+                    "a kernel-special name is declared privately".into(),
+                ));
+            }
         }
     }
     let unchecked: Vec<bool> = class.iter().map(|c| !c.is_checked()).collect();
@@ -1007,12 +1032,12 @@ fn check_declarations(
             theorem_to_axiom(ef, i);
         }
     }
+    let mut ws = ef.new_workspace();
     let mut checked = Vec::new();
     for (i, c) in class.iter().enumerate() {
         if c.is_checked() {
             observe(CheckEvent::Before(i));
-            let (_, d) = ef.declars.get_index(i).unwrap();
-            ef.check_declar(d);
+            ef.check_declar_at(i, &mut ws);
             if seal {
                 theorem_to_axiom(ef, i);
             }

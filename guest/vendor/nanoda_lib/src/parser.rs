@@ -1,12 +1,13 @@
 use crate::env::{
-    ConstructorData, Declar, DeclarInfo, InductiveData, Notation, RecursorData, ReducibilityHint,
+    ConstructorData, Declar, DeclarInfo, DeclarTable, InductiveData, Notation, RecursorData,
+    ReducibilityHint,
 };
 use crate::expr::{BinderStyle, Expr, SubExprFlags};
 use crate::hash64;
 use crate::level::Level;
 use crate::name::Name;
 use crate::util::{
-    new_fx_hash_map, new_fx_hash_set, BigUintPtr, Config, DagCapacities, DagMarker, ExprPtr, FxHashMap, FxHashSet, FxIndexMap,
+    new_fx_hash_map, new_fx_hash_set, BigUintPtr, Config, DagCapacities, DagMarker, ExprPtr, FxHashMap, FxHashSet,
     LeanDag, LevelPtr, LevelsPtr, NamePtr, StringPtr,
 };
 use num_bigint::BigUint;
@@ -41,7 +42,7 @@ pub struct Parser<'a, R: BufRead> {
     buf_reader: R,
     line_num: usize,
     dag: LeanDag<'a>,
-    declars: FxIndexMap<NamePtr<'a>, Declar<'a>>,
+    declars: DeclarTable<'a>,
     notations: FxHashMap<NamePtr<'a>, Notation<'a>>,
     config: Config,
     /// Tracks axiom names that were found in the export file, but not white-listed,
@@ -49,6 +50,8 @@ pub struct Parser<'a, R: BufRead> {
     skipped: Vec<String>,
     mutual_block_sizes: FxHashMap<NamePtr<'a>, (usize, usize)>,
     levels_buf: Vec<LevelPtr<'a>>,
+    /// Per-`LevelPtr::idx()` cached `has_param` bit (slot 0 = `Level::Zero` -> `false`).
+    level_has_param_flags: Vec<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -473,16 +476,19 @@ impl<'a, R: BufRead> Parser<'a, R> {
     }
 
     pub(crate) fn with_capacities(buf_reader: R, config: Config, caps: DagCapacities) -> Self {
+        let mut level_has_param_flags = Vec::with_capacity(caps.levels.max(1));
+        level_has_param_flags.push(false);
         Self {
             buf_reader,
             line_num: 0usize,
             dag: LeanDag::with_capacities(&config, caps),
-            declars: FxIndexMap::with_capacity_and_hasher(caps.declars, Default::default()),
+            declars: DeclarTable::with_capacity(caps.declars, caps.names),
             notations: new_fx_hash_map(),
             config,
             skipped: Vec::new(),
             mutual_block_sizes: new_fx_hash_map(),
             levels_buf: Vec::with_capacity(8),
+            level_has_param_flags,
         }
     }
     
@@ -501,25 +507,9 @@ impl<'a, R: BufRead> Parser<'a, R> {
         self.dag.exprs.get_index(e.idx()).unwrap().has_univ_params()
     }
 
+    #[inline]
     fn level_has_param(&self, l: LevelPtr<'a>) -> bool {
-        let mut stack = vec![l];
-        while let Some(cur) = stack.pop() {
-            match self.dag.levels.get_index(cur.idx()).copied().unwrap() {
-                Level::Zero => {}
-                Level::Param(..) => return true,
-                Level::Succ(mut v, ..) => {
-                    while let Level::Succ(pred, ..) = self.dag.levels.get_index(v.idx()).copied().unwrap() {
-                        v = pred;
-                    }
-                    stack.push(v);
-                }
-                Level::Max(a, b, ..) | Level::IMax(a, b, ..) => {
-                    stack.push(b);
-                    stack.push(a);
-                }
-            }
-        }
-        false
+        self.level_has_param_flags[l.idx()]
     }
 
     fn get_name_ptr(&self, idx: u32) -> NamePtr<'a> {
@@ -689,270 +679,71 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 let _ = check_semver(&json_val)?;
             }
             NameStr {pre, str} => {
-                let pfx = self.get_name_ptr(pre);
-                let sfx = StringPtr::from(
-                    DagMarker::ExportFile, 
-                    self.dag.strings.insert_full(std::borrow::Cow::Owned(str.to_string())).0
-                );
-
-                let insert_result = {
-                    let hash = hash64!(crate::name::STR_HASH, pfx, sfx);
-                    self.dag.names.insert_full(Name::Str(pfx, sfx, hash))
-                };
-                assigned_idx.unwrap().assert_in(insert_result);
+                self.apply_name_str(pre, str.as_ref(), assigned_idx);
             }
             NameNum {pre, i} => {
-                let pfx = self.get_name_ptr(pre);
-                let sfx = i as u64;
-                let insert_result = {
-                    let hash = hash64!(crate::name::NUM_HASH, pfx, sfx);
-                    self.dag.names.insert_full(Name::Num(pfx, sfx, hash))
-                };
-                assigned_idx.unwrap().assert_in(insert_result);
+                self.apply_name_num(pre, i, assigned_idx);
             }
             NatLit(big_uint) => {
-                if !self.config.nat_extension {
-                    return Err(Box::<dyn Error>::from(
-                        format!("Nat lit extension disallowed by checker execution config, but export file contains a nat literal at record {}", self.line_num + 1)
-                    ))
-                }
-                let num_ptr = BigUintPtr::from(DagMarker::ExportFile, self.dag.bignums.as_mut().unwrap().insert_full(big_uint).0);
-                let insert_result = self.dag.exprs.insert_full(Expr::NatLit { ptr: num_ptr });
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_nat_lit(big_uint, assigned_idx)?;
             }
             StrLit(cow_str) => {
-                if !self.config.string_extension {
-                    return Err(Box::<dyn Error>::from(
-                        format!("String lit extension disallowed by checker execution config, but export file contains a string literal at record {}", self.line_num + 1)
-                    ))
-                }
-                let s = cow_str.to_string();
-                let string_ptr = StringPtr::from(
-                    DagMarker::ExportFile,
-                    self.dag.strings.insert_full(crate::util::CowStr::Owned(s)).0
-                );
-                let insert_result = self.dag.exprs.insert_full(Expr::StringLit { ptr: string_ptr });
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_str_lit(cow_str.as_ref(), assigned_idx)?;
             }
             LevelSucc(l) => {
-                let l = self.get_level_ptr(l);
-                let insert_result = {
-                    let hash = hash64!(crate::level::SUCC_HASH, l);
-                    self.dag.levels.insert_full(Level::Succ(l, hash))
-                };
-                assigned_idx.unwrap().assert_il(insert_result);
+                self.apply_level_succ(l, assigned_idx);
             }
             LevelMax([l, r]) => {
-                let l = self.get_level_ptr(l);
-                let r = self.get_level_ptr(r);
-                let insert_result = {
-                    let hash = hash64!(crate::level::MAX_HASH, l, r);
-                    self.dag.levels.insert_full(Level::Max(l, r, hash))
-                };
-                assigned_idx.unwrap().assert_il(insert_result);
+                self.apply_level_max(l, r, assigned_idx);
             }
             LevelIMax([l, r]) => {
-                let l = self.get_level_ptr(l);
-                let r = self.get_level_ptr(r);
-                let insert_result = {
-                    let hash = hash64!(crate::level::IMAX_HASH, l, r);
-                    self.dag.levels.insert_full(Level::IMax(l, r, hash))
-                };
-                assigned_idx.unwrap().assert_il(insert_result);
+                self.apply_level_imax(l, r, assigned_idx);
             }
             LevelParam(var_idx) => {
-                 let n = self.get_name_ptr(var_idx);
-                 let insert_result = {
-                     let hash = hash64!(crate::level::PARAM_HASH, n);
-                     self.dag.levels.insert_full(Level::Param(n, hash))
-                 };
-                assigned_idx.unwrap().assert_il(insert_result);
+                self.apply_level_param(var_idx, assigned_idx);
             }
             ExprSort(level) => {
-                let level = self.get_level_ptr(level);
-                let has_univ_params = self.level_has_param(level);
-                let insert_result = self.dag.exprs.insert_full(Expr::Sort { level, has_univ_params });
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_expr_sort(level, assigned_idx);
             }
             ExprMData {..} => {
                 eprintln!("Expr.mdata not supported");
                 std::process::exit(2);
             }
             ExprConst {name, levels} => {
-                let name = self.get_name_ptr(name);
-                let levels = self.get_levels_ptr(&levels);
-                let has_univ_params = self
-                    .dag
-                    .uparams
-                    .get_index(levels.idx())
-                    .unwrap()
-                    .iter()
-                    .copied()
-                    .any(|l| self.level_has_param(l));
-                let insert_result = self.dag.exprs.insert_full(Expr::Const { name, levels, has_univ_params });
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_expr_const(name, &levels, assigned_idx);
             }
             ExprApp {fun, arg} => {
-                let fun = self.get_expr_ptr(fun);
-                let arg = self.get_expr_ptr(arg);
-                let insert_result = {
-                    let num_bvars = self.num_loose_bvars(fun).max(self.num_loose_bvars(arg));
-                    let locals = self.has_fvars(fun) || self.has_fvars(arg);
-                    let univs = self.has_univ_params(fun) || self.has_univ_params(arg);
-                    self.dag.exprs.insert_full(Expr::App { fun, arg, num_loose_bvars: num_bvars, has_fvars: locals, has_univ_params: univs })
-                };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_expr_app(fun, arg, assigned_idx);
             }
             ExprBVar(dbj_idx) => {
-                let insert_result = self.dag.exprs.insert_full(Expr::Var { dbj_idx });
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_expr_bvar(dbj_idx, assigned_idx);
             }
             ExprLambda {binder_name, binder_type, binder_info, body} => {
-                let binder_name = self.get_name_ptr(binder_name);
-                let binder_type = self.get_expr_ptr(binder_type);
-                let body = self.get_expr_ptr(body);
-                let insert_result = {
-                    let num_bvars = self.num_loose_bvars(binder_type).max(self.num_loose_bvars(body).saturating_sub(1));
-                    let locals = self.has_fvars(binder_type) || self.has_fvars(body);
-                    let univs = self.has_univ_params(binder_type) || self.has_univ_params(body);
-                    self.dag.exprs.insert_full(Expr::Lambda {
-                        binder_name,
-                        binder_style: binder_info,
-                        binder_type,
-                        body,
-                        num_loose_bvars: num_bvars,
-                        has_fvars: locals,
-                        has_univ_params: univs,
-                    })
-                };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_expr_lambda(binder_name, binder_type, binder_info, body, assigned_idx);
             }
             ExprPi {binder_name, binder_type, binder_info, body} => {
-                let binder_name = self.get_name_ptr(binder_name);
-                let binder_type = self.get_expr_ptr(binder_type);
-                let body = self.get_expr_ptr(body);
-                let insert_result = {
-                    let num_bvars = self.num_loose_bvars(binder_type).max(self.num_loose_bvars(body).saturating_sub(1));
-                    let locals = self.has_fvars(binder_type) || self.has_fvars(body);
-                    let univs = self.has_univ_params(binder_type) || self.has_univ_params(body);
-                    self.dag.exprs.insert_full(Expr::Pi {
-                        binder_name,
-                        binder_style: binder_info,
-                        binder_type,
-                        body,
-                        num_loose_bvars: num_bvars,
-                        has_fvars: locals,
-                        has_univ_params: univs,
-                    })
-                };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_expr_pi(binder_name, binder_type, binder_info, body, assigned_idx);
             }
             ExprLet {name, ty, value, body, nondep} => {
-                let binder_name = self.get_name_ptr(name);
-                let binder_type = self.get_expr_ptr(ty);
-                let val = self.get_expr_ptr(value);
-                let body = self.get_expr_ptr(body);
-                let insert_result = {
-                    let num_bvars = self
-                        .num_loose_bvars(binder_type)
-                        .max(self.num_loose_bvars(val).max(self.num_loose_bvars(body).saturating_sub(1)));
-                    let locals = self.has_fvars(binder_type) || self.has_fvars(val) || self.has_fvars(body);
-                    let univs = self.has_univ_params(binder_type) || self.has_univ_params(val) || self.has_univ_params(body);
-                    self.dag.exprs.insert_full(Expr::Let {
-                        binder_name,
-                        binder_type,
-                        val,
-                        body,
-                        num_loose_bvars: num_bvars,
-                        flags: SubExprFlags::new(locals, univs, nondep),
-                    })
-                };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_expr_let(name, ty, value, body, nondep, assigned_idx);
             }
             ExprProj {type_name, idx, structure: struct_} => {
-                let ty_name = self.get_name_ptr(type_name);
-                let structure = self.get_expr_ptr(struct_);
-                let insert_result = {
-                    let num_bvars = self.num_loose_bvars(structure);
-                    let locals = self.has_fvars(structure);
-                    let univs = self.has_univ_params(structure);
-                    self.dag.exprs.insert_full(Expr::Proj {
-                        ty_name,
-                        idx,
-                        structure,
-                        num_loose_bvars: num_bvars,
-                        has_fvars: locals,
-                        has_univ_params: univs,
-                    })
-                };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                self.apply_expr_proj(type_name, idx, struct_, assigned_idx);
             }
             Axiom {name, ty, uparams, is_unsafe} => {
-                if is_unsafe {
-                    eprintln!("unsafe axioms not supported");
-                    std::process::exit(2);
-                }
-                assert!(!is_unsafe);
-                let name = self.get_name_ptr(name);
-                let uparams = self.get_uparams_ptr(&uparams);
-                let ty = self.get_expr_ptr(ty);
-                let info = DeclarInfo { name, ty, uparams };
-                let axiom = Declar::Axiom { info };
-                if self.axiom_permitted(name) {
-                    assert!(self.declars.insert(name, axiom).is_none());
-                } else {
-                    let name_string = self.name_to_string(name);
-                    if self.config.unpermitted_axiom_hard_error {
-                        return Err(Box::from(format!("export file declares unpermitted axiom {:?}", name_string)))
-                    } else {
-                        self.skipped.push(name_string)
-                    }
-                }
+                self.apply_axiom(name, ty, &uparams, is_unsafe)?;
             }
             Defn {name, ty, uparams, value, hint, safety} => {
-                if matches!(safety, DefinitionSafety::Unsafe | DefinitionSafety::Partial) {
-                    eprintln!("unsafe and partial definitions not supported; found {:?}", safety);
-                    std::process::exit(2);
-                }
-                assert!(!matches!(safety, DefinitionSafety::Unsafe | DefinitionSafety::Partial));
-                let name = self.get_name_ptr(name);
-                let ty = self.get_expr_ptr(ty);
-                let val = self.get_expr_ptr(value);
-                let uparams = self.get_uparams_ptr(&uparams);
-                let info = DeclarInfo { name, ty, uparams };
-                let definition = Declar::Definition { info, val, hint };
-                assert!(self.declars.insert(name, definition).is_none());
+                self.apply_defn(name, ty, &uparams, value, hint, safety);
             }
             Thm {name, ty, uparams, value} => {
-                let name = self.get_name_ptr(name);
-                let ty = self.get_expr_ptr(ty);
-                let val = self.get_expr_ptr(value);
-                let uparams = self.get_uparams_ptr(&uparams);
-                let info = DeclarInfo { name, ty, uparams };
-                let theorem = Declar::Theorem { info, val };
-                assert!(self.declars.insert(name, theorem).is_none());
+                self.apply_thm(name, ty, &uparams, value);
             }
             Opaque {name, ty, uparams, value, is_unsafe} => {
-                if is_unsafe {
-                    eprintln!("unsafe opaques not supported");
-                    std::process::exit(2);
-                }
-                assert!(!is_unsafe);
-                let name = self.get_name_ptr(name);
-                let ty = self.get_expr_ptr(ty);
-                let val = self.get_expr_ptr(value);
-                let uparams = self.get_uparams_ptr(&uparams);
-                let info = DeclarInfo { name, ty, uparams };
-                let definition = Declar::Opaque { info, val };
-                assert!(self.declars.insert(name, definition).is_none());
+                self.apply_opaque(name, ty, &uparams, value, is_unsafe);
             }
             Quot {name, ty, uparams, ..} => {
-                let name = self.get_name_ptr(name);
-                let ty = self.get_expr_ptr(ty);
-                let uparams = self.get_uparams_ptr(&uparams);
-                let info = DeclarInfo { name, ty, uparams };
-                let quot = Declar::Quot { info };
-                assert!(self.declars.insert(name, quot).is_none());
+                self.apply_quot(name, ty, &uparams);
             }
             Inductive {ind_vals, ctor_vals, rec_vals} => {
                 self.check_inductive_block(&ind_vals, &ctor_vals, &rec_vals)?;
@@ -1023,6 +814,313 @@ impl<'a, R: BufRead> Parser<'a, R> {
             }
         }
         Ok(())
+    }
+
+    fn apply_name_str(&mut self, pre: u32, s: &str, assigned_idx: Option<BackRef>) {
+        let pfx = self.get_name_ptr(pre);
+        let sfx = StringPtr::from(DagMarker::ExportFile, self.dag.strings.insert_str(s).0);
+        let hash = hash64!(crate::name::STR_HASH, pfx, sfx);
+        let insert_result = self.dag.names.insert_full(Name::Str(pfx, sfx, hash));
+        assigned_idx.unwrap().assert_in(insert_result);
+    }
+
+    fn apply_name_num(&mut self, pre: u32, i: u32, assigned_idx: Option<BackRef>) {
+        let pfx = self.get_name_ptr(pre);
+        let sfx = i as u64;
+        let hash = hash64!(crate::name::NUM_HASH, pfx, sfx);
+        let insert_result = self.dag.names.insert_full(Name::Num(pfx, sfx, hash));
+        assigned_idx.unwrap().assert_in(insert_result);
+    }
+
+    fn apply_nat_lit(&mut self, big_uint: BigUint, assigned_idx: Option<BackRef>) -> Result<(), Box<dyn Error>> {
+        if !self.config.nat_extension {
+            return Err(Box::<dyn Error>::from(format!(
+                "Nat lit extension disallowed by checker execution config, but export file contains a nat literal at record {}",
+                self.line_num + 1
+            )));
+        }
+        let num_ptr = BigUintPtr::from(DagMarker::ExportFile, self.dag.bignums.as_mut().unwrap().insert_full(big_uint).0);
+        let insert_result = self.dag.exprs.insert_full(Expr::NatLit { ptr: num_ptr });
+        assigned_idx.unwrap().assert_ie(insert_result);
+        Ok(())
+    }
+
+    fn apply_str_lit(&mut self, s: &str, assigned_idx: Option<BackRef>) -> Result<(), Box<dyn Error>> {
+        if !self.config.string_extension {
+            return Err(Box::<dyn Error>::from(format!(
+                "String lit extension disallowed by checker execution config, but export file contains a string literal at record {}",
+                self.line_num + 1
+            )));
+        }
+        let string_ptr = StringPtr::from(DagMarker::ExportFile, self.dag.strings.insert_str(s).0);
+        let insert_result = self.dag.exprs.insert_full(Expr::StringLit { ptr: string_ptr });
+        assigned_idx.unwrap().assert_ie(insert_result);
+        Ok(())
+    }
+
+    fn apply_level_succ(&mut self, l: u32, assigned_idx: Option<BackRef>) {
+        let l = self.get_level_ptr(l);
+        let has_param = self.level_has_param_flags[l.idx()];
+        let hash = hash64!(crate::level::SUCC_HASH, l);
+        let insert_result = self.dag.levels.insert_full(Level::Succ(l, hash));
+        assigned_idx.unwrap().assert_il(insert_result);
+        self.level_has_param_flags.push(has_param);
+    }
+
+    fn apply_level_max(&mut self, l: u32, r: u32, assigned_idx: Option<BackRef>) {
+        let l = self.get_level_ptr(l);
+        let r = self.get_level_ptr(r);
+        let has_param = self.level_has_param_flags[l.idx()] || self.level_has_param_flags[r.idx()];
+        let hash = hash64!(crate::level::MAX_HASH, l, r);
+        let insert_result = self.dag.levels.insert_full(Level::Max(l, r, hash));
+        assigned_idx.unwrap().assert_il(insert_result);
+        self.level_has_param_flags.push(has_param);
+    }
+
+    fn apply_level_imax(&mut self, l: u32, r: u32, assigned_idx: Option<BackRef>) {
+        let l = self.get_level_ptr(l);
+        let r = self.get_level_ptr(r);
+        let has_param = self.level_has_param_flags[l.idx()] || self.level_has_param_flags[r.idx()];
+        let hash = hash64!(crate::level::IMAX_HASH, l, r);
+        let insert_result = self.dag.levels.insert_full(Level::IMax(l, r, hash));
+        assigned_idx.unwrap().assert_il(insert_result);
+        self.level_has_param_flags.push(has_param);
+    }
+
+    fn apply_level_param(&mut self, var_idx: u32, assigned_idx: Option<BackRef>) {
+        let n = self.get_name_ptr(var_idx);
+        let hash = hash64!(crate::level::PARAM_HASH, n);
+        let insert_result = self.dag.levels.insert_full(Level::Param(n, hash));
+        assigned_idx.unwrap().assert_il(insert_result);
+        self.level_has_param_flags.push(true);
+    }
+
+    fn apply_expr_sort(&mut self, level: u32, assigned_idx: Option<BackRef>) {
+        let level = self.get_level_ptr(level);
+        let has_univ_params = self.level_has_param(level);
+        let insert_result = self.dag.exprs.insert_full(Expr::Sort { level, has_univ_params });
+        assigned_idx.unwrap().assert_ie(insert_result);
+    }
+
+    fn apply_expr_const(&mut self, name: u32, levels: &[u32], assigned_idx: Option<BackRef>) {
+        let name = self.get_name_ptr(name);
+        let levels = self.get_levels_ptr(levels);
+        let has_univ_params = self
+            .dag
+            .uparams
+            .get_index(levels.idx())
+            .unwrap()
+            .iter()
+            .copied()
+            .any(|l| self.level_has_param(l));
+        let insert_result = self.dag.exprs.insert_full(Expr::Const { name, levels, has_univ_params });
+        assigned_idx.unwrap().assert_ie(insert_result);
+    }
+
+    fn apply_expr_app(&mut self, fun: u32, arg: u32, assigned_idx: Option<BackRef>) {
+        let fun = self.get_expr_ptr(fun);
+        let arg = self.get_expr_ptr(arg);
+        let num_bvars = self.num_loose_bvars(fun).max(self.num_loose_bvars(arg));
+        let locals = self.has_fvars(fun) || self.has_fvars(arg);
+        let univs = self.has_univ_params(fun) || self.has_univ_params(arg);
+        let insert_result = self.dag.exprs.insert_full(Expr::App {
+            fun,
+            arg,
+            num_loose_bvars: num_bvars,
+            has_fvars: locals,
+            has_univ_params: univs,
+        });
+        assigned_idx.unwrap().assert_ie(insert_result);
+    }
+
+    fn apply_expr_bvar(&mut self, dbj_idx: u16, assigned_idx: Option<BackRef>) {
+        let insert_result = self.dag.exprs.insert_full(Expr::Var { dbj_idx });
+        assigned_idx.unwrap().assert_ie(insert_result);
+    }
+
+    fn apply_expr_lambda(
+        &mut self,
+        binder_name: u32,
+        binder_type: u32,
+        binder_info: BinderStyle,
+        body: u32,
+        assigned_idx: Option<BackRef>,
+    ) {
+        let binder_name = self.get_name_ptr(binder_name);
+        let binder_type = self.get_expr_ptr(binder_type);
+        let body = self.get_expr_ptr(body);
+        let num_bvars = self.num_loose_bvars(binder_type).max(self.num_loose_bvars(body).saturating_sub(1));
+        let locals = self.has_fvars(binder_type) || self.has_fvars(body);
+        let univs = self.has_univ_params(binder_type) || self.has_univ_params(body);
+        let insert_result = self.dag.exprs.insert_full(Expr::Lambda {
+            binder_name,
+            binder_style: binder_info,
+            binder_type,
+            body,
+            num_loose_bvars: num_bvars,
+            has_fvars: locals,
+            has_univ_params: univs,
+        });
+        assigned_idx.unwrap().assert_ie(insert_result);
+    }
+
+    fn apply_expr_pi(
+        &mut self,
+        binder_name: u32,
+        binder_type: u32,
+        binder_info: BinderStyle,
+        body: u32,
+        assigned_idx: Option<BackRef>,
+    ) {
+        let binder_name = self.get_name_ptr(binder_name);
+        let binder_type = self.get_expr_ptr(binder_type);
+        let body = self.get_expr_ptr(body);
+        let num_bvars = self.num_loose_bvars(binder_type).max(self.num_loose_bvars(body).saturating_sub(1));
+        let locals = self.has_fvars(binder_type) || self.has_fvars(body);
+        let univs = self.has_univ_params(binder_type) || self.has_univ_params(body);
+        let insert_result = self.dag.exprs.insert_full(Expr::Pi {
+            binder_name,
+            binder_style: binder_info,
+            binder_type,
+            body,
+            num_loose_bvars: num_bvars,
+            has_fvars: locals,
+            has_univ_params: univs,
+        });
+        assigned_idx.unwrap().assert_ie(insert_result);
+    }
+
+    fn apply_expr_let(
+        &mut self,
+        name: u32,
+        ty: u32,
+        value: u32,
+        body: u32,
+        nondep: bool,
+        assigned_idx: Option<BackRef>,
+    ) {
+        let binder_name = self.get_name_ptr(name);
+        let binder_type = self.get_expr_ptr(ty);
+        let val = self.get_expr_ptr(value);
+        let body = self.get_expr_ptr(body);
+        let num_bvars = self
+            .num_loose_bvars(binder_type)
+            .max(self.num_loose_bvars(val).max(self.num_loose_bvars(body).saturating_sub(1)));
+        let locals = self.has_fvars(binder_type) || self.has_fvars(val) || self.has_fvars(body);
+        let univs = self.has_univ_params(binder_type) || self.has_univ_params(val) || self.has_univ_params(body);
+        let insert_result = self.dag.exprs.insert_full(Expr::Let {
+            binder_name,
+            binder_type,
+            val,
+            body,
+            num_loose_bvars: num_bvars,
+            flags: SubExprFlags::new(locals, univs, nondep),
+        });
+        assigned_idx.unwrap().assert_ie(insert_result);
+    }
+
+    fn apply_expr_proj(&mut self, type_name: u32, idx: u32, struct_: u32, assigned_idx: Option<BackRef>) {
+        let ty_name = self.get_name_ptr(type_name);
+        let structure = self.get_expr_ptr(struct_);
+        let num_bvars = self.num_loose_bvars(structure);
+        let locals = self.has_fvars(structure);
+        let univs = self.has_univ_params(structure);
+        let insert_result = self.dag.exprs.insert_full(Expr::Proj {
+            ty_name,
+            idx,
+            structure,
+            num_loose_bvars: num_bvars,
+            has_fvars: locals,
+            has_univ_params: univs,
+        });
+        assigned_idx.unwrap().assert_ie(insert_result);
+    }
+
+    fn apply_axiom(
+        &mut self,
+        name: u32,
+        ty: u32,
+        uparams: &[u32],
+        is_unsafe: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        if is_unsafe {
+            eprintln!("unsafe axioms not supported");
+            std::process::exit(2);
+        }
+        assert!(!is_unsafe);
+        let name = self.get_name_ptr(name);
+        let uparams = self.get_uparams_ptr(uparams);
+        let ty = self.get_expr_ptr(ty);
+        let info = DeclarInfo { name, ty, uparams };
+        let axiom = Declar::Axiom { info };
+        if self.axiom_permitted(name) {
+            assert!(self.declars.insert(name, axiom).is_none());
+        } else {
+            let name_string = self.name_to_string(name);
+            if self.config.unpermitted_axiom_hard_error {
+                return Err(Box::from(format!("export file declares unpermitted axiom {:?}", name_string)));
+            } else {
+                self.skipped.push(name_string)
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_defn(
+        &mut self,
+        name: u32,
+        ty: u32,
+        uparams: &[u32],
+        value: u32,
+        hint: ReducibilityHint,
+        safety: DefinitionSafety,
+    ) {
+        if matches!(safety, DefinitionSafety::Unsafe | DefinitionSafety::Partial) {
+            eprintln!("unsafe and partial definitions not supported; found {:?}", safety);
+            std::process::exit(2);
+        }
+        assert!(!matches!(safety, DefinitionSafety::Unsafe | DefinitionSafety::Partial));
+        let name = self.get_name_ptr(name);
+        let ty = self.get_expr_ptr(ty);
+        let val = self.get_expr_ptr(value);
+        let uparams = self.get_uparams_ptr(uparams);
+        let info = DeclarInfo { name, ty, uparams };
+        let definition = Declar::Definition { info, val, hint };
+        assert!(self.declars.insert(name, definition).is_none());
+    }
+
+    fn apply_thm(&mut self, name: u32, ty: u32, uparams: &[u32], value: u32) {
+        let name = self.get_name_ptr(name);
+        let ty = self.get_expr_ptr(ty);
+        let val = self.get_expr_ptr(value);
+        let uparams = self.get_uparams_ptr(uparams);
+        let info = DeclarInfo { name, ty, uparams };
+        let theorem = Declar::Theorem { info, val };
+        assert!(self.declars.insert(name, theorem).is_none());
+    }
+
+    fn apply_opaque(&mut self, name: u32, ty: u32, uparams: &[u32], value: u32, is_unsafe: bool) {
+        if is_unsafe {
+            eprintln!("unsafe opaques not supported");
+            std::process::exit(2);
+        }
+        assert!(!is_unsafe);
+        let name = self.get_name_ptr(name);
+        let ty = self.get_expr_ptr(ty);
+        let val = self.get_expr_ptr(value);
+        let uparams = self.get_uparams_ptr(uparams);
+        let info = DeclarInfo { name, ty, uparams };
+        let definition = Declar::Opaque { info, val };
+        assert!(self.declars.insert(name, definition).is_none());
+    }
+
+    fn apply_quot(&mut self, name: u32, ty: u32, uparams: &[u32]) {
+        let name = self.get_name_ptr(name);
+        let ty = self.get_expr_ptr(ty);
+        let uparams = self.get_uparams_ptr(uparams);
+        let info = DeclarInfo { name, ty, uparams };
+        let quot = Declar::Quot { info };
+        assert!(self.declars.insert(name, quot).is_none());
     }
 }
 

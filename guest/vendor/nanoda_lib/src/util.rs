@@ -1,9 +1,9 @@
-use crate::env::{DeclarMap, Env, NotationMap, EnvLimit};
+use crate::env::{DeclarInfo, DeclarMap, DeclarTable, Env, EnvLimit, NotationMap};
 use crate::expr::{BinderStyle, Expr, FVarId, SubExprFlags};
 use crate::level::Level;
 use crate::name::Name;
 use crate::pretty_printer::{PpOptions, PrettyPrinter};
-use crate::tc::TypeChecker;
+use crate::tc::{TcPool, TypeChecker};
 use crate::unique_hasher::UniqueHasher;
 use indexmap::IndexMap;
 use num_bigint::BigUint;
@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::OpenOptions;
-use std::hash::BuildHasherDefault;
+use std::hash::{BuildHasher, BuildHasherDefault};
 use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Write;
@@ -125,6 +125,147 @@ impl<T, S: std::hash::BuildHasher> InternSet<T, S> {
             }
         }
     }
+
+    /// Reset this interning set for reuse across declarations, preserving the first `keep_prefix`
+    /// base entries (at most 1: `Name::Anon` or `Level::Zero`). Drops oversized backing buffers
+    /// that grew during a huge declaration so small subsequent declarations do not pay `memset`
+    /// costs.
+    pub fn reset(&mut self, keep_prefix: usize)
+    where
+        T: Eq + std::hash::Hash,
+        S: Default,
+    {
+        let oversized = (self.items.capacity() > 2048 && self.items.len() < self.items.capacity() / 8)
+            || (self.table.capacity() > 2048 && self.items.len() < self.table.capacity() / 8);
+        if oversized {
+            let mut fresh = Self::with_hasher();
+            for item in self.items.drain(..keep_prefix.min(self.items.len())) {
+                let _ = fresh.insert_full(item);
+            }
+            *self = fresh;
+            return;
+        }
+        self.items.truncate(keep_prefix);
+        self.table.clear();
+        let hasher = &self.hasher;
+        let items = &self.items;
+        for idx in 0..items.len() {
+            let hash = hasher.hash_one(&items[idx]);
+            self.table.insert_unique(hash, idx as u32, |&i| hasher.hash_one(&items[i as usize]));
+        }
+    }
+}
+
+/// Contiguous UTF-8 arena-backed string interning set. Eliminates per-string heap allocations
+/// and shrinks per-entry metadata from `Cow<str>` (24 bytes) to `(u32, u32)` (8 bytes).
+#[derive(Debug)]
+pub struct StringInternSet {
+    arena: String,
+    spans: Vec<(u32, u32)>,
+    table: hashbrown::HashTable<u32>,
+    hasher: BuildHasherDefault<FxHasher>,
+}
+
+impl StringInternSet {
+    pub fn new() -> Self {
+        Self {
+            arena: String::new(),
+            spans: Vec::new(),
+            table: hashbrown::HashTable::new(),
+            hasher: Default::default(),
+        }
+    }
+
+    pub fn with_capacity(strings: usize, bytes: usize) -> Self {
+        Self {
+            arena: String::with_capacity(bytes),
+            spans: Vec::with_capacity(strings),
+            table: hashbrown::HashTable::with_capacity(strings),
+            hasher: Default::default(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    #[inline]
+    pub fn get_index(&self, idx: usize) -> Option<&str> {
+        let &(off, len) = self.spans.get(idx)?;
+        let start = off as usize;
+        let end = start + len as usize;
+        Some(&self.arena[start..end])
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.spans.iter().map(|&(off, len)| {
+            let start = off as usize;
+            &self.arena[start..start + len as usize]
+        })
+    }
+
+    #[inline]
+    pub fn get_index_of(&self, s: &str) -> Option<usize> {
+        let hash = self.hasher.hash_one(s);
+        let arena = &self.arena;
+        let spans = &self.spans;
+        self.table
+            .find(hash, |&idx| {
+                let (off, len) = spans[idx as usize];
+                let start = off as usize;
+                &arena[start..start + len as usize] == s
+            })
+            .map(|&idx| idx as usize)
+    }
+
+    #[inline]
+    pub fn insert_str(&mut self, s: &str) -> (usize, bool) {
+        let hash = self.hasher.hash_one(s);
+        let arena = &self.arena;
+        let spans = &self.spans;
+        let hasher = &self.hasher;
+        match self.table.entry(
+            hash,
+            |&idx| {
+                let (off, len) = spans[idx as usize];
+                let start = off as usize;
+                &arena[start..start + len as usize] == s
+            },
+            |&idx| {
+                let (off, len) = spans[idx as usize];
+                let start = off as usize;
+                hasher.hash_one(&arena[start..start + len as usize])
+            },
+        ) {
+            hashbrown::hash_table::Entry::Occupied(occ) => (*occ.get() as usize, false),
+            hashbrown::hash_table::Entry::Vacant(vac) => {
+                let idx = u32::try_from(self.spans.len()).expect("StringInternSet exceeds u32 capacity");
+                let off = u32::try_from(self.arena.len()).expect("StringInternSet arena exceeds 4 GiB");
+                let len = u32::try_from(s.len()).expect("string exceeds 4 GiB");
+                self.arena.push_str(s);
+                self.spans.push((off, len));
+                vac.insert(idx);
+                (idx as usize, true)
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        if self.spans.capacity() > 1024 || self.arena.capacity() > 16384 || self.table.capacity() > 1024 {
+            *self = Self::new();
+        } else {
+            self.arena.clear();
+            self.spans.clear();
+            self.table.clear();
+        }
+    }
 }
 
 pub(crate) type UniqueIndexSet<A> = InternSet<A, BuildHasherDefault<UniqueHasher>>;
@@ -133,6 +274,7 @@ pub(crate) type FxIndexMap<K, V> = IndexMap<K, V, BuildHasherDefault<FxHasher>>;
 pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 pub(crate) type UniqueHashMap<K, V> = HashMap<K, V, BuildHasherDefault<UniqueHasher>>;
+pub(crate) type UniqueHashSet<K> = HashSet<K, BuildHasherDefault<UniqueHasher>>;
 
 /// An integer pointer to a kernel item, which can be in either the export file's
 /// persistent dag, or the type checking context's temporary dag. The integer pointer
@@ -162,12 +304,22 @@ impl<A> Ptr<A> {
         Self { raw: tag | idx_u32, ph: PhantomData }
     }
 
-    pub(crate) fn idx(&self) -> usize { (self.raw & IDX_MASK) as usize }
+    #[inline]
+    pub fn idx(&self) -> usize { (self.raw & IDX_MASK) as usize }
 
+    #[inline]
+    pub(crate) fn raw(&self) -> u32 { self.raw }
+
+    #[inline]
+    pub fn is_tc(&self) -> bool { (self.raw & TC_BIT) != 0 }
+
+    #[inline]
     pub(crate) fn dag_marker(&self) -> DagMarker {
         if self.raw & TC_BIT == 0 { DagMarker::ExportFile } else { DagMarker::TcCtx }
     }
 
+    #[inline]
+    #[allow(dead_code)]
     pub(crate) fn get_hash(&self) -> u64 { self.raw as u64 }
 }
 
@@ -212,7 +364,26 @@ pub(crate) fn reset_scratch_map<K, V>(map: &mut FxHashMap<K, V>) {
     }
 }
 
+/// [`reset_scratch_map`] for a `UniqueHashMap`.
+pub(crate) fn reset_unique_map<K, V>(map: &mut UniqueHashMap<K, V>) {
+    if scratch_is_oversized(map.capacity(), map.len()) {
+        *map = new_unique_hash_map();
+    } else {
+        map.clear();
+    }
+}
+
+/// [`reset_scratch_map`] for a `UniqueHashSet`.
+pub(crate) fn reset_unique_set<K>(set: &mut UniqueHashSet<K>) {
+    if scratch_is_oversized(set.capacity(), set.len()) {
+        *set = new_unique_hash_set();
+    } else {
+        set.clear();
+    }
+}
+
 /// [`reset_scratch_map`] for a set.
+#[allow(dead_code)]
 pub(crate) fn reset_scratch_set<K>(set: &mut FxHashSet<K>) {
     if scratch_is_oversized(set.capacity(), set.len()) {
         *set = new_fx_hash_set();
@@ -238,6 +409,19 @@ pub(crate) fn new_fx_index_set<K>() -> FxIndexSet<K> { FxIndexSet::with_hasher()
 pub(crate) fn new_unique_index_set<K>() -> UniqueIndexSet<K> { UniqueIndexSet::with_hasher() }
 
 pub(crate) fn new_unique_hash_map<K, V>() -> UniqueHashMap<K, V> { UniqueHashMap::with_hasher(Default::default()) }
+pub(crate) fn new_unique_hash_set<K>() -> UniqueHashSet<K> { UniqueHashSet::with_hasher(Default::default()) }
+
+/// Pack `(ExprPtr, u16)` into a single `u64` key for `UniqueHashMap` lookup.
+#[inline]
+pub(crate) fn pack_expr_u16<T>(e: Ptr<T>, off: u16) -> u64 {
+    ((e.raw() as u64) << 16) | (off as u64)
+}
+
+/// Pack an ordered `(ExprPtr, ExprPtr)` pair into a single `u64` key for `UniqueHashSet` lookup.
+#[inline]
+pub(crate) fn pack_expr_pair<T>(x: Ptr<T>, y: Ptr<T>) -> u64 {
+    ((x.raw() as u64) << 32) | (y.raw() as u64)
+}
 
 /// Convenience macro for creating a 64 bit hash.
 #[macro_export]
@@ -322,20 +506,16 @@ pub(crate) fn nat_lor(x: BigUint, y: BigUint) -> BigUint {
 }
 
 pub struct ExprCache<'t> {
-    /// Caches (e, offset) |-> output for instantiation. This cache is reset
-    /// before every new call to `inst`, so there's no need to cache the sequence
-    /// of substitutions.
-    pub(crate) inst_cache: FxHashMap<(ExprPtr<'t>, u16), ExprPtr<'t>>,
-    /// Caches (e, ks, vs) |-> output for level substitution.
+    /// Caches packed `(e, offset) |-> output` for instantiation. Reset before every new `inst`.
+    pub(crate) inst_cache: UniqueHashMap<u64, ExprPtr<'t>>,
+    /// Caches `(e, ks, vs) |-> output` for level substitution.
     pub(crate) subst_cache: FxHashMap<(ExprPtr<'t>, LevelsPtr<'t>, LevelsPtr<'t>), ExprPtr<'t>>,
     pub(crate) dsubst_cache: FxHashMap<(ExprPtr<'t>, LevelsPtr<'t>, LevelsPtr<'t>), ExprPtr<'t>>,
-    /// Caches (e, offset) |-> output for abstraction (re-binding free variables).
-    /// This cache is reset before every new call to `inst`, so there's no need to
-    /// cache the sequence of free variables.
-    pub(crate) abstr_cache: FxHashMap<(ExprPtr<'t>, u16), ExprPtr<'t>>,
-    /// A cache for (expr, starting deBruijn level, current deBruijn level)
+    /// Caches packed `(e, offset) |-> output` for abstraction (re-binding free variables).
+    pub(crate) abstr_cache: UniqueHashMap<u64, ExprPtr<'t>>,
+    /// A cache for `(expr, starting deBruijn level, current deBruijn level)`.
     pub(crate) abstr_cache_levels: FxHashMap<(ExprPtr<'t>, u16, u16), ExprPtr<'t>>,
-    pub(crate) alpha_eq_visited: FxHashSet<SortedPair<'t>>,
+    pub(crate) alpha_eq_visited: UniqueHashSet<SortedPair<'t>>,
     pub(crate) alpha_eq_todo: Vec<(ExprPtr<'t>, ExprPtr<'t>)>,
     pub(crate) inst_stack: Vec<(ExprPtr<'t>, u16, bool)>,
     pub(crate) abstr_levels_stack: Vec<(ExprPtr<'t>, u16, bool)>,
@@ -344,14 +524,14 @@ pub struct ExprCache<'t> {
 }
 
 impl<'t> ExprCache<'t> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            inst_cache: new_fx_hash_map(),
-            abstr_cache: new_fx_hash_map(),
+            inst_cache: new_unique_hash_map(),
+            abstr_cache: new_unique_hash_map(),
             subst_cache: new_fx_hash_map(),
             dsubst_cache: new_fx_hash_map(),
             abstr_cache_levels: new_fx_hash_map(),
-            alpha_eq_visited: new_fx_hash_set(),
+            alpha_eq_visited: new_unique_hash_set(),
             alpha_eq_todo: Vec::new(),
             inst_stack: Vec::new(),
             abstr_levels_stack: Vec::new(),
@@ -359,13 +539,55 @@ impl<'t> ExprCache<'t> {
             subst_stack: Vec::new(),
         }
     }
+
+    pub(crate) fn reset_all(&mut self) {
+        reset_unique_map(&mut self.inst_cache);
+        reset_unique_map(&mut self.abstr_cache);
+        reset_scratch_map(&mut self.subst_cache);
+        reset_scratch_map(&mut self.dsubst_cache);
+        reset_scratch_map(&mut self.abstr_cache_levels);
+        reset_unique_set(&mut self.alpha_eq_visited);
+        reset_scratch_vec(&mut self.alpha_eq_todo);
+        reset_scratch_vec(&mut self.inst_stack);
+        reset_scratch_vec(&mut self.abstr_levels_stack);
+        reset_scratch_vec(&mut self.abstr_stack);
+        reset_scratch_vec(&mut self.subst_stack);
+    }
+}
+
+/// Reusable per-declaration checking workspace (temporary `LeanDag`, `ExprCache`, `TcCache`,
+/// and `TypeChecker` evaluation stack + state pools) held across declarations to avoid
+/// per-declaration table construction/teardown and allocator bucket fragmentation.
+pub struct CheckerWorkspace {
+    pub(crate) dag: LeanDag<'static>,
+    pub(crate) expr_cache: ExprCache<'static>,
+    pub(crate) tc_cache: TcCache<'static>,
+    pub(crate) tc_pool: TcPool<'static>,
+}
+
+impl CheckerWorkspace {
+    pub fn new(config: &Config) -> Self {
+        Self {
+            dag: LeanDag::new(config),
+            expr_cache: ExprCache::new(),
+            tc_cache: TcCache::new(),
+            tc_pool: TcPool::new(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.dag.reset();
+        self.expr_cache.reset_all();
+        self.tc_cache.reset();
+        self.tc_pool.reset();
+    }
 }
 
 pub struct ExportFile<'p> {
     /// The underlying storage for `Name`, `Level`, and `Expr` items (and Strings).
     pub(crate) dag: LeanDag<'p>,
-    /// Declarations from the export file
-    pub declars: DeclarMap<'p>,
+    /// Declarations from the export file, indexed by export order and `O(1)` by `NamePtr`.
+    pub declars: DeclarTable<'p>,
     /// Notations from the export file
     pub notations: NotationMap<'p>,
     /// Cached names for convenience (`Quot`, `Nat`, etc.)
@@ -380,6 +602,70 @@ pub struct ExportFile<'p> {
 
 impl<'p> ExportFile<'p> {
     pub fn new_env(&self, env_limit: EnvLimit<'p>) -> Env<'_, '_> { Env::new(&self.declars, &self.notations, env_limit) }
+
+    /// Create a reusable workspace for checking declarations of this export file.
+    pub fn new_workspace(&self) -> CheckerWorkspace {
+        CheckerWorkspace::new(&self.config)
+    }
+
+    /// Run `f` with a `TypeChecker` backed by reusable workspace `ws`. Always resets `ws` on
+    /// exit (including unwind on panic), leaving every table empty / at its base sentinel.
+    pub fn with_workspace<F, A>(
+        &self,
+        ws: &mut CheckerWorkspace,
+        env_limit: EnvLimit<'p>,
+        declar_info: Option<DeclarInfo<'p>>,
+        f: F,
+    ) -> A
+    where
+        F: FnOnce(&mut TypeChecker<'_, '_, 'p>) -> A,
+    {
+        // Always reset the workspace on scope exit (normal return or panic unwind).
+        struct ResetOnDrop<'w>(&'w mut CheckerWorkspace);
+        impl Drop for ResetOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.reset();
+            }
+        }
+        let guard = ResetOnDrop(ws);
+
+        // SAFETY: `LeanDag`, `ExprCache`, `TcCache`, and `TcPool` hold no borrowed references
+        // (strings are owned by `StringInternSet`, and every `Ptr<'a>` is a `u32` +
+        // `PhantomData`). `dag_mut` is the sole reference to `guard.0.dag` during the inner block
+        // and is dropped before `guard` resets `guard.0` on exit.
+        let expr_cache = std::mem::replace(&mut guard.0.expr_cache, ExprCache::new());
+        let tc_cache = std::mem::replace(&mut guard.0.tc_cache, TcCache::new());
+        let tc_pool = std::mem::replace(&mut guard.0.tc_pool, TcPool::new());
+        let dag_ptr: *mut LeanDag<'static> = &mut guard.0.dag;
+
+        let (out, expr_cache, tc_cache, tc_pool) = {
+            let dag_ref = unsafe { &mut *(dag_ptr as *mut LeanDag<'_>) };
+            let mut ctx = TcCtx::new_with_cache(self, dag_ref, expr_cache);
+            let env = self.new_env(env_limit);
+            let mut tc =
+                TypeChecker::new_with_workspace(&mut ctx, &env, declar_info, tc_cache, tc_pool);
+            let out = f(&mut tc);
+            let (tc_cache, tc_pool) = tc.into_workspace();
+            let expr_cache = ctx.into_expr_cache();
+            (
+                out,
+                unsafe { std::mem::transmute::<ExprCache<'_>, ExprCache<'static>>(expr_cache) },
+                unsafe { std::mem::transmute::<TcCache<'_>, TcCache<'static>>(tc_cache) },
+                unsafe { std::mem::transmute::<TcPool<'_>, TcPool<'static>>(tc_pool) },
+            )
+        };
+
+        guard.0.expr_cache = expr_cache;
+        guard.0.tc_cache = tc_cache;
+        guard.0.tc_pool = tc_pool;
+        out
+    }
+
+    /// Number of expressions stored in the parsed export DAG.
+    #[inline]
+    pub fn expr_count(&self) -> usize {
+        self.dag.exprs.len()
+    }
 
     pub fn with_ctx<F, A>(&self, f: F) -> A
     where
@@ -440,14 +726,26 @@ pub struct TcCtx<'t, 'p> {
 
 impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub fn new(export_file: &'t ExportFile<'p>, tdag: &'t mut LeanDag<'t>) -> Self {
-        Self { 
+        Self::new_with_cache(export_file, tdag, ExprCache::new())
+    }
+
+    pub(crate) fn new_with_cache(
+        export_file: &'t ExportFile<'p>,
+        tdag: &'t mut LeanDag<'t>,
+        expr_cache: ExprCache<'t>,
+    ) -> Self {
+        Self {
             export_file,
             dag: tdag,
             dbj_level_counter: 0u16,
             unique_counter: 0u32,
-            expr_cache: ExprCache::new(),
-            eager_mode: false
+            expr_cache,
+            eager_mode: false,
         }
+    }
+
+    pub(crate) fn into_expr_cache(self) -> ExprCache<'t> {
+        self.expr_cache
     }
 
     pub fn with_tc<F, A>(&mut self, env_limit: EnvLimit<'p>, f: F) -> A
@@ -508,7 +806,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         (self.read_expr(a), self.read_expr(x))
     }
 
-    pub fn read_string(&self, p: StringPtr<'t>) -> &CowStr<'t> {
+    pub fn read_string(&self, p: StringPtr<'t>) -> &str {
         match p.dag_marker() {
             DagMarker::ExportFile => self.export_file.dag.strings.get_index(p.idx()).unwrap(),
             DagMarker::TcCtx => self.dag.strings.get_index(p.idx()).unwrap(),
@@ -539,45 +837,78 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
 
     /// Store a `Name`, getting back a pointer to the allocated item. If the item was
     /// already stored, forego the allocation and return a pointer to the previously inserted
-    /// element. Checks the longer-lived storage first.
+    /// element. Checks the longer-lived storage first unless a child pointer lives in `TcCtx`
+    /// (in which case `export_file.dag` cannot possibly contain `n`).
     pub fn alloc_name(&mut self, n: Name<'t>) -> NamePtr<'t> {
-        if let Some(idx) = self.export_file.dag.names.get_index_of(&n) {
-            Ptr::from(DagMarker::ExportFile, idx)
-        } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.names.insert_full(n).0)
+        let tc_only = match n {
+            Name::Anon => false,
+            Name::Str(pfx, sfx, _) => pfx.is_tc() || sfx.is_tc(),
+            Name::Num(pfx, _, _) => pfx.is_tc(),
+        };
+        if !tc_only {
+            if let Some(idx) = self.export_file.dag.names.get_index_of(&n) {
+                return Ptr::from(DagMarker::ExportFile, idx);
+            }
         }
+        Ptr::from(DagMarker::TcCtx, self.dag.names.insert_full(n).0)
     }
 
-    /// Store a `Level`, getting back a pointer to the allocated item. If the item was
-    /// already stored, forego the allocation and return a pointer to the previously inserted
-    /// element. Checks the longer-lived storage first.
+    /// Store a `Level`, getting back a pointer to the allocated item. Skips probing
+    /// `export_file.dag` whenever a direct child pointer lives in `TcCtx`.
     pub fn alloc_level(&mut self, l: Level<'t>) -> LevelPtr<'t> {
-        if let Some(idx) = self.export_file.dag.levels.get_index_of(&l) {
-            Ptr::from(DagMarker::ExportFile, idx)
-        } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.levels.insert_full(l).0)
+        let tc_only = match l {
+            Level::Zero => false,
+            Level::Succ(a, _) => a.is_tc(),
+            Level::Max(a, b, _) | Level::IMax(a, b, _) => a.is_tc() || b.is_tc(),
+            Level::Param(n, _) => n.is_tc(),
+        };
+        if !tc_only {
+            if let Some(idx) = self.export_file.dag.levels.get_index_of(&l) {
+                return Ptr::from(DagMarker::ExportFile, idx);
+            }
         }
+        Ptr::from(DagMarker::TcCtx, self.dag.levels.insert_full(l).0)
     }
 
-    /// Store an `Expr`, getting back a pointer to the allocated item. If the item was
-    /// already stored, forego the allocation and return a pointer to the previously inserted
-    /// element. Checks the longer-lived storage first.
+    /// Store an `Expr`, getting back a pointer to the allocated item. Skips probing
+    /// `export_file.dag` whenever the node contains free variables or any child pointer lives in
+    /// `TcCtx` — such nodes cannot exist in the parsed export file.
     pub fn alloc_expr(&mut self, e: Expr<'t>) -> ExprPtr<'t> {
-        if let Some(idx) = self.export_file.dag.exprs.get_index_of(&e) {
-            Ptr::from(DagMarker::ExportFile, idx)
-        } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.exprs.insert_full(e).0)
+        let tc_only = match e {
+            Expr::Local { .. } | Expr::LetLocal { .. } => true,
+            Expr::Var { .. } => false,
+            Expr::Sort { level, .. } => level.is_tc(),
+            Expr::Const { name, levels, .. } => name.is_tc() || levels.is_tc(),
+            Expr::App { fun, arg, has_fvars, .. } => has_fvars || fun.is_tc() || arg.is_tc(),
+            Expr::Pi { binder_name, binder_type, body, has_fvars, .. }
+            | Expr::Lambda { binder_name, binder_type, body, has_fvars, .. } => {
+                has_fvars || binder_name.is_tc() || binder_type.is_tc() || body.is_tc()
+            }
+            Expr::Let { binder_name, binder_type, val, body, flags, .. } => {
+                flags.has_fvars() || binder_name.is_tc() || binder_type.is_tc() || val.is_tc() || body.is_tc()
+            }
+            Expr::Proj { ty_name, structure, has_fvars, .. } => {
+                has_fvars || ty_name.is_tc() || structure.is_tc()
+            }
+            Expr::NatLit { ptr } => ptr.is_tc(),
+            Expr::StringLit { ptr } => ptr.is_tc(),
+        };
+        if !tc_only {
+            if let Some(idx) = self.export_file.dag.exprs.get_index_of(&e) {
+                return Ptr::from(DagMarker::ExportFile, idx);
+            }
         }
+        Ptr::from(DagMarker::TcCtx, self.dag.exprs.insert_full(e).0)
     }
 
-    /// Store a string (a `CowStr`), getting back a pointer to the allocated item. If the item was
-    /// already stored, forego the allocation and return a pointer to the previously inserted
-    /// element. Checks the longer-lived storage first.
-    pub(crate) fn alloc_string(&mut self, s: CowStr<'t>) -> StringPtr<'t> {
-        if let Some(idx) = self.export_file.dag.strings.get_index_of(&s) {
+    /// Store a string, getting back a pointer to the allocated item. Checks the longer-lived
+    /// storage first.
+    pub(crate) fn alloc_string(&mut self, s: impl AsRef<str>) -> StringPtr<'t> {
+        let s = s.as_ref();
+        if let Some(idx) = self.export_file.dag.strings.get_index_of(s) {
             Ptr::from(DagMarker::ExportFile, idx)
         } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.strings.insert_full(s).0)
+            Ptr::from(DagMarker::TcCtx, self.dag.strings.insert_str(s).0)
         }
     }
 
@@ -595,27 +926,30 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     }
 
     /// Store a sequence of `Level` items, getting back a pointer to the allocated sequence.
-    /// If the sequence was already stored, return a pointer to the previously inserted sequence.
-    /// Checks the longer-lived storage first.
+    /// Skips probing `export_file.dag` whenever any element lives in `TcCtx`.
     pub fn alloc_levels(&mut self, ls: Arc<[LevelPtr<'t>]>) -> LevelsPtr<'t> {
-        if let Some(idx) = self.export_file.dag.uparams.get_index_of(&ls) {
-            Ptr::from(DagMarker::ExportFile, idx)
-        } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.uparams.insert_full(ls).0)
+        if !ls.iter().any(|l| l.is_tc()) {
+            if let Some(idx) = self.export_file.dag.uparams.get_index_of(&ls) {
+                return Ptr::from(DagMarker::ExportFile, idx);
+            }
         }
+        Ptr::from(DagMarker::TcCtx, self.dag.uparams.insert_full(ls).0)
     }
 
-    /// Store a sequence of `Level` items, but check whether the sequence has previously been allocated
-    /// first, by probing with a slice.
+    /// Store a sequence of `Level` items, probing with a slice first. Skips probing
+    /// `export_file.dag` whenever any element lives in `TcCtx`.
     pub fn alloc_levels_slice(&mut self, ls: &[LevelPtr<'t>]) -> LevelsPtr<'t> {
         if ls.is_empty() {
             if let Some(p) = self.export_file.const_cache.empty_levels {
                 return p;
             }
         }
-        if let Some(idx) = self.export_file.dag.uparams.get_index_of(ls) {
-            Ptr::from(DagMarker::ExportFile, idx)
-        } else if let Some(idx) = self.dag.uparams.get_index_of(ls) {
+        if !ls.iter().any(|l| l.is_tc()) {
+            if let Some(idx) = self.export_file.dag.uparams.get_index_of(ls) {
+                return Ptr::from(DagMarker::ExportFile, idx);
+            }
+        }
+        if let Some(idx) = self.dag.uparams.get_index_of(ls) {
             Ptr::from(DagMarker::TcCtx, idx)
         } else {
             Ptr::from(DagMarker::TcCtx, self.dag.uparams.insert_full(Arc::from(ls)).0)
@@ -754,7 +1088,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         Some(self.alloc_expr(Expr::StringLit { ptr: string_ptr }))
     }
 
-    pub fn mk_string_lit_quick(&mut self, s: CowStr<'t>) -> Option<ExprPtr<'t>> {
+    pub fn mk_string_lit_quick(&mut self, s: impl AsRef<str>) -> Option<ExprPtr<'t>> {
         if !self.export_file.config.string_extension {
             return None
         }
@@ -862,6 +1196,7 @@ pub(crate) struct DagCapacities {
     pub levels: usize,
     pub exprs: usize,
     pub strings: usize,
+    pub string_bytes: usize,
     pub bignums: usize,
     pub declars: usize,
 }
@@ -872,7 +1207,7 @@ pub struct LeanDag<'a> {
     pub levels: UniqueIndexSet<Level<'a>>,
     pub exprs: UniqueIndexSet<Expr<'a>>,
     pub uparams: FxIndexSet<Arc<[LevelPtr<'a>]>>,
-    pub strings: FxIndexSet<CowStr<'a>>,
+    pub strings: StringInternSet,
     pub bignums: Option<FxIndexSet<BigUint>>,
 }
 
@@ -887,7 +1222,7 @@ impl<'a> LeanDag<'a> {
             levels: UniqueIndexSet::with_capacity_and_hasher(caps.levels),
             exprs: UniqueIndexSet::with_capacity_and_hasher(caps.exprs),
             uparams: FxIndexSet::with_hasher(),
-            strings: FxIndexSet::with_capacity_and_hasher(caps.strings),
+            strings: StringInternSet::with_capacity(caps.strings, caps.string_bytes),
             bignums: if config.nat_extension {
                 Some(FxIndexSet::with_capacity_and_hasher(caps.bignums))
             } else {
@@ -898,6 +1233,17 @@ impl<'a> LeanDag<'a> {
         let _ = out.names.insert(Name::Anon);
         let _ = out.levels.insert(Level::Zero);
         out
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.names.reset(1);
+        self.levels.reset(1);
+        self.exprs.reset(0);
+        self.uparams.reset(0);
+        self.strings.reset();
+        if let Some(b) = self.bignums.as_mut() {
+            b.reset(0);
+        }
     }
 
     /// Used for constructing the name cache;
@@ -1058,16 +1404,27 @@ pub struct NameCache<'p> {
     pub(crate) list_cons: Option<NamePtr<'p>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SortedPair<'t>(ExprPtr<'t>, ExprPtr<'t>);
+/// Unordered pair of `ExprPtr`s packed into a single `u64` for fast `UniqueHashSet` hashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortedPair<'t>(u64, PhantomData<&'t ()>);
 
 impl<'t> SortedPair<'t> {
+    #[inline]
     pub fn new(a: ExprPtr<'t>, b: ExprPtr<'t>) -> Self {
-        if a.get_hash() <= b.get_hash() {
-            Self(a, b)
+        let (ar, br) = (a.raw() as u64, b.raw() as u64);
+        let packed = if ar <= br {
+            (ar << 32) | br
         } else {
-            Self(b, a)
-        }
+            (br << 32) | ar
+        };
+        Self(packed, PhantomData)
+    }
+}
+
+impl std::hash::Hash for SortedPair<'_> {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0);
     }
 }
 
@@ -1076,11 +1433,13 @@ pub(crate) struct TcCache<'t> {
     pub(crate) infer_cache_no_check: UniqueHashMap<ExprPtr<'t>, ExprPtr<'t>>,
     pub(crate) whnf_cache: UniqueHashMap<ExprPtr<'t>, ExprPtr<'t>>,
     pub(crate) whnf_no_unfolding_cache: UniqueHashMap<ExprPtr<'t>, ExprPtr<'t>>,
-    pub(crate) eq_cache: FxHashSet<SortedPair<'t>>,
+    pub(crate) eq_cache: UniqueHashSet<SortedPair<'t>>,
     /// A cache of congruence failures during the lazy delta step procedure.
-    pub(crate) congr_fail_cache: FxHashSet<SortedPair<'t>>,
-    /// per-declaration memo of `def_eq` calls that returned `false` (keyed by the ordered pair and the eager-mode flag).
-    pub(crate) defeq_fail_cache: FxHashSet<(ExprPtr<'t>, ExprPtr<'t>, bool)>,
+    pub(crate) congr_fail_cache: UniqueHashSet<SortedPair<'t>>,
+    /// Per-declaration memos of `def_eq` calls that returned `false`, split by `eager_mode` so
+    /// each entry packs `(x, y)` into 8 bytes instead of `(ExprPtr, ExprPtr, bool)` (12 bytes).
+    pub(crate) defeq_fail_cache: UniqueHashSet<u64>,
+    pub(crate) defeq_fail_eager_cache: UniqueHashSet<u64>,
     /// Strong reduction is not used during type-checking, this is more of a library/inspection feature.
     pub(crate) strong_cache: UniqueHashMap<(ExprPtr<'t>, bool, bool), ExprPtr<'t>>,
 }
@@ -1092,9 +1451,10 @@ impl<'t> TcCache<'t> {
             infer_cache_no_check: new_unique_hash_map(),
             whnf_cache: new_unique_hash_map(),
             whnf_no_unfolding_cache: new_unique_hash_map(),
-            eq_cache: new_fx_hash_set(),
-            congr_fail_cache: new_fx_hash_set(),
-            defeq_fail_cache: new_fx_hash_set(),
+            eq_cache: new_unique_hash_set(),
+            congr_fail_cache: new_unique_hash_set(),
+            defeq_fail_cache: new_unique_hash_set(),
+            defeq_fail_eager_cache: new_unique_hash_set(),
             strong_cache: new_unique_hash_map(),
         }
     }
@@ -1107,7 +1467,20 @@ impl<'t> TcCache<'t> {
         self.eq_cache.clear();
         self.congr_fail_cache.clear();
         self.defeq_fail_cache.clear();
+        self.defeq_fail_eager_cache.clear();
         self.strong_cache.clear();
+    }
+
+    pub(crate) fn reset(&mut self) {
+        reset_unique_map(&mut self.infer_cache_check);
+        reset_unique_map(&mut self.infer_cache_no_check);
+        reset_unique_map(&mut self.whnf_cache);
+        reset_unique_map(&mut self.whnf_no_unfolding_cache);
+        reset_unique_set(&mut self.eq_cache);
+        reset_unique_set(&mut self.congr_fail_cache);
+        reset_unique_set(&mut self.defeq_fail_cache);
+        reset_unique_set(&mut self.defeq_fail_eager_cache);
+        reset_unique_map(&mut self.strong_cache);
     }
 }
 

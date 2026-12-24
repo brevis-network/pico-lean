@@ -402,6 +402,14 @@ impl<'b> R<'b> {
         }
         Ok(out)
     }
+    fn v_into(&mut self, out: &mut Vec<u32>) -> Res<()> {
+        let n = self.len()?;
+        out.clear();
+        for _ in 0..n {
+            out.push(self.u32()?);
+        }
+        Ok(())
+    }
     fn binder(&mut self) -> Res<BinderStyle> {
         Ok(match self.byte()? {
             0 => BinderStyle::Default,
@@ -613,10 +621,10 @@ fn prescan_counts(bytes: &[u8]) -> Option<crate::util::DagCapacities> {
             Some(n)
         }
         #[inline]
-        fn bytes(&mut self) -> Option<()> {
+        fn bytes(&mut self) -> Option<usize> {
             let n = self.len()?;
             self.pos += n;
-            Some(())
+            Some(n)
         }
         #[inline]
         fn v(&mut self) -> Option<()> {
@@ -644,7 +652,7 @@ fn prescan_counts(bytes: &[u8]) -> Option<crate::util::DagCapacities> {
             }
             tag::NAME_STR => {
                 s.u()?;
-                s.bytes()?;
+                caps.string_bytes += s.bytes()?;
                 caps.names += 1;
                 caps.strings += 1;
             }
@@ -668,7 +676,7 @@ fn prescan_counts(bytes: &[u8]) -> Option<crate::util::DagCapacities> {
                 caps.bignums += 1;
             }
             tag::STR_LIT => {
-                s.bytes()?;
+                caps.string_bytes += s.bytes()?;
                 caps.exprs += 1;
                 caps.strings += 1;
             }
@@ -817,34 +825,206 @@ pub fn parse_export_binary<'p>(
     let caps = prescan_counts(bytes).unwrap_or_default();
     let mut parser = Parser::with_capacities(&[][..], config, caps);
     let mut r = R { b: bytes, pos: MAGIC.len() };
-    let mut format_version = None;
+    let mut u32_buf: Vec<u32> = Vec::with_capacity(16);
+    let mut format_version: Option<String> = None;
     while r.pos < bytes.len() {
-        let val = r.val()?;
-        let is_unsafe = match &val {
-            Axiom { is_unsafe, .. } | Opaque { is_unsafe, .. } => *is_unsafe,
-            Defn { safety, .. } => *safety != DefinitionSafety::Safe,
-            Inductive { ind_vals, ctor_vals, rec_vals } => {
-                ind_vals.iter().any(|t| t.is_unsafe)
-                    || ctor_vals.iter().any(|c| c.is_unsafe)
-                    || rec_vals.iter().any(|r| r.is_unsafe)
+        let t = r.byte()?;
+        if format_version.is_none() && t != tag::META {
+            return Err("binary export: first record is not metadata".into());
+        }
+        match t {
+            tag::META => {
+                let meta = FileMeta {
+                    lean: LeanMeta { version: r.cow()?, githash: r.cow()? },
+                    exporter: ExporterMeta { name: r.cow()?, version: r.cow()? },
+                    format: FormatMeta { version: r.cow()? },
+                };
+                if format_version.is_none() {
+                    format_version = Some(meta.format.version.to_string());
+                }
+                parser.apply(Metadata(meta), None)?;
             }
-            _ => false,
-        };
-        if is_unsafe {
-            return Err(Box::new(UnsafeRecord));
+            tag::NAME_STR => {
+                let pre = r.u32()?;
+                let s = r.str()?;
+                let i = Some(BackRef::In(u32::try_from(parser.dag.names.len())?));
+                parser.apply_name_str(pre, s, i);
+            }
+            tag::NAME_NUM => {
+                let pre = r.u32()?;
+                let num = r.u32()?;
+                let i = Some(BackRef::In(u32::try_from(parser.dag.names.len())?));
+                parser.apply_name_num(pre, num, i);
+            }
+            tag::LVL_SUCC => {
+                let l = r.u32()?;
+                let i = Some(BackRef::Il(u32::try_from(parser.dag.levels.len())?));
+                parser.apply_level_succ(l, i);
+            }
+            tag::LVL_MAX => {
+                let l = r.u32()?;
+                let rr = r.u32()?;
+                let i = Some(BackRef::Il(u32::try_from(parser.dag.levels.len())?));
+                parser.apply_level_max(l, rr, i);
+            }
+            tag::LVL_IMAX => {
+                let l = r.u32()?;
+                let rr = r.u32()?;
+                let i = Some(BackRef::Il(u32::try_from(parser.dag.levels.len())?));
+                parser.apply_level_imax(l, rr, i);
+            }
+            tag::LVL_PARAM => {
+                let n = r.u32()?;
+                let i = Some(BackRef::Il(u32::try_from(parser.dag.levels.len())?));
+                parser.apply_level_param(n, i);
+            }
+            tag::NAT_LIT => {
+                let n = BigUint::from_bytes_le(r.bytes()?);
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_nat_lit(n, i)?;
+            }
+            tag::STR_LIT => {
+                let s = r.str()?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_str_lit(s, i)?;
+            }
+            tag::MDATA => {
+                let expr = r.u32()?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply(ExprMData { expr, data: serde_json::Value::Null }, i)?;
+            }
+            tag::LET => {
+                let name = r.u32()?;
+                let ty = r.u32()?;
+                let value = r.u32()?;
+                let body = r.u32()?;
+                let nondep = r.bool()?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_expr_let(name, ty, value, body, nondep, i);
+            }
+            tag::CONST => {
+                let name = r.u32()?;
+                r.v_into(&mut u32_buf)?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_expr_const(name, &u32_buf, i);
+            }
+            tag::APP => {
+                let fun = r.u32()?;
+                let arg = r.u32()?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_expr_app(fun, arg, i);
+            }
+            tag::PI => {
+                let binder_name = r.u32()?;
+                let binder_type = r.u32()?;
+                let body = r.u32()?;
+                let binder_info = r.binder()?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_expr_pi(binder_name, binder_type, binder_info, body, i);
+            }
+            tag::LAM => {
+                let binder_name = r.u32()?;
+                let binder_type = r.u32()?;
+                let body = r.u32()?;
+                let binder_info = r.binder()?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_expr_lambda(binder_name, binder_type, binder_info, body, i);
+            }
+            tag::PROJ => {
+                let type_name = r.u32()?;
+                let idx = r.u32()?;
+                let structure = r.u32()?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_expr_proj(type_name, idx, structure, i);
+            }
+            tag::SORT => {
+                let l = r.u32()?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_expr_sort(l, i);
+            }
+            tag::BVAR => {
+                let idx = r.u16()?;
+                let i = Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?));
+                parser.apply_expr_bvar(idx, i);
+            }
+            tag::AXIOM => {
+                let name = r.u32()?;
+                r.v_into(&mut u32_buf)?;
+                let ty = r.u32()?;
+                let is_unsafe = r.bool()?;
+                if is_unsafe {
+                    return Err(Box::new(UnsafeRecord));
+                }
+                parser.apply_axiom(name, ty, &u32_buf, is_unsafe)?;
+            }
+            tag::THM => {
+                let name = r.u32()?;
+                r.v_into(&mut u32_buf)?;
+                let ty = r.u32()?;
+                let value = r.u32()?;
+                parser.apply_thm(name, ty, &u32_buf, value);
+            }
+            tag::DEFN => {
+                let name = r.u32()?;
+                r.v_into(&mut u32_buf)?;
+                let ty = r.u32()?;
+                let value = r.u32()?;
+                let hint = match r.byte()? {
+                    0 => ReducibilityHint::Opaque,
+                    1 => ReducibilityHint::Abbrev,
+                    2 => ReducibilityHint::Regular(r.u32()?),
+                    _ => return Err("binary export: bad hint".into()),
+                };
+                let safety = match r.byte()? {
+                    0 => DefinitionSafety::Safe,
+                    1 => DefinitionSafety::Unsafe,
+                    2 => DefinitionSafety::Partial,
+                    _ => return Err("binary export: bad safety".into()),
+                };
+                if safety != DefinitionSafety::Safe {
+                    return Err(Box::new(UnsafeRecord));
+                }
+                parser.apply_defn(name, ty, &u32_buf, value, hint, safety);
+            }
+            tag::OPAQUE => {
+                let name = r.u32()?;
+                r.v_into(&mut u32_buf)?;
+                let ty = r.u32()?;
+                let value = r.u32()?;
+                let is_unsafe = r.bool()?;
+                if is_unsafe {
+                    return Err(Box::new(UnsafeRecord));
+                }
+                parser.apply_opaque(name, ty, &u32_buf, value, is_unsafe);
+            }
+            tag::QUOT => {
+                let name = r.u32()?;
+                r.v_into(&mut u32_buf)?;
+                let ty = r.u32()?;
+                let _kind = match r.byte()? {
+                    0 => QuotKind::Ty,
+                    1 => QuotKind::Ctor,
+                    2 => QuotKind::Lift,
+                    3 => QuotKind::Ind,
+                    _ => return Err("binary export: bad quot kind".into()),
+                };
+                parser.apply_quot(name, ty, &u32_buf);
+            }
+            tag::INDUCTIVE => {
+                r.pos -= 1;
+                let val = r.val()?;
+                if let Inductive { ind_vals, ctor_vals, rec_vals } = &val {
+                    if ind_vals.iter().any(|t| t.is_unsafe)
+                        || ctor_vals.iter().any(|c| c.is_unsafe)
+                        || rec_vals.iter().any(|r| r.is_unsafe)
+                    {
+                        return Err(Box::new(UnsafeRecord));
+                    }
+                }
+                parser.apply(val, None)?;
+            }
+            _ => return Err(format!("binary export: unknown tag {t}").into()),
         }
-        match (&val, &format_version) {
-            (Metadata(m), None) => format_version = Some(m.format.version.to_string()),
-            (_, None) => return Err("binary export: first record is not metadata".into()),
-            _ => {}
-        }
-        let i = match table_of(&val) {
-            Table::Name => Some(BackRef::In(u32::try_from(parser.dag.names.len())?)),
-            Table::Level => Some(BackRef::Il(u32::try_from(parser.dag.levels.len())?)),
-            Table::Expr => Some(BackRef::Ie(u32::try_from(parser.dag.exprs.len())?)),
-            Table::None => None,
-        };
-        parser.apply(val, i)?;
         parser.line_num += 1;
     }
     let format_version = format_version.ok_or("binary export: no records")?;

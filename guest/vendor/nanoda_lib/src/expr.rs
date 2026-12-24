@@ -203,7 +203,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if x == y {
             return true;
         }
-        crate::util::reset_scratch_set(&mut self.expr_cache.alpha_eq_visited);
+        crate::util::reset_unique_set(&mut self.expr_cache.alpha_eq_visited);
         let mut todo = std::mem::take(&mut self.expr_cache.alpha_eq_todo);
         crate::util::reset_scratch_vec(&mut todo);
         todo.push((x, y));
@@ -278,22 +278,25 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if self.num_loose_bvars(e) == 0 || substs.is_empty() {
             return e;
         }
-        crate::util::reset_scratch_map(&mut self.expr_cache.inst_cache);
+        crate::util::reset_unique_map(&mut self.expr_cache.inst_cache);
         self.inst_aux(e, substs, 0)
     }
 
     fn inst_aux(&mut self, root: ExprPtr<'t>, substs: &[ExprPtr<'t>], start_offset: u16) -> ExprPtr<'t> {
+        use crate::util::pack_expr_u16;
         if self.num_loose_bvars(root) <= start_offset || substs.is_empty() {
             return root;
         }
-        if let Some(&cached) = self.expr_cache.inst_cache.get(&(root, start_offset)) {
+        let root_key = pack_expr_u16(root, start_offset);
+        if let Some(&cached) = self.expr_cache.inst_cache.get(&root_key) {
             return cached;
         }
         let mut stack = std::mem::take(&mut self.expr_cache.inst_stack);
         crate::util::reset_scratch_vec(&mut stack);
         stack.push((root, start_offset, false));
         while let Some((e, offset, ready)) = stack.pop() {
-            if self.expr_cache.inst_cache.contains_key(&(e, offset)) {
+            let key = pack_expr_u16(e, offset);
+            if self.expr_cache.inst_cache.contains_key(&key) {
                 continue;
             }
             let node = self.read_expr(e);
@@ -309,17 +312,17 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                         } else {
                             e
                         };
-                        self.expr_cache.inst_cache.insert((e, offset), calcd);
+                        self.expr_cache.inst_cache.insert(key, calcd);
                     }
                     App { fun, arg, .. } => {
                         stack.push((e, offset, true));
                         if self.num_loose_bvars(arg) > offset
-                            && !self.expr_cache.inst_cache.contains_key(&(arg, offset))
+                            && !self.expr_cache.inst_cache.contains_key(&pack_expr_u16(arg, offset))
                         {
                             stack.push((arg, offset, false));
                         }
                         if self.num_loose_bvars(fun) > offset
-                            && !self.expr_cache.inst_cache.contains_key(&(fun, offset))
+                            && !self.expr_cache.inst_cache.contains_key(&pack_expr_u16(fun, offset))
                         {
                             stack.push((fun, offset, false));
                         }
@@ -328,12 +331,12 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                         let next_offset = offset + 1;
                         stack.push((e, offset, true));
                         if self.num_loose_bvars(body) > next_offset
-                            && !self.expr_cache.inst_cache.contains_key(&(body, next_offset))
+                            && !self.expr_cache.inst_cache.contains_key(&pack_expr_u16(body, next_offset))
                         {
                             stack.push((body, next_offset, false));
                         }
                         if self.num_loose_bvars(binder_type) > offset
-                            && !self.expr_cache.inst_cache.contains_key(&(binder_type, offset))
+                            && !self.expr_cache.inst_cache.contains_key(&pack_expr_u16(binder_type, offset))
                         {
                             stack.push((binder_type, offset, false));
                         }
@@ -342,17 +345,17 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                         let next_offset = offset + 1;
                         stack.push((e, offset, true));
                         if self.num_loose_bvars(body) > next_offset
-                            && !self.expr_cache.inst_cache.contains_key(&(body, next_offset))
+                            && !self.expr_cache.inst_cache.contains_key(&pack_expr_u16(body, next_offset))
                         {
                             stack.push((body, next_offset, false));
                         }
                         if self.num_loose_bvars(val) > offset
-                            && !self.expr_cache.inst_cache.contains_key(&(val, offset))
+                            && !self.expr_cache.inst_cache.contains_key(&pack_expr_u16(val, offset))
                         {
                             stack.push((val, offset, false));
                         }
                         if self.num_loose_bvars(binder_type) > offset
-                            && !self.expr_cache.inst_cache.contains_key(&(binder_type, offset))
+                            && !self.expr_cache.inst_cache.contains_key(&pack_expr_u16(binder_type, offset))
                         {
                             stack.push((binder_type, offset, false));
                         }
@@ -360,7 +363,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     Proj { structure, .. } => {
                         stack.push((e, offset, true));
                         if self.num_loose_bvars(structure) > offset
-                            && !self.expr_cache.inst_cache.contains_key(&(structure, offset))
+                            && !self.expr_cache.inst_cache.contains_key(&pack_expr_u16(structure, offset))
                         {
                             stack.push((structure, offset, false));
                         }
@@ -371,7 +374,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     if s.num_loose_bvars(child) <= off {
                         child
                     } else {
-                        s.expr_cache.inst_cache[&(child, off)]
+                        s.expr_cache.inst_cache[&pack_expr_u16(child, off)]
                     }
                 };
                 let calcd = match node {
@@ -422,11 +425,11 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     }
                     _ => unreachable!(),
                 };
-                self.expr_cache.inst_cache.insert((e, offset), calcd);
+                self.expr_cache.inst_cache.insert(key, calcd);
             }
         }
         self.expr_cache.inst_stack = stack;
-        self.expr_cache.inst_cache[&(root, start_offset)]
+        self.expr_cache.inst_cache[&root_key]
     }
 
     /// From `e[x_1..x_n/v_1..v_n]`, abstract and re-inst, creating `e[y_1..y_n/v_1..v_n]`.
@@ -640,17 +643,20 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     }
 
     fn abstr_aux(&mut self, root: ExprPtr<'t>, locals: &[ExprPtr<'t>], start_offset: u16) -> ExprPtr<'t> {
+        use crate::util::pack_expr_u16;
         if !self.has_fvars(root) || locals.is_empty() {
             return root;
         }
-        if let Some(&cached) = self.expr_cache.abstr_cache.get(&(root, start_offset)) {
+        let root_key = pack_expr_u16(root, start_offset);
+        if let Some(&cached) = self.expr_cache.abstr_cache.get(&root_key) {
             return cached;
         }
         let mut stack = std::mem::take(&mut self.expr_cache.abstr_stack);
         crate::util::reset_scratch_vec(&mut stack);
         stack.push((root, start_offset, false));
         while let Some((e, offset, ready)) = stack.pop() {
-            if self.expr_cache.abstr_cache.contains_key(&(e, offset)) {
+            let key = pack_expr_u16(e, offset);
+            if self.expr_cache.abstr_cache.contains_key(&key) {
                 continue;
             }
             let node = self.read_expr(e);
@@ -663,25 +669,27 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                             .position(|x| *x == e)
                             .map(|pos| self.mk_var(u16::try_from(pos).unwrap() + offset))
                             .unwrap_or(e);
-                        self.expr_cache.abstr_cache.insert((e, offset), calcd);
+                        self.expr_cache.abstr_cache.insert(key, calcd);
                     }
                     App { fun, arg, .. } => {
                         stack.push((e, offset, true));
-                        if self.has_fvars(arg) && !self.expr_cache.abstr_cache.contains_key(&(arg, offset)) {
+                        if self.has_fvars(arg) && !self.expr_cache.abstr_cache.contains_key(&pack_expr_u16(arg, offset)) {
                             stack.push((arg, offset, false));
                         }
-                        if self.has_fvars(fun) && !self.expr_cache.abstr_cache.contains_key(&(fun, offset)) {
+                        if self.has_fvars(fun) && !self.expr_cache.abstr_cache.contains_key(&pack_expr_u16(fun, offset)) {
                             stack.push((fun, offset, false));
                         }
                     }
                     Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } => {
                         let next_offset = offset + 1;
                         stack.push((e, offset, true));
-                        if self.has_fvars(body) && !self.expr_cache.abstr_cache.contains_key(&(body, next_offset)) {
+                        if self.has_fvars(body)
+                            && !self.expr_cache.abstr_cache.contains_key(&pack_expr_u16(body, next_offset))
+                        {
                             stack.push((body, next_offset, false));
                         }
                         if self.has_fvars(binder_type)
-                            && !self.expr_cache.abstr_cache.contains_key(&(binder_type, offset))
+                            && !self.expr_cache.abstr_cache.contains_key(&pack_expr_u16(binder_type, offset))
                         {
                             stack.push((binder_type, offset, false));
                         }
@@ -689,14 +697,16 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     Let { binder_type, val, body, .. } => {
                         let next_offset = offset + 1;
                         stack.push((e, offset, true));
-                        if self.has_fvars(body) && !self.expr_cache.abstr_cache.contains_key(&(body, next_offset)) {
+                        if self.has_fvars(body)
+                            && !self.expr_cache.abstr_cache.contains_key(&pack_expr_u16(body, next_offset))
+                        {
                             stack.push((body, next_offset, false));
                         }
-                        if self.has_fvars(val) && !self.expr_cache.abstr_cache.contains_key(&(val, offset)) {
+                        if self.has_fvars(val) && !self.expr_cache.abstr_cache.contains_key(&pack_expr_u16(val, offset)) {
                             stack.push((val, offset, false));
                         }
                         if self.has_fvars(binder_type)
-                            && !self.expr_cache.abstr_cache.contains_key(&(binder_type, offset))
+                            && !self.expr_cache.abstr_cache.contains_key(&pack_expr_u16(binder_type, offset))
                         {
                             stack.push((binder_type, offset, false));
                         }
@@ -704,7 +714,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     Proj { structure, .. } => {
                         stack.push((e, offset, true));
                         if self.has_fvars(structure)
-                            && !self.expr_cache.abstr_cache.contains_key(&(structure, offset))
+                            && !self.expr_cache.abstr_cache.contains_key(&pack_expr_u16(structure, offset))
                         {
                             stack.push((structure, offset, false));
                         }
@@ -717,7 +727,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     if !s.has_fvars(child) {
                         child
                     } else {
-                        s.expr_cache.abstr_cache[&(child, off)]
+                        s.expr_cache.abstr_cache[&pack_expr_u16(child, off)]
                     }
                 };
                 let calcd = match node {
@@ -768,11 +778,11 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     }
                     _ => unreachable!(),
                 };
-                self.expr_cache.abstr_cache.insert((e, offset), calcd);
+                self.expr_cache.abstr_cache.insert(key, calcd);
             }
         }
         self.expr_cache.abstr_stack = stack;
-        self.expr_cache.abstr_cache[&(root, start_offset)]
+        self.expr_cache.abstr_cache[&root_key]
     }
 
     /// Abstraction of unique identifiers; replaces free variables with the appropriate
@@ -781,7 +791,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if !self.has_fvars(e) || locals.is_empty() {
             return e;
         }
-        crate::util::reset_scratch_map(&mut self.expr_cache.abstr_cache);
+        crate::util::reset_unique_map(&mut self.expr_cache.abstr_cache);
         self.abstr_aux(e, locals, 0u16)
     }
 
@@ -1109,7 +1119,8 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
             self.mk_app(f, c_char)
         };
         let mut out = c_list_nil_char;
-        for c in self.read_string(s).clone().chars().rev() {
+        let s_owned = self.read_string(s).to_owned();
+        for c in s_owned.chars().rev() {
             let bignum = self.alloc_bignum(BigUint::from(c as u32)).unwrap();
             let bignum = self.mk_nat_lit(bignum).unwrap();
             // Char.ofNat (c as u32)
