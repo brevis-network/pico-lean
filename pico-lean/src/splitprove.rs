@@ -463,6 +463,18 @@ fn stored_root(path: &Path, bundle: &[u8], record: &[u8]) -> Result<Option<Vec<u
     Ok(Some(envelope))
 }
 
+/// The leaves a command names, from 1, are leaves of this proof: a leaf that does not exist is
+/// an error, never a command that does nothing.
+fn leaves_exist(only: Option<&[usize]>, parts: usize) -> Result<()> {
+    for &n in only.unwrap_or_default() {
+        ensure!(
+            (1..=parts).contains(&n),
+            "there is no leaf {n}: this proof has {parts}"
+        );
+    }
+    Ok(())
+}
+
 /// Run leaves of a checked split in Pico's emulator, with no proof, and count each run's
 /// global rows exactly: each leaf's guest must commit the record of its native check, and the
 /// count is kept in the leaf's directory, where [`prove_leaves`] reads it before it proves the
@@ -475,6 +487,7 @@ pub fn count_leaves(
     term: &Terminal,
 ) -> Result<()> {
     let parts = checked.leaves.len();
+    leaves_exist(only, parts)?;
     let mut stages = Stages::new(dir, "leaves, emulated");
     let emulator = leaf::Emulated::new(
         std::env::current_exe()?,
@@ -523,14 +536,7 @@ pub fn prove_leaves(
     term: &Terminal,
 ) -> Result<()> {
     let parts = checked.leaves.len();
-    if let Some(only) = only {
-        for &n in only {
-            ensure!(
-                (1..=parts).contains(&n),
-                "there is no leaf {n}: this proof has {parts}"
-            );
-        }
-    }
+    leaves_exist(only, parts)?;
     let mut stages = Stages::new(dir, "leaves");
     // The leaf program's keys are made once, and only if a leaf has to be proved.
     let mut prover: Option<LeafProver> = None;
@@ -724,6 +730,19 @@ pub fn aggregate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_leaf_must_exist() {
+        leaves_exist(None, 2).unwrap();
+        leaves_exist(Some(&[1, 2]), 2).unwrap();
+        for missing in [0, 3, 99] {
+            let e = leaves_exist(Some(&[1, missing]), 2).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                format!("there is no leaf {missing}: this proof has 2")
+            );
+        }
+    }
 
     #[test]
     fn test_faults_move_the_leaf_proofs() {
