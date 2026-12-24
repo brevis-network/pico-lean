@@ -129,7 +129,7 @@ The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest
 Its program id is:
 
 ```
-0x7eaf5ce02b0898643f68f6b46ff03d2e3f1763e94b3a85ea1c6fbb345bee6e83
+0x48e31c1c0786e10a35b29e1d71beefaf6428c80e26d4a1750e58844c3e489116
 ```
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
@@ -138,7 +138,7 @@ It also embeds the second guest, `guest/elf/pico-lean-guest-both.elf`, which `--
 selects (see [Two checkers](#two-checkers)). `pico-lean vkey --checker both` prints its program id:
 
 ```
-0x57d9a06b5b66edc52c6dc02452466ee40fea7edd264e5c523a54a85e7dcfd5be
+0x148b6c28262d4d370f36624377dcd7d678d057f542131d4c49f2a900137f89b9
 ```
 
 A proof made in several parts (`prove --split`) is verified under the aggregator's id, which
@@ -146,7 +146,7 @@ A proof made in several parts (`prove --split`) is verified under the aggregator
 claims and no verifier pins):
 
 ```
-0x036d5ec96e4a0be8463d61356bf3989d1b6dc2ff5c20c0133c336510002d14bb
+0x524a06220c4b91554fec0d8c53512335080ab3140209c7472b1646fd763f16ba
 ```
 
 ### Do I need to install Pico?
@@ -321,10 +321,10 @@ which `vkey --program` names; the verifier of such a proof pins the aggregator's
 
 | `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |
 |---|---|---|---|
-| `nanoda` (default) | nanoda | `0x7eaf5ce02b0898643f68f6b46ff03d2e3f1763e94b3a85ea1c6fbb345bee6e83` | `0x5184c959555e1023cf918bc866799612530d59893fe6a5fb2402732d7134800a` |
-| `both` | con-ron and nanoda | `0x57d9a06b5b66edc52c6dc02452466ee40fea7edd264e5c523a54a85e7dcfd5be` | `0xb8e1d78b39158093353284d9ac539d0c2ba7b05e270fa41e1ffbe916ec98a480` |
-| `--split` (`vkey --program leaf`) | nanoda, with a checked private theorem sealed from then on | `0x0d8b7df057bfe7d0201cc0c11655273577464b9921cf1bd9492b88c86bb319a5` | none: a leaf commits the record of its check |
-| `--split` (`vkey --program agg`) | each leaf it claims, with the id above | `0x036d5ec96e4a0be8463d61356bf3989d1b6dc2ff5c20c0133c336510002d14bb` | `0x7fc57b5857059e57a84d775e7072a037c7a898d70ad43d2c640de686ba360d4d` |
+| `nanoda` (default) | nanoda | `0x48e31c1c0786e10a35b29e1d71beefaf6428c80e26d4a1750e58844c3e489116` | `0x0a52dee8e9cf370f35557a7234d27879ae7be807f8a6347a33ea8a582b666e37` |
+| `both` | con-ron and nanoda | `0x148b6c28262d4d370f36624377dcd7d678d057f542131d4c49f2a900137f89b9` | `0x14a180b1247bd3a918224fdd12a148d5b99381b418fc85a48fa79caa32635757` |
+| `--split` (`vkey --program leaf`) | nanoda, with a checked private theorem sealed from then on | `0x75d34f5a171df44758ca2cbf6787940174dce38a74092b0805b24da713b6dd6a` | none: a leaf commits the record of its check |
+| `--split` (`vkey --program agg`) | each leaf it claims, with the id above | `0x524a06220c4b91554fec0d8c53512335080ab3140209c7472b1646fd763f16ba` | `0x8857a17e3438c6c9c33e265d13b2d621cd5c44e30f7efa99b0eba7905672f0b5` |
 
 A proof made in several parts commits the statement the single run commits for the same
 theorem, with the last `checker_id` in place of the first: the leaf seals a checked private
