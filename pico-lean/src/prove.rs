@@ -222,7 +222,8 @@ impl How {
     }
 }
 
-/// The test-only changes to a split's proving that `--fault` asks for: none in a release build.
+/// The test-only changes to a split's proving that `--fault` asks for: none in a build without
+/// the `test-faults` feature.
 fn split_faults(faults: &[String]) -> Result<(RootFaults, Unchecked)> {
     #[cfg(feature = "test-faults")]
     return Ok((

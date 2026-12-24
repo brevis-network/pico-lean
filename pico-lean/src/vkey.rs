@@ -53,6 +53,22 @@ impl Program {
         }
     }
 
+    /// What to say where this program is not built in. Only the single-run guest can be given
+    /// with `--elf`; the commands that use the other two have no such flag.
+    fn not_embedded(self) -> String {
+        let missing = format!(
+            "this pico-lean was built without the guest ELF guest/elf/{}",
+            self.file_name()
+        );
+        match self {
+            Program::Single => format!("{missing}; pass --elf"),
+            Program::Leaf | Program::Agg => format!(
+                "{missing}: a proof in several parts needs a pico-lean built with the leaf and \
+                 aggregator ELFs of guest/elf/ in place"
+            ),
+        }
+    }
+
     /// The ELF embedded at build time (`pico-lean/build.rs`, one cfg per file).
     pub fn embedded_elf(self) -> Result<&'static [u8]> {
         let elf: Option<&'static [u8]> = match self {
@@ -87,12 +103,7 @@ impl Program {
                 }
             }
         };
-        elf.ok_or_else(|| {
-            anyhow::anyhow!(
-                "this pico-lean was built without the guest ELF guest/elf/{}; pass --elf",
-                self.file_name()
-            )
-        })
+        elf.ok_or_else(|| anyhow::anyhow!(self.not_embedded()))
     }
 }
 
@@ -190,6 +201,17 @@ mod tests {
         );
         assert_eq!(v["committed_hex"], hex::encode(s.encode()));
         assert_eq!(v["format_version"], 1);
+    }
+
+    #[test]
+    fn only_the_single_run_guest_is_offered_elf() {
+        let single = Program::Single.not_embedded();
+        assert!(single.ends_with("; pass --elf"), "{single}");
+        for program in [Program::Leaf, Program::Agg] {
+            let other = program.not_embedded();
+            assert!(other.contains(program.file_name()), "{other}");
+            assert!(!other.contains("--elf"), "{other}");
+        }
     }
 
     #[test]

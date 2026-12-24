@@ -53,5 +53,6 @@ serde_json = "1.0.140"
 cuda = ["pico-prover/cuda"]
 # Use jemalloc under GuestHeapModel. pico-vm/jemalloc would install a second global allocator.
 jemalloc = ["dep:tikv-jemallocator"]
-# Fault injection into the guest input for the negative test matrix. Never in a release build.
+# Fault injection for the negative tests: a corrupted guest input, other leaf proofs than the
+# aggregator claims, host-side checks left out. Never in a build that is handed out.
 test-faults = []
