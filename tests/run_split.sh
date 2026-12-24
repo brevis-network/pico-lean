@@ -447,6 +447,39 @@ ok=0
   grep -q 'holds the proof of 1 leaf(s) from an earlier run' "$D/stderr3" && ok=1
 record SP31 $ok "leaves planned: $n1, then $n2; over a leaf proof rc=$r3, leaves left: $(leaves)"
 
+# SP32: without --split the tool chooses, and a small proof is one run: no leaf, the single
+# run's statement, and the line that states the choice with its figures.
+D=$W/SP32; rm -rf "$D"; mkdir -p "$D"
+auto() { # <prove args...>: `prove` without --split on the small example; sets RC
+  (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+      --out "$D/out" "$@") >"$D/stdout" 2>"$D/stderr"; RC=$?
+}
+auto --execute-only
+ok=0
+[[ $RC == 0 && ! -e $D/out/private/split ]] && same_statement "$D" "$Q" $QT &&
+  grep -qE '^choice: one run \(guest heap [0-9]+ of [0-9]+ MiB; global rows estimated at .* of the limit of one proof\)$' "$D/stderr" && ok=1
+record SP32 $ok "rc=$RC $(grep -E '^choice' "$D/stderr" | cut -c1-90)"
+
+# SP33: the same command on a proof that does not fit one run makes several parts by itself.
+# The limit of one proof is moved for the choice alone (`--fault one-run-rows:`), so that the
+# small example does not fit: leaves, the split's statement, the choice and its reason.
+D=$W/SP33; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only --fault one-run-rows:1 --split-cycles 1000000
+ok=0
+[[ $RC == 0 && $(leaves_of "$D") == 2 ]] && same_statement "$D" "$Q" $QT split &&
+  grep -q '^choice: several parts, because the global rows of one run may not fit one proof (guest heap ' "$D/stderr" && ok=1
+record SP33 $ok "rc=$RC leaves=$(leaves_of "$D") $(grep -E '^choice' "$D/stderr" | cut -c1-70)"
+
+# SP34: --checker both has no leaf program: what does not fit one run is refused before any
+# work, with the way that exists.
+D=$W/SP34; rm -rf "$D"; mkdir -p "$D"
+auto --execute-only --checker both --fault one-run-rows:1
+ok=0
+[[ $RC == 1 && ! -e $D/out/public/committed.bin && ! -e $D/out/private/split ]] &&
+  grep -q '^error: one run does not hold this proof' "$D/stderr" &&
+  grep -q 'there is no leaf program for the second checker' "$D/stderr" && ok=1
+record SP34 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
+
 # SP8: no private name on the terminal in any of the runs above.
 leaks=""
 for d in "$W"/SP*; do clean "$d" || leaks="$leaks $(basename "$d")"; done

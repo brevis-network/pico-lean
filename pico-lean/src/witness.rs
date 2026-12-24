@@ -69,6 +69,19 @@ pub mod faults {
             .map(Some)
     }
 
+    /// `one-run-rows:<units>`: choose between one run and several parts as if the limit of
+    /// global rows of one proof were this many units, so that a small proof takes several
+    /// parts by the tool's own choice.
+    pub fn one_run_rows(faults: &[String]) -> Result<Option<u64>> {
+        let Some(units) = faults.iter().find_map(|f| f.strip_prefix("one-run-rows:")) else {
+            return Ok(None);
+        };
+        let units = units
+            .parse()
+            .with_context(|| format!("one-run-rows: `{units}`"))?;
+        Ok(Some(units))
+    }
+
     // `split-whole-reach:` (no argument): give every leaf all the declarations its units reach,
     // not only those its checks look up. Read where the split is set up (`prove.rs`).
 
@@ -242,7 +255,7 @@ pub mod faults {
             // applied before/instead of pruning, or to the expected statement
             "forge-env" | "force-private" | "force-public" | "raw-export" | "no-expect" => {}
             // applied to the split of the proof into leaves
-            "split-at" | "leaf-witness-flip" | "split-whole-reach" => {}
+            "split-at" | "leaf-witness-flip" | "split-whole-reach" | "one-run-rows" => {}
             // applied to the proofs of a split
             "leaf-root" | "leaf-roots-swap" | "leaf-root-drop" | "split-unchecked"
             | "split-chain" => {}

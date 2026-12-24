@@ -451,6 +451,12 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         out: &out,
         limit: std::time::Duration::from_secs(a.precheck_timeout.get()),
     };
+    // The limit the choice between one run and several parts is made against: Pico's, unless
+    // a test moves it.
+    #[cfg(feature = "test-faults")]
+    let choice_limit = crate::witness::faults::one_run_rows(&a.faults)?.unwrap_or(rows::LIMIT);
+    #[cfg(not(feature = "test-faults"))]
+    let choice_limit = rows::LIMIT;
     // `Some`: the proof is checked, and later proved, in several parts.
     let mut split_reason = None;
     if a.skip_precheck {
@@ -483,7 +489,8 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             // One run or none: a check over the heap is an error.
             outcome.in_one_run(limit)?;
         }
-        let too_large = one_run_does_not_fit(&outcome, elements[2].len() as u64, chunk_log2);
+        let too_large =
+            one_run_does_not_fit(&outcome, elements[2].len() as u64, chunk_log2, choice_limit);
         if let precheck::Outcome::Passed(estimate) = &outcome {
             report_estimate(
                 estimate,
@@ -504,7 +511,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
                     heap,
                     export_bytes,
                     chunk_log2,
-                    rows::LIMIT,
+                    choice_limit,
                     reason
                 )
             );
@@ -544,7 +551,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             limit,
             elements[2].len() as u64,
             chunk_log2,
-            rows::LIMIT,
+            choice_limit,
         )?;
         report_estimate(
             &estimate,
@@ -1306,6 +1313,7 @@ fn one_run_does_not_fit(
     outcome: &precheck::Outcome,
     export_bytes: u64,
     chunk_log2: u8,
+    row_limit: u64,
 ) -> Option<&'static str> {
     match outcome {
         precheck::Outcome::OutOfHeap => Some("one run would not fit the guest's heap"),
@@ -1315,7 +1323,7 @@ fn one_run_does_not_fit(
                 e.heap_peak,
                 chunk_log2,
             );
-            (band.outlook(rows::LIMIT) != rows::Outlook::Fits)
+            (band.outlook(row_limit) != rows::Outlook::Fits)
                 .then_some("the global rows of one run may not fit one proof")
         }
     }
@@ -1667,16 +1675,32 @@ mod tests {
                 bytes,
                 ..Estimate::default()
             };
-            super::one_run_does_not_fit(&Outcome::Passed(estimate), 0, 23)
+            super::one_run_does_not_fit(&Outcome::Passed(estimate), 0, 23, crate::rows::LIMIT)
         };
         // 3.57 cycles a byte the checks request: 6 G cycles fit one proof, 9 G may not.
         assert_eq!(fits(6_000_000_000 * 100 / 357, 1 << 30), None);
         assert!(fits(9_000_000_000 * 100 / 357, 1 << 30)
             .unwrap()
             .contains("global rows"));
-        assert!(super::one_run_does_not_fit(&Outcome::OutOfHeap, 0, 23)
-            .unwrap()
-            .contains("heap"));
+        let limit = crate::rows::LIMIT;
+        assert!(
+            super::one_run_does_not_fit(&Outcome::OutOfHeap, 0, 23, limit)
+                .unwrap()
+                .contains("heap")
+        );
+        // On both sides of the bound: one run while even the high end of the estimate is
+        // within the limit, several parts from one unit over it.
+        let estimate = Estimate {
+            heap_peak: 1 << 20,
+            bytes: 1_000_000_000,
+            ..Estimate::default()
+        };
+        let band =
+            crate::rows::NANODA_GUEST.estimate(super::predicted_cycles(&estimate, 0), 1 << 20, 23);
+        let at = |limit| super::one_run_does_not_fit(&Outcome::Passed(estimate), 0, 23, limit);
+        assert_eq!(at(band.high), None);
+        assert!(at(band.high - 1).unwrap().contains("global rows"));
+        assert!(at(band.low - 1).is_some());
     }
 
     /// `auto` splits a proof that one run may not hold; `never` proves it in one run and says
