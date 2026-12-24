@@ -163,7 +163,7 @@ pub fn find_or_build(root: &Path, cache: &Path) -> Result<PathBuf> {
     Ok(bin)
 }
 
-/// README's native recipe: field-ffi in a copy of the workspace cut down to it (as in
+/// The native recipe of docs/wraps.md: field-ffi in a copy of the workspace cut down to it (as in
 /// gnark/Dockerfile, so neither the source nor its lock is written), then `go build`.
 fn build(root: &Path, out: &Path, log_path: &Path) -> Result<()> {
     let mut log = fs::File::create(log_path)?;

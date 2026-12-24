@@ -1,0 +1,100 @@
+# Prover
+
+[PROVING.md](../PROVING.md) takes a theorem of your own through these steps one at a time; this
+file is the reference.
+
+Your proof lives in a lake project pinned to v4.36.0, next to the agreed challenge:
+
+```
+MyProject/
+  lean-toolchain        # leanprover/lean4:v4.36.0
+  lakefile.toml         # Challenge and MyProof are modules of a lean_lib
+  Challenge.lean        # theorem Foo.my_add_comm (a b : Nat) : a + b = b + a := by sorry
+  MyProof.lean          # the same theorem, proved; private helpers allowed
+```
+
+```sh
+cd MyProject
+pico-lean prove MyProof.lean --theorem Foo.my_add_comm --challenge Challenge.lean --out out
+```
+
+Building the Challenge runs its code on your machine: Lean executes `#eval`, `initialize`, custom
+`elab`/macros and the lakefile, which can read `MyProof.lean` or `out/private/`. Read a challenge
+you did not write (and the local modules it imports) as code before building it. Never pass a
+`--public-module` that is one of your private modules: its declarations would be hashed, unsalted,
+into the public-environment root. Prove only with the embedded guest or an `--elf` whose
+`pico-lean vkey` you checked. With `--checker both` every step below is the same, with the
+second guest and its check in the precheck (see [Two checkers](two-checkers.md#two-checkers)).
+
+Steps, in order:
+
+1. Refuse to start if any Pico debug variable that dumps witness data is set
+   (`MLE_REC_EMULATE_DUMP`, `DEBUG_MEMORY_EVENTS`, `DEBUG_LOCAL_MEMORY`, `LOG_SYSCALLS`,
+   `MLE_RECORD_DIGEST`, `MLE_LEDGER`, `MLE_HEIGHTS`, `MLE_SPANS`, `BYTE_TRACE_DEBUG`, `RUST_LOG`,
+   any name containing `DUMP`, …).
+2. `lake build` the proof's module and the Challenge's module, then `leanexport` the theorem's
+   closure from each.
+3. Export the public environment (first run only; cached under `$PICO_LEAN_CACHE`, else
+   `$XDG_CACHE_HOME/pico-lean`, else `~/.cache/pico-lean`; keyed by the `pico-lean` binary itself,
+   toolchain, `lake-manifest.json`, module list and the compiled modules of the project and its
+   path dependencies, so a rebuilt `pico-lean` exports afresh). Edits inside `.lake/packages` are not
+   tracked: after changing them, pass `--refresh-env`.
+4. Split the closure for the guest and run the native precheck. It replays the check's memory
+   requests through a model of the guest's allocator; if the guest would run out of heap, it
+   stops before the guest runs, and the proof is checked in several parts instead (see
+   [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run); with `--split never` or
+   `--checker both` nothing is proved, and `--ignore-heap-estimate` runs the guest anyway).
+   One case is refused at once in every mode: a single declaration whose own check needs
+   more than the whole heap, which no cut can help (see
+   [Security and limitations](security-and-limitations.md#security-and-limitations)).
+   Otherwise it prints the estimated guest heap, cycles and chunks, and a rough proving time.
+   The heap limit gates one run, and so do the run's global rows. Whether one run holds them is
+   settled before anything is proved: on the estimate where it decides, and where it does not,
+   by running the guest once in the emulator, which counts them exactly (the three cases are
+   in [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)). The
+   cycle estimate is a guide and decides nothing by itself. It was fitted to the default guest
+   on an earlier version of the checker and is to be fitted again. `--execute-only`
+   prints no proving time, and `--skip-precheck` no estimate. The precheck is stopped after 30
+   minutes (`--precheck-timeout <SECONDS>` changes the limit); `prove` then fails and nothing is
+   proved.
+5. Draw a fresh 32-byte salt from the OS RNG and prove in Pico whitelist mode. By default,
+   stop at COMPRESS and check the result with `verify_compress`. With `--groth16` or `--plonk`,
+   continue through wrap and check the final gnark proof. Every mode checks the committed
+   statement against the challenge before writing public files.
+
+`--execute-only` stops after running the guest once, without proving. It writes
+`out/public/committed.bin` and `statement.json` even when the statement does not match the
+challenge's (it prints `matches the challenge's: false`), and no `proof.bin`, so its `out/public/`
+cannot be verified. Where the run was counted in the emulator, that run is the dry run: the
+guest is not run a second time, and the line `global rows of this run: ...` gives the exact
+count. A dry run that did not count says so, and why.
+
+**Default output**
+
+```
+out/public/    proof.bin  bundle.bin  committed.bin  statement.json   <- send this directory
+out/private/   exports, guest input, lake/precheck/prove logs          <- never send
+```
+
+`statement.json` is informational; `verify` ignores it.
+
+`prove` writes into an empty `public/` (after removing the files of an earlier run). A proof made
+in one run never writes into a file that is already there, and before it tells you to hand the
+directory over it checks that `public/` holds exactly the files above, with the bytes it wrote,
+and nothing else: building the Challenge runs its code on your machine, and that code could have
+written there. The check is made once, at the end: it does not see what a program still running
+writes afterwards. If `prove` ends with an error, do not send the directory as it is. One such
+error leaves a finished proof: other files beside the run's own in `public/`, which a file manager
+can leave too. Its message names them, says that the run's files are complete, and says how to
+finish. A proof made in several parts is written and checked the same way, by `prove` and by
+`aggregate`. `aggregate` starts on `public/` as `prove` does: it removes the files an earlier run
+of this tool left there, whichever they are, and does not run while anything else is in it.
+
+The guest's own stdout/stderr goes to `out/private/prove.log`, not the terminal. `private/` holds
+your proof in clear: keep it or delete it, but never share it. `prove` makes it readable by its
+owner alone, and `prove-leaf` and `aggregate` set that again, so a directory copied to another
+machine is closed before anything is written into it. The salt of an unsplit run is not
+written anywhere.
+Errors from building, exporting or splitting your proof, the precheck and the guest can quote
+private source or declarations; they go only to the logs in `private/`. Do not forward error output
+or logs to the verifier.

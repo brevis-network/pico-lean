@@ -1,0 +1,91 @@
+# GPU proving and memory
+
+## GPU proving
+
+Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`; see
+Pico's [requirements](https://github.com/brevis-network/pico/blob/4354494d08828fe2103bfbc769b1c9424496d213/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
+GPU. It takes `--gpu` on the dry run as well: `prove --execute-only` without it stops and asks for
+the flag. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
+Pico pins; Pico's `gpu-api` crate compiles them with `nvcc`.
+
+```sh
+cargo install --locked --path pico-lean --features cuda
+```
+
+The CUDA bindings hardcode `/usr/local/cuda`: their headers, link path and CUDA-version check all come
+from there. To build against a particular toolkit, make `/usr/local/cuda` point at it and set `PATH`,
+`CUDA_PATH`, `CUDA_LIB_DIR` and `CUDA_VERSION` to that same version, for example:
+
+```sh
+C=/usr/local/cuda-13.3
+export PATH=$C/bin:$PATH CUDA_PATH=$C CUDA_LIB_DIR=$C/lib64 CUDA_VERSION=13.3.1
+cargo install --locked --path pico-lean --features cuda
+ldd $(command -v pico-lean) | grep -E 'cudart|nvrtc'
+```
+
+`/usr/local/cuda` must point at `$C` too. The last line is a check: it lists libraries of that
+same version.
+
+Changing only `PATH` gives a mixed build: kernels compiled by one `nvcc`, bindings and runtime from
+another.
+
+The build writes `libgpu_api.so` to the root of Cargo's checkout of Pico
+(`$CARGO_HOME/git/checkouts/pico-*/<short rev>/`), and the binary does not record where it or the
+CUDA libraries are. Point the loader at both before proving:
+
+```sh
+export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/4354494/libgpu_api.so)):$C/lib64:$LD_LIBRARY_PATH
+CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
+```
+
+A 32 GB card fits every [example in the README](../README.md#examples) (29 GB used). Other cards are untested. The leaves of a
+proof made in several parts are counted for the memory tier of the cards that prove them (see
+[Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)).
+
+With `--checker both` the card's use is the same, 29 GB, on `quick`, `sum-list-reverse` and
+`ethlib-nonce-reuse`.
+
+## Memory
+
+Peak memory comes from the RISC-V phase: each chunk proved at once holds a full proving working
+set, whose shape the whitelist fixes, so a CPU proof with many chunks peaks at about:
+
+| Chunk size | `--concurrency 1` | 2 | 3 |
+|---|---|---|---|
+| 2^23 (default) | ~85 GiB | ~150 GiB | ~207 GiB |
+| 2^22 | ~61 GiB | ~116 GiB | ~152 GiB |
+
+(measured on a 25-chunk guest with an earlier guest build. The peak is set by the per-chunk working
+set, not the cycle count, so the figures still hold; a guest with fewer chunks than the concurrency
+peaks lower, e.g. `quick` is one chunk.) The table is for the default guest; the second guest
+peaks about 3 GiB higher on the one-chunk `quick`. The knobs:
+
+- `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. The default is the
+  largest N up to 4 whose peak above, plus 10 GiB, fits in detected RAM: at 2^23, 1 below
+  158 GiB, 2 below 221 GiB, 3 below 284 GiB, else 4. Lower means less memory, slower proving.
+- `--chunk-size-log2 22|23`: instructions per chunk. 2^22 peaks about 20 GiB lower but makes
+  about 1.7x as many chunks. The program id is the same for both. The
+  default is 2^23, or 2^22 on a CPU build when detected RAM is under 95 GiB (one 2^23 chunk plus
+  headroom). For `prove-leaf` and `aggregate` the default is the size the split was planned at.
+- `--threads N` (or `RAYON_NUM_THREADS`): prover worker threads [default: all cores]. Little
+  effect on peak memory.
+- `--emulation-workers N`: emulation replay workers [default: 2 below 32 GB RAM, else Pico's].
+
+When RAM is below the peak for the chosen settings, `prove` warns that the run will swap.
+
+`prove` prints the settings it chose before proving. `MEMORY_POOL_SIZE` and the GPU event pool
+affect CUDA builds only.
+
+These are the peaks of the Pico proof. `--plonk` adds one after it: gnark's PLONK prover needs
+55 to 69 GiB of host memory, in GPU builds too, and `prove` warns when the host has less than
+82 GiB (see [Optional PLONK wrap](wraps.md#optional-plonk-wrap)).
+
+For CPU proving on Linux, `cargo install --locked --path pico-lean --features jemalloc`
+builds the CLI with jemalloc in place of the default system allocator. It can reduce peak
+resident memory across chunks at the cost of longer proving times. The precheck still models
+the guest heap. The guest ELF, program id and automatic memory estimates stay the same.
+
+Linux: very large dependencies like Mathlib may need a higher `vm.max_map_count` than the default
+65530 (importing Mathlib alone takes about 58k memory maps), e.g.
+`sudo sysctl -w vm.max_map_count=1048576`. Otherwise `leanexport` fails with "failed to read file";
+`pico-lean` prints this hint when that happens.
