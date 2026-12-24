@@ -36,7 +36,7 @@ is refused in seconds, by leaf.
 Repeating `prove` on that directory does not go on with the run. Every `prove` that finds
 its project starts by removing what an earlier run left in its `--out`: the public files, and
 the stored split with its leaf proofs, since a stored split was checked for the project as it
-was then. So it is refused at its start, in every mode and before anything is changed, while
+was then. So it is refused at its start, in every mode and before any of that is changed, while
 a leaf proof is there. `prove-leaf` goes on. To prove anew, give another `--out` or remove
 `out/private/split`.
 

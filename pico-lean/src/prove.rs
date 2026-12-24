@@ -324,9 +324,8 @@ pub fn run(a: ProveArgs) -> Result<()> {
 /// How far a new `prove` has come, for [`forget_the_earlier_run`].
 #[derive(Clone, Copy)]
 enum Reached {
-    /// Past the refusals that change nothing: those of its flags, and the one over leaf proofs
-    /// in the directory.
-    PastItsFlags,
+    /// Its start: nothing is checked yet, not even its flags.
+    ItsStart,
     /// The project, its toolchain and the files the run was given are found; nothing is built
     /// yet.
     TheProject,
@@ -335,10 +334,10 @@ enum Reached {
 /// What a new `prove` removes of an earlier run on its directory, and what it keeps: the one
 /// place that says it, in the order in which it happens.
 ///
-/// 1. Once the run is past the refusals that change nothing ([`Reached::PastItsFlags`]): what
-///    an earlier refused run left for its user to act on, the prompt and the name of the
-///    declaration a check stopped at (`advice::forget`). They are worthless once a new run
-///    starts.
+/// 1. At its start, before any refusal ([`Reached::ItsStart`]): what an earlier refused run
+///    left for its user to act on, the prompt and the name of the declaration a check stopped
+///    at (`advice::forget`). They are the last refused run's, and this run is the next, however
+///    it ends: neither outlives the refusal it belongs to, as the guide says.
 /// 2. Once the project, its toolchain and the files the run was given are found, and before
 ///    anything is built ([`Reached::TheProject`]): the split an earlier run stored, whatever
 ///    this run comes to
@@ -354,13 +353,12 @@ enum Reached {
 ///    that is refused before that point leaves it as it is, and says nothing of it.
 fn forget_the_earlier_run(out: &Layout, reached: Reached) -> Result<()> {
     match reached {
-        Reached::PastItsFlags => advice::forget(&out.private),
+        Reached::ItsStart => advice::forget(&out.private),
         Reached::TheProject => split::forget(&out.private("split")),
     }
 }
 
-/// What the flags of a `prove` rule out by themselves: said before anything is read, built or
-/// removed.
+/// What the flags of a `prove` rule out by themselves: said before anything is read or built.
 fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
     #[cfg(not(feature = "test-faults"))]
     no_faults(&a.faults)?;
@@ -385,12 +383,15 @@ fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
 }
 
 fn prove(mut a: ProveArgs) -> Result<()> {
+    // What an earlier refused run left for its user to act on is not this run's, however this
+    // run ends: removed before any refusal. Nothing of a stored split is touched.
+    forget_the_earlier_run(&Layout::new(&a.out), Reached::ItsStart)?;
     setup(a.gpu)?;
     // From here on `a.split` is what decides, given or not.
     a.split = chosen_split(a.split, a.checker);
     // Every `prove` that finds its project removes the split an earlier run stored here, with
-    // its leaf proofs (below). Asked before anything is changed, in every mode: a run that
-    // plans no split would remove them as well.
+    // its leaf proofs (below). Asked before anything of a split is changed, in every mode: a
+    // run that plans no split would remove them as well.
     split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
     #[cfg(feature = "test-faults")]
     let no_expect = crate::witness::faults::no_expect(&a.faults);
@@ -398,9 +399,6 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     let no_expect = false;
     check_flags(&a, no_expect).refused_as(Kind::Usage)?;
     let elf_unused_by_a_split = a.elf_unused_by_a_split();
-    // This run looks at the proof: what an earlier refused run left for its user to act on
-    // is not this run's.
-    forget_the_earlier_run(&Layout::new(&a.out), Reached::PastItsFlags)?;
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
@@ -3537,5 +3535,112 @@ mod tests {
             b"of the earlier run"
         );
         assert!(root.is_file());
+    }
+
+    /// The prompt and the declaration's name that a refused run left are removed by the next
+    /// `prove` on the directory, whatever refuses that one: here the leaf proofs of an earlier
+    /// run, and the flags.
+    #[test]
+    fn a_refused_prove_removes_what_the_last_refused_run_left() {
+        use crate::{
+            advice::{self, Kind},
+            layout::Layout,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let out = Layout::new(tmp.path());
+        out.create().unwrap();
+        let root = out
+            .private("split")
+            .join("leaf-000000-000001")
+            .join(crate::splitprove::ROOT);
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        std::fs::write(&root, b"a leaf proof").unwrap();
+        let left = [
+            out.private(advice::PROMPT_FILE),
+            out.private(advice::REFUSED_DECLARATION),
+        ];
+        // `--split never` with a leaf's budget: refused from its flags, once nothing comes
+        // before them.
+        let args = || super::ProveArgs {
+            file: Some("nowhere/MyProof.lean".into()),
+            theorem: "Foo.t".into(),
+            challenge: "nowhere/Challenge.lean".into(),
+            project: None,
+            out: tmp.path().into(),
+            gpu: false,
+            elf: None,
+            checker: crate::checker::Checker::Nanoda,
+            env_args: Default::default(),
+            execute_only: false,
+            wrap: None,
+            export: None,
+            skip_precheck: false,
+            precheck_timeout: std::num::NonZeroU64::MIN,
+            ignore_heap_estimate: false,
+            split: Some(super::SplitMode::Never),
+            split_cycles: std::num::NonZeroU64::new(1_000_000),
+            split_heap_mib: None,
+            faults: vec![],
+            concurrency: None,
+            threads: None,
+            emulation_workers: None,
+            chunk_size_log2: None,
+        };
+        // The same command twice: refused over the leaf proof while it is there, in every
+        // mode, and the proof is left; then, without one, from its flags.
+        for (leaf_proof, kind) in [(true, Kind::LeafProofsKept), (false, Kind::Usage)] {
+            if !leaf_proof {
+                std::fs::remove_file(&root).unwrap();
+            }
+            for file in &left {
+                std::fs::write(file, "of the last refused run\n").unwrap();
+            }
+            let e = super::run(args()).unwrap_err();
+            assert_eq!(advice::kind_of(&e), kind, "{e:#}");
+            for file in &left {
+                assert!(!file.exists(), "{}", file.display());
+            }
+            assert_eq!(root.is_file(), leaf_proof);
+        }
+    }
+
+    /// A check that stops on one declaration over the whole heap without the declaration's
+    /// index, or with one the export has no name for, names no file: the advice then says
+    /// that the declaration could not be named, and sends its reader to no file.
+    #[test]
+    fn an_over_heap_declaration_without_a_name_is_not_pointed_at() {
+        use crate::{
+            advice::{self, Kind},
+            layout::Layout,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let out = Layout::new(tmp.path());
+        out.create().unwrap();
+        let nowhere = std::path::Path::new("nowhere");
+        let refused = super::Refused {
+            guest_export: b"",
+            export_bin: nowhere,
+            request_bin: nowhere,
+            witness_bin: nowhere,
+            out: &out,
+            limit: std::time::Duration::from_secs(1),
+        };
+        for at in [None, Some(7)] {
+            let alone = crate::precheck::OneDeclarationOverHeap {
+                needs: 3 << 30,
+                heap: 2 << 30,
+                at,
+            };
+            let e = super::explain_refusal(alone.into(), &refused, false);
+            assert_eq!(advice::kind_of(&e), Kind::OneDeclarationHeap);
+            assert!(!out.private(advice::REFUSED_DECLARATION).exists());
+            let text = format!("{e:#}");
+            assert!(!text.contains("named in"), "{text}");
+            let what = &advice::lines(&e)[0];
+            assert!(
+                what.starts_with("what to do: this run could not name the declaration"),
+                "{what}"
+            );
+        }
     }
 }

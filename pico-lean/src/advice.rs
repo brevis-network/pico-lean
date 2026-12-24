@@ -98,8 +98,9 @@ kinds! {
 
 impl Kind {
     /// The sentence after `what to do:`. `None` where the refusal's own words say it already,
-    /// and for the two kinds without a case of their own.
-    pub fn what_to_do(self) -> Option<&'static str> {
+    /// and for the two kinds without a case of their own. `named`: a private file says what was
+    /// refused; without one, a kind whose sentence points at a declaration cannot.
+    pub fn what_to_do(self, named: bool) -> Option<&'static str> {
         Some(match self {
             Kind::ProofBuild => {
                 "run `lake build` in the project and fix what Lean reports in the proof file"
@@ -139,6 +140,11 @@ impl Kind {
             Kind::DeclarationRefused => {
                 "the checker does not accept one declaration that Lean accepts: rewrite it, or \
                  name its module with --public-module if it may be public"
+            }
+            Kind::OneDeclarationHeap if !named => {
+                "this run could not name the declaration: rewrite the heaviest private proof \
+                 only, leaving its statement, its name and its axioms as they are, or name its \
+                 module with --public-module"
             }
             Kind::OneDeclarationHeap => {
                 "rewrite the proof of that declaration only, leaving its statement, its name \
@@ -271,6 +277,14 @@ pub struct Refusal {
     prompt: Option<(PathBuf, PathBuf)>,
 }
 
+impl Refusal {
+    /// [`Kind::what_to_do`] for this refusal: with a file that says what was refused, or
+    /// without one.
+    fn what_to_do(&self) -> Option<&'static str> {
+        self.kind.what_to_do(self.named.is_some())
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
@@ -337,14 +351,15 @@ fn allocation_failed(said: &str) -> bool {
 /// The lines a refused `prove`, `prove-leaf` or `aggregate` prints after `error: ...`.
 pub fn lines(e: &anyhow::Error) -> Vec<String> {
     let kind = kind_of(e);
+    let refusal = e.downcast_ref::<Refusal>();
     let mut lines = Vec::new();
-    if let Some(what) = kind.what_to_do() {
+    if let Some(what) = refusal.and_then(Refusal::what_to_do) {
         lines.push(format!("what to do: {what}"));
     }
     if kind.in_guide() {
         lines.push(format!("guide: {GUIDE}"));
     }
-    let prompt = e.downcast_ref::<Refusal>().and_then(|r| r.prompt.as_ref());
+    let prompt = refusal.and_then(|r| r.prompt.as_ref());
     if let Some((file, out)) = prompt {
         lines.push(format!(
             "prompt: {} holds a prompt for a coding agent, filled in for this project; \
@@ -584,7 +599,7 @@ pub fn with_prompt(mut e: anyhow::Error, asked: Option<&Asked>) -> anyhow::Error
         return e;
     };
     let mut said = format!("error: {}", refusal.text);
-    if let Some(what) = refusal.kind.what_to_do() {
+    if let Some(what) = refusal.what_to_do() {
         said += &format!("\nwhat to do: {what}");
     }
     let file = Layout::new(&asked.out).private(PROMPT_FILE);
@@ -684,8 +699,12 @@ mod tests {
                 }
                 None => assert!(!kind.in_guide(), "{kind:?}"),
             }
-            // What to do is one sentence on one line, and it is not the refusal's first word.
-            if let Some(what) = kind.what_to_do() {
+            // What to do is one sentence on one line, and it is not the refusal's first word:
+            // with a file that says what was refused, and without one.
+            for what in [kind.what_to_do(true), kind.what_to_do(false)]
+                .into_iter()
+                .flatten()
+            {
                 assert!(!what.contains('\n') && !what.ends_with('.'), "{kind:?}");
                 assert!(
                     what.starts_with(|c: char| c.is_lowercase() || c == '`'),
@@ -705,7 +724,7 @@ mod tests {
         let own_words: Vec<Kind> = Kind::ALL
             .iter()
             .copied()
-            .filter(|k| k.what_to_do().is_none() && k.in_guide() && *k != Kind::Other)
+            .filter(|k| k.what_to_do(true).is_none() && k.in_guide() && *k != Kind::Other)
             .collect();
         assert_eq!(
             own_words,
@@ -925,6 +944,32 @@ mod tests {
         // A context put on later leaves the kind readable.
         let e = e.context("this proof takes several parts");
         assert_eq!(kind_of(&e), Kind::Sorry);
+    }
+
+    /// The advice on one declaration over the whole heap points at the declaration only where
+    /// a file names it; without one it says that this run could not name it. No other kind's
+    /// advice depends on the file.
+    #[test]
+    fn a_declaration_no_file_names_is_not_pointed_at() {
+        let log = Path::new("out/private/refused-declaration.log");
+        let named = Kind::OneDeclarationHeap.naming(anyhow::anyhow!("over the heap"), log);
+        let what = &lines(&named)[0];
+        assert!(
+            what.starts_with("what to do: rewrite the proof of that declaration only"),
+            "{what}"
+        );
+        let unnamed = Kind::OneDeclarationHeap.of(anyhow::anyhow!("over the heap"));
+        let what = &lines(&unnamed)[0];
+        assert!(
+            what.starts_with("what to do: this run could not name the declaration: "),
+            "{what}"
+        );
+        assert!(!what.contains("that declaration"), "{what}");
+        for &kind in Kind::ALL {
+            if kind != Kind::OneDeclarationHeap {
+                assert_eq!(kind.what_to_do(true), kind.what_to_do(false), "{kind:?}");
+            }
+        }
     }
 
     #[test]

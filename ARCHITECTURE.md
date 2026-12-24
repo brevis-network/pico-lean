@@ -146,7 +146,7 @@ expected statement.
    the site that raises a refusal gives it its kind (`advice::Kind`), and `main.rs` prints the
    kind's lines after the error. Where the kind has a prompt for a coding agent, `prove`
    writes it to `private/agent-prompt.txt`, filled in for the command; the next `prove` on
-   the directory removes it and `refused-declaration.log` before it looks at the proof.
+   the directory removes it and `refused-declaration.log` first, before it looks at anything.
    The profile run, the precheck and the leaf checks call the statement crate's functions, so
    they seal a checked theorem exactly when the guests do: never in the single run, and in a
    leaf by a constant of that crate (`LEAF_SEALS_CHECKED_THEOREMS`), part of the split
@@ -321,8 +321,8 @@ stored, once it has found its project and its toolchain and before it builds any
 (`prove::forget_the_earlier_run`, which says what a new `prove` removes and when): the split
 was checked for the project as it was then, and `prove-leaf` and `aggregate` are to find the
 split of the last `prove` or none. A `prove` that cannot find its project removes no split.
-So `prove` first asks `split::refuse_over_leaf_proofs`, in every mode, before anything is
-removed: no leaf proof is removed. `prove-leaf` and `aggregate` print
+So `prove`, once the earlier run's prompt is gone, asks `split::refuse_over_leaf_proofs`, in
+every mode, before anything of a split is removed: no leaf proof is removed. `prove-leaf` and `aggregate` print
 the theorem and the statement digest of the split they work on.
 
 - *Leaves* (`prove_leaves`, `prove_leaf`). The leaf program, whitelist mode, on the four stored
