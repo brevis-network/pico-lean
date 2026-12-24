@@ -10,6 +10,6 @@ description = "Pico guest: a Lean export must pass both con-ron and nanoda befor
 
 [dependencies]
 # The same revision as the default guest.
-pico-sdk = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590" }
+pico-sdk = { git = "https://github.com/brevis-network/pico", rev = "a2efaad8aea158d739d25b7a6f4911cc479d48b4" }
 pico-lean-statement = { path = "../statement", default-features = false }
 pico-lean-conron = { path = "../conron", default-features = false }

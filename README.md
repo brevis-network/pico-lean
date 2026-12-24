@@ -164,7 +164,7 @@ its guest toolchain `pico-4e34c34`.
 whatever `RUSTUP_HOME` is. If you use other Pico versions, back that directory up first.
 
 ```sh
-cargo install --locked --git https://github.com/brevis-network/pico --rev 88ae199c9d32494f54891139645dc21a36092590 pico-cli
+cargo install --locked --git https://github.com/brevis-network/pico --rev a2efaad8aea158d739d25b7a6f4911cc479d48b4 pico-cli
 cargo pico install
 
 guest/build-elfs.sh --check        # rebuilds the four ELFs; fails if one differs from the committed file,
@@ -591,7 +591,7 @@ What the cut cannot do:
 
 ### Optional Groth16 wrap
 
-Only `--groth16` runs [gnark](https://github.com/brevis-network/pico/tree/88ae199c9d32494f54891139645dc21a36092590/gnark), from the pinned Pico revision.
+Only `--groth16` runs [gnark](https://github.com/brevis-network/pico/tree/a2efaad8aea158d739d25b7a6f4911cc479d48b4/gnark), from the pinned Pico revision.
 The default commands require no Go installation, Docker daemon, image or Groth16 keys. A CPU build can run the whole flow.
 The CLI selects one Pico v3.3 entry point before proving. The default calls
 `Prover::prove_to` with `Phase::Compress`. With `--groth16`, `Prover::prove_evm` takes the
@@ -614,7 +614,7 @@ To choose the backend yourself, set exactly one of these. Docker is never chosen
 
   ```sh
   git clone https://github.com/brevis-network/pico pico-gnark-src && cd pico-gnark-src
-  git checkout 88ae199c9d32494f54891139645dc21a36092590
+  git checkout a2efaad8aea158d739d25b7a6f4911cc479d48b4
   cargo build --release --locked -p field-ffi
   (cd gnark && CGO_LDFLAGS="-L$(pwd)/../target/release" go build -o ../target/release/pico-gnark ./sdk/main)
   export PICO_GNARK_BIN="$(pwd)/target/release/pico-gnark"
@@ -622,7 +622,7 @@ To choose the backend yourself, set exactly one of these. Docker is never chosen
 
   pico-lean finds a `libfield_ffi` placed next to the binary. Otherwise keep it on the loader path.
 - `PICO_GNARK_IMAGE`: a trusted image built from that checkout's
-  [`gnark/Dockerfile`](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/gnark/Dockerfile),
+  [`gnark/Dockerfile`](https://github.com/brevis-network/pico/blob/a2efaad8aea158d739d25b7a6f4911cc479d48b4/gnark/Dockerfile),
   for example with `docker build -f gnark/Dockerfile -t pico-gnark .` from the root of the Pico
   checkout cloned above (`pico-gnark-src`, at the pinned revision) and then
   `PICO_GNARK_IMAGE=pico-gnark`. pico-lean never pulls: build or `docker pull` the image yourself
@@ -678,7 +678,7 @@ of the `pico-lean` binary if it is outside `PATH`.
 ### GPU proving
 
 Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`; see
-Pico's [requirements](https://github.com/brevis-network/pico/blob/88ae199c9d32494f54891139645dc21a36092590/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
+Pico's [requirements](https://github.com/brevis-network/pico/blob/a2efaad8aea158d739d25b7a6f4911cc479d48b4/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
 GPU. It takes `--gpu` on the dry run as well: `prove --execute-only` without it stops and asks for
 the flag. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
 Pico pins; Pico's `gpu-api` crate compiles them with `nvcc`.
@@ -709,7 +709,7 @@ The build writes `libgpu_api.so` to the root of Cargo's checkout of Pico
 CUDA libraries are. Point the loader at both before proving:
 
 ```sh
-export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/88ae199/libgpu_api.so)):$C/lib64:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/a2efaad/libgpu_api.so)):$C/lib64:$LD_LIBRARY_PATH
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 

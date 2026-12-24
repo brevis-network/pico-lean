@@ -18,7 +18,7 @@ exclude = ["elf-tests"]
 [workspace.dependencies]
 # A git revision, not a path: an ELF (and so its program id) must not depend on where the
 # checkout lives.
-pico-sdk = { git = "https://github.com/brevis-network/pico", rev = "88ae199c9d32494f54891139645dc21a36092590" }
+pico-sdk = { git = "https://github.com/brevis-network/pico", rev = "a2efaad8aea158d739d25b7a6f4911cc479d48b4" }
 pico-lean-statement = { path = "statement", default-features = false }
 
 [dependencies]
