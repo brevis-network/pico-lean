@@ -1052,9 +1052,11 @@ const EMULATION_ROW_COUNTERS: usize = 4;
 /// counters hold. Runs of 10 to 15 G cycles have peaked at 12 GiB.
 const EMULATION_GIB: u64 = 16;
 
-/// How many leaves are in the emulator at once: as many as leaf checks, within the host's
-/// memory.
+/// How many leaves are in the emulator at once: as many as leaf checks are in work at once,
+/// within the host's memory. A leaf is emulated inside its check, and the split check has no
+/// more than `split::MOST_LEAVES_AT_ONCE` of them in work whatever `--threads` says.
 fn emulations_at_once(mem_gib: u64, jobs: usize) -> usize {
+    let jobs = jobs.min(split::MOST_LEAVES_AT_ONCE);
     let by_memory = if mem_gib == 0 {
         1
     } else {
@@ -1443,6 +1445,8 @@ mod tests {
         // 16 GiB a leaf; never more than leaf checks at once, never none, one when the host's
         // memory is unknown.
         assert_eq!([at_once(15, 8), at_once(16, 8), at_once(47, 8)], [1, 1, 2]);
+        // Nor more than the split check has in work at once, whatever was asked for.
+        assert_eq!(at_once(1024, 64), crate::split::MOST_LEAVES_AT_ONCE);
         assert_eq!(
             [at_once(1024, 8), at_once(1024, 1), at_once(0, 8)],
             [8, 1, 1]
