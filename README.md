@@ -133,7 +133,7 @@ The binary embeds the prebuilt guest ELF committed at `guest/elf/pico-lean-guest
 Its program id is:
 
 ```
-0x5d38173b4168651e6857eb0166527d566787a8382c7cb20c344db96a4c206cfa
+0x6b83f4871a2d2f7a4834548b292f3a965d0337082b3d22ce0f9d220673f4e61e
 ```
 
 This id is for this ELF; recheck it after rebuilding the guest (see below).
@@ -142,7 +142,7 @@ It also embeds the second guest, `guest/elf/pico-lean-guest-both.elf`, which `--
 selects (see [Two checkers](docs/two-checkers.md#two-checkers)). `pico-lean vkey --checker both` prints its program id:
 
 ```
-0x555946b4608c3e261018b2640d02334d223d22a94d8590a1596598ca6d7bb30d
+0x2c77a8d9729529731ae757ef590d790002af5b45404132b86847e61e78b7a5a7
 ```
 
 A proof made in several parts is verified under the aggregator's id, which
@@ -150,7 +150,7 @@ A proof made in several parts is verified under the aggregator's id, which
 claims and no verifier pins):
 
 ```
-0x7b00cece169af78118b0e49a0561382357a77e266ab6500861e2454437731a7a
+0x73383b25571342554782bc791aa6307955b5baa86e4ec12b1b06676724277620
 ```
 
 ### Do I need to install Pico?
@@ -179,8 +179,8 @@ cd examples/quick
      --out out --execute-only
    ```
 
-   Expect "executed: 970482 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
-   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.4M cycles, 1 chunk(s)"
+   Expect "executed: 843983 cycle(s) in 1 chunk(s)" and "matches the challenge's: true",
+   after the precheck's "estimate: guest heap 1 of 1909 MiB; about 1.3M cycles, 1 chunk(s)"
    and the line that states the choice, "choice: one run, on the estimate: ...".
 
 2. Full proof to COMPRESS (see Expected cost).
@@ -214,8 +214,8 @@ pico-lean verify out-both/public --theorem Quick.eq_chain --challenge Challenge.
   --checker both --vkey "$(pico-lean vkey --checker both)"
 ```
 
-The first command is the dry run. Expect "executed: 3131578 cycle(s) in 1 chunk(s)" and "matches
-the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 8.3M
+The first command is the dry run. Expect "executed: 2997419 cycle(s) in 1 chunk(s)" and "matches
+the challenge's: true", after the precheck's "estimate: guest heap 1 of 1907 MiB; about 8.1M
 cycles, 2 chunk(s)".
 
 ## Examples
@@ -255,8 +255,8 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 
 | Example | Guest cycles (2^23 chunks) | CPU prove: time, peak memory | Single-GPU prove: time, host / GPU memory | Verify |
 |---|---|---|---|---|
-| `quick` | 0.97M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
-| `sum-list-reverse` | 93.0M (12) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
+| `quick` | 0.84M (1) | ~12 min, ~35 GB | 34 s, 25 GB / 29 GB | ~1 s, 0.9 GB |
+| `sum-list-reverse` | 83.0M (10) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 | `elliptic-logarithm-search` | 13 leaves planned at 75.0G, each counted at 2 to 3.3 times its plan (its README) | - | 8 GPUs (its README) | - |
 
@@ -275,8 +275,8 @@ before nanoda does:
 
 | Example | Default guest: cycles (2^23 chunks) | `--checker both`: cycles (2^23 chunks) |
 |---|---|---|
-| `quick` | 0.97M (1) | 3.13M (1) |
-| `sum-list-reverse` | 93.0M (12) | 159M (19) |
+| `quick` | 0.84M (1) | 3.00M (1) |
+| `sum-list-reverse` | 83.0M (10) | 148M (18) |
 | `ethlib-nonce-reuse` | 279M (34) | 439M (54) |
 
 Proving time follows the chunk count. A CPU proof of `quick` with `--checker both` took 3 min 12 s
@@ -302,10 +302,10 @@ a proof made in several parts ([Proofs too large for one run](docs/large-proofs.
 
 | `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |
 |---|---|---|---|
-| `nanoda` (default) | nanoda | `0x5d38173b4168651e6857eb0166527d566787a8382c7cb20c344db96a4c206cfa` | `0x3e0c5b87a965d13dc6af37734858a3ba860508414d1d7408aa8362e3db4d737b` |
-| `both` | con-ron and nanoda | `0x555946b4608c3e261018b2640d02334d223d22a94d8590a1596598ca6d7bb30d` | `0xe87402cf090039054e4ed62018a945c6857642fc54ff9abab4eb89bced9920f8` |
-| `--split` (`vkey --program leaf`) | nanoda, with a checked private theorem sealed from then on | `0x47b07fa053c370390099867c6e55c08e0796a384786459f15821235c235c2b81` | none: a leaf commits the record of its check |
-| `--split` (`vkey --program agg`) | each leaf it claims, with the id above | `0x7b00cece169af78118b0e49a0561382357a77e266ab6500861e2454437731a7a` | `0x96b7120267aabb4263011098c07c7ec1d85753587c7485d1c988fd3a6a7fffaa` |
+| `nanoda` (default) | nanoda | `0x6b83f4871a2d2f7a4834548b292f3a965d0337082b3d22ce0f9d220673f4e61e` | `0xbc2af41fc7aa52a5f4e5c74987488a5772b30b22c4982f28a8cda5b192696433` |
+| `both` | con-ron and nanoda | `0x2c77a8d9729529731ae757ef590d790002af5b45404132b86847e61e78b7a5a7` | `0x6137624f59f6fcaa90abd330f5cbcb85298a07770274b1e80eade850304398ca` |
+| `--split` (`vkey --program leaf`) | nanoda, with a checked private theorem sealed from then on | `0x21b9aded4e36bad956295aca74136b1f21510df459e49de639cd3d6e726e1c98` | none: a leaf commits the record of its check |
+| `--split` (`vkey --program agg`) | each leaf it claims, with the id above | `0x73383b25571342554782bc791aa6307955b5baa86e4ec12b1b06676724277620` | `0xbfabb8fa6dde2d1319c9663ef98f60cde986cd6b5f645a13cda2a63768342c3e` |
 
 Prover and verifier choose the same checker, and the verifier pins that guest's id.
 
