@@ -2,7 +2,7 @@
 
 `pico-lean` ships four guest programs. Two check a proof in one run, and `--checker` selects
 one of them, on `prove`, `verify`, `statement` and `vkey`. The other two are the leaf and the
-aggregator of a proof made in several parts ([below](large-proofs.md#proofs-too-large-for-one-run)),
+aggregator of a proof made in several parts ([Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)),
 which `vkey --program` names; the verifier of such a proof pins the aggregator's id:
 
 The table of program ids and checker ids is in the README, under [Two checkers](../README.md#two-checkers).
@@ -12,7 +12,7 @@ theorem, with the last `checker_id` in place of the first: the leaf seals a chec
 theorem, and the single run does not, so the two are not the same check. They differ by that
 one rule, in both directions: a proof that needs an earlier private theorem's proof unfolded
 passes in one run and is refused in every cut, and a check that fails only where such a proof
-is unfolded passes in a cut and is refused in one run (see "Proofs too large for one run").
+is unfolded passes in a cut and is refused in one run (see [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)).
 
 The second guest first checks every private declaration, and every `Quot` record of the export,
 with [con-ron](https://github.com/leanprover/con-ron), a Lean kernel checker written independently

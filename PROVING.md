@@ -2,7 +2,8 @@
 
 This guide takes a Lean 4 theorem of your own to a proof that a verifier can check, one step at
 a time. The verifier's side is in [VERIFYING.md](VERIFYING.md). Every option, cost and limit is
-in the [README](README.md); this guide links to it where a step needs more.
+in the [README](README.md) and the files under [docs/](docs); this guide links to them where a
+step needs more.
 
 ## What you need
 

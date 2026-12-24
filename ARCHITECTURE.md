@@ -359,7 +359,7 @@ binary form, and the `PublicWitness`. `check_export_binary` then:
 
    For #101 the vendored nanoda is also changed at the cause: it does not take a type of the
    block being declared for a container (`guest/vendor/PATCHES.md`). The rule asks of a
-   private block what Lean's kernel asks of it, and more in two places, which the README lists
+   private block what Lean's kernel asks of it, and more in two places, which [docs/security-and-limitations.md](docs/security-and-limitations.md) lists
    as limits: no `let` value or β-redex argument in the block's types may mention the block,
    and no type of the block may stand inside an index of a type of the block;
 5. requires the target to be a private theorem and computes its statement digest;
@@ -367,7 +367,7 @@ binary form, and the `PublicWitness`. `check_export_binary` then:
    type-checks every private declaration with nanoda, in export order. A checked private
    theorem stays a theorem, so a later proof may unfold its proof; a leaf of a proof made in
    several parts seals it instead (`LEAF_SEALS_CHECKED_THEOREMS`, part of the split checker's
-   identity `checker_id_split`; the README lists this among the limits of `--split`). The two
+   identity `checker_id_split`; [docs/large-proofs.md](docs/large-proofs.md) lists this among the limits of `--split`). The two
    checks so differ in both directions: a proof that needs the unfolding passes here and is
    refused by a leaf, and a check that fails only where the proof is unfolded is refused here
    and passes in a leaf (`guest/statement/tests/split_cuts.rs` holds a fixture of each).
@@ -575,7 +575,7 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | the guest program id | the exports in `private/`, the guest input |
 | the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | the salt (never written to disk; a leaf's salt is, under `private/split/`) |
 | | logs, which can quote private source |
-| | for a split: the cut, the exact number of private declarations (the proof shows roughly how many: the README's "Scale"), every leaf's record and lists |
+| | for a split: the cut, the exact number of private declarations (the proof shows roughly how many: "Scale" in [docs/security-and-limitations.md](docs/security-and-limitations.md)), every leaf's record and lists |
 
 COMPRESS is not zero-knowledge: its public values reveal the chunk count and other size
 information. The two wraps expose two public inputs, the guest id and a digest of
@@ -631,7 +631,7 @@ how the SRS was made.
 `crypto/rand`). τⁿ ≠ 1, or the blinding would vanish; `pico-gnark` refuses such an SRS. The
 circuit makes one commitment, and the 610-byte length of the proof is that of exactly one. The
 proving key holds the points of that SRS: keys made by someone else are held to the hashes in
-the README. The error bound covers ζ, τ or a hash value falling on one of a few times n
+[docs/wraps.md](docs/wraps.md#optional-plonk-wrap). The error bound covers ζ, τ or a hash value falling on one of a few times n
 exceptional points, with SHA-256 behaving as a random function.
 
 *Not covered.* The time taken, the module list and that a proof exists; the files, memory and

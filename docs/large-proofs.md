@@ -59,7 +59,7 @@ For cards under 30 GiB, set `PICO_GPU_MEM=24gb` for the planning run as well, so
 counts are the ones those cards need.
 
 With `--groth16` or `--plonk`, `prove` wraps the aggregator's proof as it wraps one run's, under
-the same keys, and `aggregate` takes the same options (see the two wrap sections below). The
+the same keys, and `aggregate` takes the same options (see [the two wrap sections](wraps.md)). The
 leaves are proved as without a wrap. A build with `cuda` proves the leaves and the aggregator on
 the GPU (`--gpu` on each command); what one build stored, the other proves from the same files.
 

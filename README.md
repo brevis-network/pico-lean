@@ -293,7 +293,7 @@ See [Memory](docs/gpu-and-memory.md#memory).
 
 `pico-lean` ships four guest programs. Two check a proof in one run, and `--checker` selects one of
 them, on `prove`, `verify`, `statement` and `vkey`. The other two are the leaf and the aggregator of
-a proof made in several parts ([below](docs/large-proofs.md#proofs-too-large-for-one-run)), which
+a proof made in several parts ([Proofs too large for one run](docs/large-proofs.md#proofs-too-large-for-one-run)), which
 `vkey --program` names; the verifier of such a proof pins the aggregator's id:
 
 | `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |

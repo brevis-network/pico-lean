@@ -134,7 +134,7 @@ COMPRESS, Groth16 or PLONK proof. Pico's raw RISC-V proofs do not check the exit
 - A proof is not bound to a verifier, a prover or a time: whoever holds `public/` can show it to
   anyone.
 - The guest has about 1.9 GiB of memory, and one proof has a bound on its global rows: a
-  proof over either is proved in several parts (see "Proofs too large for one run"). A single
+  proof over either is proved in several parts (see [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)). A single
   declaration over either cannot be proved at all.
 - The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
   with either checker.

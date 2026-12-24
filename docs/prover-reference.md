@@ -1,7 +1,7 @@
 # Prover
 
 [PROVING.md](../PROVING.md) takes a theorem of your own through these steps one at a time; this
-section is the reference.
+file is the reference.
 
 Your proof lives in a lake project pinned to v4.36.0, next to the agreed challenge:
 

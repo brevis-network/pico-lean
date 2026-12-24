@@ -38,7 +38,7 @@ export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
-A 32 GB card fits every example above (29 GB used). Other cards are untested. The leaves of a
+A 32 GB card fits every [example in the README](../README.md#examples) (29 GB used). Other cards are untested. The leaves of a
 proof made in several parts are counted for the memory tier of the cards that prove them (see
 [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)).
 
