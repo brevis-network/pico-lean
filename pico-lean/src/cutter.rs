@@ -741,11 +741,10 @@ pub fn describe(
             e.rows.of_limit(b.row_limit),
         ));
     }
+    // No count of entries: it is the number of private declarations, established plus assumed.
     out.push(format!(
-        "  aggregator: about {} cycles for {} list entries; its proof takes about {} more per \
-         leaf on a CPU host",
+        "  aggregator: about {} cycles; its proof takes about {} more per leaf on a CPU host",
         millions(agg.cycles),
-        agg.entries,
         crate::prove::seconds(AGG_PROVE_MS_PER_LEAF),
     ));
     let total: u64 = leaves.iter().map(|e| e.cycles).sum::<u64>() + agg.cycles;
@@ -1395,7 +1394,11 @@ pub(crate) mod tests {
         let lines = describe("split plan", &estimates, &agg, &b);
         assert!(!lines[2].contains("over the budget"), "{}", lines[2]);
         assert!(lines[1].contains("0.0M of it loading"), "{}", lines[1]);
-        assert!(lines[3].contains("2 list entries"), "{}", lines[3]);
+        assert!(
+            lines[3].contains("aggregator: about") && !lines[3].contains("entries"),
+            "{}",
+            lines[3]
+        );
         assert!(
             lines[4].contains("of it the leaves loading"),
             "{}",

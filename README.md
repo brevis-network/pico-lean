@@ -141,6 +141,14 @@ selects (see [Two checkers](#two-checkers)). `pico-lean vkey --checker both` pri
 0x132e03236d35aba0443545276cdf083c478faf727dc8fc9b6deb7d4753245b6a
 ```
 
+A proof made in several parts (`prove --split`) is verified under the aggregator's id, which
+`pico-lean vkey --program agg` prints (`--program leaf` prints the leaf's, which the aggregator
+claims and no verifier pins):
+
+```
+<agg program id>
+```
+
 ### Do I need to install Pico?
 
 No, not to prove or verify: the Pico SDK is linked into `pico-lean`, and the guest ELFs are embedded.
@@ -214,10 +222,13 @@ cd examples/quick
    ```
 
 Run step 1 before any proof: it confirms the guest accepts your proof, and the chunk count it
-prints is what drives proving time and memory. Proofs that exceed a single run's cross-chunk
-Global LogUp or guest heap budget automatically split into a chained sequence of COMPRESS
-segment proofs under `out/public/segments/` (controlled by `--segment-chunks`, default `450`;
-`pico-lean verify out/public ...` verifies the whole chain in one command).
+prints is what drives proving time and memory. A proof too large for one run (its heap, or Pico's
+bound on the global rows of one proof) is proved in several parts with `--split auto`, to one
+proof whose program id is the aggregator's (see
+[Proofs too large for one run](#proofs-too-large-for-one-run)). Without `--split`, such a proof
+is chained into a sequence of COMPRESS segment proofs under `out/public/segments/` instead
+(`--segment-chunks`, default `450`; `pico-lean verify out/public ...` verifies the whole chain in
+one command).
 
 For the second guest, add `--checker both` to all three commands and give `verify` the second
 program id:
@@ -311,13 +322,23 @@ See [Memory](#memory).
 
 ## Two checkers
 
-`pico-lean` ships two guest programs. `--checker` selects one, on `prove`, `verify`, `statement`
-and `vkey`:
+`pico-lean` ships four guest programs. Two check a proof in one run, and `--checker` selects
+one of them, on `prove`, `verify`, `statement` and `vkey`. The other two are the leaf and the
+aggregator of a proof made in several parts (`--split`, [below](#proofs-too-large-for-one-run)),
+which `vkey --program` names; the verifier of such a proof pins the aggregator's id:
 
 | `--checker` | A private declaration must be accepted by | Program id | `checker_id` in the statement |
 |---|---|---|---|
 | `nanoda` (default) | nanoda | `0x1181cc5c6703f06149fdce1536e912c80a87a47428e1fe666dc2b1c05a77206f` | `0x52cadc7602b03c34ef083b97cf21683d15c1f52fd5ab8d03b505b52505ad5f18` |
 | `both` | con-ron and nanoda | `0x132e03236d35aba0443545276cdf083c478faf727dc8fc9b6deb7d4753245b6a` | `0x61b04ccb9324c84f84d1c59d1107255f7c346858eb27a21c8a8e85a87c4efd54` |
+| `--split` (`vkey --program leaf`) | nanoda, with a checked private theorem sealed from then on | `<leaf program id>` | none: a leaf commits the record of its check |
+| `--split` (`vkey --program agg`) | each leaf it claims, with the id above | `<agg program id>` | `0x7fc57b5857059e57a84d775e7072a037c7a898d70ad43d2c640de686ba360d4d` |
+
+A proof made in several parts commits the statement the single run commits for the same
+theorem, with the last `checker_id` in place of the first: the leaf seals a checked private
+theorem, and the single run does not, so the two are not the same check. A cut refuses more
+than one run does, and nothing else: a proof that unfolds an earlier private theorem's proof
+(see "Proofs too large for one run").
 
 The second guest first checks every private declaration, and every `Quot` record of the export,
 with [con-ron](https://github.com/leanprover/con-ron), a Lean kernel checker written independently
@@ -444,10 +465,14 @@ or logs to the verifier.
 
 One run of the guest is limited: about 1.9 GiB of heap, and Pico's bound on the rows that tie
 the chunks of one proof together (the global rows), which this guest reaches somewhere between
-6 and 20 G cycles, depending on what the proof does. A larger proof is checked in several
-parts: **leaves**, each a run that checks a consecutive segment of the private declarations and
-takes the earlier private declarations it uses as assumed, and one **aggregator** run that ties
-the leaves together and commits the statement an unsplit proof commits, byte for byte.
+6 and 20 G cycles, depending on what the proof does. A larger proof is proved in several parts
+with `--split`: **leaves**, each a run that checks a consecutive segment of the private
+declarations and takes the earlier private declarations it uses as assumed, and one
+**aggregator** run that ties the leaves together and commits the statement the single run
+commits, with the split checker's `checker_id` in place of the single run's (see
+[Two checkers](#two-checkers)). The result is one proof, verified in one step: this is the way
+to prove a large proof. `prove` without `--split` keeps the older way, a chain of segment
+proofs, described at the end of this section.
 
 `prove` checks all parts first (below), runs each leaf's guest in the emulator for its exact
 count of global rows, then proves them: every leaf to a proof of its
@@ -474,19 +499,21 @@ is refused in seconds, by leaf. Not in this version: `--groth16` for a proof mad
 parts. A build with `cuda` proves the leaves (`prove-leaf --gpu`) and not the aggregator, which
 a build without `cuda` proves from the same files.
 
-- `--split auto` (the default): one run when the precheck passes within the guest's heap and
-  even the high end of its estimate of the global rows is within the limit of one proof;
-  several parts otherwise. `--split never`: one run or none. `--split always`: several parts
-  whatever the size (testing).
+- `--split auto`: one run when the precheck passes within the guest's heap and even the high
+  end of its estimate of the global rows is within the limit of one proof; several parts
+  otherwise. `--split never`: one run or none. `--split always`: several parts whatever the
+  size (testing). `--split` and `--segment-chunks` exclude each other.
 - `--split-heap-mib N` (default 85% of the guest's heap): the heap budget of one leaf.
   `--split-cycles N` (no default): a cap on the predicted cycles of one leaf, for leaves
   smaller than the row limit allows.
 
 A split run:
 
-1. checks the whole proof natively once more, without a heap limit and on a deep stack. It
-   measures every private declaration and records which declarations each check looks up (so
-   it needs host memory beyond the guest's 1.9 GiB);
+1. checks the whole proof natively once more, as the leaves check it (a checked private theorem
+   sealed from then on), without a heap limit and on a deep stack. It measures every private
+   declaration and records which declarations each check looks up (so it needs host memory
+   beyond the guest's 1.9 GiB). A proof that needs a private theorem's proof unfolded is refused
+   here, with the advice;
 2. cuts the private declarations, in the order they are checked, into consecutive leaves. A
    leaf is filled until the high end of its estimated global rows reaches 95% of the limit, or
    its heap budget. A leaf's cost includes loading the public and assumed declarations it is
@@ -512,7 +539,7 @@ split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the hig
   leaf 1: about 11.4M cycles (8.3M of it loading), 2 chunk(s), guest heap 1 MiB, global rows estimated at 0.05% to 0.3% of the limit
   leaf 2: about 63.6M cycles (41.5M of it loading), 8 chunk(s), guest heap 4 MiB, global rows estimated at 0.3% to 1.0% of the limit (one declaration, over the budget alone)
   ...
-  aggregator: about 0.5M cycles for 11 list entries; its proof takes about 10 s more per leaf on a CPU host
+  aggregator: about 0.5M cycles; its proof takes about 10 s more per leaf on a CPU host
   total: about 160.9M cycles, 110.2M of it the leaves loading their public and assumed declarations
   cycles are predicted from the native check: guest runs have taken from 10% fewer to 13% more, and further off where the kernel computes with large numerals
 5 of 5 leaf input(s) reduced to what their checks look up; 0 refused when reduced
@@ -555,13 +582,23 @@ What the cut cannot do:
   proof has, cannot be proved in any cut. `prove` stops with its name in a private log
   (`out/private/split/refusal.log` for the heap, which is estimated before the leaves are
   built; `failure.log` for the rows, which the emulator counts).
-- A cut changes nothing about what is accepted. A private theorem counts as an axiom of its type
-  as soon as it is checked, in one run and in every leaf alike, so a leaf that assumes an
-  earlier theorem checks against exactly what the single run checks against (see
-  [Security and limitations](#security-and-limitations): a proof that unfolds a private
-  theorem's proof).
+- A cut refuses more than one run does, in one case. In a leaf a private theorem counts as an
+  axiom of its type as soon as it is checked, where the single run, like Lean's kernel, can
+  still unfold its proof. A proof that needs that unfolding passes in one run and is refused in
+  every cut; `prove` says so (`Why: ...`) and names the way out: state that theorem as a
+  definition (`def`), whose value stays visible to the proofs after it. Nothing a cut accepts
+  is refused in one run.
 - Each leaf has its own salt. Unlike the salt of an unsplit run it is written to disk, with the
   leaf's other files under `out/private/split/`: it has to last until the aggregator has run.
+
+**Chained segments (without `--split`).** A proof over the limits of one run is otherwise proved
+as a chain of COMPRESS segment proofs under `out/public/segments/`, each segment carrying the
+root of the private environment it leaves to the next (`--segment-chunks`, default 450 chunks
+per segment; `0` disables the chaining). The verifier checks every segment's proof and the links
+between them in one `verify` command, under the single-run guest's program id: N segments, N
+proofs verified. `verify` tells the two layouts apart by the files in `public/`, and refuses the
+files of one in the place of the other. The chain stays for now; whether it is kept once proofs
+in several parts have been used for a while is open, and a new proof should use `--split`.
 
 ### Optional Groth16 wrap
 
@@ -755,7 +792,10 @@ round polynomials unmasked. The COMPRESS proof does not contain the Lean proof a
 RISC-V cells, but there is no argument that nothing can be extracted from it. It reveals at least:
 
 - **Scale.** Its public values carry the chunk count, final pc, memory high-water marks and a global
-  row count: roughly how large and how hard to check the private proof is. Nothing pads this.
+  row count: roughly how large and how hard to check the private proof is. Nothing pads this. A
+  proof made in several parts shows that it was (its program id is the aggregator's) and, in the
+  aggregator's memory high-water mark, the byte length of the aggregator's input: roughly the
+  number of private declarations and the length of their names, not the number of parts.
 - **Guess confirmation.** A deterministic commitment to the execution trace is public. Without a
   salt, anyone holding a candidate proof could re-run it and confirm it is the one used. Every
   `prove` mixes a fresh 32-byte salt into the guest input to prevent this (by design; not tested).
@@ -860,8 +900,9 @@ COMPRESS or Groth16 proof. Pico's raw RISC-V proofs do not check the exit code.
 - A proof is not bound to a verifier, a prover or a time: whoever holds `public/` can show it to
   anyone.
 - The guest has about 1.9 GiB of memory, and one proof has a bound on its global rows: a
-  proof over either is chained in segments, or with `--split` proved in several parts (see
-  "Proofs too large for one run"). A single declaration over either cannot be checked at all.
+  proof over either is proved in several parts with `--split`, or without it chained in
+  segments (see "Proofs too large for one run"). A single declaration over either cannot be
+  checked at all.
 - The guest has an 8 MiB stack: a proof whose terms nest very deeply overflows it and is refused,
   with either checker.
 - Heavy computation must go through public lemmas. A direct kernel evaluation of a curve

@@ -491,7 +491,7 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | the guest program id | the exports in `private/`, the guest input |
 | the proof (plus `bundle.bin` for COMPRESS), `committed.bin` | the salt (never written to disk; a leaf's salt is, under `private/split/`) |
 | | logs, which can quote private source |
-| | for a split: the cut, the number of private declarations, every leaf's record and lists |
+| | for a split: the cut, the exact number of private declarations, every leaf's record and lists |
 
 COMPRESS is not zero-knowledge: its public values reveal the chunk count and other size
 information. See the README's "Security and limitations" for what leaks.
@@ -756,8 +756,8 @@ cargo test --release -p pico-lean-elf-tests
 
 They read the single-run, leaf and aggregator ELFs as the prover decodes them and run them in
 Pico's emulator, without a proof, against the native checks: every leaf of every cut of a fixture commits the record of
-the native `check_leaf`; the aggregator commits the statement the single-run guest commits,
-and the digest of its claims is the fold of the leaf ELF's own runs; inputs the native checks
+the native `check_leaf`; the aggregator commits the statement the single-run guest commits, under
+`checker_id_split`, and the digest of its claims is the fold of the leaf ELF's own runs; inputs the native checks
 refuse end with a non-zero exit code.
 
 ### What the aggregator's program id stands for
