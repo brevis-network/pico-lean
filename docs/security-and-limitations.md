@@ -143,8 +143,9 @@ COMPRESS, Groth16 or PLONK proof. Pico's raw RISC-V proofs do not check the exit
   1.9 GiB as a single run. The precheck measures this: when the check of one declaration by
   itself moves the guest's allocator through more than the whole heap, `prove` stops at once,
   in every mode, says so with the two figures, and names the declaration in
-  `out/private/refused-declaration.log` (with `--split always`, in
-  `out/private/split/failure.log`). No cut helps there: the proof has to change. A
+  `out/private/refused-declaration.log` (or, while `prove` checks the proof in several parts, in
+  `out/private/split/failure.log`). No cut helps there: the proof has to change
+  ([When `prove` stops](../PROVING.md#6-when-prove-stops)). A
   declaration that stays under the heap by itself and still does not fit a leaf of its own,
   because of what the leaf loads beside it, is found later, by that leaf's check, which ends
   the run with the same file.

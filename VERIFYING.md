@@ -5,7 +5,7 @@
 For the verifier: you stated a theorem, and someone hands you a proof directory (`public/`) for it.
 This page covers the default proof, called COMPRESS (Pico's succinct proof, which is not
 zero-knowledge), from the command line. You need no prover, no GPU and no Pico install.
-[README.md](README.md) describes the tool and the prover's side.
+[README.md](README.md) describes the tool, [PROVING.md](PROVING.md) the prover's side.
 
 ## What `VERIFIED` means
 
@@ -89,7 +89,7 @@ pico-lean vkey --program agg
 
 [`examples/proofs.tsv`](examples/proofs.tsv) lists the examples that ship a proof in
 `proof/public/`, about 260 KB each, with the theorem, the files and a digest of the inputs of each.
-From the root of the checkout:
+From the root of the checkout, with `VKEY` set as in [Install](#install):
 
 ```sh
 cd examples/quick
@@ -98,7 +98,8 @@ pico-lean verify proof/public --challenge Challenge.lean --theorem Quick.eq_chai
 ```
 
 It prints the theorem's type as the checker sees it, pretty-printed from your own copy of
-`Challenge.lean`, then the committed statement as JSON, then the verdict:
+`Challenge.lean`, then the committed statement as JSON, the program id of the proof, and the
+verdict:
 
 ```
 theorem Quick.eq_chain : forall {α : Sort u} (a b c : α), Eq a b → Eq c b → Eq a c
@@ -107,6 +108,7 @@ theorem Quick.eq_chain : forall {α : Sort u} (a b c : α), Eq a b → Eq c b �
   "target": "Quick.eq_chain",
   …
 }
+program id of the proof: 0x5d38173b4168651e6857eb0166527d566787a8382c7cb20c344db96a4c206cfa
 VERIFIED: `Quick.eq_chain` has a proof accepted by the pinned checker
 ```
 
@@ -144,8 +146,9 @@ and what is public.
 
 This section is optional, and the one place on this page that proves: to see what a Mathlib-sized
 public environment costs the verifier, you make a proof yourself and verify it, so you need the
-prover's side of the README too (a Linux host for the full `prove`, as its
-[Expected cost](README.md#expected-cost) says; the dry run with `--execute-only` runs anywhere).
+prover's side too ([PROVING.md](PROVING.md); for the full `prove`, a host with the memory the
+README's [Expected cost](README.md#expected-cost) names; the dry run with `--execute-only` runs
+anywhere).
 `lake exe cache get` fetches EthLib and Mathlib, about 9 GB of disk and a few minutes over the
 network; it opens thousands of files at once, hence the `ulimit` line. `VKEY` is the program id
 README states, as in [Install](#install); the block sets it again for a new shell:
@@ -165,9 +168,9 @@ pico-lean verify out/public --challenge NonceReuseCost/Challenge.lean \
 
 The dry run exports the public environment and checks that the guest commits the Challenge's
 statement, without proving. The environment has about 305,000 leaves, so that first export takes a
-few minutes and about 5 GB of memory; it is cached, and later verifications take about 10 s. The
-type `verify` prints fills a dozen lines, from `theorem nonceReuse_gives_key_cost : Exists` down to
-the JSON.
+few minutes and about 5 GB of memory; it is cached, and later verifications take about 6 to
+10 s. The type `verify` prints fills a dozen lines, from
+`theorem nonceReuse_gives_key_cost : Exists` down to the JSON.
 
 ## Verify a proof someone sends you
 
@@ -206,9 +209,12 @@ name = "Challenge"
 roots = ["Challenge"]    # add each local module the Challenge imports
 ```
 
-When the proof comes back, set `VKEY` and `VKEY_AGG` again as in [Install](#install) if this is a
-new shell, and verify, with the path of the directory you received and the full name of your
-theorem in place of the two below:
+If the project depends on Mathlib, run `lake exe cache get` in it first (on Linux after
+`ulimit -n 65536`, as in [The EthLib example](#the-ethlib-example)): `verify` builds the
+Challenge's module and what it imports with its output in a log, so without the cache it builds
+Mathlib from source, silently and for a long time. When the proof comes back, set `VKEY` and
+`VKEY_AGG` again as in [Install](#install) if this is a new shell, and verify, with the path of
+the directory you received and the full name of your theorem in place of the two below:
 
 ```sh
 cd YourProject
@@ -217,7 +223,8 @@ pico-lean verify path/to/received/public --challenge Challenge.lean \
 ```
 
 Give both program ids: you need not know whether the proof was made in one run or in several
-parts.
+parts. Add `--public-module M` for each module on the agreed list: another list can give another
+root, and then an honest proof is rejected with exit 5, on `public_env_root`.
 
 Everything it prints before the JSON is the theorem's type, from your own files. That print leaves
 out implicit arguments and does not expand definitions: what was proved is what your
@@ -297,9 +304,13 @@ stored, for example after `lake exe cache get` or after rebuilding the dependenc
 and whenever you compare roots. Without the flag, the environment exported from the earlier files
 is used again.
 
-[`env-roots/roots.json`](env-roots/roots.json) records the roots of the examples and of
-Lean core alone, and `python3 env-roots/check.py` recomputes them. A recorded root is something
-to compare your own result with, never a substitute for computing it from your own Challenge.
+[`env-roots/roots.json`](env-roots/roots.json) records the roots of each example but
+`elliptic-logarithm-search`, and of Lean core alone, and `check.py` recomputes them: from the
+root of the `pico-lean` checkout, `python3 env-roots/check.py quick lean-core-std lean-core-lean
+sum-list-reverse` for the entries on Lean core, and `ethlib-nonce-reuse` for the one with
+Mathlib (without names it also fails on the example that has no entry, with `--core` or
+`--inputs-only` too). A recorded root is something to compare your own result with, never a
+substitute for computing it from your own Challenge.
 With one `pico-lean` build, the same compiled files always give the same root; libraries built
 from source on another platform can give another one. When you set a challenge, publish your
 `env-root` and `statement` output next to it, so that both sides see they agree before anyone
