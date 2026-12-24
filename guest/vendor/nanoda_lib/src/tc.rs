@@ -187,6 +187,8 @@ enum DefEqBodyPhase<'t> {
     ProofIrrelInferY { l_type: ExprPtr<'t> },
     LazyDelta,
     AfterLocalEq,
+    ProjCheapWhnfL { ty_name: NamePtr<'t>, idx: usize, sl: ExprPtr<'t>, sr: ExprPtr<'t> },
+    ProjCheapWhnfR { ty_name: NamePtr<'t>, idx: usize, sl: ExprPtr<'t>, sr: ExprPtr<'t>, sl_n: ExprPtr<'t> },
     ProjLazyDelta { ty_name: NamePtr<'t>, idx: usize },
     ProjCoreLhs { ty_name: NamePtr<'t>, idx: usize, sx: ExprPtr<'t>, sy: ExprPtr<'t> },
     ProjCoreRhs { sx: ExprPtr<'t>, sy: ExprPtr<'t>, opt_xi: Option<ExprPtr<'t>> },
@@ -2252,12 +2254,20 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         ) = self.ctx.read_expr_pair(state.x_n, state.y_n)
         {
             if ty_name_l == ty_name_r && idx_l == idx_r {
-                state.phase = DefEqBodyPhase::ProjLazyDelta {
+                // `a.i =?= b.i` is settled by lazily delta-unfolding `a` and `b`. The structures
+                // arrive un-reduced (`whnf_core` keeps a projection whose structure is not a
+                // constructor application exactly as written), so when one of them is a beta
+                // redex of the other the lazy loop delta-unfolds the non-redex side instead of
+                // noticing they agree. Check their `whnf_core` forms first: identical forms mean
+                // the projections are equal; anything else continues on the original structures.
+                state.phase = DefEqBodyPhase::ProjCheapWhnfL {
                     ty_name: ty_name_l,
                     idx: idx_l as usize,
+                    sl: structure_l,
+                    sr: structure_r,
                 };
                 stack.push(TcFrame::ContDefEqBody(state));
-                stack.push(TcFrame::CallLazyDeltaStep(structure_l, structure_r));
+                stack.push(TcFrame::CallWhnfNoUnfold { e: structure_l, cheap_proj: true });
                 return;
             }
         }
@@ -2461,6 +2471,22 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     *ret = Some(TcRet::Bool(true));
                 } else {
                     self.try_def_eq_proj_or_whnf(stack, state);
+                }
+            }
+            DefEqBodyPhase::ProjCheapWhnfL { ty_name, idx, sl, sr } => {
+                let TcRet::Expr(sl_n) = val else { unreachable!() };
+                state.phase = DefEqBodyPhase::ProjCheapWhnfR { ty_name, idx, sl, sr, sl_n };
+                stack.push(TcFrame::ContDefEqBody(state));
+                stack.push(TcFrame::CallWhnfNoUnfold { e: sr, cheap_proj: true });
+            }
+            DefEqBodyPhase::ProjCheapWhnfR { ty_name, idx, sl, sr, sl_n } => {
+                let TcRet::Expr(sr_n) = val else { unreachable!() };
+                if self.def_eq_quick_check_sync(sl_n, sr_n) == Some(true) {
+                    *ret = Some(TcRet::Bool(true));
+                } else {
+                    state.phase = DefEqBodyPhase::ProjLazyDelta { ty_name, idx };
+                    stack.push(TcFrame::ContDefEqBody(state));
+                    stack.push(TcFrame::CallLazyDeltaStep(sl, sr));
                 }
             }
             DefEqBodyPhase::ProjLazyDelta { ty_name, idx } => {

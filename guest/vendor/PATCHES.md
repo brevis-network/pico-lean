@@ -49,4 +49,24 @@ A fifth change is to cost only: `src/util.rs` empties the per-call tables of `Ex
 `reset_scratch_map` and `reset_scratch_set`, which drop a table that its last use left mostly empty
 instead of clearing it. `clear` rewrites every control byte, and in the guest each 64 KiB of that is
 8,192 rows of the memory-copy chip: after one large term, some 130 small calls to `inst` filled a
-chunk. No result changes.
+chunk. No result changes. `NANODA_PATCH` carries `exprcache-reset-v1` for it.
+
+A sixth change is in `src/tc.rs`, where definitional equality meets two projections of the same
+field, `a.i =?= b.i`. Lean's kernel and nanoda both settle it by lazily delta-unfolding `a` and
+`b`, and both hand the structures over un-reduced (`whnf_core` leaves a projection alone when its
+structure is not a constructor application). So when one structure is a beta redex of the other,
+`(fun i => c i) t` against `c t`, the lazy loop unfolds the definition chain under `c` instead of
+noticing that the two agree; nanoda meets this form on every `have h : T := v`, because its
+`infer_let` substitutes `v` into the body where Lean's kernel keeps a let-bound variable of type
+`T`. nanoda now compares the `whnf_core` forms of the two structures first: if they are the
+same expression the projections are equal, otherwise it continues exactly as before
+on the original structures. The shortcut returns `true` only where the old path, given enough
+memory, proved the same equality, and it changes no whnf result; but a check that ran out of the
+guest's heap on the old path can now finish, so what the guest accepts within its budget is not
+the same, and `NANODA_PATCH` carries `proj-cheap-whnf-v1` as the architecture notes require of
+any nanoda change. No unit test covers the shortcut (nanoda has no harness that builds a
+definitional-equality problem by hand); it is covered by the declaration that motivated it,
+`approxDoubleExt` of an elliptic-logarithms development, whose check took 2,486 MB of guest heap
+before and 3.6 MB after, and by the statement crate's tests, whose every committed statement is
+unchanged. The faithful fix is
+in `infer_let`, which would stop producing the redex form; when that lands this shortcut can go.
