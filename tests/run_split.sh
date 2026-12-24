@@ -374,14 +374,16 @@ if with SP26 stored; then
   fi
 fi
 
-# SP27: --groth16 with a split is refused from the flags, before the export.
+# SP27: a wrap goes with a split. With keys that do not exist, --groth16 with --split always is
+# refused for the keys, before the export, and not for the split.
 if with SP27 stored; then
   D=$W/SP27; rm -rf "$D"; mkdir -p "$D"
   (cd "$Q" && "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean --out "$D/out" \
     --split always --groth16 --keys "$D/keys") >"$D/stdout" 2>"$D/stderr"; RC=$?
   ok=0
-  [[ $RC == 1 && ! -e $D/out/private/export.ndjson && ! -e $D/out/public ]] &&
-    grep -q -- '--groth16 cannot wrap a proof made in several parts' "$D/stderr" && ok=1
+  [[ $RC == 1 && ! -e $D/out/private/export.ndjson ]] &&
+    grep -q -- 'missing pk in --keys' "$D/stderr" &&
+    ! grep -q 'several parts' "$D/stderr" && ok=1
   record SP27 $ok "rc=$RC $(grep -E '^error' "$D/stderr" | cut -c1-90)"
 fi
 

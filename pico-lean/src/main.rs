@@ -89,40 +89,10 @@ enum Cmd {
         #[command(flatten)]
         env_args: public::EnvArgs,
         /// Testing: precheck and execute the guest, no proof; writes public/committed.bin.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["groth16", "plonk"])]
         execute_only: bool,
-        /// Prove through Pico wrap and run gnark (PICO_GNARK_BIN or PICO_GNARK_IMAGE).
-        #[arg(
-            long,
-            group = "wrap",
-            requires = "keys",
-            conflicts_with = "execute_only"
-        )]
-        groth16: bool,
-        /// The same with PLONK in place of Groth16, under keys computed from a public SRS.
-        #[arg(
-            long,
-            group = "wrap",
-            requires = "keys",
-            conflicts_with_all = ["execute_only", "groth16"]
-        )]
-        plonk: bool,
-        /// Key directory of the chosen wrap. Supply existing keys, or make them with --setup.
-        #[arg(long, requires = "wrap", value_name = "DIR")]
-        keys: Option<PathBuf>,
-        /// Make the keys in a new --keys directory. Groth16: test-only keys, never for
-        /// production. PLONK: computed from --srs.
-        #[arg(long, requires = "wrap")]
-        setup: bool,
-        /// PLONK --setup: the SRS directory, made by `pico-lean plonk-srs`.
-        #[arg(
-            long,
-            requires_all = ["plonk", "setup"],
-            conflicts_with = "groth16",
-            required_if_eq_all = [("plonk", "true"), ("setup", "true")],
-            value_name = "DIR"
-        )]
-        srs: Option<PathBuf>,
+        #[command(flatten)]
+        wrap: WrapFlags,
         /// Testing: use this export as the private export instead of building the file.
         #[arg(long, value_name = "NDJSON")]
         export: Option<PathBuf>,
@@ -186,12 +156,15 @@ enum Cmd {
         how: HowToProve,
     },
     /// Make the proof of a proof made in several parts from the leaf proofs stored in <OUT>:
-    /// proves the aggregator over them and writes <OUT>/public.
+    /// proves the aggregator over them and writes <OUT>/public. With --groth16 or --plonk the
+    /// aggregator's proof is wrapped, as `prove` wraps the proof it makes.
     Aggregate {
         /// The --out directory of the `prove --split` run.
         out: PathBuf,
         #[command(flatten)]
         how: HowToAggregate,
+        #[command(flatten)]
+        wrap: WrapFlags,
     },
     /// Verify a proof directory against your own Challenge.lean and the expected vkey.
     Verify {
@@ -357,6 +330,48 @@ impl HowToProve {
     }
 }
 
+/// The optional gnark wrap of the proof a command makes: `prove`'s, and `aggregate`'s for a
+/// proof made in several parts. One set of flags for both.
+#[derive(clap::Args, Debug)]
+struct WrapFlags {
+    /// Prove through Pico wrap and run gnark (PICO_GNARK_BIN or PICO_GNARK_IMAGE).
+    #[arg(long, group = "wrap", requires = "keys")]
+    groth16: bool,
+    /// The same with PLONK in place of Groth16, under keys computed from a public SRS.
+    #[arg(long, group = "wrap", requires = "keys", conflicts_with = "groth16")]
+    plonk: bool,
+    /// Key directory of the chosen wrap. Supply existing keys, or make them with --setup.
+    #[arg(long, requires = "wrap", value_name = "DIR")]
+    keys: Option<PathBuf>,
+    /// Make the keys in a new --keys directory. Groth16: test-only keys, never for
+    /// production. PLONK: computed from --srs.
+    #[arg(long, requires = "wrap")]
+    setup: bool,
+    /// PLONK --setup: the SRS directory, made by `pico-lean plonk-srs`.
+    #[arg(
+        long,
+        requires_all = ["plonk", "setup"],
+        conflicts_with = "groth16",
+        required_if_eq_all = [("plonk", "true"), ("setup", "true")],
+        value_name = "DIR"
+    )]
+    srs: Option<PathBuf>,
+}
+
+impl WrapFlags {
+    /// The wrap these flags ask for, if any. `execute_only`: the command makes no proof.
+    fn options(self, execute_only: bool) -> Result<Option<wrap::Options>> {
+        wrap_options(
+            self.groth16,
+            self.plonk,
+            self.keys,
+            self.setup,
+            self.srs,
+            execute_only,
+        )
+    }
+}
+
 /// How `aggregate` proves: the settings of `prove-leaf` that do something for it. There is no
 /// `--emulation-workers`, because its guest runs for a moment on one thread.
 #[derive(clap::Args, Debug)]
@@ -456,11 +471,7 @@ fn run(cmd: Cmd) -> ExitCode {
             checker_arg,
             env_args,
             execute_only,
-            groth16,
-            plonk,
-            keys,
-            setup,
-            srs,
+            wrap,
             export,
             skip_precheck,
             precheck_timeout,
@@ -473,7 +484,7 @@ fn run(cmd: Cmd) -> ExitCode {
             threads,
             emulation_workers,
             chunk_size_log2,
-        } => wrap_options(groth16, plonk, keys, setup, srs, execute_only).and_then(|wrap| {
+        } => wrap.options(execute_only).and_then(|wrap| {
             prove::run(prove::ProveArgs {
                 concurrency,
                 threads,
@@ -507,7 +518,9 @@ fn run(cmd: Cmd) -> ExitCode {
             uncounted,
             how,
         } => prove::prove_leaves_cmd(how.stored(out), &leaves, execute_only, uncounted),
-        Cmd::Aggregate { out, how } => prove::aggregate_cmd(how.stored(out)),
+        Cmd::Aggregate { out, how, wrap } => wrap
+            .options(false)
+            .and_then(|wrap| prove::aggregate_cmd(how.stored(out), wrap)),
         Cmd::Statement {
             challenge,
             theorem,
@@ -1042,6 +1055,37 @@ mod tests {
         assert!(wrap_trust(false, None, true, None, false).is_err());
     }
 
+    /// `aggregate` takes the wrap of the proof it makes by the flags `prove` takes it by.
+    #[test]
+    fn aggregate_takes_the_wrap_flags_of_prove() {
+        let wrap = |opts: &[&str]| {
+            let c = parse(&[&["aggregate", "out"][..], opts].concat()).ok()?;
+            let Cmd::Aggregate { wrap, .. } = c.cmd else {
+                panic!()
+            };
+            wrap.options(false).ok()
+        };
+        assert!(matches!(wrap(&[]), Some(None)));
+        assert!(matches!(
+            wrap(&["--groth16", "--keys", "k"]),
+            Some(Some(wrap::Options::Groth16(_)))
+        ));
+        assert!(matches!(
+            wrap(&["--plonk", "--keys", "k", "--setup", "--srs", "s"]),
+            Some(Some(wrap::Options::Plonk(_)))
+        ));
+        let refused: [&[&str]; 5] = [
+            &["--groth16"],
+            &["--keys", "k"],
+            &["--groth16", "--plonk", "--keys", "k"],
+            &["--plonk", "--keys", "k", "--setup"],
+            &["--groth16", "--keys", "k", "--srs", "s"],
+        ];
+        for opts in refused {
+            assert!(wrap(opts).is_none(), "{opts:?}");
+        }
+    }
+
     // The same for the prover's six flags: of the 64 combinations, six are accepted.
     #[test]
     fn the_prover_wraps_as_its_flags_ask_or_not_at_all() {
@@ -1062,18 +1106,12 @@ mod tests {
             .concat();
             let Ok(c) = parse(&args) else { continue };
             let Cmd::Prove {
-                groth16,
-                plonk,
-                keys,
-                setup,
-                srs,
-                execute_only,
-                ..
+                wrap, execute_only, ..
             } = c.cmd
             else {
                 panic!()
             };
-            let Ok(wrap) = wrap_options(groth16, plonk, keys, setup, srs, execute_only) else {
+            let Ok(wrap) = wrap.options(execute_only) else {
                 continue;
             };
             let chosen = match wrap {

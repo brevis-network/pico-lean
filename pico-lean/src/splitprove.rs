@@ -51,6 +51,7 @@ use crate::{
     split::Checked,
     stmt::{self, Claim, LeafProgram},
     vkey::Program,
+    wrap,
 };
 
 /// One leaf's proof: its complete combine root with the key it verifies under, as the
@@ -468,8 +469,9 @@ fn explain(e: ProveError) -> anyhow::Error {
 }
 
 /// Prove the aggregator: the aggregator guest on `request` (its one input vector), claiming the
-/// leaves' proofs, to COMPRESS. `leaf_roots` are the leaves' root envelopes in the order of the
-/// request's leaves, and `records` the bytes each leaf's run committed, in the same order.
+/// leaves' proofs, to COMPRESS, or with `wrap` to the bundle gnark wraps. `leaf_roots` are the
+/// leaves' root envelopes in the order of the request's leaves, and `records` the bytes each
+/// leaf's run committed, in the same order.
 ///
 /// Pico's SDK proves a run together with the proofs its guest claims. Each stored root is first
 /// made a sub-proof: verified under the shipped whitelist, whatever program it is of, and bound
@@ -484,6 +486,7 @@ pub fn prove_aggregator(
     request: &[u8],
     leaf_roots: &[Vec<u8>],
     records: &[Vec<u8>],
+    wrap: Option<wrap::Plan>,
     stage: &mut dyn FnMut(&'static str, String),
 ) -> Result<AggregatorProof> {
     let aggregated = native_claims(request)?;
@@ -514,20 +517,37 @@ pub fn prove_aggregator(
         sub_proofs.push(sub_proof);
     }
 
-    stage(PROVE, String::new());
+    let to = match &wrap {
+        Some(wrap) => format!("to the bundle of the {} wrap", wrap.system().name()),
+        None => String::new(),
+    };
+    stage(PROVE, to);
     let mut stdin = Stdin::new();
     stdin.write_bytes(request);
-    let proof = prover
-        .prove_to_with_sub_proofs(stdin, Phase::Compress, &sub_proofs)
-        .map_err(explain)?;
-    let committed = proof.committed().as_bytes().to_vec();
+    // Both entry points take the same sub-proofs and refuse them for the same reasons at the
+    // same points. The wrap's is the one a single run's wrap goes through, with no sub-proofs.
+    let (fresh, committed) = match wrap {
+        Some(wrap) => {
+            let bundle = prover
+                .prove_evm_with_sub_proofs(stdin, &sub_proofs)
+                .map_err(explain)?;
+            let committed = bundle.proof().committed().as_bytes().to_vec();
+            (Fresh::Wrapped(Box::new(bundle), wrap), committed)
+        }
+        None => {
+            let proof = prover
+                .prove_to_with_sub_proofs(stdin, Phase::Compress, &sub_proofs)
+                .map_err(explain)?;
+            let committed = proof.committed().as_bytes().to_vec();
+            (Fresh::Compress(proof.export_compress_v5()?.0), committed)
+        }
+    };
     ensure!(
         committed == aggregated.statement.encode(),
         "the aggregator guest committed another statement than its function returns natively"
     );
-    let (envelope, _) = proof.export_compress_v5()?;
     Ok(AggregatorProof {
-        fresh: Fresh::Compress(envelope),
+        fresh,
         vk_bundle: prover.vk_bundle()?,
         committed,
     })
@@ -958,12 +978,15 @@ pub fn proved_leaves(checked: &Checked, dir: &Path, term: &Terminal) -> Result<u
 ///
 /// Before anything is proved, what the aggregator will claim is held against those files: a
 /// missing, stale or foreign leaf proof is refused in seconds, by leaf and by file.
+///
+/// With `wrap` the proof is made to the bundle gnark wraps, and carries the wrap to its release.
 pub fn aggregate(
     checked: &Checked,
     dir: &Path,
     settings: &Settings,
     faults: &RootFaults,
     term: &Terminal,
+    wrap: Option<wrap::Plan>,
 ) -> Result<AggregatorProof> {
     let parts = checked.leaves.len();
     let mut stages = Stages::new(dir, "aggregator");
@@ -1027,13 +1050,20 @@ pub fn aggregate(
     let log = dir.join(AGG_LOG);
     let proof = {
         let _quiet = safety::Redirect::to_file(&log)?;
-        prove_aggregator(settings, &request, &roots, &records, &mut |name, detail| {
-            stages.begin(format!("aggregator: {name}"));
-            term.line(&match detail.is_empty() {
-                true => format!("aggregator: {name}"),
-                false => format!("aggregator: {name}, {detail}"),
-            });
-        })
+        prove_aggregator(
+            settings,
+            &request,
+            &roots,
+            &records,
+            wrap,
+            &mut |name, detail| {
+                stages.begin(format!("aggregator: {name}"));
+                term.line(&match detail.is_empty() {
+                    true => format!("aggregator: {name}"),
+                    false => format!("aggregator: {name}, {detail}"),
+                });
+            },
+        )
     }
     .with_context(|| {
         format!(
@@ -1109,7 +1139,7 @@ mod tests {
             unchecked: Unchecked { own: true },
         };
         let refused = |roots: &[Vec<u8>]| {
-            prove_aggregator(&settings, &request, roots, &records, &mut |_, _| {})
+            prove_aggregator(&settings, &request, roots, &records, None, &mut |_, _| {})
                 .err()
                 .expect("refused")
                 .to_string()

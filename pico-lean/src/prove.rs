@@ -252,20 +252,29 @@ impl ProveArgs {
     }
 }
 
-/// `--elf` and the two wraps are for a proof made in one run.
-fn not_with_a_split(elf: bool, wrap: Option<crate::wrap::System>) -> Result<()> {
+/// `--elf` is for a proof made in one run. A wrap goes with either: gnark wraps the aggregator's
+/// proof as it wraps one run's.
+fn not_with_a_split(elf: bool) -> Result<()> {
     ensure!(
         !elf,
         "--elf names the single-run guest; a proof made in several parts uses the leaf and \
          aggregator programs embedded in this pico-lean. Nothing was proved"
     );
-    if let Some(system) = wrap {
-        bail!(
-            "{} cannot wrap a proof made in several parts in this version. Nothing was proved",
-            system.flag()
+    Ok(())
+}
+
+/// Said before the proving starts, in GPU builds too: gnark's prover runs on the host, after
+/// the Pico proof, of one run or of the aggregator.
+fn warn_of_plonk_memory(wrap: Option<wrap::System>, mem_gib: u64) {
+    let need = plonk::PROVER_PEAK_GIB + plonk::HELD_BESIDE_GIB;
+    if wrap == Some(wrap::System::Plonk) && mem_gib > 0 && mem_gib < need {
+        eprintln!(
+            "WARNING: after the Pico proof, the PLONK wrap's gnark prover needs up to {} GiB of \
+             its own, and this host has {mem_gib} GiB of RAM: expect it to swap heavily or to be \
+             killed. Prove on a host with {need} GiB or more, or use --groth16",
+            plonk::PROVER_PEAK_GIB
         );
     }
-    Ok(())
 }
 
 pub fn run(mut a: ProveArgs) -> Result<()> {
@@ -295,11 +304,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     // before the export, the keys and every check.
     let elf_unused_by_a_split = a.elf_unused_by_a_split();
     if a.split == Some(SplitMode::Always) {
-        let system = a.wrap.as_ref().map(|wrap| match wrap {
-            crate::wrap::Options::Groth16(_) => crate::wrap::System::Groth16,
-            crate::wrap::Options::Plonk(_) => crate::wrap::System::Plonk,
-        });
-        not_with_a_split(elf_unused_by_a_split, system)?;
+        not_with_a_split(elf_unused_by_a_split)?;
     }
     // The budgets of a leaf mean nothing to a run that makes no leaves.
     ensure!(
@@ -573,8 +578,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     if let Some(reason) = split_reason {
         // With `--split auto` only the precheck says that the proof takes several parts: said
         // here, before the leaves are checked and run in the emulator, which can take hours.
-        not_with_a_split(elf_unused_by_a_split, wrap.as_ref().map(|w| w.system()))
-            .with_context(|| several_parts(reason))?;
+        not_with_a_split(elf_unused_by_a_split).with_context(|| several_parts(reason))?;
         eprintln!("checking the proof in several parts: {reason}");
         let expected = expected.as_ref().context("no expected statement")?;
         #[cfg(feature = "test-faults")]
@@ -658,11 +662,16 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             let (root_faults, unchecked) = split_faults(&a.faults)?;
             let dir = out.private("split");
             how.announce(true);
-            eprintln!("{}", proving_plan(parts, &dir, &a.out));
+            let system = wrap.as_ref().map(wrap::Plan::system);
+            warn_of_plonk_memory(system, how.mem_gib);
+            eprintln!("{}", proving_plan(parts, &dir, &a.out, system));
             let term = safety::Terminal::stderr()?;
             let settings = how.split(unchecked);
             splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
-            let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term)?;
+            // The wrap, where one was asked for, is of the aggregator's proof: the leaves are
+            // proved as they are without one.
+            let proof =
+                splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term, wrap)?;
             return finish_split(&mut out, proof, expected, parts);
         }
         // `--execute-only`: every leaf's guest has run in the emulator where the leaf guest is
@@ -709,19 +718,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         builder = builder.emulation_workers(n);
     }
     how.announce(!a.execute_only);
-    if wrap.as_ref().map(wrap::Plan::system) == Some(wrap::System::Plonk) {
-        // In GPU builds too: gnark's prover runs on the host, after the Pico proof.
-        let need = plonk::PROVER_PEAK_GIB + plonk::HELD_BESIDE_GIB;
-        let mem_gib = how.mem_gib;
-        if mem_gib > 0 && mem_gib < need {
-            eprintln!(
-                "WARNING: after the Pico proof, the PLONK wrap's gnark prover needs up to {} GiB \
-                 of its own, and this host has {mem_gib} GiB of RAM: expect it to swap heavily or \
-                 to be killed. Prove on a host with {need} GiB or more, or use --groth16",
-                plonk::PROVER_PEAK_GIB
-            );
-        }
-    }
+    warn_of_plonk_memory(wrap.as_ref().map(wrap::Plan::system), how.mem_gib);
     let log = out.private("prove.log");
 
     if a.execute_only {
@@ -810,20 +807,28 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     Ok(())
 }
 
-/// What stands before the refusal of an option that goes with one run only, when the precheck
+/// What stands before the refusal of `--elf`, which goes with one run only, when the precheck
 /// has just said that this proof takes several parts.
 fn several_parts(reason: &str) -> String {
     format!("this proof takes several parts ({reason}); --split never tries it in one run")
 }
 
 /// What `prove` says before it proves a split: what it will make, where the leaf proofs are
-/// kept, and how to go on after a stop.
-fn proving_plan(parts: usize, dir: &Path, out: &Path) -> String {
+/// kept, and how to go on after a stop. `wrap`: the gnark wrap asked for, which `aggregate`
+/// has to be asked for again.
+fn proving_plan(parts: usize, dir: &Path, out: &Path, wrap: Option<wrap::System>) -> String {
+    let (wrapped, again) = match wrap {
+        Some(system) => (
+            format!(", which gnark wraps ({})", system.name()),
+            format!(" {} --keys <DIR>", system.flag()),
+        ),
+        None => Default::default(),
+    };
     format!(
-        "proving {parts} leaf proof(s), then the aggregator's over them. Each leaf's proof is \
-         kept under {} (private, like the Lean proof: never share it). If this run stops, \
-         `pico-lean prove-leaf {out}` goes on with the leaves not yet proved, and `pico-lean \
-         aggregate {out}` makes the proof from them",
+        "proving {parts} leaf proof(s), then the aggregator's over them{wrapped}. Each leaf's \
+         proof is kept under {} (private, like the Lean proof: never share it). If this run \
+         stops, `pico-lean prove-leaf {out}` goes on with the leaves not yet proved, and \
+         `pico-lean aggregate {out}{again}` makes the proof from them",
         dir.display(),
         out = out.display()
     )
@@ -1050,14 +1055,22 @@ pub fn prove_leaves_cmd(
 
 /// `pico-lean aggregate`: prove the aggregator of a checked split over the stored leaf proofs,
 /// and write `public/`.
-pub fn aggregate_cmd(a: StoredArgs) -> Result<()> {
+///
+/// `wrap`: the gnark wrap of the aggregator's proof, as `prove` takes it for the proof it makes.
+pub fn aggregate_cmd(a: StoredArgs, wrap: Option<wrap::Options>) -> Result<()> {
     let (root_faults, unchecked) = split_faults(&a.faults)?;
     // Before the stored split is read, which is the first thing that can refuse this run.
     start_on_public(&Layout::new(&a.out))?;
     let (mut out, dir, checked, how) = a.open()?;
+    // The keys and the gnark backend, before anything is proved.
+    let wrap = wrap
+        .map(|options| options.prepare(&out.public))
+        .transpose()?;
     how.announce(true);
+    warn_of_plonk_memory(wrap.as_ref().map(wrap::Plan::system), how.mem_gib);
     let term = safety::Terminal::stderr()?;
-    let proof = splitprove::aggregate(&checked, &dir, &how.split(unchecked), &root_faults, &term)?;
+    let settings = how.split(unchecked);
+    let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term, wrap)?;
     finish_split(&mut out, proof, &checked.statement, checked.leaves.len())
 }
 
@@ -1455,8 +1468,27 @@ mod tests {
     #[test]
     fn the_plan_of_a_split_names_the_two_commands_that_go_on() {
         use std::path::Path;
-        let plan = super::proving_plan(3, Path::new("out/private/split"), Path::new("out"));
-        assert!(plan.starts_with("proving 3 leaf proof(s), then the aggregator's over them"));
+        let plan =
+            |wrap| super::proving_plan(3, Path::new("out/private/split"), Path::new("out"), wrap);
+        // A wrap is of the aggregator's proof, and `aggregate` has to be asked for it again.
+        for (system, flag) in [
+            (crate::wrap::System::Groth16, "--groth16"),
+            (crate::wrap::System::Plonk, "--plonk"),
+        ] {
+            let wrapped = plan(Some(system));
+            assert!(
+                wrapped.contains("then the aggregator's over them, which gnark wraps"),
+                "{wrapped}"
+            );
+            assert!(
+                wrapped.contains(&format!(
+                    "`pico-lean aggregate out {flag} --keys <DIR>` makes"
+                )),
+                "{wrapped}"
+            );
+        }
+        let plan = plan(None);
+        assert!(plan.starts_with("proving 3 leaf proof(s), then the aggregator's over them. "));
         assert!(
             plan.contains("`pico-lean prove-leaf out` goes on"),
             "{plan}"
@@ -1635,10 +1667,10 @@ mod tests {
         assert!(!std::path::Path::new("nowhere").exists());
     }
 
-    /// `--elf` and `--groth16` with `--split always` are refused from the flags, before anything
-    /// is looked for: no file, project or key of these arguments exists.
+    /// `--elf` with `--split always` is refused from the flags, before anything is looked for:
+    /// no file, project or key of these arguments exists. A wrap is not: it goes with a split.
     #[test]
-    fn a_split_refuses_elf_and_groth16_before_any_work() {
+    fn a_split_refuses_elf_before_any_work() {
         let args = |elf: Option<&str>, groth16: bool, execute_only: bool| super::ProveArgs {
             file: Some("nowhere/MyProof.lean".into()),
             theorem: "Foo.t".into(),
@@ -1672,16 +1704,22 @@ mod tests {
         let refusal = |a| format!("{:#}", super::run(a).unwrap_err());
         let elf = refusal(args(Some("nowhere/guest.elf"), false, false));
         assert!(elf.starts_with("--elf names the single-run guest"), "{elf}");
-        let groth16 = refusal(args(None, true, false));
-        assert!(groth16.starts_with("--groth16 cannot wrap"), "{groth16}");
+        let both = refusal(args(Some("nowhere/guest.elf"), true, false));
+        assert!(
+            both.starts_with("--elf names the single-run guest"),
+            "{both}"
+        );
         // A dry run would not look at the ELF either, where the leaf guest is built in.
         if crate::vkey::Program::Leaf.embedded_elf().is_ok() {
             let dry = refusal(args(Some("nowhere/guest.elf"), false, true));
             assert!(dry.starts_with("--elf names the single-run guest"), "{dry}");
         }
-        // Neither flag: the run gets as far as looking for what does not exist.
-        let neither = refusal(args(None, false, false));
-        assert!(!neither.contains("several parts"), "{neither}");
+        // Without `--elf`, with a wrap or without: the run gets as far as looking for what does
+        // not exist.
+        for groth16 in [false, true] {
+            let e = refusal(args(None, groth16, false));
+            assert!(!e.contains("several parts") && !e.contains("wrap"), "{e}");
+        }
         assert!(!std::path::Path::new("nowhere").exists());
     }
 
@@ -1835,13 +1873,13 @@ mod tests {
         std::fs::write(out.private("split").join(crate::split::PLAN), b"{}").unwrap();
         let staging = out.private(&format!("{}killed", crate::layout::WRAP_STAGING));
         std::fs::create_dir(&staging).unwrap();
-        super::aggregate_cmd(args(&tmp.path().join("split"))).unwrap_err();
+        super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
         assert_eq!(files(&out), Vec::<String>::new());
         assert!(!staging.exists());
         // A file this tool did not write: refused for it, before the stored split is read, and
         // the file is left.
         std::fs::write(out.public("notes.txt"), b"not a proof's").unwrap();
-        let e = super::aggregate_cmd(args(&tmp.path().join("split"))).unwrap_err();
+        let e = super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
         assert!(
             format!("{e:#}").contains(
                 "holds files that are not a proof's (\"notes.txt\"): move them out of it before \
@@ -1852,7 +1890,7 @@ mod tests {
         assert_eq!(files(&out), ["notes.txt"]);
         // No stored split: refused, and nothing is touched.
         let out = earlier("unsplit");
-        let e = super::aggregate_cmd(args(&tmp.path().join("unsplit"))).unwrap_err();
+        let e = super::aggregate_cmd(args(&tmp.path().join("unsplit")), None).unwrap_err();
         assert!(format!("{e:#}").contains("no checked split here"), "{e:#}");
         assert!(out.public(PROOF).exists() && out.public(BUNDLE).exists());
         assert!(out.public(COMMITTED).exists());
