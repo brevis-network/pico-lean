@@ -1312,6 +1312,23 @@ struct Refused<'a> {
 /// passes with checked theorems left as theorems, the statement crate's advice. Any other error
 /// comes back as it is.
 fn explain_refusal(e: anyhow::Error, r: &Refused<'_>, sealed: bool) -> anyhow::Error {
+    if let Some(alone) = e.downcast_ref::<precheck::OneDeclarationOverHeap>() {
+        // The declaration is named in a private file only, like one whose check did not pass.
+        let mut text = e.to_string();
+        let name = alone
+            .at
+            .and_then(|index| crate::leaf::declaration_name(r.guest_export, index));
+        if let Some(name) = name {
+            let log = r.out.private("refused-declaration.log");
+            let line = format!(
+                "the declaration whose check alone needs more than the guest's heap: {name}\n"
+            );
+            if std::fs::write(&log, line).is_ok() {
+                text += &format!("\nThe declaration is named in {} (private).", log.display());
+            }
+        }
+        return anyhow::anyhow!(text);
+    }
     let Some(rejected) = e.downcast_ref::<precheck::Rejected>() else {
         return e;
     };

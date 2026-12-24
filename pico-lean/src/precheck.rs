@@ -206,6 +206,60 @@ impl std::fmt::Display for OverHeap {
 
 impl std::error::Error for OverHeap {}
 
+/// The check of one declaration alone needs more than the guest's whole heap: the allocator
+/// model's measurement (`heapsim`), not an estimate. No cut of the proof helps, so this is a
+/// refusal in every mode, for one run and for a proof made in several parts alike.
+#[derive(Debug)]
+pub struct OneDeclarationOverHeap {
+    /// What the declaration's check had taken of new heap when it was stopped, with the request
+    /// that crossed the line: a lower bound of what it needs.
+    pub needs: u64,
+    /// The guest's whole heap.
+    pub heap: u64,
+    /// The index, in the export, of the declaration.
+    pub at: Option<u64>,
+}
+
+impl OneDeclarationOverHeap {
+    /// From what a check child printed before it ended with
+    /// [`heapsim::EXIT_ONE_DECLARATION_OVER_HEAP`]; `heap` is the guest's heap as the parent
+    /// knows it, for a child that printed nothing readable.
+    pub fn read(stdout: &[u8], heap: u64, at: Option<u64>) -> Self {
+        let stdout = String::from_utf8_lossy(stdout);
+        let line = stdout
+            .lines()
+            .find(|line| line.starts_with(heapsim::ALONE_LINE))
+            .unwrap_or("");
+        let field = |key: &str| -> Option<u64> {
+            let mut fields = line.split_whitespace().filter_map(|kv| kv.split_once('='));
+            fields.find(|(k, _)| *k == key)?.1.parse().ok()
+        };
+        let heap = field("heap").unwrap_or(heap);
+        let needs = match (field("moved"), field("asked")) {
+            (Some(moved), Some(asked)) => moved.saturating_add(asked),
+            _ => heap.saturating_add(1),
+        };
+        OneDeclarationOverHeap { needs, heap, at }
+    }
+}
+
+impl std::fmt::Display for OneDeclarationOverHeap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the guest would run out of heap on one declaration alone: its check needs at least \
+             {} MiB of guest heap by itself, and the guest has {} MiB. Making the proof in \
+             several parts does not help, since every part has the same heap: the proof has to \
+             change. Make that declaration cheaper to check or split it into lemmas, or, if it \
+             may be public, name its module with --public-module. Nothing was proved",
+            self.needs.div_ceil(1 << 20),
+            self.heap >> 20
+        )
+    }
+}
+
+impl std::error::Error for OneDeclarationOverHeap {}
+
 /// Run [`check_in_process`] in a child and require it to produce `expected` within `limit`; past
 /// that the child is killed. The child's stderr (which can name private declarations) goes to
 /// `log` only.
@@ -267,6 +321,10 @@ fn run_bytes(
     };
     if status.code() == Some(heapsim::EXIT_OUT_OF_HEAP) {
         return Err(OverHeap(heap_limit).into());
+    }
+    if status.code() == Some(heapsim::EXIT_ONE_DECLARATION_OVER_HEAP) {
+        let at = progress.and_then(Progress::read);
+        return Err(OneDeclarationOverHeap::read(&stdout, heap_limit, at).into());
     }
     if !status.success() {
         return Err(anyhow::Error::new(Rejected {
@@ -355,7 +413,10 @@ pub fn check_in_process(
         }
     }
     let progress = progress.map(Progress::create).transpose()?;
-    heapsim::start(heap_limit);
+    // The same heap is the line for one declaration alone: a check that moves the model's
+    // pointer by more than it ends the child with its own exit code (`heapsim`). Only where
+    // the checks are told to an observer, below.
+    heapsim::start_with(heap_limit, heap_limit);
     // When type checking started: what loading took, for the estimate.
     let mut ready = heapsim::Mark::default();
     let export = std::fs::read(export)?;
@@ -372,6 +433,12 @@ pub fn check_in_process(
                 }
                 if let Some(progress) = &progress {
                     progress.follow(event);
+                }
+                // After the note of which declaration is in check, so that a stop names it.
+                match event {
+                    CheckEvent::Before(_) => heapsim::enter_check(),
+                    CheckEvent::After(_) => heapsim::leave_check(),
+                    CheckEvent::Loaded | CheckEvent::Ready => {}
                 }
             })?
         }
