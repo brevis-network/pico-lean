@@ -731,9 +731,9 @@ pub fn count_leaves(
                 "\nhint: this leaf is one declaration, which alone is larger than one proof \
                  holds. Plan the proof again (`pico-lean prove … --split always \
                  --execute-only`): that run names the declaration in {} (private) and leaves \
-                 a prompt for an AI agent to rewrite its proof in {}.",
+                 a prompt for a coding agent to rewrite its proof in {}.",
                 dir.join("failure.log").display(),
-                dir.join(crate::refused::PROMPT).display()
+                dir.with_file_name(crate::advice::PROMPT_FILE).display()
             )
         } else {
             String::new()
@@ -933,7 +933,8 @@ pub fn prove_leaves(
                  are kept",
                 log.display()
             )
-        })?;
+        })
+        .map_err(|e| crate::advice::Kind::GuestOrProver.naming(e, &log))?;
         let seconds = stages.end();
         ensure!(
             proof.committed == record,
@@ -1090,7 +1091,8 @@ pub fn aggregate(
              proofs are kept",
             log.display()
         )
-    })?;
+    })
+    .map_err(|e| crate::advice::Kind::GuestOrProver.naming(e, &log))?;
     stages.end();
     ensure!(
         proof.committed == checked.statement.encode(),

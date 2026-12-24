@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
 /// The lock of an output directory, in its `private/`.
 pub const RUN_LOCK: &str = "run.lock";
@@ -60,11 +60,11 @@ pub fn run_lock(private: &Path, shared: bool) -> Result<Lock> {
     let path = private.join(RUN_LOCK);
     match take(&path, shared)? {
         Some(lock) => Ok(lock),
-        None => bail!(
+        None => Err(crate::advice::Kind::Locked.of(anyhow::anyhow!(
             "another pico-lean is working on this output directory (it holds `{}`): wait for \
              it to end, or give another --out. Nothing was changed",
             path.display()
-        ),
+        ))),
     }
 }
 

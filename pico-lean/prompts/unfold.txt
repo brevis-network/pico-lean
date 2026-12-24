@@ -1,0 +1,24 @@
+This Lean 4 project (toolchain v4.36.0) is proved with pico-lean, which refused it while
+proving in several parts. Its rule there: once a private theorem is checked, later declarations
+see only its statement, never its proof term. A proof that has to unfold the proof of an
+earlier private theorem is refused, although Lean accepts it. The cause is a computation that
+goes through the proof itself: for example `decide` evaluating a recursor applied to that
+theorem.
+Work in the directory <Dir>: the paths below start there. What pico-lean printed:
+<Refusal>
+<Declaration>
+1. Find the earlier theorem whose proof the declaration that failed unfolds. <LogFile> names
+   the declaration, where it is not named above. A name such as `foo._proof_1` or
+   `foo.match_1` is a part that Lean made of `foo`: the declaration in your source is `foo`.
+2. Prefer the smallest change: state that earlier theorem as a `def` with the same name, type
+   and body (`set_option linter.defProp false` silences the linter). A definition's value stays
+   visible to later proofs.
+3. Otherwise rewrite the failing proof so that it uses the earlier theorem through its
+   statement only (rewriting, `apply`, simp lemmas), not by computation.
+4. Do not change <Challenge> or the statement of the target theorem. Add no axiom, no
+   `sorry`, no `native_decide`.
+5. After each change run `lake build`, then
+   `pico-lean prove <ProofFile> --theorem <Name> --challenge <Challenge> --out <OUT> <Options> --split always --execute-only`.
+   Stop when it prints `matches the challenge's: true`. If it stops with another error, read
+   that error: `pico-lean prompt <OUT>` prints the prompt for it, when it has one.
+Report each declaration you changed and why.

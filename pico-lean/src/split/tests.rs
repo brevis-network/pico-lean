@@ -1294,6 +1294,8 @@ fn a_leaf_over_the_heap_is_cut_again_and_a_declaration_over_it_alone_is_refused(
     let name = refused.private.unwrap();
     assert!(name.contains("Priv."), "{name}");
     assert!(!refused.public.contains("Priv."));
+    // The declaration is kept by itself for the prompt, which is a private file.
+    assert!(name.ends_with(refused.alone.as_deref().unwrap()));
 }
 
 /// Reports every leaf as measured at 100 MB requested per unit, 25 MB of it while loading.
@@ -1453,6 +1455,7 @@ fn the_emulators_count_decides_a_cut_and_a_refusal() {
         refused.public
     );
     assert!(!refused.public.contains("Priv."));
+    assert!(refused.alone.as_deref().unwrap().contains("Priv."));
     assert!(refused.private.unwrap().contains("Priv."));
 }
 

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    advice::Kind,
     checker::Checker,
     lean::{self, Toolchain},
     stmt::{self, AxiomSpec, EnvLeaf, PublicEnvTree, PublicStatement},
@@ -493,8 +494,17 @@ pub fn expected_statement(
         bad.len(),
         bad.first().map(String::as_str).unwrap_or_default()
     );
-    PublicStatement::expected(challenge_export, target, env.root, &env.axiom_whitelist)
-        .map_err(|e| anyhow::anyhow!("challenge: {e}"))
+    PublicStatement::expected(challenge_export, target, env.root, &env.axiom_whitelist).map_err(
+        |e| {
+            // The Challenge's export has no declaration of the name asked for.
+            let missing = format!("declaration {target} not found");
+            let kind = match &e {
+                stmt::Error::Policy(why) if *why == missing => Kind::TheoremNotInChallenge,
+                _ => Kind::Other,
+            };
+            kind.of(anyhow::anyhow!("challenge: {e}"))
+        },
+    )
 }
 
 /// Appends `.ext` to a module path. `with_extension` would replace the last dot-separated part of

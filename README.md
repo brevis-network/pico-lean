@@ -6,6 +6,14 @@ inside the Pico RISC-V guest. The prover keeps the Lean source, the proof terms 
 helper lemmas on their own machine. The verifier receives a succinct proof and a short public
 statement, and checks them against their own copy of the theorem statement.
 
+**Start here.**
+
+- To prove a theorem of your own, a large one included: [PROVING.md](PROVING.md), a guide in
+  seven steps.
+- To verify a proof, starting with the example proofs shipped in this repository:
+  [VERIFYING.md](VERIFYING.md).
+- For the components, data formats and trust assumptions: [ARCHITECTURE.md](ARCHITECTURE.md).
+
 **Two kernel checkers.** `pico-lean` ships two guest programs, built on two Lean kernel checkers
 written independently of each other. The default guest checks a proof with nanoda_lib. The second
 guest, which `--checker both` selects, first checks every private declaration with
@@ -38,14 +46,6 @@ By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` 
 [Security and limitations](docs/security-and-limitations.md#security-and-limitations) before relying on any mode.
 
 > Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
-
-**Start here.**
-
-- To prove a theorem of your own, a large one included: [PROVING.md](PROVING.md), a guide in
-  seven steps.
-- To verify a proof, starting with the example proofs shipped in this repository:
-  [VERIFYING.md](VERIFYING.md).
-- For the components, data formats and trust assumptions: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## How it works
 
@@ -391,13 +391,15 @@ Other commands:
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
 | `pico-lean plonk-srs DIR [--unsafe-test]` | gnark's progress, while it makes the SRS directory a PLONK `--setup` reads |
 
-The prover has two more, for a proof made in several parts (see
-[Proofs too large for one run](docs/large-proofs.md#proofs-too-large-for-one-run)):
+The prover has three more: two for a proof made in several parts (see
+[Proofs too large for one run](docs/large-proofs.md#proofs-too-large-for-one-run)), and one
+for a proof that `prove` refused (see [When `prove` stops](PROVING.md#6-when-prove-stops)):
 
 | Command | Does |
 |---|---|
 | `pico-lean prove-leaf out [--leaf N]... [--execute-only]` | proves, or only counts, the stored leaves |
 | `pico-lean aggregate out [--groth16 \| --plonk] [--keys DIR]` | makes the proof over the stored leaf proofs |
+| `pico-lean prompt out` | prints the prompt for a coding agent that the last refused `prove` wrote to `out/private/agent-prompt.txt`; private, like that directory |
 
 ## Security and limitations
 

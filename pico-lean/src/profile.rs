@@ -252,12 +252,12 @@ pub fn run(
     let Some((status, stdout)) =
         precheck::output_within(&mut child, limit).context("cannot run the profile")?
     else {
-        bail!(
+        return Err(crate::advice::Kind::Timeout.of(anyhow::anyhow!(
             "the native check timed out after {} s and was stopped; details in {} (private). \
              Nothing was proved. If the proof needs longer, raise --precheck-timeout <SECONDS>",
             limit.as_secs(),
             log.display()
-        );
+        )));
     };
     if status.code() == Some(heapsim::EXIT_ONE_DECLARATION_OVER_HEAP) {
         let at = precheck::Progress::read(&precheck::Progress::path_for(out));

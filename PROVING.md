@@ -200,11 +200,12 @@ emulator; then the proofs. The dry run does all of this but the proofs, so it te
 number of leaves and their sizes beforehand. To see it on a small project, add `--split always`
 to the dry run: it forces several parts, and says so in place of the `choice:` line.
 
-For scale, one proof whose three leaves run 15.5 G cycles (833, 781 and 245 chunks): the leaves
-took 6 min 16 s on eight RTX 5090 cards and the aggregator 1 min 28 s. Before that, on a
-192-core server shared with other jobs, counting the single run to decide took 33 minutes (the
-estimate could not tell), and planning the parts, with each leaf's count, 20 minutes. These
-figures are of the guest build before the present one.
+For a worked case, see [`examples/elliptic-logarithm-search`](examples/elliptic-logarithm-search/README.md):
+a theorem over Mathlib whose proof has 13,951 private declarations, proved with one `prove`
+command on one host with 8 GPUs. 13 leaves were planned, 75.0 G guest cycles in all; the
+export, precheck and plan took about 11 min, and the leaves that the emulator counted over the
+rows limit of one proof were cut in two by `prove` itself. Its README has the command and the
+sizes.
 
 **After an interruption**, once the leaves' counts were printed the plan is stored, and you go
 on with the two steps `prove` is made of (repeating `prove` on a directory that holds leaf
@@ -230,34 +231,61 @@ machine counts it again ([Proofs too large for one run](docs/large-proofs.md#pro
 
 ## 6. When `prove` stops
 
-Each of these ends `prove` with `error: …` before anything is proved, and none is decided on an
+Each of these ends `prove` with `error: …` and without a proof, and none is decided on an
 estimate. A refusal does not name a declaration on the terminal: where the tool knows which
 one is at fault, the message names a file under `out/private` that holds its name.
 
+After the error, `prove` says what to do next, in up to three lines: `what to do: …`, one
+sentence, where the error's own words do not say it already; `guide: …`, which names this
+section; and `prompt: …`, where it has written a prompt for a coding agent (below).
+
 | What you see | Why | What to do |
 |---|---|---|
-| `` `lake build …` failed `` | Lean itself does not accept the proof file (details in `out/private/lake.log`) or the Challenge (details on the terminal) | run `lake build` in the project and fix what it reports |
+| `` `lake build …` failed `` | Lean itself does not accept the proof file (details in `out/private/lake.log`), or the Challenge or a module named with `--public-module` (details on the terminal) | run `lake build` in the project and fix what it reports |
 | `challenge: policy: declaration … not found` | the Challenge has no theorem of the name given as `--theorem` | give the theorem's full name |
 | ``lean-toolchain pins `…`, but pico-lean supports only `leanprover/lean4:v4.36.0` `` | only Lean v4.36.0 is accepted | move the project to v4.36.0 |
 | `native precheck accepted the proof, but for a different statement than the challenge's` | the two files do not state the same theorem, or a definition the statement uses differs between them | make the statements identical; put shared definitions in one module both import |
 | `the private export cannot be split for the guest; details in out/private/prune.log` | the log says why. `sorryAx …`: the proof uses `sorry` | finish the proof |
-| `native precheck rejected the proof (exit status: 1); details in out/private/precheck.log` | a rule of the checker, which the log gives. `private axiom`: `native_decide`, or an `axiom` of yours. `target not found`: the proof file has no theorem of that name. `inductive block not in Lean's staged form`: an inductive type in a shape the checker does not take | prompt 3 |
+| `native precheck rejected the proof (exit status: 1); details in out/private/precheck.log` | a rule of the checker, which the log gives. `private axiom`: `native_decide`, or an `axiom` of yours. `target not found`: the proof file has no theorem of that name. `inductive block not in Lean's staged form`: an inductive type in a shape the checker does not take | `target not found`: prove the theorem in the proof file under its full name. The others: prompt 3 |
 | `native precheck rejected the proof (exit status: 101)`, then `The declaration whose check did not pass is named in out/private/refused-declaration.log` | the checker does not accept that declaration, although Lean does: [Other limits](docs/security-and-limitations.md#security-and-limitations) lists the known cases | prompt 3, or make its module public |
 | the same, then `Why: …`, in a proof made in several parts | a proof unfolds the proof of an earlier private theorem, which a leaf seals once it is checked | state that theorem as a `def` (prompt 1) |
-| `the guest would run out of heap on one declaration alone: …`; the name is in `out/private/refused-declaration.log`, or in `out/private/split/failure.log` for a proof in several parts | the check of one declaration needs more than the guest's whole heap; no cut helps | make it cheaper or several declarations (prompt 2), or make its module public; the `hint:` that follows names a `refused-declaration.md` beside that log, a prompt for an agent with the declaration's name and the error filled in |
-| `one private declaration alone needs more than the … MiB of guest heap a leaf has`, or `… alone takes … units of global rows in the emulator …, and one proof has 2076672`; details in `out/private/split/failure.log` | one declaration is over a leaf's heap, or over the global rows of one proof, by itself | the same: `out/private/split/refused-declaration.md` holds the prompt |
-| from `prove-leaf --execute-only`: `leaf N of M is over the limit of global rows of one proof: … the proof has to be planned again`, then `hint: this leaf is one declaration …` | the leaf's count is over the limit, and it has one declaration, so no cut helps | plan again with `--split always --execute-only`: that run names the declaration in `out/private/split/failure.log` and writes the prompt beside it |
+| `the guest would run out of heap on one declaration alone: …`; the name is in `out/private/refused-declaration.log`, or in `out/private/split/failure.log` for a proof in several parts | the check of one declaration needs more than the guest's whole heap; no cut helps | make it cheaper or several declarations (prompt 2), or make its module public |
+| `one private declaration alone needs more than the … MiB of guest heap a leaf has`, or `… alone takes … units of global rows in the emulator …, and one proof has 2076672`; details in `out/private/split/failure.log` | one declaration is over a leaf's heap, or over the global rows of one proof, by itself | the same (prompt 2) |
+| from `prove-leaf --execute-only`: `leaf N of M is over the limit of global rows of one proof: … the proof has to be planned again`, then `hint: this leaf is one declaration …` | the leaf's count is over the limit, and it has one declaration, so no cut helps | plan again with `--split always --execute-only`: that run names the declaration in `out/private/split/failure.log` and writes prompt 2 |
 | with `--split never` or `--checker both`: `one run does not hold this proof: …`, or `the guest would run out of heap: …` | one run cannot hold the proof | without `--split never`, and without `--checker both`, the proof is made in several parts |
 | `native precheck timed out after 1800 s and was stopped` | the native check takes longer than the limit | `--precheck-timeout <SECONDS>` |
 | `` `…/private/split` holds the proof of … leaf(s) from an earlier run `` | `prove` was repeated on a directory with leaf proofs | `pico-lean prove-leaf`, then `aggregate` (section 5) |
 | `another pico-lean is working on this output directory` | one `prove` or `aggregate` at a time works on a directory | wait for it, or give another `--out` |
+| `the guest rejected the input or proving failed: … (guest output in out/private/prove.log, private)` | the guest's own run, or Pico's prover, stopped on something the native check does not see; the log has the reason | read the log |
+
+**Any other refusal** ends with the `guide:` line alone. Most are about the command, the
+machine or the output directory rather than the proof: a missing toolchain, files in
+`out/public` that are not a proof's, a stored split that `prove-leaf` or `aggregate` cannot go
+on with (section 5). Where there is something to do, the error's own words say it. An option
+that does not go with the run or with this build of `pico-lean` is refused in its own words,
+with no line after them.
 
 **Without changing your Lean code**: a declaration that is too large or that the checker
 rejects stops mattering once its module is public (`--public-module`, section 1), at that
 option's price.
 
-**With a coding agent.** Each prompt below is for an agent working in your project. All three
-leave `Challenge.lean` and the theorem's statement alone and end with a dry run.
+**With a coding agent.** Where one of the three prompts below applies, `prove` writes it to
+`out/private/agent-prompt.txt`, filled in for your project, and says so in its `prompt:` line.
+`pico-lean prompt out` prints that file, for a pipe or the clipboard. The file is private, like
+everything in `out/private`: it names the declaration the check stopped at, where the tool
+knows it, so what `pico-lean prompt` prints is for your own agent and nobody else. `prove`
+itself prints no private declaration's name. The next `prove` on the same `--out` removes the
+file, and `out/private/refused-declaration.log` with it, so that neither outlives the refusal
+it belongs to.
+
+Each prompt is for an agent working in your project. All three leave the Challenge and the
+theorem's statement alone and end with a dry run. To use one by hand, put in what the tool
+fills in: `<Dir>`, the directory `prove` was run in; `<ProofFile>`, `<Name>`, `<Challenge>`
+and `<OUT>`, the proof file, the theorem, the Challenge and the `--out` of your command;
+`<Options>`, its other options that a dry run needs, such as `--public-module` (nothing, if
+it has none); `<Refusal>`, the lines `prove` ended with, from `error:` on; `<LogFile>`, the
+file under `out/private` that the error names; `<Declaration>`, a line with the name that
+file holds, where it holds one (leave the line out otherwise).
 
 Prompt 1, for `Why: …`:
 
@@ -268,18 +296,23 @@ see only its statement, never its proof term. A proof that has to unfold the pro
 earlier private theorem is refused, although Lean accepts it. The cause is a computation that
 goes through the proof itself: for example `decide` evaluating a recursor applied to that
 theorem.
-1. Read the file the last error names, out/private/refused-declaration.log, for the declaration
-   that failed, and find the earlier theorem whose proof it unfolds.
+Work in the directory <Dir>: the paths below start there. What pico-lean printed:
+<Refusal>
+<Declaration>
+1. Find the earlier theorem whose proof the declaration that failed unfolds. <LogFile> names
+   the declaration, where it is not named above. A name such as `foo._proof_1` or
+   `foo.match_1` is a part that Lean made of `foo`: the declaration in your source is `foo`.
 2. Prefer the smallest change: state that earlier theorem as a `def` with the same name, type
    and body (`set_option linter.defProp false` silences the linter). A definition's value stays
    visible to later proofs.
 3. Otherwise rewrite the failing proof so that it uses the earlier theorem through its
    statement only (rewriting, `apply`, simp lemmas), not by computation.
-4. Do not change Challenge.lean or the statement of the target theorem. Add no axiom, no
+4. Do not change <Challenge> or the statement of the target theorem. Add no axiom, no
    `sorry`, no `native_decide`.
 5. After each change run `lake build`, then
-   `pico-lean prove <ProofFile> --theorem <Name> --challenge Challenge.lean --out out --split always --execute-only`.
-   Stop when it prints `matches the challenge's: true`.
+   `pico-lean prove <ProofFile> --theorem <Name> --challenge <Challenge> --out <OUT> <Options> --split always --execute-only`.
+   Stop when it prints `matches the challenge's: true`. If it stops with another error, read
+   that error: `pico-lean prompt <OUT>` prints the prompt for it, when it has one.
 Report each declaration you changed and why.
 ```
 
@@ -290,19 +323,31 @@ This Lean 4 project (toolchain v4.36.0) is proved with pico-lean, which checks i
 zkVM. One declaration is too expensive to check there by itself: more than about 1.9 GiB of
 heap, or more work than one proof holds. pico-lean cuts a proof between top-level declarations,
 never inside one, so the declaration has to become cheaper or become several declarations.
-1. Read the file the last error names (out/private/refused-declaration.log, or
-   out/private/split/failure.log for a proof in several parts) for the declaration.
-2. Find what makes the kernel compute: `decide`, `rfl`, `simp` or `norm_num` evaluating large
-   terms or numerals; long `calc` or `have` chains kept in one term; large case splits.
+Work in the directory <Dir>: the paths below start there. What pico-lean printed:
+<Refusal>
+<Declaration>
+1. Rewrite the proof of that declaration only: keep its name and its statement, and leave
+   every other declaration as it is. <LogFile> names it, where it is not named above. A name
+   such as `foo._proof_1` or `foo.match_1` is a part that Lean made of `foo`: the declaration
+   to rewrite is `foo`.
+2. Find what makes its proof term large or makes the kernel compute: `decide`, `rfl`, `simp`
+   or `norm_num` evaluating large terms or numerals; `omega` or `linarith` over unfolded
+   constants; the value of a `let` or `set` carried through the proof; long `calc` or `have`
+   chains kept in one term; large case splits.
 3. Make it cheaper, in this order of preference: (a) use lemmas of a library the Challenge
-   imports instead of computing; (b) move each large `have` into a top-level theorem of its own
-   and use it by name; (c) one lemma per case of a large case analysis; (d) prove the general
-   statement once and instantiate it.
-4. Do not change Challenge.lean or the statement of the target theorem. Add no axiom, no
-   `sorry`, no `native_decide`.
+   imports instead of computing; (b) `generalize` unfolded constants before `omega` or
+   `linarith`, and make a `let` or `set` binder opaque where the proof never looks inside it
+   (`obtain`, or `set … with h; clear_value`); (c) move each large `have`, and each large
+   algebraic step, into a top-level lemma of its own, which may be `private`, and use it by
+   name; (d) one lemma per case of a large case analysis; (e) prove the general statement
+   once and instantiate it.
+4. Do not change <Challenge> or the statement of the target theorem. Add no axiom, no
+   `sorry`, no `native_decide`: `#print axioms` of the declaration may list only `propext`,
+   `Classical.choice` and `Quot.sound`.
 5. After each change run `lake build`, then
-   `pico-lean prove <ProofFile> --theorem <Name> --challenge Challenge.lean --out out --execute-only`.
-   Stop when it prints `matches the challenge's: true`.
+   `pico-lean prove <ProofFile> --theorem <Name> --challenge <Challenge> --out <OUT> <Options> --execute-only`.
+   Stop when it prints `matches the challenge's: true`. If it stops with another error, read
+   that error: `pico-lean prompt <OUT>` prints the prompt for it, when it has one.
 Report what you split or replaced.
 ```
 
@@ -318,14 +363,21 @@ conform without changing what is proved. The rules:
   its proof term.
 - An inductive type may not have a `let` or an applied lambda in its type or constructor types
   that mentions the type itself, and may not occur inside an index of itself.
-- A definition both Challenge.lean and the proof need lives in one module that both import.
-1. Read the last error `pico-lean prove` printed and the file under out/private that it names
-   (precheck.log, prune.log or refused-declaration.log) for what was refused.
+- A definition both the Challenge and the proof need lives in one module that both import.
+Work in the directory <Dir>: the paths below start there. What pico-lean printed:
+<Refusal>
+<Declaration>
+1. Read <LogFile> for what was refused, and the check's own log where the lines above name
+   one: it has the checker's words. Where no declaration is named, here or there, only the
+   rule is known: find in <ProofFile> and the modules it imports from this project what
+   breaks that rule. A name such as `foo._proof_1` or `foo.match_1` is a part that Lean made
+   of `foo`: the declaration in your source is `foo`.
 2. Fix that by the rules, with the smallest change.
-3. Do not change Challenge.lean or the statement of the target theorem.
+3. Do not change <Challenge> or the statement of the target theorem.
 4. After each change run `lake build`, then
-   `pico-lean prove <ProofFile> --theorem <Name> --challenge Challenge.lean --out out --execute-only`.
-   Repeat until it prints `matches the challenge's: true`.
+   `pico-lean prove <ProofFile> --theorem <Name> --challenge <Challenge> --out <OUT> <Options> --execute-only`.
+   Repeat until it prints `matches the challenge's: true`. If it stops with another error, read
+   that error: `pico-lean prompt <OUT>` prints the prompt for it, when it has one.
 Report each declaration you changed, the rule it broke, and what you did.
 ```
 

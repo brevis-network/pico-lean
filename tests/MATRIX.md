@@ -282,7 +282,7 @@ it with `NO_SKIP=1`, which makes such a case fail.
 | SP5 | the same split twice | examples/sum-list-reverse | same `committed.bin`, another leaf record (fresh salt per leaf) |
 | SP6 | a leaf's witness changed after the host built it (`--fault leaf-witness-flip:0`) | examples/sum-list-reverse | **the leaf's check** refuses it (the error is in that leaf's `precheck.log`); no `committed.bin` |
 | SP8 | private names on the terminal in every run of this table | — | none |
-| SP9 | a proof that needs the proof of an earlier private theorem unfolded, in one run (`--split never`) and in several parts (`--split always`) | `guest/statement/tests/split/Unfold.lean` as a project | one run accepts it with the expected statement (the single run does not seal); in several parts exit 1 from the native check: the terminal says why and what to do (state that theorem as a definition; the linter option), and names no declaration; `private/refused-declaration.log` names the proof that failed |
+| SP9 | a proof that needs the proof of an earlier private theorem unfolded, in one run (`--split never`) and in several parts (`--split always`) | `guest/statement/tests/split/Unfold.lean` as a project | one run accepts it with the expected statement (the single run does not seal); in several parts exit 1 from the native check: the terminal says why and what to do (state that theorem as a definition; the linter option), and names no declaration; `private/refused-declaration.log` names the proof that failed. The refusal ends with the `guide:` line and the `prompt:` line; `pico-lean prompt` prints the prompt written to `private/agent-prompt.txt`, which has this command's dry run and names the declaration; a later run that passes on the same `--out` removes the prompt and `refused-declaration.log`, and `prompt` then fails |
 | SP10 | the same proof with that theorem stated as a definition, one unit a leaf | `split/UnfoldDef.lean` as a project | accepted, same statement |
 | SP12 | the leaf guests of SP3 in the emulator | examples/sum-list-reverse | every leaf's guest ran, committed the record of its native check, and left its exact count of global rows in its directory (`emulated.txt`, with the chunk size and the digest of its input) and in `plan.json` |
 | SP11 | every leaf given everything its units reach (`--fault split-whole-reach:`), against leaves given only what their checks look up (SP4) | examples/sum-list-reverse | same statement; the reduced leaves load fewer public declarations; the run's summary counts 6 of 6 inputs reduced and 0 refused when reduced (0 of 6 reduced under the fault) |
@@ -316,11 +316,8 @@ it with `NO_SKIP=1`, which makes such a case fail.
 | SP40 | `--checker both` with the band given, then with the limit one unit under its count | examples/quick | counted with its own guest (another program digest and another count than SP35's); one unit under, refused with the figure |
 | SP41 | `--split never` with the limit at 1, so that even the low end of the estimate is over it | examples/sum-list-reverse | not refused on the estimate: counted, the count stopped after a few of the run's chunks (`stopped_over=1` in the kept count), refused with what was counted |
 | SP42 | `--checker both` with no fault | examples/quick | one run on the estimate, no count |
-
-The refusal of one declaration alone, whose own check needs more than the guest's whole heap
-(no cut helps, so the default refuses at once and `--split always` stops in the profile), has
-no case: the declaration it had, `Features.have_rfl_big`, is accepted since nanoda types `let`
-as Lean's kernel does, and no proof Lean accepts is known to need that much heap in the guest.
+| SP43 | `prove --execute-only` on a theorem with one declaration whose own check needs more than the guest's whole heap | fixtures/lean/Big (`spin_many`: the kernel evaluates 600000 steps of a recursion) | refused at once as "one declaration alone", with the two figures; no check in several parts; the declaration named in `private/refused-declaration.log` and in the prompt `pico-lean prompt` prints, which has the command's dry run; the `what to do:` and `prompt:` lines after the error |
+| SP44 | the same with `--split always` | fixtures/lean/Big (`spin_many`) | the profile stops at that declaration and does not run to the precheck's timeout; the same message and lines; the declaration named in `private/split/failure.log` and in the prompt, whose dry run has `--split always` |
 
 ## Split proofs (proved)
 

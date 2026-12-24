@@ -78,6 +78,7 @@ This repository is one Cargo workspace (`pico-lean`, `guest/statement`, `guest/c
 | `prove` | prover | The whole host pipeline below. `--execute-only` proves nothing: it stops after one run of the guest or, for a proof in several parts, after the checks and every leaf's run in the emulator. |
 | `prove-leaf` | prover | Proves the leaves of a stored split that have no proof yet; with `--execute-only` it runs them in the emulator and counts their global rows (`splitprove::prove_leaves`, `count_leaves`). |
 | `aggregate` | prover | Proves the aggregator over the stored leaf proofs and writes `public/` (`splitprove::aggregate`); with `--groth16` or `--plonk`, wrapped as `prove` wraps. |
+| `prompt` | prover | Prints `private/agent-prompt.txt`, the prompt for a coding agent that a refused `prove` wrote (`advice::print_prompt`). |
 | `verify` | verifier | Checks a `public/` directory against the verifier's own Challenge (below). |
 | `statement` | either | Prints the `PublicStatement` a correct proof commits (`public::expectation`). |
 | `env-root` | either | Prints the public-environment root (`public::public_env`). |
@@ -136,6 +137,11 @@ expected statement.
    `prove` asks once more whether the same check accepts it with checked theorems left as
    theorems (`passes_without_sealing`, host builds only) and, if so, prints the statement crate's
    advice; the declaration whose check was running goes to `private/refused-declaration.log`.
+   Every error of `prove`, `prove-leaf` and `aggregate` ends with what to do next (`advice`):
+   the site that raises a refusal gives it its kind (`advice::Kind`), and `main.rs` prints the
+   kind's lines after the error. Where the kind has a prompt for a coding agent, `prove`
+   writes it to `private/agent-prompt.txt`, filled in for the command; the next `prove` on
+   the directory removes it and `refused-declaration.log` before it looks at the proof.
    The profile run, the precheck and the leaf checks call the statement crate's functions, so
    they seal a checked theorem exactly when the guests do: never in the single run, and in a
    leaf by a constant of that crate (`LEAF_SEALS_CHECKED_THEOREMS`), part of the split
@@ -564,6 +570,7 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | `public/proof.plonk` | PLONK | the gnark proof (610 bytes) |
 | `public/statement.json` | all | informational JSON; never read by `verify` |
 | `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700; `prove-leaf` and `aggregate` set the mode again, and `private/split/` and each leaf's directory are made with it) |
+| `private/agent-prompt.txt` | all | after a refused `prove` whose kind has one: the prompt for a coding agent, filled in for the command; it names the declaration the check stopped at, where the tool knows it |
 | `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
 
 ## What is public, what is private
@@ -833,6 +840,7 @@ recorded one.
 | `pico-lean/src/verify.rs` | the `verify` pipeline, `Failure` and its exit codes, byte comparison (`judge`) |
 | `pico-lean/src/public.rs` | the public environment and its cache, Challenge export, `expected_statement` |
 | `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lean --deps`, `leanexport` |
+| `pico-lean/src/advice.rs` | the kinds of refusal, the lines printed after an error of `prove`, `prove-leaf` or `aggregate`, the prompts for a coding agent (`pico-lean/prompts/`) and `prompt` |
 | `pico-lean/src/precheck.rs` | the native precheck child and its estimate |
 | `pico-lean/src/profile.rs` | the profile child: the unsplit check measured per private declaration |
 | `pico-lean/src/table.rs` | the cutter's table from the guest export and a profile |

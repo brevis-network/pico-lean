@@ -23,6 +23,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use crate::{
+    advice::Kind,
     cutter::{self, Budgets, CostModel, Leaf, LeafEstimate, Table},
     leaf::{Counted, Counter, LeafInput, Outcome, Runner},
     rows,
@@ -744,15 +745,17 @@ pub fn refuse_over_leaf_proofs(dir: &Path) -> anyhow::Result<()> {
     let out = dir.parent().and_then(Path::parent);
     let out = out.filter(|out| !out.as_os_str().is_empty());
     let out = out.map_or("<OUT>".to_string(), |out| out.display().to_string());
-    anyhow::ensure!(
-        proved == 0,
-        "`{}` holds the proof of {proved} leaf(s) from an earlier run, and planning the split \
-         again would delete them. Nothing was changed. `pico-lean prove-leaf {out}{}` goes on \
-         with the leaves not yet proved. To plan again, give another --out or remove `{}`",
-        dir.display(),
-        crate::prove::gpu_flag(),
-        dir.display()
-    );
+    if proved != 0 {
+        return Err(Kind::LeafProofsKept.of(anyhow::anyhow!(
+            "`{}` holds the proof of {proved} leaf(s) from an earlier run, and planning the \
+             split again would delete them. Nothing was changed. `pico-lean prove-leaf {out}{}` \
+             goes on with the leaves not yet proved. To plan again, give another --out or \
+             remove `{}`",
+            dir.display(),
+            crate::prove::gpu_flag(),
+            dir.display()
+        )));
+    }
     Ok(())
 }
 
@@ -826,18 +829,16 @@ fn one_declaration_over_heap(e: anyhow::Error, a: &RunArgs<'_>) -> anyhow::Error
     };
     let log = a.dir.join("failure.log");
     match std::fs::write(&log, format!("the declaration: {name}\n")) {
-        Ok(()) => anyhow::anyhow!(
-            "{e}; the declaration is named in {} (private){}",
-            log.display(),
-            hint_line(crate::refused::hint(&log, &name, &e.to_string()))
+        Ok(()) => Kind::OneDeclarationHeap.of_declaration(
+            anyhow::anyhow!(
+                "{e}; the declaration is named in {} (private)",
+                log.display()
+            ),
+            &log,
+            &name,
         ),
         Err(_) => e,
     }
-}
-
-/// The hint, on its own line after the error; nothing where there is none.
-fn hint_line(hint: Option<String>) -> String {
-    hint.map_or(String::new(), |hint| format!("\n{hint}"))
 }
 
 /// [`run`] from the profile of the unsplit check on, with `runner` to check a leaf. The
@@ -859,12 +860,13 @@ fn run_profiled(
         let _ = std::fs::write(&path, format!("{text}\n"));
         path
     };
-    ensure!(
-        profile.statement == a.expected.encode(),
-        "the native check accepted the proof, but for a different statement than the \
-         challenge's: the theorem's statement, the axiom whitelist or the public environment \
-         does not match"
-    );
+    if profile.statement != a.expected.encode() {
+        return Err(Kind::OtherStatement.of(anyhow::anyhow!(
+            "the native check accepted the proof, but for a different statement than the \
+             challenge's: the theorem's statement, the axiom whitelist or the public \
+             environment does not match"
+        )));
+    }
     let built = stmt::pubenv::private_units(a.guest_export, a.tree)
         .map_err(anyhow::Error::from)
         .and_then(|private| {
@@ -964,25 +966,25 @@ fn run_profiled(
     let checked = check(&job, leaves, runner).map_err(|f| match f.private {
         Some(private) => {
             let log = private_log("failure.log", &private);
-            let hint = f
-                .alone
-                .as_deref()
-                .and_then(|name| crate::refused::hint(&log, name, &f.public));
-            anyhow::anyhow!(
-                "{}; details in {} (private). Nothing was proved{}",
+            let said = anyhow::anyhow!(
+                "{}; details in {} (private). Nothing was proved",
                 f.public,
-                log.display(),
-                hint_line(hint)
-            )
+                log.display()
+            );
+            match &f.alone {
+                Some(name) => Kind::OneDeclarationLeaf.of_declaration(said, &log, name),
+                None => said,
+            }
         }
         None => anyhow::anyhow!("{}. Nothing was proved", f.public),
     })?;
     // The aggregator commits the single run's statement under the split checker's identity.
-    ensure!(
-        checked.statement == a.expected.clone().with_split_checker(),
-        "the leaves and the aggregator accept the proof, but for a different statement than the \
-         challenge's. Nothing was proved"
-    );
+    if checked.statement != a.expected.clone().with_split_checker() {
+        return Err(Kind::OtherStatement.of(anyhow::anyhow!(
+            "the leaves and the aggregator accept the proof, but for a different statement \
+             than the challenge's. Nothing was proved"
+        )));
+    }
     std::fs::write(a.dir.join(AGG_REQUEST), checked.request.encode())?;
     std::fs::write(a.dir.join(STATEMENT), checked.statement.encode())?;
     // The plan, with what a count of global rows was taken against: a count holds for a proof
