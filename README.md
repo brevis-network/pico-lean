@@ -6,6 +6,14 @@ inside the Pico RISC-V guest. The prover keeps the Lean source, the proof terms 
 helper lemmas on their own machine. The verifier receives a succinct proof and a short public
 statement, and checks them against their own copy of the theorem statement.
 
+**Start here.**
+
+- To prove a theorem of your own, a large one included: [PROVING.md](PROVING.md), a guide in
+  seven steps.
+- To verify a proof, starting with the example proofs shipped in this repository:
+  [VERIFYING.md](VERIFYING.md).
+- For the components, data formats and trust assumptions: [ARCHITECTURE.md](ARCHITECTURE.md).
+
 **Two kernel checkers.** `pico-lean` ships two guest programs, built on two Lean kernel checkers
 written independently of each other. The default guest checks a proof with nanoda_lib. The second
 guest, which `--checker both` selects, first checks every private declaration with
@@ -38,14 +46,6 @@ By default, the proof ends at **COMPRESS** and `pico_verifier::verify_compress` 
 [Security and limitations](docs/security-and-limitations.md#security-and-limitations) before relying on any mode.
 
 > Test-only proof of concept. Do not use it where a forged or leaking proof costs anything.
-
-**Start here.**
-
-- To prove a theorem of your own, a large one included: [PROVING.md](PROVING.md), a guide in
-  seven steps.
-- To verify a proof, starting with the example proofs shipped in this repository:
-  [VERIFYING.md](VERIFYING.md).
-- For the components, data formats and trust assumptions: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## How it works
 
