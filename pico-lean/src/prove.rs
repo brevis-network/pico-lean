@@ -312,13 +312,16 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
     let tc = Toolchain::locate(&project)?;
-    let out = Layout::new(&a.out);
+    let mut out = Layout::new(&a.out);
     out.create()?;
     let wrap = a
         .wrap
         .take()
         .map(|opts| opts.prepare(&out.public))
         .transpose()?;
+    // Whatever is in public/ at the end is handed to the verifier, so it starts empty in every
+    // mode (the files of an earlier run were just removed).
+    out.require_empty_public()?;
 
     // The private export: the proof module's target and everything it uses.
     let export_path = out.private("export.ndjson");
@@ -735,9 +738,10 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
             !execution.committed_bytes.is_empty(),
             "the guest committed nothing"
         );
-        std::fs::write(out.public(layout::COMMITTED), &execution.committed_bytes)?;
+        out.write_public(layout::COMMITTED, &execution.committed_bytes)?;
         let found = PublicStatement::decode(&execution.committed_bytes)?;
-        write_statement_json(&out, &found, None)?;
+        out.write_public(layout::STATEMENT_JSON, statement_text(&found, None)?)?;
+        out.require_exactly(false)?;
         let matches = expected.map_or("no challenge statement".to_string(), |e| {
             (execution.committed_bytes == e.encode()).to_string()
         });
@@ -780,7 +784,7 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         let committed = checked_output(bundle.proof())?;
         let proof_file = wrap.system().proof_file();
         let data = wrap.prove(bundle, &out, &vkey, committed.as_bytes())?;
-        std::fs::write(out.public(proof_file), data)?;
+        out.write_public(proof_file, data)?;
         committed
     } else {
         let proof = {
@@ -792,12 +796,18 @@ pub fn run(mut a: ProveArgs) -> Result<()> {
         let (envelope, _) = proof.export_compress_v5()?;
         pico_verifier::verify_compress(&vk_bundle, &envelope, committed.as_bytes())
             .map_err(|e| anyhow::anyhow!("the fresh proof does not verify: {e}"))?;
-        std::fs::write(out.public(layout::PROOF), &envelope)?;
-        std::fs::write(out.public(layout::BUNDLE), &vk_bundle)?;
+        out.write_public(layout::PROOF, &envelope)?;
+        out.write_public(layout::BUNDLE, &vk_bundle)?;
         committed
     };
-    std::fs::write(out.public(layout::COMMITTED), committed.as_bytes())?;
-    write_statement_json(&out, &expected, Some(&vkey))?;
+    out.write_public(layout::COMMITTED, committed.as_bytes())?;
+    out.write_public(
+        layout::STATEMENT_JSON,
+        statement_text(&expected, Some(&vkey))?,
+    )?;
+    // The Challenge's build code ran on this machine since public/ was found empty: hand over
+    // only what this run wrote, as it wrote it. The proof was verified above, in either branch.
+    out.require_exactly(true)?;
     println!("proved `{}`", a.theorem);
     println!("vkey: {vkey}");
     println!("public env root: {}", stmt::hex32(&env.root));
@@ -1386,9 +1396,15 @@ fn check_gpu(gpu: bool) -> Result<()> {
     Ok(())
 }
 
+/// `statement.json` as text.
+fn statement_text(s: &PublicStatement, vkey: Option<&str>) -> Result<String> {
+    Ok(serde_json::to_string_pretty(&statement_json(s, vkey))? + "\n")
+}
+
+/// `statement.json` of a proof made in several parts, whose runs do not go through
+/// `Layout::write_public`.
 fn write_statement_json(out: &Layout, s: &PublicStatement, vkey: Option<&str>) -> Result<()> {
-    let text = serde_json::to_string_pretty(&statement_json(s, vkey))?;
-    std::fs::write(out.public(layout::STATEMENT_JSON), text + "\n")?;
+    std::fs::write(out.public(layout::STATEMENT_JSON), statement_text(s, vkey)?)?;
     Ok(())
 }
 
