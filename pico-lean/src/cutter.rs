@@ -281,8 +281,14 @@ pub struct Budgets {
 impl Budgets {
     /// The global rows a leaf is filled to: the limit less the margin.
     pub fn row_fill(&self) -> u64 {
-        self.row_limit - self.row_limit / 100 * self.row_margin_percent.min(100)
+        less_margin(self.row_limit, self.row_margin_percent)
     }
+}
+
+/// `row_limit` less a margin of `percent` of it: what the high end of an estimate is held to
+/// where the estimate alone decides, for a leaf that is filled and for a run that is not counted.
+pub fn less_margin(row_limit: u64, percent: u64) -> u64 {
+    row_limit - row_limit / 100 * percent.min(100)
 }
 
 /// The estimated cost of one leaf.

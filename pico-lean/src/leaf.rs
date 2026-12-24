@@ -368,11 +368,8 @@ impl std::error::Error for TierMismatch {}
 impl Counted {
     /// From a line of `key=value` fields. `cycles`, `chunks` and `rows` are required. A line
     /// without `gpu_mem` is a count for the 32 GB tier: what every count was before the field.
-    fn parse(line: &str) -> Option<Self> {
-        let field = |key: &str| {
-            let mut fields = line.split_whitespace().filter_map(|kv| kv.split_once('='));
-            fields.find(|(k, _)| *k == key).map(|(_, v)| v)
-        };
+    pub(crate) fn parse(line: &str) -> Option<Self> {
+        let field = |key: &str| field(line, key);
         let number = |key: &str| field(key)?.parse::<u64>().ok();
         Some(Counted {
             cycles: number("cycles")?,
@@ -384,6 +381,12 @@ impl Counted {
             },
         })
     }
+}
+
+/// The value of the field `key` in a count's line of `key=value` fields.
+pub(crate) fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut fields = line.split_whitespace().filter_map(|kv| kv.split_once('='));
+    fields.find(|(k, _)| *k == key).map(|(_, v)| v)
 }
 
 /// The count of a leaf as it is kept in the leaf's directory, beside the input it was taken
@@ -402,7 +405,8 @@ fn leaf_program() -> Option<String> {
     Some(hex::encode(Sha256::digest(elf)))
 }
 
-fn input_digest(input: &[Vec<u8>; 4]) -> String {
+/// What a count names its input by: the SHA-256 of the input vectors, each behind its length.
+pub(crate) fn input_digest(input: &[Vec<u8>]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     for element in input {
