@@ -163,6 +163,24 @@ pub fn check_trusted_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ask the host C allocator to release free trailing heap pages back to the OS at major stage
+/// boundaries (after dropping planning/slicing buffers and after dropping `Prover` before spawning
+/// `pico-gnark`). Returns whether the allocator reported trimmed pages.
+///
+/// Under `--features jemalloc`, Rust heap allocations use `tikv-jemallocator` rather than glibc
+/// `malloc`, so `malloc_trim` is skipped there.
+pub fn trim_host_heap() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "jemalloc")))]
+    {
+        // SAFETY: `malloc_trim(0)` has no preconditions and returns free glibc heap arenas to Linux.
+        unsafe { libc::malloc_trim(0) != 0 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu", not(feature = "jemalloc"))))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +228,13 @@ mod tests {
         assert!(check_trusted_dir(&d.path().join("missing")).is_err());
         // Root's own directories are trusted (the toolchain, a system-wide install).
         check_trusted_dir(Path::new("/usr")).unwrap();
+    }
+
+    #[test]
+    fn trim_host_heap_is_safe_after_large_allocation() {
+        let mut buf = vec![42u8; 64 << 20];
+        std::hint::black_box(&mut buf);
+        drop(buf);
+        let _ = trim_host_heap();
     }
 }
