@@ -958,20 +958,20 @@ fn proving_tier(
 }
 
 /// The memory tier of the cards, for a process that will not prove on them itself: one that
-/// starts a worker for each card ([`prove_leaves`]), or that only counts for them
-/// ([`count_leaves`]). It is asked of a child.
+/// starts `prove-leaf` workers across card groups ([`prove_leaves`]), or that only counts for
+/// them ([`count_leaves`]). It is asked of a child.
 ///
 /// Only a prover made on the cards knows their tier ([`proving_tier`]), and a prover leaves
 /// its memory pool on a card for as long as its process lives, whether the prover is dropped
 /// or not. A process that made one to learn the tier, and then started its card workers, kept
-/// most of the first card from the worker on that card. So the prover is made in a child
+/// most of the cards' memory from those workers. So the prover is made in a child
 /// ([`card_tier_child`]), which prints the tier and ends, and the cards' memory goes with it.
 /// This process makes no prover here and does not read Pico's hardware configuration, which
 /// latches at its first reading: a prover it makes later, as `prove` makes the aggregator's
 /// once its workers have ended, still sets that configuration from the cards.
 ///
 /// The answer is held to the cards again where a proof depends on it. Each worker makes its
-/// own prover on its own card, and holds every leaf's count to the tier that prover sets
+/// own prover on its own cards, and holds every leaf's count to the tier that prover sets
 /// before it proves the leaf (`leaf::count_before_proving`): a tier that is wrong here is a
 /// refused leaf, never a proof made at another tier than it was counted for.
 ///
@@ -1133,29 +1133,102 @@ fn visible_gpu_cards() -> Vec<String> {
     Vec::new()
 }
 
-/// Partition `(leaf_number, weight)` items into `workers` buckets by greedy min-load (LPT),
-/// preserving ascending leaf order within each bucket.
-fn shard_leaves_lpt(mut items: Vec<(usize, u64)>, workers: usize) -> Vec<Vec<usize>> {
-    let w = workers.max(1).min(items.len().max(1));
+/// Maximum number of GPU cards assigned to one `prove-leaf` worker process.
+///
+/// Pico's `LeafProver` drives every card visible in its `CUDA_VISIBLE_DEVICES` inside one
+/// process (sharing one host memory pool, one pinned event pool, and one preparer pool across
+/// those cards). Grouping up to four cards per leaf keeps a 1..=4-GPU host in a single process
+/// without multiplying preparers or host RAM, avoids single-card straggler latency on heavy
+/// leaves, and splits an 8-GPU host into two 4-card workers.
+const MAX_CARDS_PER_WORKER: usize = 4;
+
+/// Partition `cards` contiguously into balanced groups of at most `max_per_worker` cards,
+/// producing at most `max_workers` groups.
+///
+/// With `1..=max_per_worker` cards, or when `max_workers == 1`, this returns one group so
+/// [`prove_leaves`] runs directly in the current process without spawning child workers. When two
+/// or more groups are formed (for example, 8 cards -> two groups of 4, or 6 cards -> two groups
+/// of 3), [`cards`] is first capped at `max_workers * max_per_worker` so no spawned worker ever
+/// receives more than `max_per_worker` cards.
+fn group_gpu_cards(
+    cards: &[String],
+    max_per_worker: usize,
+    max_workers: usize,
+) -> Vec<Vec<String>> {
+    if cards.is_empty() || max_per_worker == 0 || max_workers == 0 {
+        return Vec::new();
+    }
+    if max_workers == 1 || cards.len() <= max_per_worker {
+        return vec![cards.to_vec()];
+    }
+    let usable = &cards[..cards.len().min(max_workers.saturating_mul(max_per_worker))];
+    let groups = usable
+        .len()
+        .div_ceil(max_per_worker)
+        .min(max_workers)
+        .min(usable.len());
+    let base = usable.len() / groups;
+    let extra = usable.len() % groups;
+    let mut start = 0;
+    (0..groups)
+        .map(|g| {
+            let len = base + usize::from(g < extra);
+            let slice = usable[start..start + len].to_vec();
+            start += len;
+            slice
+        })
+        .collect()
+}
+
+/// Partition `(leaf_number, weight)` items across worker groups with card counts `group_cards`
+/// by greedy earliest finish time (`(load + weight) / cards`, LPT), preserving ascending leaf
+/// order within each worker's bucket. Returns `(group_index, leaves)` for each non-empty bucket.
+fn shard_leaves_by_cards(
+    mut items: Vec<(usize, u64)>,
+    group_cards: &[usize],
+) -> Vec<(usize, Vec<usize>)> {
+    if items.is_empty() || group_cards.is_empty() {
+        return Vec::new();
+    }
+    let w = group_cards.len().min(items.len());
+    let caps = &group_cards[..w];
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut buckets: Vec<(u64, Vec<usize>)> = (0..w).map(|_| (0, Vec::new())).collect();
     for (leaf_n, weight) in items {
-        let best = buckets
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (load, _))| *load)
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
+        let mut best = 0;
+        for idx in 1..w {
+            let lhs =
+                u128::from(buckets[idx].0.saturating_add(weight)) * (caps[best].max(1) as u128);
+            let rhs =
+                u128::from(buckets[best].0.saturating_add(weight)) * (caps[idx].max(1) as u128);
+            if lhs < rhs || (lhs == rhs && buckets[idx].0 < buckets[best].0) {
+                best = idx;
+            }
+        }
         buckets[best].0 = buckets[best].0.saturating_add(weight);
         buckets[best].1.push(leaf_n);
     }
     buckets
         .into_iter()
-        .map(|(_, mut leaves)| {
-            leaves.sort_unstable();
-            leaves
+        .enumerate()
+        .filter_map(|(idx, (_, mut leaves))| {
+            if leaves.is_empty() {
+                None
+            } else {
+                leaves.sort_unstable();
+                Some((idx, leaves))
+            }
         })
-        .filter(|leaves| !leaves.is_empty())
+        .collect()
+}
+
+/// Partition `(leaf_number, weight)` items into `workers` equal-capacity buckets by LPT.
+#[cfg(test)]
+fn shard_leaves_lpt(items: Vec<(usize, u64)>, workers: usize) -> Vec<Vec<usize>> {
+    let caps = vec![1; workers.max(1)];
+    shard_leaves_by_cards(items, &caps)
+        .into_iter()
+        .map(|(_, leaves)| leaves)
         .collect()
 }
 
@@ -1270,9 +1343,10 @@ fn pretended_cards() -> Option<Vec<String>> {
     None
 }
 
-/// The cards this process could give a worker each: those a `cuda` build sees, none in any
-/// other build (but see [`pretended_cards`]). With fewer than two, leaves are proved, and
-/// the tier is learned, in this process.
+/// The cards this process can prove across: those a `cuda` build sees, none in any other
+/// build (but see [`pretended_cards`]). Up to [`MAX_CARDS_PER_WORKER`] cards prove each leaf
+/// together in this process; more than [`MAX_CARDS_PER_WORKER`] cards are split into balanced
+/// groups of up to [`MAX_CARDS_PER_WORKER`] cards, one `prove-leaf` worker per group.
 fn cards_to_spread_over() -> Vec<String> {
     pretended_cards().unwrap_or_else(visible_gpu_cards)
 }
@@ -1298,15 +1372,18 @@ pub fn prove_leaves(
     let bundle = leaf_bundle()?;
     let costs = checked.costs();
 
-    // Multi-GPU leaf sharding: when 2+ GPUs and 2+ unproved leaves are available in a CUDA
-    // build with a stored split under `<OUT>/private/split`, dispatch cycle-balanced child
-    // `prove-leaf` workers pinned to one card each.
+    // Multi-GPU leaf sharding: up to `MAX_CARDS_PER_WORKER` (4) GPUs prove a single leaf
+    // together in-process via Pico's multi-GPU pipeline (keeping host RAM and preparer pools to
+    // one process). When more than `MAX_CARDS_PER_WORKER` GPUs and 2+ unproved leaves are
+    // available with a stored split under `<OUT>/private/split`, partition the visible cards into
+    // balanced groups of up to `MAX_CARDS_PER_WORKER` cards (e.g. 2x4 on an 8-GPU host) and
+    // dispatch cycle-balanced child `prove-leaf` workers.
     if !settings.unchecked.own && !is_card_worker() && dir.join(crate::split::PLAN).is_file() {
         if let Some(out_root) = dir.parent().and_then(Path::parent).filter(|p| p.is_dir()) {
             let cards = cards_to_spread_over();
             let threads = rayon::current_num_threads();
-            let workers = cards.len().min(threads);
-            if workers >= 2 {
+            let max_groups = cards.len().div_ceil(MAX_CARDS_PER_WORKER).min(threads);
+            if max_groups >= 2 {
                 use rayon::prelude::*;
 
                 let candidates: Vec<(usize, usize, PathBuf, Vec<u8>)> = checked
@@ -1334,9 +1411,11 @@ pub fn prove_leaves(
                         }
                     })
                     .collect();
-                if pending.len() >= 2 {
+                let card_groups =
+                    group_gpu_cards(&cards, MAX_CARDS_PER_WORKER, pending.len().min(threads));
+                if card_groups.len() >= 2 {
                     // No prover in this process before its workers: it would keep its
-                    // card's memory from the worker on that card.
+                    // cards' memory from the workers on those cards.
                     let tier = tier_of_the_cards(dir, settings, term, &mut stages)?;
                     // Use counts for balancing when available. Workers check eligibility only
                     // after taking each leaf's lock, so a busy leaf can still be skipped.
@@ -1353,103 +1432,116 @@ pub fn prove_leaves(
                             (*n, cycles)
                         })
                         .collect();
-                    let shards = shard_leaves_lpt(weighted, workers);
-                    let threads_per_worker = threads / shards.len();
-                    let exe = std::env::current_exe()?;
-                    // Told to the workers: under a `prove` they work under its lock.
-                    let holds_out_alone = crate::exclusive::holds_out_alone();
-                    term.line(&format!(
-                        "proving {} leaf(s) in parallel across {} GPU(s)",
-                        pending.len(),
-                        shards.len()
-                    ));
-                    stages.begin(format!(
-                        "{} leaves across {} GPUs",
-                        pending.len(),
-                        shards.len()
-                    ));
-                    let worker_results: Vec<Result<()>> = std::thread::scope(|scope| {
-                        let handles: Vec<_> = shards
-                            .iter()
-                            .enumerate()
-                            .map(|(w, leaves)| {
-                                let card = cards[w].clone();
-                                let exe = exe.clone();
-                                let out_root = out_root.to_path_buf();
-                                let leaves = leaves.clone();
-                                scope.spawn(move || -> Result<()> {
-                                    use std::io::{BufRead, BufReader};
-                                    let mut cmd = card_worker(
-                                        &exe,
-                                        &out_root,
-                                        &card,
-                                        &leaves,
-                                        settings,
-                                        threads_per_worker,
-                                        holds_out_alone,
-                                    );
-                                    cmd.stdin(std::process::Stdio::null())
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::piped());
-                                    let mut child = cmd.spawn().with_context(|| {
-                                        format!("cannot spawn GPU worker on device `{card}`")
-                                    })?;
-                                    let mut said = WorkerSaid::default();
-                                    let mut read_failure = None;
-                                    if let Some(stderr) = child.stderr.take() {
-                                        let mut reader = BufReader::new(stderr);
-                                        let mut bytes = Vec::new();
-                                        loop {
-                                            bytes.clear();
-                                            match reader.read_until(b'\n', &mut bytes) {
-                                                Ok(0) => break,
-                                                Ok(_) => {
-                                                    let line = String::from_utf8_lossy(&bytes);
-                                                    let line = line.trim_end_matches(['\r', '\n']);
-                                                    said.line(line);
-                                                    term.line(&format!("[gpu {card}] {line}"));
-                                                }
-                                                Err(e) => {
-                                                    read_failure = Some(e);
-                                                    let _ = child.kill();
-                                                    break;
+                    let group_sizes: Vec<usize> = card_groups.iter().map(Vec::len).collect();
+                    let shards = shard_leaves_by_cards(weighted, &group_sizes);
+                    if shards.len() >= 2 {
+                        let active_cards: usize =
+                            shards.iter().map(|(g, _)| card_groups[*g].len()).sum();
+                        let exe = std::env::current_exe()?;
+                        // Told to the workers: under a `prove` they work under its lock.
+                        let holds_out_alone = crate::exclusive::holds_out_alone();
+                        term.line(&format!(
+                            "proving {} leaf(s) in parallel across {} GPU worker(s) ({} GPU(s) \
+                             total)",
+                            pending.len(),
+                            shards.len(),
+                            active_cards
+                        ));
+                        stages.begin(format!(
+                            "{} leaves across {} GPU workers ({} GPUs)",
+                            pending.len(),
+                            shards.len(),
+                            active_cards
+                        ));
+                        let worker_results: Vec<Result<()>> = std::thread::scope(|scope| {
+                            let handles: Vec<_> = shards
+                                .iter()
+                                .map(|(group_idx, leaves)| {
+                                    let group = &card_groups[*group_idx];
+                                    let card = group.join(",");
+                                    let threads_for_worker =
+                                        (threads * group.len() / active_cards.max(1)).max(1);
+                                    let exe = exe.clone();
+                                    let out_root = out_root.to_path_buf();
+                                    let leaves = leaves.clone();
+                                    scope.spawn(move || -> Result<()> {
+                                        use std::io::{BufRead, BufReader};
+                                        let mut cmd = card_worker(
+                                            &exe,
+                                            &out_root,
+                                            &card,
+                                            &leaves,
+                                            settings,
+                                            threads_for_worker,
+                                            holds_out_alone,
+                                        );
+                                        cmd.stdin(std::process::Stdio::null())
+                                            .stdout(std::process::Stdio::null())
+                                            .stderr(std::process::Stdio::piped());
+                                        let mut child = cmd.spawn().with_context(|| {
+                                            format!("cannot spawn GPU worker on device `{card}`")
+                                        })?;
+                                        let mut said = WorkerSaid::default();
+                                        let mut read_failure = None;
+                                        if let Some(stderr) = child.stderr.take() {
+                                            let mut reader = BufReader::new(stderr);
+                                            let mut bytes = Vec::new();
+                                            loop {
+                                                bytes.clear();
+                                                match reader.read_until(b'\n', &mut bytes) {
+                                                    Ok(0) => break,
+                                                    Ok(_) => {
+                                                        let line = String::from_utf8_lossy(&bytes);
+                                                        let line =
+                                                            line.trim_end_matches(['\r', '\n']);
+                                                        said.line(line);
+                                                        term.line(&format!("[gpu {card}] {line}"));
+                                                    }
+                                                    Err(e) => {
+                                                        read_failure = Some(e);
+                                                        let _ = child.kill();
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    let status = child.wait()?;
-                                    if let Some(e) = read_failure {
-                                        return Err(e).context("cannot read GPU worker output");
-                                    }
-                                    // A worker that did not find this process as its parent
-                                    // did none of its work: no verdict on a leaf.
-                                    crate::precheck::did_not_run(
-                                        status,
-                                        &format!("the `prove-leaf` on device `{card}`"),
-                                        &format!(
-                                            "It proved none of the leaves it was given ({leaves:?})"
-                                        ),
-                                    )?;
-                                    ensure!(
-                                        status.success(),
-                                        "GPU worker on device `{card}` (leaves {:?}) failed ({status}){}",
-                                        leaves,
-                                        said.why().map_or(String::new(), |why| format!(": {why}"))
-                                    );
-                                    Ok(())
+                                        let status = child.wait()?;
+                                        if let Some(e) = read_failure {
+                                            return Err(e).context("cannot read GPU worker output");
+                                        }
+                                        // A worker that did not find this process as its parent
+                                        // did none of its work: no verdict on a leaf.
+                                        crate::precheck::did_not_run(
+                                            status,
+                                            &format!("the `prove-leaf` on device `{card}`"),
+                                            &format!(
+                                                "It proved none of the leaves it was given \
+                                                 ({leaves:?})"
+                                            ),
+                                        )?;
+                                        ensure!(
+                                            status.success(),
+                                            "GPU worker on device `{card}` (leaves {:?}) failed \
+                                             ({status}){}",
+                                            leaves,
+                                            said.why()
+                                                .map_or(String::new(), |why| format!(": {why}"))
+                                        );
+                                        Ok(())
+                                    })
                                 })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("GPU leaf worker thread panicked"))
-                            .collect()
-                    });
-                    stages.end();
-                    for res in worker_results {
-                        res?;
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().expect("GPU leaf worker thread panicked"))
+                                .collect()
+                        });
+                        stages.end();
+                        for res in worker_results {
+                            res?;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
         }
@@ -2041,10 +2133,46 @@ mod tests {
         assert_eq!(parse_cuda_visible_devices("0, 2, 3"), vec!["0", "2", "3"]);
         assert_eq!(parse_cuda_visible_devices("0,2,-1,1"), vec!["0", "2"]);
 
+        let cards = |n: usize| -> Vec<String> { (0..n).map(|i| i.to_string()).collect() };
+        assert!(group_gpu_cards(&[], MAX_CARDS_PER_WORKER, 10).is_empty());
+        // 1..=4 cards stay in a single process (1 group).
+        for n in 1..=4 {
+            assert_eq!(
+                group_gpu_cards(&cards(n), MAX_CARDS_PER_WORKER, 10),
+                vec![cards(n)]
+            );
+        }
+        // 8 cards split into two contiguous 4-card groups (0..4 and 4..8).
+        assert_eq!(
+            group_gpu_cards(&cards(8), MAX_CARDS_PER_WORKER, 25),
+            vec![vec!["0", "1", "2", "3"], vec!["4", "5", "6", "7"],]
+        );
+        // Only 1 pending leaf on 8 cards: single group (no child workers spawned).
+        assert_eq!(
+            group_gpu_cards(&cards(8), MAX_CARDS_PER_WORKER, 1),
+            vec![cards(8)]
+        );
+        // Non-multiples of 4 split into balanced groups of <= 4 cards: 5 -> 3+2, 6 -> 3+3, 7 -> 4+3.
+        assert_eq!(
+            group_gpu_cards(&cards(5), MAX_CARDS_PER_WORKER, 10),
+            vec![vec!["0", "1", "2"], vec!["3", "4"]]
+        );
+        assert_eq!(
+            group_gpu_cards(&cards(6), MAX_CARDS_PER_WORKER, 10),
+            vec![vec!["0", "1", "2"], vec!["3", "4", "5"]]
+        );
+        assert_eq!(
+            group_gpu_cards(&cards(7), MAX_CARDS_PER_WORKER, 10),
+            vec![vec!["0", "1", "2", "3"], vec!["4", "5", "6"]]
+        );
+        // More cards than `max_workers * 4` (e.g. 12 cards, 2 pending leaves) never exceed 4 cards/worker.
+        assert_eq!(
+            group_gpu_cards(&cards(12), MAX_CARDS_PER_WORKER, 2),
+            vec![vec!["0", "1", "2", "3"], vec!["4", "5", "6", "7"],]
+        );
+
         let shards = shard_leaves_lpt(vec![(1, 100), (2, 80), (3, 70), (4, 60), (5, 50)], 2);
         assert_eq!(shards.len(), 2);
-        // LPT balances: bucket 0 gets 100 + 60 + 50 = 210? Wait: 100 -> b0(100), 80 -> b1(80),
-        // 70 -> b1(150), 60 -> b0(160), 50 -> b1(200) -> loads 160 vs 200.
         let mut flat: Vec<usize> = shards.iter().flatten().copied().collect();
         flat.sort_unstable();
         assert_eq!(flat, vec![1, 2, 3, 4, 5]);
@@ -2052,6 +2180,18 @@ mod tests {
             assert!(s.windows(2).all(|w| w[0] < w[1]));
         }
         assert_eq!(shard_leaves_lpt(vec![(1, 10), (2, 20)], 4).len(), 2);
+
+        // Weighted LPT across asymmetric card groups (e.g. 5 cards -> [3, 2]) gives 3 of 5 equal
+        // leaves to the 3-card group and 2 of 5 to the 2-card group.
+        let unequal = shard_leaves_by_cards(
+            vec![(1, 100), (2, 100), (3, 100), (4, 100), (5, 100)],
+            &[3, 2],
+        );
+        assert_eq!(unequal.len(), 2);
+        assert_eq!(unequal[0].0, 0);
+        assert_eq!(unequal[0].1.len(), 3);
+        assert_eq!(unequal[1].0, 1);
+        assert_eq!(unequal[1].1.len(), 2);
     }
 
     /// What the child that learns the cards' tier is started with: the settings of the leaf
@@ -2250,7 +2390,7 @@ mod tests {
             let worker = card_worker(
                 Path::new("pico-lean"),
                 Path::new("out"),
-                "GPU-1",
+                "0,1,2,3",
                 &[2, 5],
                 &settings,
                 4,
@@ -2294,7 +2434,7 @@ mod tests {
             let mut set = vec![
                 (
                     "CUDA_VISIBLE_DEVICES".to_string(),
-                    Some("GPU-1".to_string()),
+                    Some("0,1,2,3".to_string()),
                 ),
                 (LEAF_WORKER_ENV.to_string(), one.clone()),
                 (

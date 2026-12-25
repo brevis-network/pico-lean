@@ -184,9 +184,11 @@ was taken for, and it is kept in each leaf's directory with all four. Emulating 
 the count is slower than emulating it alone; it needs no GPU, and a host emulates as many
 leaves at once as it has 16 GiB of memory for, eight at most (fewer with a smaller
 `--threads`). `prove-leaf --execute-only` counts stored leaves in batches, with up to four
-shaping threads per leaf and the same memory cap and eight-leaf limit. On a CUDA build,
-`prove` and `prove-leaf` can prove multiple pending leaves on separate visible GPUs. The workers
-share the parent's thread budget.
+shaping threads per leaf and the same memory cap and eight-leaf limit. On a CUDA build, up to
+four visible GPUs prove each leaf together in one process; with more than four visible GPUs and
+two or more pending leaves, `prove` and `prove-leaf` partition the cards into balanced groups of
+up to four GPUs (for example, two 4-GPU `prove-leaf` workers on an 8-GPU host) and balance
+pending leaves across them while sharing the parent's thread budget.
 
 **What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
 what its checks look up, and the declarations of the names the checker treats specially. That is
