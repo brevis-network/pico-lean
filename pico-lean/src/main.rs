@@ -124,6 +124,10 @@ enum Cmd {
         /// Budget of guest heap per part, in MiB [default: 85% of the guest's heap].
         #[arg(long, value_name = "MIB")]
         split_heap_mib: Option<std::num::NonZeroU64>,
+        /// Do not overlap GPU leaf proving with CPU leaf row counting during a split proof:
+        /// finish counting every leaf first, then prove the leaves.
+        #[arg(long)]
+        no_overlap: bool,
         /// Testing (`test-faults` builds only): corrupt the guest input, `<kind>:<arg>`.
         #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
         faults: Vec<String>,
@@ -310,6 +314,17 @@ enum Cmd {
         #[arg(long)]
         workers: Option<std::num::NonZeroUsize>,
     },
+    /// Persistent GPU worker of a card group during `prove --split`: builds one `LeafProver` on
+    /// its `CUDA_VISIBLE_DEVICES`, proves ready leaf directories read from stdin into temporary
+    /// `.part` files, and ends on EOF so its card memory is returned before the aggregator runs.
+    #[command(name = "__prove-leaf-stream", hide = true)]
+    ProveLeafStream {
+        out: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        worker_index: usize,
+        #[command(flatten)]
+        how: HowToProve,
+    },
     /// The memory tier of the cards, learned as a process that proves leaves learns it, for a
     /// process that keeps off the cards itself. Prints the tier in GB.
     #[command(name = "__card-tier", hide = true)]
@@ -475,10 +490,12 @@ fn main() -> ExitCode {
 /// Runs a command and maps the outcome to the process exit code: `verify` has its own codes
 /// (see [`verify::Failure`]), every other failure is 1.
 fn run(cmd: Cmd) -> ExitCode {
-    // A `prove-leaf` that another `pico-lean` started as the worker of one card is its child:
-    // like every child it ends with its parent, first thing, before it takes a lock or starts
-    // a thread. Whether that parent is there to take at its word, and what it said.
-    let worker = matches!(cmd, Cmd::ProveLeaf { .. }) && splitprove::is_card_worker();
+    // A `prove-leaf` (or `__prove-leaf-stream`) that another `pico-lean` started as the worker of
+    // one card group is its child: like every child it ends with its parent, first thing, before
+    // it takes a lock or starts a thread. Whether that parent is there to take at its word, and
+    // what it said.
+    let worker = matches!(cmd, Cmd::ProveLeaf { .. } | Cmd::ProveLeafStream { .. })
+        && splitprove::is_card_worker();
     let under_its_holder = worker && {
         let parent_is_there = precheck::end_with_parent();
         exclusive::told_that_the_parent_holds_out() && parent_is_there
@@ -488,7 +505,12 @@ fn run(cmd: Cmd) -> ExitCode {
         Cmd::Prove { out, .. } => exclusive::for_command(out, false, true),
         Cmd::Aggregate { out, .. } => exclusive::for_command(out, false, false),
         // The worker of a card works under the lock of the `prove` that started it.
-        Cmd::ProveLeaf { out, .. } if worker => exclusive::for_worker(out, under_its_holder),
+        Cmd::ProveLeaf { out, .. } | Cmd::ProveLeafStream { out, .. } if worker => {
+            exclusive::for_worker(out, under_its_holder)
+        }
+        Cmd::ProveLeafStream { .. } => Err(anyhow::anyhow!(
+            "`__prove-leaf-stream` is an internal card worker command"
+        )),
         Cmd::ProveLeaf { out, .. } => exclusive::for_command(out, true, false),
         _ => Ok(None),
     };
@@ -557,6 +579,7 @@ fn run(cmd: Cmd) -> ExitCode {
             split,
             split_cycles,
             split_heap_mib,
+            no_overlap,
             faults,
             concurrency,
             threads,
@@ -586,6 +609,7 @@ fn run(cmd: Cmd) -> ExitCode {
                 split,
                 split_cycles,
                 split_heap_mib,
+                no_overlap,
                 faults,
             })
         }),
@@ -596,6 +620,11 @@ fn run(cmd: Cmd) -> ExitCode {
             uncounted,
             how,
         } => prove::prove_leaves_cmd(how.stored(out), &leaves, execute_only, uncounted),
+        Cmd::ProveLeafStream {
+            out,
+            worker_index,
+            how,
+        } => prove::prove_leaf_stream_cmd(how.stored(out), worker_index),
         Cmd::Aggregate { out, how, wrap } => wrap
             .options(false)
             .and_then(|wrap| prove::aggregate_cmd(how.stored(out), wrap)),
@@ -755,7 +784,7 @@ fn workers_of(cmd: &Cmd) -> Option<Option<std::num::NonZeroUsize>> {
     match cmd {
         // The prover, with as many workers as `--threads` says.
         Cmd::Prove { threads, .. } => Some(*threads),
-        Cmd::ProveLeaf { how, .. } => Some(how.threads),
+        Cmd::ProveLeaf { how, .. } | Cmd::ProveLeafStream { how, .. } => Some(how.threads),
         Cmd::Aggregate { how, .. } => Some(how.threads),
         // Pico's verifier, and key generation for a program id.
         Cmd::Verify { .. } | Cmd::Vkey { .. } => Some(None),

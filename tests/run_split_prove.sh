@@ -205,6 +205,49 @@ ok=0
   cmp -s "$B/public/committed.bin" "$A/public/committed.bin" && ok=1
 record SV5 $ok "prove-leaf rc=$r1 (leaf 1 found, leaf 2 proved), aggregate rc=$r2, verify rc=$RC"
 
+# SV6: streaming resilience with real leaf proofs: when a streaming worker proves its first leaf
+# (`.part`) and then fails on its second leaf, `split::run` still finishes `plan.json`, the first
+# leaf's `.part` is verified and atomically promoted to `root.v3`, any `.part` remnant is cleaned,
+# a fresh `prove` refuses over the kept leaf proof naming `prove-leaf`, and `prove-leaf` +
+# `aggregate` resume without re-proving the kept leaf.
+say "SV6: streaming partial failure keeps proved leaf and resumes via prove-leaf"
+S6=$W/s6/out
+rm -rf "$W/s6"; mkdir -p "$W/s6"
+(cd "$Q" && PICO_LEAN_TEST_STREAM=fail-second-leaf \
+  "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+  --out "$S6" "${SPLIT[@]}" "${PROVE[@]}") >"$S6.stdout" 2>"$S6.stderr"; r_fail=$?
+s6_roots=$(find "$S6/private/split" -name 'root.v3' 2>/dev/null | wc -l | tr -d ' ')
+s6_parts=$(find "$S6/private/split" -name 'root.v3.part' 2>/dev/null | wc -l | tr -d ' ')
+prove_quick "$S6" "${SPLIT[@]}" "${PROVE[@]}"; r_refuse=$RC
+"$PL" prove-leaf "$S6" "${PROVE[@]}" >"$W/sv6.leaf.out" 2>"$W/sv6.leaf.err"; r_resume=$?
+"$PL" aggregate "$S6" "${PROVE[@]}" >"$W/sv6.agg.out" 2>"$W/sv6.agg.err"; r_agg=$?
+verify_quick "$S6/public" --vkey "$AGG"
+ok=0
+if [[ $r_fail == 1 && -f $S6/private/split/plan.json && $s6_roots == 1 && $s6_parts == 0 &&
+      $r_refuse == 1 && $r_resume == 0 && $r_agg == 0 && $RC == 0 ]] &&
+   grep -q 'holds the proof of 1 leaf(s)' "$S6.stderr" &&
+   [[ $(grep -c 'not proved again' "$W/sv6.leaf.err") == 1 ]]; then
+  ok=1
+fi
+record SV6 $ok "partial fail rc=$r_fail (kept=$s6_roots, parts=$s6_parts), refuse prove rc=$r_refuse, resume rc=$r_resume/$r_agg, verify rc=$RC"
+
+# SV7: post-EOF worker crash after all leaves are proved does not fail `prove`, and `--no-overlap`
+# also proves and verifies end-to-end.
+say "SV7: post-EOF worker crash recovery and --no-overlap"
+S7=$W/s7/out
+rm -rf "$W/s7"; mkdir -p "$W/s7"
+(cd "$Q" && PICO_LEAN_TEST_STREAM=crash-on-eof \
+  "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+  --out "$S7" "${SPLIT[@]}" "${PROVE[@]}") >"$S7.stdout" 2>"$S7.stderr"; r_eof=$?
+verify_quick "$S7/public" --vkey "$AGG"; v_eof=$RC
+S8=$W/s8/out
+prove_quick "$S8" "${SPLIT[@]}" --no-overlap "${PROVE[@]}"; r_noov=$RC
+verify_quick "$S8/public" --vkey "$AGG"; v_noov=$RC
+ok=0
+[[ $r_eof == 0 && $v_eof == 0 && $r_noov == 0 && $v_noov == 0 ]] &&
+  ! grep -q 'warming .* GPU leaf worker' "$S8.stderr" && ok=1
+record SV7 $ok "crash-on-eof rc=$r_eof (verify=$v_eof), --no-overlap rc=$r_noov (verify=$v_noov)"
+
 # SU: the unit tests that need real leaf proofs, on run A's: every refusal of the comparison of
 # the aggregator's claims with the leaf proofs, one at a time. Nothing is proved. This builds
 # the test binary of this checkout, which has to be the source $PL was built from: other guests

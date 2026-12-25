@@ -83,6 +83,21 @@ pub mod faults {
         Ok(Some(units))
     }
 
+    /// `leaf-row-limit:<units>`: check and count split leaves against this per-leaf global-row
+    /// limit instead of `rows::LIMIT`.
+    pub fn leaf_row_limit(faults: &[String]) -> Result<Option<u64>> {
+        let Some(units) = faults
+            .iter()
+            .find_map(|f| f.strip_prefix("leaf-row-limit:"))
+        else {
+            return Ok(None);
+        };
+        let units = units
+            .parse()
+            .with_context(|| format!("leaf-row-limit: `{units}`"))?;
+        Ok(Some(units))
+    }
+
     /// `one-run-band:<low>:<high>`: take this band, in units, for the estimate of the global
     /// rows of one run, so that a small proof stands where the estimate cannot tell and its
     /// run is counted.
@@ -260,7 +275,7 @@ pub mod faults {
             "forge-env" | "force-private" | "force-public" | "raw-export" | "no-expect" => {}
             // applied to the split of the proof into leaves
             "split-at" | "leaf-witness-flip" | "split-whole-reach" | "one-run-rows"
-            | "one-run-band" => {}
+            | "one-run-band" | "leaf-row-limit" => {}
             // applied to the proofs of a split
             "leaf-root" | "leaf-roots-swap" | "leaf-root-drop" | "split-unchecked" => {}
             "env-root" => req.public_env_root = crate::public::decode32(arg)?,

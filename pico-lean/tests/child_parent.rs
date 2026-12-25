@@ -159,6 +159,66 @@ fn only_the_worker_of_the_prove_that_holds_the_directory_works_under_its_lock() 
     );
 }
 
+#[test]
+fn streaming_leaf_worker_obeys_parent_and_holder_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(out.join("private")).unwrap();
+    let lock = std::fs::File::create(out.join("private").join("run.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let this = std::process::id();
+    let other = std::os::unix::process::parent_id();
+    let run_stream = |worker: bool, parent: Option<u32>, told: bool| -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pico-lean"));
+        child.arg("__prove-leaf-stream").arg(&out);
+        child
+            .env_remove(PARENT_VAR)
+            .env_remove(LEAF_WORKER_VAR)
+            .env_remove(HELD_FOR_WORKERS_VAR);
+        if worker {
+            child.env(LEAF_WORKER_VAR, "1");
+        }
+        if let Some(id) = parent {
+            child.env(PARENT_VAR, id.to_string());
+        }
+        if told {
+            child.env(HELD_FOR_WORKERS_VAR, "1");
+        }
+        child.output().unwrap()
+    };
+    let refused_by_the_lock = |out: &Output| {
+        out.status.code() == Some(1)
+            && String::from_utf8_lossy(&out.stderr)
+                .starts_with("error: another pico-lean is working on this output directory")
+    };
+
+    // Orphaned worker exits immediately with EXIT_PARENT_GONE and says nothing.
+    let orphan = run_stream(true, Some(other), true);
+    assert_eq!(orphan.status.code(), Some(EXIT_PARENT_GONE), "{orphan:?}");
+    assert!(
+        orphan.stdout.is_empty() && orphan.stderr.is_empty(),
+        "{orphan:?}"
+    );
+    // Worker started by the lock holder and told so gets past the exclusive lock and fails on the
+    // missing split directory.
+    let holder_worker = run_stream(true, Some(this), true);
+    assert!(
+        went_on(&holder_worker) && !refused_by_the_lock(&holder_worker),
+        "{holder_worker:?}"
+    );
+    // Untold worker is refused by the exclusive lock.
+    let untold = run_stream(true, Some(this), false);
+    assert!(refused_by_the_lock(&untold), "{untold:?}");
+    // Invoking `__prove-leaf-stream` directly without `PICO_LEAN_LEAF_WORKER=1` is refused.
+    let by_hand = run_stream(false, None, false);
+    assert_eq!(by_hand.status.code(), Some(1), "{by_hand:?}");
+    assert!(
+        String::from_utf8_lossy(&by_hand.stderr)
+            .contains("`__prove-leaf-stream` is an internal card worker command"),
+        "{by_hand:?}"
+    );
+}
+
 /// `__card-tier`, the child that learns the memory tier of the cards for a process that keeps
 /// off them itself. A build without cards has none to ask: the child prints the tier Pico is
 /// told by `PICO_GPU_MEM`, or its default, on a line that its mark begins. Like every child it ends when the process that
