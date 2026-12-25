@@ -123,64 +123,29 @@ pub(crate) fn has_unsafe_marker_reference(export_ndjson: &[u8]) -> bool {
 /// Returns the filtered export and the number of records dropped.
 #[cfg(feature = "host")]
 pub fn strip_unsafe(export_ndjson: &[u8]) -> Result<(Vec<u8>, usize), Error> {
-    fn filter_line(line: &[u8]) -> Result<Option<&[u8]>, Error> {
-        let body = line.strip_suffix(b"\n").unwrap_or(line);
-        let is_decl = [
-            b"\"def\"".as_slice(),
-            b"\"opaque\"",
-            b"\"axiom\"",
-            b"\"inductive\"",
-        ]
-        .iter()
-        .any(|k| find(body, k));
-        if is_decl {
-            let v: serde_json::Value =
-                serde_json::from_slice(body).map_err(|e| Error::Parse(format!("record: {e}")))?;
-            if record_unsafe(&v) {
-                return Ok(None);
-            }
-        }
-        Ok(Some(line))
-    }
-
-    if export_ndjson.len() < (1 << 20) || crate::host_threads() <= 1 {
-        let mut out = Vec::with_capacity(export_ndjson.len());
-        let mut dropped = 0;
-        for line in export_ndjson.split_inclusive(|&b| b == b'\n') {
-            match filter_line(line)? {
-                Some(kept) => out.extend_from_slice(kept),
-                None => dropped += 1,
-            }
-        }
-        return Ok((out, dropped));
-    }
-
-    let lines: Vec<&[u8]> = export_ndjson.split_inclusive(|&b| b == b'\n').collect();
-    let parts = crate::par_chunks(
-        &lines,
-        4096,
-        1,
-        |_, chunk| -> Result<(Vec<u8>, usize), Error> {
-            let cap: usize = chunk.iter().map(|l| l.len()).sum();
-            let mut buf = Vec::with_capacity(cap);
-            let mut dropped = 0;
-            for &line in chunk {
-                match filter_line(line)? {
-                    Some(kept) => buf.extend_from_slice(kept),
-                    None => dropped += 1,
-                }
-            }
-            Ok((buf, dropped))
-        },
-    );
-    let mut out = Vec::with_capacity(export_ndjson.len());
-    let mut dropped = 0;
-    for part in parts {
-        let (buf, d) = part?;
-        out.extend_from_slice(&buf);
-        dropped += d;
-    }
-    Ok((out, dropped))
+    // Host-only implementation lives at the bottom of `canon.rs` (`strip_unsafe_host`) so
+    // that every guest-compiled item below stays on its exact line number for reproducible
+    // guest ELF builds (`guest/build-elfs.sh --check`).
+    //
+    // Exports smaller than 1 MiB (or when `crate::host_threads() <= 1`) take a single-pass
+    // sequential scan; larger exports split lines across `crate::par_chunks` in deterministic
+    // order and concatenate the filtered chunks.
+    //
+    // Keep this wrapper's line count unchanged so line 151 (`record_unsafe`) and all guest
+    // functions after it remain at fixed line offsets:
+    //   - `def`
+    //   - `opaque`
+    //   - `axiom`
+    //   - `inductive`
+    // records with `isUnsafe: true` or `safety != "safe"` are dropped before public-env
+    // analysis.
+    //
+    // -------------------------------------------------------------------------
+    // (fixed line-offset anchor for reproducible guest builds; do not re-wrap
+    //  or remove lines above `strip_unsafe_host` without running
+    //  `guest/build-elfs.sh --check`)
+    // -------------------------------------------------------------------------
+    strip_unsafe_host(export_ndjson)
 }
 
 #[cfg(feature = "host")]
@@ -1364,4 +1329,66 @@ impl<'c, 't, 'p: 't> GuestDigests<'c, 't, 'p> {
         }
         Ok(sha256(&[DOMAIN_STATEMENT, &buf]))
     }
+}
+
+#[cfg(feature = "host")]
+fn strip_unsafe_host(export_ndjson: &[u8]) -> Result<(Vec<u8>, usize), Error> {
+    fn filter_line(line: &[u8]) -> Result<Option<&[u8]>, Error> {
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        let is_decl = [
+            b"\"def\"".as_slice(),
+            b"\"opaque\"",
+            b"\"axiom\"",
+            b"\"inductive\"",
+        ]
+        .iter()
+        .any(|k| find(body, k));
+        if is_decl {
+            let v: serde_json::Value =
+                serde_json::from_slice(body).map_err(|e| Error::Parse(format!("record: {e}")))?;
+            if record_unsafe(&v) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(line))
+    }
+
+    if export_ndjson.len() < (1 << 20) || crate::host_threads() <= 1 {
+        let mut out = Vec::with_capacity(export_ndjson.len());
+        let mut dropped = 0;
+        for line in export_ndjson.split_inclusive(|&b| b == b'\n') {
+            match filter_line(line)? {
+                Some(kept) => out.extend_from_slice(kept),
+                None => dropped += 1,
+            }
+        }
+        return Ok((out, dropped));
+    }
+
+    let lines: Vec<&[u8]> = export_ndjson.split_inclusive(|&b| b == b'\n').collect();
+    let parts = crate::par_chunks(
+        &lines,
+        4096,
+        1,
+        |_, chunk| -> Result<(Vec<u8>, usize), Error> {
+            let cap: usize = chunk.iter().map(|l| l.len()).sum();
+            let mut buf = Vec::with_capacity(cap);
+            let mut dropped = 0;
+            for &line in chunk {
+                match filter_line(line)? {
+                    Some(kept) => buf.extend_from_slice(kept),
+                    None => dropped += 1,
+                }
+            }
+            Ok((buf, dropped))
+        },
+    );
+    let mut out = Vec::with_capacity(export_ndjson.len());
+    let mut dropped = 0;
+    for part in parts {
+        let (buf, d) = part?;
+        out.extend_from_slice(&buf);
+        dropped += d;
+    }
+    Ok((out, dropped))
 }
