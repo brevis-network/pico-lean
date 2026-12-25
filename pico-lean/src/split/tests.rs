@@ -1957,7 +1957,7 @@ fn a_leaf_is_not_proved_without_its_own_count_within_the_limit() {
     let refusal = |uncounted: bool| {
         let settings = splitprove::Settings {
             chunk_log2: 23,
-            concurrency: one,
+            concurrency: Some(one),
             emulation_workers: Some(one),
             uncounted,
             unchecked: Default::default(),
@@ -1983,7 +1983,7 @@ fn a_leaf_is_not_proved_without_its_own_count_within_the_limit() {
     // A leaf that does not exist.
     let settings = splitprove::Settings {
         chunk_log2: 23,
-        concurrency: one,
+        concurrency: Some(one),
         emulation_workers: None,
         uncounted: false,
         unchecked: Default::default(),

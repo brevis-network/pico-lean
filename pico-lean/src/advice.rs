@@ -150,7 +150,10 @@ impl Kind {
                  lemmas; or name its module with --public-module if it may be public"
             }
             Kind::GuestOrProver => "read the log named above for the reason",
-            Kind::CardMemory => "prove with `--concurrency 1`, or on a card with more free memory",
+            Kind::CardMemory => {
+                "prove on a card with more free memory, or with `--concurrency 1` where a higher \
+                 one was set"
+            }
             Kind::Toolchain
             | Kind::UnfoldsPrivateTheorem
             | Kind::OneRunOnly

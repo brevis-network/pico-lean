@@ -128,7 +128,8 @@ enum Cmd {
         #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
         faults: Vec<String>,
         /// Chunk proofs in flight at once; lower means less peak memory
-        /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM; see the README].
+        /// [default: PROVE_CONCURRENCY, else Pico's own with --gpu, else the most, up to 4, that
+        /// fit in RAM; see the README].
         #[arg(long, value_name = "N")]
         concurrency: Option<std::num::NonZeroUsize>,
         /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
@@ -312,7 +313,9 @@ enum Cmd {
     #[command(name = "__card-tier", hide = true)]
     CardTier {
         chunk_log2: u8,
-        concurrency: std::num::NonZeroUsize,
+        #[arg(long)]
+        concurrency: Option<std::num::NonZeroUsize>,
+        #[arg(long)]
         emulation_workers: Option<std::num::NonZeroUsize>,
     },
     /// The single-run guest in the emulator, for its exact count of global rows. The salt is
@@ -344,7 +347,8 @@ struct HowToProve {
     #[arg(long)]
     gpu: bool,
     /// Chunk proofs in flight at once; lower means less peak memory
-    /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM].
+    /// [default: PROVE_CONCURRENCY, else Pico's own with --gpu, else the most, up to 4, that
+    /// fit in RAM].
     #[arg(long, value_name = "N")]
     concurrency: Option<std::num::NonZeroUsize>,
     /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
@@ -428,7 +432,8 @@ struct HowToAggregate {
     #[arg(long)]
     gpu: bool,
     /// Recursion proofs in flight at once; lower means less peak memory
-    /// [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM].
+    /// [default: PROVE_CONCURRENCY, else Pico's own with --gpu, else the most, up to 4, that
+    /// fit in RAM].
     #[arg(long, value_name = "N")]
     concurrency: Option<std::num::NonZeroUsize>,
     /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
@@ -1407,8 +1412,10 @@ mod tests {
         );
         // The children that run a guest in the emulator, and not those of the native checks.
         assert_eq!(workers(&["__leaf-emulate", "leaf", "23", "4"]), Some(None));
-        assert_eq!(workers(&["__card-tier", "23", "4"]), Some(None));
-        assert_eq!(workers(&["__card-tier", "22", "1", "2"]), Some(None));
+        assert_eq!(workers(&["__card-tier", "23"]), Some(None));
+        let told = ["--concurrency", "1", "--emulation-workers", "2"];
+        let tier = [&["__card-tier", "22"][..], &told].concat();
+        assert_eq!(workers(&tier), Some(None));
         let run = ["__run-emulate", "r", "e", "w", "23", "4", "nanoda", "9"];
         assert_eq!(workers(&run), Some(None));
         assert_eq!(workers(&["__leaf-precheck", "leaf", "0"]), None);

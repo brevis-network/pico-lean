@@ -168,7 +168,7 @@ fn only_the_worker_of_the_prove_that_holds_the_directory_works_under_its_lock() 
 fn the_child_that_learns_the_tier_of_the_cards_prints_it() {
     let tier = |parent: u32, mem: Option<&str>| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pico-lean"));
-        child.args(["__card-tier", "22", "1"]);
+        child.args(["__card-tier", "22"]);
         child.env(PARENT_VAR, parent.to_string());
         child.env_remove("PICO_GPU_MEM");
         if let Some(mem) = mem {
