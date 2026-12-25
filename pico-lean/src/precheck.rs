@@ -19,7 +19,7 @@ use crate::{
     advice::Kind,
     checker::Checker,
     heapsim,
-    stmt::{self, CheckEvent, PublicStatement},
+    stmt::{self, pubenv::lookup::Lookups, CheckEvent, PublicStatement},
 };
 
 /// What the precheck child measured, from which the guest's cost is estimated.
@@ -34,6 +34,8 @@ pub struct Estimate {
     /// export, and checking the witness.
     pub load_bytes: u64,
     pub load_requests: u64,
+    /// Host-recorded `TypeChecker::eval` steps once type checking started (`0` when unrecorded).
+    pub eval_steps: u64,
 }
 
 impl Estimate {
@@ -48,6 +50,7 @@ impl Estimate {
                 "requests" => e.requests = v,
                 "load_bytes" => e.load_bytes = v,
                 "load_requests" => e.load_requests = v,
+                "eval_steps" => e.eval_steps = v,
                 _ => {}
             }
         }
@@ -64,20 +67,38 @@ impl Estimate {
 
     /// The line a check child prints for [`Estimate::parse`].
     pub(crate) fn line(&self) -> String {
-        format!(
-            "heap_peak={} bytes={} requests={} load_bytes={} load_requests={}",
-            self.heap_peak, self.bytes, self.requests, self.load_bytes, self.load_requests
-        )
+        if self.eval_steps == 0 {
+            format!(
+                "heap_peak={} bytes={} requests={} load_bytes={} load_requests={}",
+                self.heap_peak, self.bytes, self.requests, self.load_bytes, self.load_requests
+            )
+        } else {
+            format!(
+                "heap_peak={} bytes={} requests={} load_bytes={} load_requests={} eval_steps={}",
+                self.heap_peak,
+                self.bytes,
+                self.requests,
+                self.load_bytes,
+                self.load_requests,
+                self.eval_steps
+            )
+        }
     }
 
-    /// What the model counted: `stats` for the whole check, `ready` when type checking started.
-    pub(crate) fn of(stats: heapsim::Stats, ready: heapsim::Mark) -> Self {
+    /// What the model counted: `stats` for the whole check, `ready` when type checking started,
+    /// and `eval_steps` during type checking.
+    pub(crate) fn of_with_steps(
+        stats: heapsim::Stats,
+        ready: heapsim::Mark,
+        eval_steps: u64,
+    ) -> Self {
         Estimate {
             heap_peak: stats.heap_peak,
             bytes: stats.bytes,
             requests: stats.requests,
             load_bytes: ready.bytes,
             load_requests: ready.requests,
+            eval_steps,
         }
     }
 }
@@ -500,6 +521,8 @@ pub fn check_in_process(
         }
     }
     let progress = progress.map(Progress::create).transpose()?;
+    let mut step_recorder = Lookups::new(0);
+    let mut eval_steps = 0u64;
     // The same heap is the line for one declaration alone: a check that moves the model's
     // pointer by more than it ends the child with its own exit code (`heapsim`). Only where
     // the checks are told to an observer, below.
@@ -513,29 +536,36 @@ pub fn check_in_process(
         // The single run as `prove` prechecks it: the guest's check in steps, told to an
         // observer that only reads the model's counters and notes which declaration is in
         // check, so that a refusal can name it.
-        Checker::Nanoda => {
-            stmt::check_export_binary_observed(&request, &export, &witness, &mut |event| {
-                if event == CheckEvent::Ready {
-                    ready = heapsim::mark();
-                }
-                if let Some(progress) = &progress {
-                    progress.follow(event);
-                }
-                // After the note of which declaration is in check, so that a stop names it.
-                match event {
-                    CheckEvent::Before(_) => heapsim::enter_check(),
-                    CheckEvent::After(_) => heapsim::leave_check(),
-                    CheckEvent::Loaded | CheckEvent::Ready => {}
-                }
-            })?
-        }
+        Checker::Nanoda => step_recorder.record(|| {
+            let res =
+                stmt::check_export_binary_observed(&request, &export, &witness, &mut |event| {
+                    if event == CheckEvent::Ready {
+                        ready = heapsim::mark();
+                        Lookups::take_with_steps(|_, _| {});
+                    }
+                    if let Some(progress) = &progress {
+                        progress.follow(event);
+                    }
+                    // After the note of which declaration is in check, so that a stop names it.
+                    match event {
+                        CheckEvent::Before(_) => heapsim::enter_check(),
+                        CheckEvent::After(_) => heapsim::leave_check(),
+                        CheckEvent::Loaded | CheckEvent::Ready => {}
+                    }
+                });
+            Lookups::take_with_steps(|_, steps| eval_steps = steps);
+            res
+        })?,
         Checker::Both => checker.check(&request, &export, &witness)?,
     };
     eprintln!("precheck passed");
     // Stop the model before the output below allocates.
     let stats = heapsim::stop();
     println!("{}", hex::encode(statement.encode()));
-    println!("{}", Estimate::of(stats, ready).line());
+    println!(
+        "{}",
+        Estimate::of_with_steps(stats, ready, eval_steps).line()
+    );
     Ok(())
 }
 

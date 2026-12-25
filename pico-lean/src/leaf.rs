@@ -749,12 +749,19 @@ pub fn check_in_process(dir: &Path, heap_limit: u64) -> Result<()> {
         stmt::decode_leaf_witness(&raw)?
     };
     // The counters when type checking starts: what loading the leaf's export took.
+    let mut step_recorder = stmt::pubenv::lookup::Lookups::new(0);
+    let mut eval_steps = 0u64;
     let mut ready = heapsim::Mark::default();
-    let checked = stmt::check_leaf_observed(&request, &export, &witness, &salt, &mut |event| {
-        if event == CheckEvent::Ready {
-            ready = heapsim::mark();
-        }
-        progress.follow(event);
+    let checked = step_recorder.record(|| {
+        let res = stmt::check_leaf_observed(&request, &export, &witness, &salt, &mut |event| {
+            if event == CheckEvent::Ready {
+                ready = heapsim::mark();
+                stmt::pubenv::lookup::Lookups::take_with_steps(|_, _| {});
+            }
+            progress.follow(event);
+        });
+        stmt::pubenv::lookup::Lookups::take_with_steps(|_, steps| eval_steps = steps);
+        res
     })?;
     eprintln!("leaf precheck passed");
     // Stop the model before the output below allocates.
@@ -762,7 +769,10 @@ pub fn check_in_process(dir: &Path, heap_limit: u64) -> Result<()> {
     let (record, lists) = write_checked(&request, &checked);
     std::fs::write(dir.join(RECORD), record)?;
     std::fs::write(dir.join(LISTS), lists)?;
-    println!("{}", precheck::Estimate::of(stats, ready).line());
+    println!(
+        "{}",
+        precheck::Estimate::of_with_steps(stats, ready, eval_steps).line()
+    );
     Ok(())
 }
 

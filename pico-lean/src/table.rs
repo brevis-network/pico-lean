@@ -521,6 +521,7 @@ impl PreBuilt {
             let unit = &mut self.units[own as usize];
             unit.check_bytes += row.bytes;
             unit.check_requests += row.requests;
+            unit.check_steps += row.eval_steps;
             unit.check_live = unit
                 .check_live
                 .max(row.live_peak.saturating_sub(row.live_before));
@@ -547,9 +548,17 @@ impl PreBuilt {
             by_lookups: by_lookups && !profile.lookups.is_empty(),
             target: self.target,
         };
+        let has_unstepped_checks = !profile.rows.is_empty()
+            && profile.rows.iter().all(|r| r.eval_steps == 0)
+            && profile.rows.iter().any(|r| r.bytes > 0);
+        let model = if has_unstepped_checks {
+            CostModel::without_eval_steps()
+        } else {
+            CostModel::default()
+        };
         Ok(Built {
             table,
-            model: CostModel::default(),
+            model,
             position_of: self.position_of,
             keys: self.keys,
         })

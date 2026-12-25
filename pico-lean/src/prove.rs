@@ -811,7 +811,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                     }
                 };
                 if matches!(outcome, precheck::Outcome::Passed(est) if {
-                    let b = band_of(&est, export_bytes, chunk_log2);
+                    let b = band_of(a.checker, &est, export_bytes, chunk_log2);
                     #[cfg(feature = "test-faults")]
                     let b = crate::witness::faults::one_run_band(&a.faults)
                         .ok()
@@ -893,6 +893,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             },
             precheck::Outcome::Passed(estimate) => {
                 report_estimate(
+                    a.checker,
                     &estimate,
                     export_bytes,
                     heap,
@@ -900,7 +901,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                     !a.execute_only,
                     wrap.as_ref().map(wrap::Plan::system),
                 );
-                let band = band_of(&estimate, export_bytes, chunk_log2);
+                let band = band_of(a.checker, &estimate, export_bytes, chunk_log2);
                 #[cfg(feature = "test-faults")]
                 let band = crate::witness::faults::one_run_band(&a.faults)?.unwrap_or(band);
                 // Counted for the chunk size and the memory tier the run would be proved with.
@@ -1883,6 +1884,7 @@ fn start_on_public(out: &Layout) -> Result<()> {
 
 /// Print what the precheck predicts the guest will cost, before the long run.
 fn report_estimate(
+    checker: Checker,
     e: &precheck::Estimate,
     export_bytes: u64,
     heap: u64,
@@ -1890,7 +1892,7 @@ fn report_estimate(
     proving: bool,
     wrap: Option<wrap::System>,
 ) {
-    let cycles = predicted_cycles(e, export_bytes);
+    let cycles = predicted_cycles_for(checker, e, export_bytes);
     let chunks = cycles.div_ceil(cycles_per_chunk(chunk_log2)).max(1);
     eprintln!(
         "estimate: guest heap {} of {} MiB; about {} cycles, {chunks} chunk(s)",
@@ -2154,12 +2156,18 @@ impl OneRunRows {
 }
 
 /// The band of the estimate of the global rows of one run, from the native check of the guest that
-/// would run. For the guest of `--checker both` that check makes the requests of both checkers,
-/// so its band is made as the default guest's is, and its runs stay under the same high end
-/// (`rows::NANODA_GUEST`). The low end decides nothing for it: it has no way to several parts.
-fn band_of(estimate: &precheck::Estimate, export_bytes: u64, chunk_log2: u8) -> rows::Estimate {
+/// would run. For the guest of `--checker both` that check makes the requests of both checkers
+/// without recording `eval_steps`, so its cycle estimate uses [`cutter::CostModel::without_eval_steps`]
+/// and its runs stay under the same high end (`rows::NANODA_GUEST`). The low end decides nothing
+/// for it: it has no way to several parts.
+fn band_of(
+    checker: Checker,
+    estimate: &precheck::Estimate,
+    export_bytes: u64,
+    chunk_log2: u8,
+) -> rows::Estimate {
     rows::NANODA_GUEST.estimate(
-        predicted_cycles(estimate, export_bytes),
+        predicted_cycles_for(checker, estimate, export_bytes),
         estimate.heap_peak,
         chunk_log2,
     )
@@ -2221,12 +2229,23 @@ fn rows_of_a_dry_run(
 }
 
 /// The guest's cycles as the native check predicts them: loading the binary export, then what
-/// the checks ask of the allocator, in bytes and in requests (`cutter::CostModel`: the
-/// checker's work is mostly building terms and big numbers). A guide only: the heap limit and
-/// the row limit are what gate proving.
-fn predicted_cycles(e: &precheck::Estimate, export_bytes: u64) -> u64 {
+/// the checks ask of the allocator and (for `Checker::Nanoda`) how many `TypeChecker::eval`
+/// steps they take (`cutter::CostModel`). `Checker::Both` runs two checkers without recording
+/// `eval_steps`, so it keeps the pre-`eval_steps` byte/export model. A guide only: the heap
+/// limit and the row limit are what gate proving.
+fn predicted_cycles_for(checker: Checker, e: &precheck::Estimate, export_bytes: u64) -> u64 {
     let (bytes, requests) = e.checks();
-    crate::cutter::CostModel::default().cycles(export_bytes, bytes, requests)
+    match checker {
+        Checker::Nanoda => crate::cutter::CostModel::default().cycles_with_steps(
+            export_bytes,
+            bytes,
+            requests,
+            e.eval_steps,
+        ),
+        Checker::Both => {
+            crate::cutter::CostModel::without_eval_steps().cycles(export_bytes, bytes, requests)
+        }
+    }
 }
 
 pub(crate) fn millions(n: u64) -> String {
@@ -3374,8 +3393,10 @@ mod tests {
     /// Exports of this repository and their target, with the cycles the estimate gave for the run
     /// when its constants were fitted, in percent of the cycles the guest ran. In `Eval` nearly
     /// all of the check is reduction, in `Str` it is loading the export.
-    const FIXTURES: [(&str, &str, f64); 2] =
-        [("Eval", "Priv.target", 69.0), ("Str", "Priv.target", 121.0)];
+    const FIXTURES: [(&str, &str, f64); 2] = [
+        ("Eval", "Priv.target", 101.0),
+        ("Str", "Priv.target", 110.0),
+    ];
 
     /// The estimate is made from what the native check asks of the allocator, and the guest's
     /// cost is what it stands for. A change of the checker can move the one and leave the
@@ -3437,10 +3458,10 @@ mod tests {
                 .and_then(crate::precheck::Estimate::parse)
                 .unwrap_or_else(|| panic!("{name}: {}", String::from_utf8_lossy(&child.stderr)));
             let export_bytes = input[2].len() as u64;
-            let predicted = super::predicted_cycles(&estimate, export_bytes);
+            let predicted = super::predicted_cycles_for(Checker::Nanoda, &estimate, export_bytes);
             let counters = std::num::NonZeroUsize::new(2).unwrap();
             for chunk_log2 in [23, 22] {
-                let band = super::band_of(&estimate, export_bytes, chunk_log2);
+                let band = super::band_of(Checker::Nanoda, &estimate, export_bytes, chunk_log2);
                 let run = rows::execute(&elf, &input, 1 << chunk_log2, counters, None).unwrap();
                 let rows = run.rows.unwrap();
                 let percent = predicted as f64 * 100.0 / run.cycles as f64;
@@ -3459,26 +3480,35 @@ mod tests {
             !off,
             "the estimate no longer follows the guest: the checker's use of the allocator has \
              changed, or its cost in the guest. The estimate has to be fitted again on runs of \
-             the present guests: CYCLES_PER_CHECK_BYTE, CYCLES_PER_CHECK_REQUEST and \
-             CYCLES_PER_EXPORT_BYTE (cutter.rs), the ranges of rows::NANODA_GUEST, and then the \
-             percentages of FIXTURES. Until then a proof over the limit of one proof can be \
-             proved in one run without a count, and fails at its end.{report}"
+             the present guests: CYCLES_PER_CHECK_BYTE, CYCLES_PER_CHECK_REQUEST, \
+             CYCLES_PER_EVAL_STEP and CYCLES_PER_EXPORT_BYTE (cutter.rs), the ranges of \
+             rows::NANODA_GUEST, and then the percentages of FIXTURES. Until then a proof over \
+             the limit of one proof can be proved in one run without a count, and fails at its \
+             end.{report}"
         );
     }
 
     #[test]
     fn estimate_uses_the_export_size_and_excludes_loading_allocations() {
+        use crate::checker::Checker;
         let e = crate::precheck::Estimate {
             heap_peak: 78_192,
             bytes: 88_839,
             requests: 527,
             load_bytes: 75_864,
             load_requests: 422,
+            eval_steps: 405,
         };
         let model = crate::cutter::CostModel::default();
         assert_eq!(
-            super::predicted_cycles(&e, 901),
-            model.loading(901) + model.checking(12_975, 105),
+            super::predicted_cycles_for(Checker::Nanoda, &e, 901),
+            model.loading(901) + model.checking_with_steps(12_975, 105, 405),
+        );
+        let legacy = crate::cutter::CostModel::without_eval_steps();
+        let e_both = crate::precheck::Estimate { eval_steps: 0, ..e };
+        assert_eq!(
+            super::predicted_cycles_for(Checker::Both, &e_both, 901),
+            legacy.loading(901) + legacy.checking(12_975, 105),
         );
         assert_eq!(super::millions(2_442_315), "2.4M");
         assert_eq!(super::millions(196_797_808), "196.8M");

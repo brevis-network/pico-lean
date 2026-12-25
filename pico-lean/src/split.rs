@@ -494,7 +494,8 @@ fn check_with_slicer(
                     let measured = measured.map(|m| {
                         let (bytes, requests) = m.checks();
                         let loading = job.model.loading(export_bytes);
-                        let cycles = loading + job.model.checking(bytes, requests);
+                        let cycles =
+                            loading + job.model.checking_with_steps(bytes, requests, m.eval_steps);
                         Measured {
                             export_bytes,
                             cycles,
@@ -1080,10 +1081,12 @@ fn run_profiled_with<'a>(
             (built, None)
         }
     };
-    let unsplit_cycles = built.model.cycles(
+    let total_steps: u64 = profile.rows.iter().map(|r| r.eval_steps).sum();
+    let unsplit_cycles = built.model.cycles_with_steps(
         a.binary_len,
         profile.bytes - profile.ready.bytes,
         profile.requests - profile.ready.requests,
+        total_steps,
     );
     eprintln!(
         "estimate, in one run: guest heap {} of {} MiB; about {} cycles, {} of it loading",
