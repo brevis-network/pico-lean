@@ -133,16 +133,50 @@ fn setup(gpu: bool) -> Result<()> {
 struct How {
     mem_gib: u64,
     chunk_log2: u8,
-    concurrency: std::num::NonZeroUsize,
+    /// `None`: Pico's own default ([`concurrency_of`]).
+    concurrency: Option<std::num::NonZeroUsize>,
     workers: Option<std::num::NonZeroUsize>,
     /// The `settings:` line.
     line: String,
+}
+
+/// The chunk proofs in flight, and how the `settings:` line says it: the flag, else the variable,
+/// else on a CPU the most that fit in the host's RAM. On a card with neither it is `None`, and
+/// Pico's own default for a card applies: there the card's memory is the bound, not the host's.
+fn concurrency_of(
+    flag: Option<std::num::NonZeroUsize>,
+    variable: Option<&str>,
+    gpu: bool,
+    mem_gib: u64,
+    chunk_log2: u8,
+) -> Result<(Option<std::num::NonZeroUsize>, String)> {
+    if let Some(n) = flag {
+        return Ok((Some(n), n.to_string()));
+    }
+    // The SDK always passes its own concurrency down, so the variable is applied here.
+    if let Some(v) = variable {
+        let n: std::num::NonZeroUsize = v
+            .trim()
+            .parse()
+            .with_context(|| format!("PROVE_CONCURRENCY=`{v}` is not a positive integer"))
+            .refused_as(Kind::Usage)?;
+        return Ok((Some(n), format!("{n} (PROVE_CONCURRENCY)")));
+    }
+    if gpu {
+        return Ok((None, "Pico default".to_string()));
+    }
+    let n = default_concurrency(mem_gib, chunk_log2);
+    Ok((
+        std::num::NonZeroUsize::new(n),
+        format!("{n} (for {mem_gib} GiB RAM)"),
+    ))
 }
 
 impl How {
     /// `planned`: the chunk size a stored split was planned at. Its leaves were counted at
     /// that size and are proved only at it, so it comes before this host's default.
     fn resolve(
+        gpu: bool,
         concurrency: Option<std::num::NonZeroUsize>,
         emulation_workers: Option<std::num::NonZeroUsize>,
         chunk_size_log2: Option<u8>,
@@ -152,32 +186,16 @@ impl How {
         let chunk_log2 = chunk_size_log2
             .or(planned)
             .unwrap_or_else(|| default_chunk_log2(mem_gib));
-        let (concurrency, origin) = match (concurrency, std::env::var("PROVE_CONCURRENCY")) {
-            (Some(n), _) => (n, String::new()),
-            // The SDK always passes its own concurrency down, so the variable is applied here.
-            (None, Ok(v)) => {
-                let n: std::num::NonZeroUsize = v
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("PROVE_CONCURRENCY=`{v}` is not a positive integer"))
-                    .refused_as(Kind::Usage)?;
-                (n, " (PROVE_CONCURRENCY)".to_string())
-            }
-            (None, Err(_)) => {
-                let n = default_concurrency(mem_gib, chunk_log2);
-                (
-                    std::num::NonZeroUsize::new(n).unwrap(),
-                    format!(" (for {mem_gib} GiB RAM)"),
-                )
-            }
-        };
+        let variable = std::env::var("PROVE_CONCURRENCY").ok();
+        let (concurrency, said) =
+            concurrency_of(concurrency, variable.as_deref(), gpu, mem_gib, chunk_log2)?;
         let workers = match emulation_workers {
             Some(n) => Some(n),
             None if mem_gib < 32 => std::num::NonZeroUsize::new(2),
             None => None,
         };
         let line = format!(
-            "settings: concurrency {concurrency}{origin}, chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
+            "settings: concurrency {said}, chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
             match (chunk_size_log2, planned) {
                 (Some(_), _) => String::new(),
                 (None, Some(_)) => " (the plan's)".to_string(),
@@ -199,8 +217,9 @@ impl How {
     /// Print the settings, and a warning when a CPU proof's peak is over the host's RAM.
     fn announce(&self, proving: bool) {
         eprintln!("{}", self.line);
-        if proving && !cfg!(feature = "cuda") {
-            let peak = cpu_peak_gib(self.chunk_log2, self.concurrency.get());
+        let on_the_cpu = proving && !cfg!(feature = "cuda");
+        if let (true, Some(concurrency)) = (on_the_cpu, self.concurrency) {
+            let peak = cpu_peak_gib(self.chunk_log2, concurrency.get());
             if self.mem_gib > 0 && self.mem_gib < peak {
                 eprintln!(
                     "WARNING: a proof with this many chunks can peak at about {peak} GiB, more than the \
@@ -585,7 +604,13 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             .refuse_the_other_guest(&elf)
             .refused_as(Kind::Usage)?;
     }
-    let how = How::resolve(a.concurrency, a.emulation_workers, a.chunk_size_log2, None)?;
+    let how = How::resolve(
+        a.gpu,
+        a.concurrency,
+        a.emulation_workers,
+        a.chunk_size_log2,
+        None,
+    )?;
     let chunk_log2 = how.chunk_log2;
     if a.split.is_some() && a.checker != Checker::Nanoda {
         return Err(Kind::Usage.of(anyhow::anyhow!(
@@ -629,7 +654,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         Option<split::SpeculativeProfile>,
         Option<Result<split::Prepared<'_>>>,
     ) = (None, None);
-    let mut prebuilt_prover: Option<std::result::Result<Prover, pico_prover::ProveError>> = None;
+    let mut prebuilt_prover: Option<Result<Prover>> = None;
     if a.skip_precheck {
         if a.split == Some(SplitMode::Always) {
             return Err(Kind::Usage.of(anyhow::anyhow!(
@@ -793,12 +818,14 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                 let prover_job = scope.spawn(|| {
                     let mut b = Prover::builder(&elf)
                         .shipped_whitelist()
-                        .chunk_size(1 << chunk_log2)
-                        .concurrency(how.concurrency);
+                        .chunk_size(1 << chunk_log2);
+                    if let Some(n) = how.concurrency {
+                        b = b.concurrency(n);
+                    }
                     if let Some(n) = how.workers {
                         b = b.emulation_workers(n);
                     }
-                    b.build()
+                    caught(|| b.build())
                 });
                 let pre = precheck::run(
                     precheck::Input {
@@ -1078,8 +1105,10 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     // stacked height, so concurrency and the chunk size are the memory knobs.
     let mut builder = Prover::builder(&elf)
         .shipped_whitelist()
-        .chunk_size(1 << chunk_log2)
-        .concurrency(how.concurrency);
+        .chunk_size(1 << chunk_log2);
+    if let Some(n) = how.concurrency {
+        builder = builder.concurrency(n);
+    }
     if let Some(n) = how.workers {
         builder = builder.emulation_workers(n);
     }
@@ -1104,7 +1133,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                     let _quiet = safety::Redirect::to_file(&log)?;
                     builder.execute_chunked(stdin)
                 };
-                let execution = execution.map_err(|e| guest_failed(e, &log))?;
+                let execution = execution.map_err(|e| guest_failed(e.into(), &log))?;
                 (
                     execution.cycles.to_string(),
                     execution.chunks.to_string(),
@@ -1184,7 +1213,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     }
     let mut prover = match prebuilt_prover {
         Some(res) => res.map_err(build_error)?,
-        None => builder.build().map_err(build_error)?,
+        None => caught(|| builder.build()).map_err(build_error)?,
     };
     if counted.is_some() {
         // The cards that prove are known now. The count is this run's only if it was taken on
@@ -1230,7 +1259,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     let (fresh, committed) = if let Some(wrap) = wrap {
         let bundle = {
             let _quiet = safety::Redirect::to_file(&log)?;
-            prover.prove_evm(stdin)
+            caught(|| prover.prove_evm(stdin))
         }
         .map_err(|e| guest_failed(e, &log))?;
         drop(prover);
@@ -1240,7 +1269,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     } else {
         let proof = {
             let _quiet = safety::Redirect::to_file(&log)?;
-            prover.prove_to(stdin, Phase::Compress)
+            caught(|| prover.prove_to(stdin, Phase::Compress))
         }
         .map_err(|e| guest_failed(e, &log))?;
         chunks(&proof);
@@ -1678,6 +1707,7 @@ impl StoredArgs {
     /// [`Self::open`] after `setup`, for a command that has something to do between the two.
     fn load(&self) -> Result<(Layout, PathBuf, split::Checked, How)> {
         let how = How::resolve(
+            self.gpu,
             self.concurrency,
             self.emulation_workers,
             self.chunk_size_log2,
@@ -2236,21 +2266,56 @@ fn private_error(what: &str, e: impl std::fmt::Display, log: &Path) -> anyhow::E
     }
 }
 
-/// Names an unloadable guest ELF as such; other errors pass through.
-fn build_error(e: pico_prover::ProveError) -> anyhow::Error {
-    match e {
-        pico_prover::ProveError::InvalidElf(why) => {
-            anyhow::anyhow!("the guest ELF could not be loaded: {why}")
-        }
-        e => e.into(),
+/// Runs `work`, a call into Pico's prover, and returns a panic in it as an error that names its
+/// cause. Not every failure of the prover comes back as an error: a card that runs out of memory
+/// can be a panic. While the process proves, its output goes to the private log, a panic's message
+/// with it, so that a panic let through would end the command without a word on the terminal.
+pub(crate) fn caught<T, E: Into<anyhow::Error>>(
+    work: impl FnOnce() -> std::result::Result<T, E>,
+) -> Result<T> {
+    // What `work` was using is dropped with the error, and not used again.
+    let e = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(Ok(done)) => return Ok(done),
+        Ok(Err(e)) => e.into(),
+        Err(panic) => anyhow::anyhow!("Pico's prover panicked: {}", panic_message(&*panic)),
+    };
+    Err(advice::card_memory(e))
+}
+
+/// The message of a panic for the terminal: its first line, cut to 300 characters. The values
+/// that a failed assertion compared stand on the lines after it, and can come from the private
+/// run: they are in the log alone.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    let said = match (panic.downcast_ref::<String>(), panic.downcast_ref::<&str>()) {
+        (Some(said), _) => said.as_str(),
+        (_, Some(said)) => said,
+        _ => "",
+    };
+    match said.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(line) => line.chars().take(300).collect(),
+        None => "without a message".into(),
     }
 }
 
-fn guest_failed(e: pico_prover::ProveError, log: &Path) -> anyhow::Error {
-    if matches!(e, pico_prover::ProveError::InvalidElf(_)) {
+/// Names an unloadable guest ELF as such; other errors pass through.
+fn build_error(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref() {
+        Some(pico_prover::ProveError::InvalidElf(why)) => {
+            anyhow::anyhow!("the guest ELF could not be loaded: {why}")
+        }
+        _ => e,
+    }
+}
+
+fn guest_failed(e: anyhow::Error, log: &Path) -> anyhow::Error {
+    if let Some(pico_prover::ProveError::InvalidElf(_)) = e.downcast_ref() {
         return build_error(e);
     }
-    Kind::GuestOrProver.naming(
+    let kind = match advice::kind_of(&e) {
+        Kind::Other => Kind::GuestOrProver,
+        known => known,
+    };
+    kind.naming(
         anyhow::anyhow!(
             "the guest rejected the input or proving failed: {e} (guest output in {}, private)",
             log.display()
@@ -2338,6 +2403,50 @@ mod tests {
             !plan.contains("cuda") && !plan.contains("GPU") && !plan.contains("--gpu"),
             "{plan}"
         );
+    }
+
+    /// A panic in the prover is an error with its cause, and of a kind with advice.
+    #[test]
+    fn a_panic_of_the_prover_is_an_error_that_names_its_cause() {
+        use super::*;
+        let log = Path::new("out/private/prove.log");
+        let failed = |work: fn() -> Result<()>| guest_failed(caught(work).unwrap_err(), log);
+        let status = "Cuda(CudaError { name: \"cudaErrorMemoryAllocation\" })";
+        let e = failed(|| {
+            let allocated: std::result::Result<(), _> =
+                Err("Cuda(CudaError { name: \"cudaErrorMemoryAllocation\" })".to_string());
+            allocated.map_err(|e| panic!("device allocation failed: {e}\nnot this line"))
+        });
+        assert_eq!(advice::kind_of(&e), Kind::CardMemory);
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "the guest rejected the input or proving failed: a card ran out of memory: Pico's \
+                 prover panicked: device allocation failed: {status} (guest output in \
+                 out/private/prove.log, private)"
+            )
+        );
+        // An assertion: what it compared stays in the log.
+        let e = failed(|| {
+            assert_eq!(17, 4 + 4, "chunk 6");
+            Ok(())
+        });
+        assert_eq!(advice::kind_of(&e), Kind::GuestOrProver);
+        let said = e.to_string();
+        assert!(said.contains("Pico's prover panicked: assertion"), "{said}");
+        assert!(said.contains("chunk 6 (guest output in"), "{said}");
+        assert!(!said.contains("17"), "{said}");
+        // A long message is cut; one that is no text is still an error; an error stays one.
+        let e = caught(|| -> Result<()> { panic!("{}", "x".repeat(4000)) }).unwrap_err();
+        assert_eq!(e.to_string().matches('x').count(), 300);
+        let e = caught(|| -> Result<()> { std::panic::panic_any(5u8) }).unwrap_err();
+        assert!(e.to_string().ends_with("without a message"), "{e}");
+        assert_eq!(caught(|| anyhow::Ok(7)).unwrap(), 7);
+        let e = caught(|| -> Result<()> { bail!("refused") }).unwrap_err();
+        assert_eq!(e.to_string(), "refused");
+        let elf = || Err::<(), _>(pico_prover::ProveError::InvalidElf("no header".into()));
+        let e = build_error(caught(elf).unwrap_err()).to_string();
+        assert_eq!(e, "the guest ELF could not be loaded: no header");
     }
 
     #[test]
@@ -3144,6 +3253,30 @@ mod tests {
         assert_eq!(got, [1, 2, 2, 3, 4]);
     }
 
+    /// On a card nothing is taken from the host's RAM: without the flag and the variable, Pico
+    /// is told no figure. Either one is passed on as it is given.
+    #[test]
+    fn concurrency_is_the_users_or_on_a_card_picos() {
+        use super::*;
+        let n = std::num::NonZeroUsize::new;
+        let of = |flag: usize, variable: Option<&str>, gpu| {
+            concurrency_of(n(flag), variable, gpu, 920, 23).unwrap()
+        };
+        for gpu in [true, false] {
+            assert_eq!(of(3, None, gpu), (n(3), "3".to_string()));
+            assert_eq!(of(3, Some("2"), gpu), (n(3), "3".to_string()));
+            let said = "2 (PROVE_CONCURRENCY)".to_string();
+            assert_eq!(of(0, Some(" 2 "), gpu), (n(2), said));
+            for bad in ["0", "", "two"] {
+                let e = concurrency_of(None, Some(bad), gpu, 920, 23).unwrap_err();
+                assert_eq!(advice::kind_of(&e), Kind::Usage, "{bad}");
+            }
+        }
+        assert_eq!(of(0, None, true), (None, "Pico default".to_string()));
+        let said = "4 (for 920 GiB RAM)".to_string();
+        assert_eq!(of(0, None, false), (n(4), said));
+    }
+
     /// `prove-leaf` and `aggregate` write into `private/` of a directory that may have been
     /// copied from another machine: they close it to other users first, as `prove` does.
     #[test]
@@ -3195,7 +3328,7 @@ mod tests {
             plan(text);
             assert_eq!(super::planned_chunk_log2(dir.path()), planned, "{text}");
         }
-        let how = |flag, planned| super::How::resolve(None, None, flag, planned).unwrap();
+        let how = |flag, planned| super::How::resolve(false, None, None, flag, planned).unwrap();
         for planned in [22, 23] {
             let from_plan = how(None, Some(planned));
             assert_eq!(from_plan.chunk_log2, planned);

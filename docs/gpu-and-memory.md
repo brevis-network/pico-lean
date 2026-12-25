@@ -8,9 +8,18 @@ GPU. It takes `--gpu` on the dry run as well: `prove --execute-only` without it 
 the flag. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
 Pico pins; Pico's `gpu-api` crate compiles them with `nvcc`.
 
+The build also needs `protoc` 3.15 or later on `PATH`, and `libclang` (`libclang-dev` on Ubuntu).
+The distribution's `protoc` may be too old, as Ubuntu 22.04's 3.12.4 is: take an
+[official release](https://github.com/protocolbuffers/protobuf/releases) then, and keep its
+`include` directory beside its `bin`.
+
 ```sh
 cargo install --locked --path pico-lean --features cuda
 ```
+
+This replaces an installed CPU build, which has the same name and place: to keep both, add
+`--root <DIR>`, which installs this one as `<DIR>/bin/pico-lean`. The first run of the new binary
+exports the public environment again ([Prover](prover-reference.md#prover)).
 
 The CUDA bindings hardcode `/usr/local/cuda`: their headers, link path and CUDA-version check all come
 from there. To build against a particular toolkit, make `/usr/local/cuda` point at it and set `PATH`,
@@ -69,12 +78,13 @@ set, whose shape the whitelist fixes, so a CPU proof with many chunks peaks at a
 count; a guest with fewer chunks than the concurrency peaks lower, e.g. `quick` is one chunk.) The table is for the default guest; the second guest peaks about 3 GiB
 higher on the one-chunk `quick`. The knobs:
 
-- `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. The default is the
+- `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. With `--gpu`
+  the default is Pico's own for a card, whatever the host's RAM. On a CPU build it is the
   largest N up to 4 whose modelled peak (85 GiB, plus 63 GiB per further chunk, at 2^23; 62 plus
   55 at 2^22), plus 10 GiB, fits in detected RAM: at 2^23, 1 below 158 GiB, 2 below 221 GiB,
   3 below 284 GiB, else 4. Lower means less memory, slower proving, on the GPU as well: the
-  aggregator of `examples/elliptic-logarithm-search` ran out of memory on a 32 GB card at the
-  default and proved at `--concurrency 1`.
+  aggregator of `examples/elliptic-logarithm-search` ran out of memory on a 32 GB card at a
+  higher setting and proved at `--concurrency 1`.
 - `--chunk-size-log2 22|23`: instructions per chunk. 2^22 peaks about 24 GiB lower at
   `--concurrency 1`, more at higher concurrency, but makes about 1.7x as many chunks. The
   program id is the same for both. The

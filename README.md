@@ -358,8 +358,8 @@ See [Optional PLONK wrap](docs/wraps.md#optional-plonk-wrap).
 
 ### GPU proving
 
-Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`; see
-Pico's
+Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`,
+`protoc` 3.15 or later, `libclang`; see Pico's
 [requirements](https://github.com/brevis-network/pico/blob/4354494d08828fe2103bfbc769b1c9424496d213/docs/requirements.md))
 and pass `--gpu`; a CUDA build proves only on the GPU. It takes `--gpu` on the dry run as well:
 `prove --execute-only` without it stops and asks for the flag. A 32 GB card fits every example above

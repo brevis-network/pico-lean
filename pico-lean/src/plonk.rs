@@ -441,7 +441,7 @@ pub(crate) mod tests {
     /// has started its own program, and the kernel refuses to run a file someone has open for
     /// writing ("Text file busy"). A run with `STAND_IN_READY` set does nothing, and is repeated
     /// until that moment has passed.
-    fn stand_in(path: &Path, body: &str) {
+    pub(crate) fn stand_in(path: &Path, body: &str) {
         let script = format!("#!/bin/sh\n[ -n \"$STAND_IN_READY\" ] && exit 0\n{body}");
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();

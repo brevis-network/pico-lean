@@ -44,8 +44,9 @@ use pico_vm::{
 };
 
 use crate::{
+    advice::card_memory,
     leaf,
-    prove::Fresh,
+    prove::{caught, Fresh},
     rows,
     safety::{self, Terminal},
     split::Checked,
@@ -76,8 +77,8 @@ pub struct AggregatorProof {
 pub struct Settings {
     /// log2 of the instructions per chunk.
     pub chunk_log2: u8,
-    /// Chunk and recursion proofs in flight at once.
-    pub concurrency: NonZeroUsize,
+    /// Chunk and recursion proofs in flight at once; `None` is Pico's own default.
+    pub concurrency: Option<NonZeroUsize>,
     pub emulation_workers: Option<NonZeroUsize>,
     /// Prove a leaf whose global rows were never counted: its directory holds no count. Off:
     /// such a leaf is not proved. A count that is there decides whatever this says: one taken
@@ -200,14 +201,14 @@ impl LeafProver {
         // of a whitelist-mode tree.
         let mut builder = Prover::builder(elf)
             .shipped_whitelist()
-            .chunk_size(1 << settings.chunk_log2)
-            .concurrency(settings.concurrency);
+            .chunk_size(1 << settings.chunk_log2);
+        if let Some(n) = settings.concurrency {
+            builder = builder.concurrency(n);
+        }
         if let Some(n) = settings.emulation_workers {
             builder = builder.emulation_workers(n);
         }
-        let prover = builder
-            .build()
-            .map_err(|e| anyhow!("the leaf program could not be set up: {e}"))?;
+        let prover = caught(|| builder.build()).context("the leaf program could not be set up")?;
         ensure!(
             prover.program_id().as_words() == id_words(&vm_vk(Program::Leaf)?),
             "the prover and `pico-lean vkey --program leaf` disagree on the leaf's program id"
@@ -412,8 +413,10 @@ pub const PROVE: &str = "prove";
 fn aggregator_prover(settings: &Settings) -> Result<Prover> {
     let mut builder = Prover::builder(Program::Agg.embedded_elf()?)
         .shipped_whitelist()
-        .chunk_size(1 << settings.chunk_log2)
-        .concurrency(settings.concurrency);
+        .chunk_size(1 << settings.chunk_log2);
+    if let Some(n) = settings.concurrency {
+        builder = builder.concurrency(n);
+    }
     if let Some(n) = settings.emulation_workers {
         builder = builder.emulation_workers(n);
     }
@@ -1018,10 +1021,12 @@ fn tier_child(exe: &Path, settings: &Settings) -> std::process::Command {
     let mut child = crate::precheck::child_of_this_process(exe);
     child
         .arg("__card-tier")
-        .arg(settings.chunk_log2.to_string())
-        .arg(settings.concurrency.to_string());
+        .arg(settings.chunk_log2.to_string());
+    if let Some(n) = settings.concurrency {
+        child.arg("--concurrency").arg(n.to_string());
+    }
     if let Some(n) = settings.emulation_workers {
-        child.arg(n.to_string());
+        child.arg("--emulation-workers").arg(n.to_string());
     }
     child.stdin(std::process::Stdio::null());
     child
@@ -1046,13 +1051,19 @@ fn tier_from(mut child: std::process::Command, log: &Path) -> Result<GpuMemoryTi
         .status()
         .with_context(|| format!("cannot start {WHAT}"))?;
     crate::precheck::not_a_verdict(status, WHAT)?;
-    ensure!(
-        status.success(),
-        "{WHAT} failed ({status}); details in {} (private). Nothing was proved",
-        log.display()
-    );
     let said = std::fs::read(log).with_context(|| format!("cannot read `{}`", log.display()))?;
-    tier_in(&String::from_utf8_lossy(&said)).with_context(|| {
+    let said = String::from_utf8_lossy(&said);
+    if !status.success() {
+        // It works on nothing private: it makes a prover of the leaf program, no more.
+        let mut child = WorkerSaid::default();
+        said.lines().for_each(|line| child.line(line));
+        return Err(card_memory(anyhow!(
+            "{WHAT} failed ({status}){}; details in {} (private). Nothing was proved",
+            child.cause.map_or(String::new(), |why| format!(": {why}")),
+            log.display()
+        )));
+    }
+    tier_in(&said).with_context(|| {
         format!(
             "{WHAT} printed no tier this pico-lean knows; what it printed is in {} (private)",
             log.display()
@@ -1068,13 +1079,13 @@ fn tier_in(said: &str) -> Option<GpuMemoryTier> {
     gb.parse().ok().and_then(leaf::tier_of_gb)
 }
 
-/// `pico-lean __card-tier <chunk log2> <concurrency> [<emulation workers>]`, the child of
+/// `pico-lean __card-tier <chunk log2>` with `--concurrency` and `--emulation-workers`, the child of
 /// [`tier_of_the_cards`]: it learns the tier as a process that proves leaves does
 /// ([`proving_tier`]), prints it in GB after [`CARD_TIER_MARK`], and ends. A `cuda` build makes the leaf prover for
 /// it, and what that leaves on the cards is given back when this process ends.
 pub fn card_tier_child(
     chunk_log2: u8,
-    concurrency: NonZeroUsize,
+    concurrency: Option<NonZeroUsize>,
     emulation_workers: Option<NonZeroUsize>,
 ) -> Result<()> {
     crate::precheck::end_with_parent();
@@ -1265,11 +1276,11 @@ fn card_worker(
         cmd.arg("--gpu");
     }
     cmd.arg("--chunk-size-log2")
-        .arg(settings.chunk_log2.to_string())
-        .arg("--concurrency")
-        .arg(settings.concurrency.to_string())
-        .arg("--threads")
-        .arg(threads.to_string());
+        .arg(settings.chunk_log2.to_string());
+    if let Some(n) = settings.concurrency {
+        cmd.arg("--concurrency").arg(n.to_string());
+    }
+    cmd.arg("--threads").arg(threads.to_string());
     if let Some(ew) = settings.emulation_workers {
         cmd.arg("--emulation-workers").arg(ew.to_string());
     }
@@ -1519,15 +1530,16 @@ pub fn prove_leaves(
                                                  ({leaves:?})"
                                             ),
                                         )?;
-                                        ensure!(
-                                            status.success(),
+                                        if status.success() {
+                                            return Ok(());
+                                        }
+                                        Err(card_memory(anyhow!(
                                             "GPU worker on device `{card}` (leaves {:?}) failed \
                                              ({status}){}",
                                             leaves,
                                             said.why()
                                                 .map_or(String::new(), |why| format!(": {why}"))
-                                        );
-                                        Ok(())
+                                        )))
                                     })
                                 })
                                 .collect();
@@ -1624,10 +1636,12 @@ pub fn prove_leaves(
         stages.begin(format!("leaf {n}"));
         let proof = {
             let _quiet = safety::Redirect::to_file(&log)?;
-            prove_leaf(
-                prover.as_mut().expect("set above"),
-                [&input[0], &input[1], &input[2], &input[3]],
-            )
+            caught(|| {
+                prove_leaf(
+                    prover.as_mut().expect("set above"),
+                    [&input[0], &input[1], &input[2], &input[3]],
+                )
+            })
         }
         .with_context(|| {
             format!(
@@ -1783,21 +1797,23 @@ pub fn aggregate(
     let log = dir.join(AGG_LOG);
     let proof = {
         let _quiet = safety::Redirect::to_file(&log)?;
-        prove_aggregator_inner(
-            settings,
-            &request,
-            &roots,
-            &records,
-            wrap,
-            false,
-            &mut |name, detail| {
-                stages.begin(format!("aggregator: {name}"));
-                term.line(&match detail.is_empty() {
-                    true => format!("aggregator: {name}"),
-                    false => format!("aggregator: {name}, {detail}"),
-                });
-            },
-        )
+        caught(|| {
+            prove_aggregator_inner(
+                settings,
+                &request,
+                &roots,
+                &records,
+                wrap,
+                false,
+                &mut |name, detail| {
+                    stages.begin(format!("aggregator: {name}"));
+                    term.line(&match detail.is_empty() {
+                        true => format!("aggregator: {name}"),
+                        false => format!("aggregator: {name}, {detail}"),
+                    });
+                },
+            )
+        })
     }
     .with_context(|| {
         format!(
@@ -1868,7 +1884,7 @@ mod tests {
             .collect();
         let settings = Settings {
             chunk_log2: 23,
-            concurrency: NonZeroUsize::MIN,
+            concurrency: Some(NonZeroUsize::MIN),
             emulation_workers: None,
             uncounted: false,
             unchecked: Unchecked { own: true },
@@ -2199,11 +2215,11 @@ mod tests {
     /// `tests/child_parent.rs` runs the child itself.
     #[test]
     fn the_tier_of_the_cards_is_asked_of_a_child_of_this_process() {
-        let started = |emulation_workers: Option<usize>| {
+        let started = |concurrency: usize, emulation_workers: usize| {
             let settings = Settings {
                 chunk_log2: 22,
-                concurrency: NonZeroUsize::new(2).unwrap(),
-                emulation_workers: emulation_workers.and_then(NonZeroUsize::new),
+                concurrency: NonZeroUsize::new(concurrency),
+                emulation_workers: NonZeroUsize::new(emulation_workers),
                 uncounted: false,
                 unchecked: Unchecked::default(),
             };
@@ -2225,15 +2241,19 @@ mod tests {
             crate::precheck::PARENT_VAR.to_string(),
             Some(std::process::id().to_string()),
         );
-        assert_eq!(
-            started(None),
-            (
-                vec!["__card-tier".into(), "22".into(), "2".into()],
-                vec![id.clone()]
-            )
-        );
-        let args: Vec<String> = ["__card-tier", "22", "2", "3"].map(String::from).to_vec();
-        assert_eq!(started(Some(3)), (args, vec![id]));
+        // A setting left to Pico is not named.
+        let args = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let none = args(&["__card-tier", "22"]);
+        assert_eq!(started(0, 0), (none, vec![id.clone()]));
+        let both = args(&[
+            "__card-tier",
+            "22",
+            "--concurrency",
+            "2",
+            "--emulation-workers",
+            "3",
+        ]);
+        assert_eq!(started(2, 3), (both, vec![id]));
     }
 
     /// The tier is what the child prints after its mark, in GB, wherever that line stands
@@ -2294,8 +2314,17 @@ mod tests {
         // whatever the child printed before it failed.
         let failing = says(&[&answer(32)]) + "; echo no memory >&2; exit 3";
         let e = tier_from(sh(&failing), &log).unwrap_err().to_string();
-        assert!(e.contains("failed (exit status: 3)"), "{e}");
+        assert!(e.contains("failed (exit status: 3); details in"), "{e}");
         assert!(e.contains(TIER_LOG) && e.contains("(private)"), "{e}");
+        // One that says why: the error has the reason, and is of its kind.
+        let failing = says(&["error: a card ran out of memory: twiddles", OSS]) + "; exit 1";
+        let e = tier_from(sh(&failing), &log).unwrap_err();
+        assert_eq!(crate::advice::kind_of(&e), crate::advice::Kind::CardMemory);
+        let e = e.to_string();
+        assert!(
+            e.contains("(exit status: 1): error: a card ran out of memory: twiddles; details in"),
+            "{e}"
+        );
         // A child that ended because its parent was gone: a failure of the tool.
         let e = tier_from(sh("exit 77"), &log).unwrap_err();
         assert_eq!(crate::advice::kind_of(&e), crate::advice::Kind::Other);
@@ -2379,14 +2408,14 @@ mod tests {
     fn the_worker_of_a_card_is_a_child_of_this_process() {
         let settings = Settings {
             chunk_log2: 22,
-            concurrency: NonZeroUsize::new(2).unwrap(),
+            concurrency: NonZeroUsize::new(2),
             emulation_workers: NonZeroUsize::new(3),
             uncounted: true,
             unchecked: Unchecked::default(),
         };
         // What a worker is started with, by a process that holds the output directory alone
         // or does not: its arguments and the variables set for it.
-        let started = |holds_out_alone: bool| {
+        let started = |settings: Settings, holds_out_alone: bool| {
             let worker = card_worker(
                 Path::new("pico-lean"),
                 Path::new("out"),
@@ -2412,7 +2441,7 @@ mod tests {
             (args, set)
         };
         let word = crate::exclusive::HELD_FOR_WORKERS_VAR.to_string();
-        let (args, set) = started(false);
+        let (args, set) = started(settings, false);
         // On the card in a build that has cards; as the build proves in any other.
         let mut expected = vec!["prove-leaf", "out"];
         if cfg!(feature = "cuda") {
@@ -2452,8 +2481,16 @@ mod tests {
         // A process that holds the output directory alone, as `prove` does, says so to its
         // worker, which then works under that lock (`exclusive::for_worker`). Nothing else
         // differs.
-        let (same, told) = started(true);
+        let (same, told) = started(settings, true);
         assert_eq!(same, args);
         assert_eq!(told, child(one.clone()));
+        // A concurrency nobody chose is not named: the worker leaves it to Pico as well.
+        let unset = Settings {
+            concurrency: None,
+            ..settings
+        };
+        let at = args.iter().position(|a| a == "--concurrency").unwrap();
+        let rest = [&args[..at], &args[at + 2..]].concat();
+        assert_eq!(started(unset, false).0, rest);
     }
 }
