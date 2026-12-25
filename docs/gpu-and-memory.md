@@ -8,6 +8,11 @@ GPU. It takes `--gpu` on the dry run as well: `prove --execute-only` without it 
 the flag. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
 Pico pins; Pico's `gpu-api` crate compiles them with `nvcc`.
 
+The build also needs `protoc` 3.15 or later on `PATH`, and `libclang` (`libclang-dev` on Ubuntu).
+The distribution's `protoc` may be too old, as Ubuntu 22.04's 3.12.4 is: take an
+[official release](https://github.com/protocolbuffers/protobuf/releases) then, and keep its
+`include` directory beside its `bin`.
+
 ```sh
 cargo install --locked --path pico-lean --features cuda
 ```
