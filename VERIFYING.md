@@ -209,6 +209,11 @@ name = "Challenge"
 roots = ["Challenge"]    # add each local module the Challenge imports
 ```
 
+`verify` builds the file you give as `--challenge`, which Lake has to build as a module of
+your project, under the module name its path from the project root gives: `roots` makes it one
+here. A library, an executable or a module of a dependency that carries the same name never
+stands in for it.
+
 If the project depends on Mathlib, run `lake exe cache get` in it first (on Linux after
 `ulimit -n 65536`, as in [The EthLib example](#the-ethlib-example)): `verify` builds the
 Challenge's module and what it imports with its output in a log, so without the cache it builds
@@ -325,7 +330,7 @@ statements (exit 5). Only exit 0 is an acceptance.
 
 | Exit | Output starts with | Meaning | What to do |
 |---|---|---|---|
-| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; or, for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, another proof system's, or a PLONK test key without `--plonk-test-keys`) | Fix what the message names and run again |
+| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; Lake does not build the `--challenge` file as a module of your project; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; or, for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, another proof system's, or a PLONK test key without `--plonk-test-keys`) | Fix what the message names and run again |
 | 2 | `error:`, then a usage line, or `[possible values: nanoda, both]` for `--checker` | A required argument is missing or unknown, or `--checker` has an unknown value | Fix the command line |
 | 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than any `--vkey` you gave; for Groth16 or PLONK, the proof verifies under the id of another program of this build (the other `--checker`'s guest, or the aggregator of a proof made in several parts) | Check the id you pinned. If it is right, the proof was made by another program: reject it |
 | 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16 or PLONK, also a proof that verifies under none of the ids you gave (the message names each id tried), unless it verifies under the id of another program of this build (exit 3) | Have the directory sent again; check that both sides built the same commit |

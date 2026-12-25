@@ -1,0 +1,15 @@
+name = "nolib"
+
+# `Stray.lean` and `Sub/Stray.lean` are modules of no library.
+[[lean_lib]]
+name = "Lib"
+
+# `src/Moved.lean` is the module `Moved`, not `src.Moved`.
+[[lean_lib]]
+name = "Moved"
+srcDir = "src"
+
+# It has a module named `Stray.lean`.
+[[require]]
+name = "depstray"
+path = "../dep-stray"

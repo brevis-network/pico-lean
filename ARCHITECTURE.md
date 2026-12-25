@@ -103,12 +103,18 @@ expected statement.
 
 1. **Refuse leaky settings.** `safety::refuse_debug_env` stops if any Pico variable that dumps
    witness data is set (`safety::REFUSED_ENV_VARS`, or any name containing `DUMP`).
-2. **Export the proof.** `lean::Toolchain::lake_build`, then `Toolchain::export` runs the
-   toolchain's `leanexport` on the proof module, restricted to the theorem: the theorem plus its
-   whole dependency closure, as NDJSON (`private/export.ndjson`). Only Lean v4.36.0 is accepted
-   (`lean::LEAN_TOOLCHAIN`), because its exporter writes format 3.1.0, the only one the guest
-   parses.
-3. **Export the Challenge** (`public::export_challenge`).
+2. **Export the proof.** `lean::Toolchain::build` gives Lake the proof file's path
+   (`lake build ./MyProof.lean`), asks it which `.olean` it made of that file
+   (`lake query --json ./MyProof.lean:olean`) and requires the one `leanexport` reads for the
+   file's module name, so that no other target of that name is exported in its place. Both
+   commands run with `LAKE_RESTORE_ARTIFACTS=true`: with Lake's artifact cache on, Lake then
+   still puts the files into the build directory, where `leanexport` reads them. Then
+   `Toolchain::export` runs the toolchain's `leanexport` on the proof module, restricted to the
+   theorem: the theorem plus its whole dependency closure, as NDJSON (`private/export.ndjson`).
+   Only Lean v4.36.0 is accepted (`lean::LEAN_TOOLCHAIN`), because its exporter writes format
+   3.1.0, the only one the guest parses.
+3. **Export the Challenge** (`public::build_public`, which builds the Challenge's file in the
+   same way and each `--public-module` as a module, then `public::export_challenge_after_build`).
 4. **Load the public environment** (`public::public_env`). The modules the Challenge imports, plus
    every `--public-module`, are exported in full, turned into a Merkle tree
    (`pubenv::build_public_env_with`) and cached as `env-<key>.bin` under `$PICO_LEAN_CACHE`,
@@ -885,7 +891,7 @@ recorded one.
 | `pico-lean/src/prove.rs` | the `prove` pipeline, prover settings (concurrency, chunk size, threads, workers) and their memory model, cost estimate |
 | `pico-lean/src/verify.rs` | the `verify` pipeline, `Failure` and its exit codes, byte comparison (`judge`) |
 | `pico-lean/src/public.rs` | the public environment and its cache, Challenge export, `expected_statement` |
-| `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lean --deps`, `leanexport` |
+| `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lake query`, `lean --deps`, `leanexport` |
 | `pico-lean/src/advice.rs` | the kinds of refusal, the lines printed after an error of `prove`, `prove-leaf` or `aggregate`, the prompts for a coding agent (`pico-lean/prompts/`) and `prompt` |
 | `pico-lean/src/precheck.rs` | the native precheck child and its estimate |
 | `pico-lean/src/profile.rs` | the profile child: the unsplit check measured per private declaration |
@@ -1084,6 +1090,9 @@ gives only the second guest a new id leaves them valid.
   `pico-lean` built with `--features test-faults` (below). `PL_CHECKER=both` runs the same cases,
   except EP, against the second guest.
 - **Accepted proofs, per checker:** `tests/run_features.sh` (dry runs only).
+- **Files named on the command line:** `tests/run_named_files.sh` (no proof) holds that the
+  Challenge and the proof file are built and exported as the files given, whatever else in the
+  Lake workspace carries their names. See "Files named on the command line" in the matrix.
 - **Split proofs:** `tests/run_split.sh` drives `prove --execute-only` with and without
   `--split`, `prove-leaf --execute-only` and the refusals of `prove-leaf` and `aggregate` on the
   two small examples (natively and with the guests in the emulator, no proof; needs the

@@ -61,19 +61,84 @@ fn check_toolchain_pin(contents: &str) -> Result<()> {
     Ok(())
 }
 
-/// Module name of `file` inside `project`: `A/B/C.lean` → `A.B.C`.
-pub fn module_name(project: &Path, file: &Path) -> Result<String> {
-    let file = file
-        .canonicalize()
-        .with_context(|| format!("`{}`", file.display()))?;
-    let rel = file.strip_prefix(project).with_context(|| {
-        format!(
-            "`{}` is not inside the lake project `{}`",
-            file.display(),
-            project.display()
-        )
-    })?;
-    module_name_of_relative(rel)
+/// A Lean file of the project that a command names: the Challenge, or the proof file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectFile {
+    /// The file's path from the project root.
+    rel: PathBuf,
+    /// The module name that path stands for, `A/B/C.lean` → `A.B.C`: the name `leanexport` is
+    /// given.
+    pub module: String,
+}
+
+impl ProjectFile {
+    /// `file`, which must be inside `project`.
+    pub fn new(project: &Path, file: &Path) -> Result<Self> {
+        let file = file
+            .canonicalize()
+            .with_context(|| format!("`{}`", file.display()))?;
+        let rel = file.strip_prefix(project).with_context(|| {
+            format!(
+                "`{}` is not inside the lake project `{}`",
+                file.display(),
+                project.display()
+            )
+        })?;
+        Ok(Self {
+            module: module_name_of_relative(rel)?,
+            rel: rel.to_path_buf(),
+        })
+    }
+
+    /// The file as a target of `lake build`: the module whose source it is.
+    fn target(&self) -> LakeTarget {
+        // With the leading `./` Lake reads the spec as a path, whatever its first character is.
+        // Where no module has that source, Lake goes on to read a bare `Challenge.lean` as a
+        // target name, the library or the module `Challenge.lean` of any package, and
+        // `./Challenge.lean` only as the target `Challenge.lean` of a package named `.`.
+        LakeTarget(format!("./{}", self.rel.display()))
+    }
+
+    /// Where `leanexport` reads the file's module from: its place in the project's own library
+    /// directory, the first on `LEAN_PATH`.
+    fn olean(&self, project: &Path) -> Result<PathBuf> {
+        let rel = module_rel_path(&self.module)
+            .with_context(|| format!("`{}` is not a module name", self.module))?;
+        let mut path = own_lib(project).join(rel).into_os_string();
+        // Appended: `with_extension` would replace the last part of a name such as
+        // `Foo.«bar.baz»`.
+        path.push(".olean");
+        Ok(PathBuf::from(path))
+    }
+}
+
+impl std::fmt::Display for ProjectFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.rel.display())
+    }
+}
+
+/// A target of `lake build` in one of the two spellings this tool uses, and never a bare name:
+/// Lake takes a bare name for a library or an executable of any package of the workspace, a
+/// dependency's included, before it takes it for a module. `+NAME` is a module and nothing
+/// else. `./<path>` is the module whose source is that file, if a module has that source; what
+/// Lake reads it as otherwise is at [`ProjectFile::target`], and is why a build of a file is
+/// followed by the question what was built ([`Toolchain::build`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LakeTarget(String);
+
+impl LakeTarget {
+    /// The module `name`, of whichever package of the workspace has it: never a library or an
+    /// executable that carries the name.
+    pub fn module(name: &str) -> Self {
+        Self(format!("+{name}"))
+    }
+}
+
+impl std::fmt::Display for LakeTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// The inverse of [`module_name_of_relative`]: `A.«b.c».D` → `A/b.c/D` (no extension), or `None`
@@ -202,46 +267,95 @@ impl Toolchain {
         toolchain_has_module(&self.bin.join("../lib/lean"), module)
     }
 
-    /// `lake build <targets>`, output into `log`. The error quotes the log's tail only if
-    /// `show_tail`: the log of a private build can contain private source. With the tail the
-    /// build is the Challenge's or a public module's, without it the proof's: the kind of the
-    /// error when Lean refuses the build.
-    pub fn lake_build(
+    /// `lake` in `project`, as this tool runs it. Where Lake's artifact cache is on, Lake keeps
+    /// what it builds in the cache, and names it there, unless it is told to restore the files
+    /// to the build directory, which is where `leanexport` reads them. `LAKE_RESTORE_ARTIFACTS`
+    /// tells it so; a lakefile that sets `restoreAllArtifacts` itself is not overridden.
+    fn lake(&self, project: &Path) -> Result<Command> {
+        let mut lake = Command::new(self.bin.join("lake"));
+        lake.current_dir(project)
+            .env("PATH", self.path_env()?)
+            .env("LAKE_RESTORE_ARTIFACTS", "true");
+        Ok(lake)
+    }
+
+    /// `lake build` of `file` and of `more`, output into `log`, and then the requirement that
+    /// Lake built `file` as the module `leanexport` reads for it. The file named on the
+    /// command line is then the source of what is exported: no target of the same name, of
+    /// this project or of a dependency, stands in for it.
+    ///
+    /// An error quotes the log's tail only if `show_tail`: the log of a private build can
+    /// contain private source. With the tail the build is the Challenge's or a public
+    /// module's, without it the proof's: the kind of the error when Lean refuses the build.
+    pub fn build(
         &self,
         project: &Path,
-        targets: &[String],
+        file: &ProjectFile,
+        more: &[LakeTarget],
         log: &Path,
         show_tail: bool,
     ) -> Result<()> {
+        let mut targets = vec![file.target()];
+        targets.extend_from_slice(more);
+        let command = format!(
+            "lake build {}",
+            targets
+                .iter()
+                .map(LakeTarget::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         let log_file = File::create(log)?;
-        let status = Command::new(self.bin.join("lake"))
+        let status = self
+            .lake(project)?
             .arg("build")
-            .args(targets)
-            .current_dir(project)
-            .env("PATH", self.path_env()?)
+            .args(targets.iter().map(LakeTarget::to_string))
             .stdout(log_file.try_clone()?)
             .stderr(log_file)
             .status()
             .context("cannot run lake")?;
         if !status.success() {
-            if !show_tail {
-                return Err(Kind::ProofBuild.of(anyhow!(
-                    "`lake build {}` failed; details in {} (private: it can quote your source)",
-                    targets.join(" "),
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            // Lake found no module for the path, and built nothing.
+            if no_module_has_the_source(&text) {
+                return Err(Kind::NotItsModule.of(anyhow!(
+                    "`{file}` is a module of no library of this project: Lake has no target \
+                     for the file (`{command}`; Lake's output is in {})",
                     log.display()
                 )));
             }
-            let text = std::fs::read_to_string(log).unwrap_or_default();
-            let tail: Vec<&str> = text.lines().rev().take(20).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            return Err(Kind::PublicBuild.of(anyhow!(
-                "`lake build {}` failed (full log: {}):\n{}",
-                targets.join(" "),
-                log.display(),
-                tail.join("\n")
-            )));
+            let kind = if show_tail {
+                Kind::PublicBuild
+            } else {
+                Kind::ProofBuild
+            };
+            return Err(kind.of(lake_failed(&command, log, &text, show_tail)));
         }
-        Ok(())
+        self.require_its_module(project, file, log, show_tail)
+    }
+
+    /// Ask Lake which `.olean` it makes of the source `file` (`lake query`, after the build),
+    /// and require it to be the one `leanexport` reads for the file's module name.
+    fn require_its_module(
+        &self,
+        project: &Path,
+        file: &ProjectFile,
+        log: &Path,
+        show_tail: bool,
+    ) -> Result<()> {
+        let spec = format!("{}:olean", file.target());
+        let res = self
+            .lake(project)?
+            .args(["query", "--json", &spec])
+            .output()
+            .context("cannot run lake")?;
+        let query = Query {
+            command: format!("lake query --json {spec}"),
+            succeeded: res.status.success(),
+            stdout: String::from_utf8_lossy(&res.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&res.stderr).into_owned(),
+        };
+        query.require_its_module(project, file, log, show_tail)
     }
 
     /// The modules `file` imports directly (`lean --deps`), by name. leanexport then exports
@@ -374,9 +488,131 @@ fn parse_manifest(project: &Path, text: &str) -> Result<Vec<Dependency>> {
         .collect()
 }
 
+/// The error of a `lake` command that failed, its output `text` being in `log`. The tail of
+/// the output is quoted only if `show_tail`.
+fn lake_failed(command: &str, log: &Path, text: &str, show_tail: bool) -> anyhow::Error {
+    if !show_tail {
+        return anyhow!(
+            "`{command}` failed; details in {} (private: it can quote your source)",
+            log.display()
+        );
+    }
+    let tail: Vec<&str> = text.lines().rev().take(20).collect();
+    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    anyhow!(
+        "`{command}` failed (full log: {}):\n{}",
+        log.display(),
+        tail.join("\n")
+    )
+}
+
+/// A `lake query --json <file>:olean` that has run: the command as an error names it, and what
+/// Lake did.
+struct Query {
+    command: String,
+    succeeded: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl Query {
+    /// Require that Lake answered with the `.olean` that `leanexport` reads for the module name
+    /// of `file`. Lake's own output goes where the build's went, into `log`: it can quote the
+    /// source, and reaches the terminal only if `show_tail`.
+    fn require_its_module(
+        &self,
+        project: &Path,
+        file: &ProjectFile,
+        log: &Path,
+        show_tail: bool,
+    ) -> Result<()> {
+        if !self.succeeded {
+            // The build before it succeeded, so this is a build that fails now: the file
+            // changed in between, or Lake could not write.
+            std::fs::write(log, &self.stderr)?;
+            let kind = if show_tail {
+                Kind::PublicBuild
+            } else {
+                Kind::ProofBuild
+            };
+            return Err(kind.of(lake_failed(&self.command, log, &self.stderr, show_tail)));
+        }
+        let built = match lake_olean(&self.stdout) {
+            Ok(built) => built,
+            Err(e) if show_tail => return Err(e),
+            Err(_) => {
+                std::fs::write(log, format!("{}{}", self.stdout, self.stderr))?;
+                bail!(
+                    "`{}` did not answer with one path; its output is in {} (private: it can \
+                     quote your source)",
+                    self.command,
+                    log.display()
+                );
+            }
+        };
+        built_as_its_module(project, file, &built).refused_as(Kind::NotItsModule)
+    }
+}
+
+/// Whether the output of a refused `lake build ./<path>` ends with Lake's words for a path
+/// that is the source of no module of the workspace. Lake then reads `./A.lean` as the target
+/// `A.lean` of a package `.`, and has no reading of a longer path.
+fn no_module_has_the_source(output: &str) -> bool {
+    let error = output
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("error: "));
+    error.is_some_and(|e| {
+        e == "unknown package `.`" || e.starts_with("unknown module source path `")
+    })
+}
+
+/// Lake's answer to `lake query --json <file>:olean`: one JSON string, the path of the
+/// `.olean` it makes of that source file.
+fn lake_olean(answer: &str) -> Result<PathBuf> {
+    let path: String = serde_json::from_str(answer.trim())
+        .with_context(|| format!("`lake query` answered `{}`, not one path", answer.trim()))?;
+    ensure!(!path.is_empty(), "`lake query` answered with an empty path");
+    Ok(PathBuf::from(path))
+}
+
+/// Require that `built`, the `.olean` Lake makes of the source `file`, is the file
+/// `leanexport` reads for the module name `file` stands for.
+fn built_as_its_module(project: &Path, file: &ProjectFile, built: &Path) -> Result<()> {
+    let read = file.olean(project)?;
+    let same = match (built.canonicalize(), read.canonicalize()) {
+        (Ok(built), Ok(read)) => built == read,
+        (Err(e), _) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Lake names `{}` as what it builds `{file}` to, and that file cannot be \
+                     read",
+                    built.display()
+                )
+            })
+        }
+        // The module's place in this project's library directory is empty.
+        (Ok(_), Err(_)) => false,
+    };
+    ensure!(
+        same,
+        "Lake does not build `{file}` as the module `{}` of this project: it builds the file \
+         to `{}`, and the module is read from `{}`",
+        file.module,
+        built.display(),
+        read.display()
+    );
+    Ok(())
+}
+
+/// The project's own library directory.
+fn own_lib(project: &Path) -> PathBuf {
+    project.join(".lake/build/lib/lean")
+}
+
 /// `LEAN_PATH` for the project and every dependency's build output.
 fn lean_path(project: &Path) -> Result<OsString> {
-    let mut dirs = vec![project.join(".lake/build/lib/lean")];
+    let mut dirs = vec![own_lib(project)];
     for dep in dependencies(project)? {
         dirs.push(dep.root.join(".lake/build/lib/lean"));
     }
@@ -452,11 +688,248 @@ mod tests {
         std::fs::write(proj.join("Sub/X.lean"), "").unwrap();
         std::fs::write(dir.path().join("Out.lean"), "").unwrap();
         let proj = find_project(&proj.join("Sub/X.lean"), None).unwrap();
+        let file = ProjectFile::new(&proj, &proj.join("Sub/X.lean")).unwrap();
+        assert_eq!(file.module, "Sub.X");
+        assert_eq!(file.to_string(), "Sub/X.lean");
+        assert!(ProjectFile::new(&proj, &dir.path().join("Out.lean")).is_err());
+    }
+
+    fn project_file(rel: &str) -> ProjectFile {
+        ProjectFile {
+            rel: PathBuf::from(rel),
+            module: module_name_of_relative(Path::new(rel)).unwrap(),
+        }
+    }
+
+    #[test]
+    fn lake_targets_are_no_bare_names() {
+        // A file is a path, whatever its first character is; a module is marked as one.
+        for (rel, target) in [
+            ("Challenge.lean", "./Challenge.lean"),
+            ("My/Challenge.lean", "./My/Challenge.lean"),
+            ("+Odd.lean", "./+Odd.lean"),
+            ("@odd/-Name.lean", "./@odd/-Name.lean"),
+        ] {
+            assert_eq!(project_file(rel).target().to_string(), target);
+        }
+        assert_eq!(LakeTarget::module("Challenge").to_string(), "+Challenge");
+        assert_eq!(LakeTarget::module("Lib.«a.b»").to_string(), "+Lib.«a.b»");
+    }
+
+    #[test]
+    fn the_olean_of_a_project_file_is_where_leanexport_reads_its_module() {
+        let p = Path::new("/proj");
+        let olean = |rel: &str| project_file(rel).olean(p).unwrap();
         assert_eq!(
-            module_name(&proj, &proj.join("Sub/X.lean")).unwrap(),
-            "Sub.X"
+            olean("Challenge.lean"),
+            Path::new("/proj/.lake/build/lib/lean/Challenge.olean")
         );
-        assert!(module_name(&proj, &dir.path().join("Out.lean")).is_err());
+        assert_eq!(
+            olean("My/Challenge.lean"),
+            Path::new("/proj/.lake/build/lib/lean/My/Challenge.olean")
+        );
+        // The last part of a dotted name is kept.
+        assert_eq!(
+            olean("Challenge/12.34/5.6.lean"),
+            Path::new("/proj/.lake/build/lib/lean/Challenge/12.34/5.6.olean")
+        );
+    }
+
+    #[test]
+    fn lake_answers_a_query_with_one_json_string() {
+        assert_eq!(
+            lake_olean("\"/p/.lake/build/lib/lean/My/Challenge.olean\"\n").unwrap(),
+            Path::new("/p/.lake/build/lib/lean/My/Challenge.olean")
+        );
+        // A path is read as JSON writes it.
+        assert_eq!(
+            lake_olean(r#""/p/a \"b\"/\u00e9.olean""#).unwrap(),
+            Path::new("/p/a \"b\"/é.olean")
+        );
+        for bad in [
+            "",
+            "\"\"",
+            "/p/Challenge.olean",
+            "null",
+            "[\"/p/Challenge.olean\"]",
+            "\"/p/A.olean\"\n\"/p/B.olean\"\n",
+            "\"/p/A.olean\" trailing",
+        ] {
+            assert!(lake_olean(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_no_modules_source_is_told_from_a_failed_build() {
+        // Lake's words for `./Stray.lean` and for a longer path, after its other lines.
+        for output in [
+            "error: unknown package `.`\n",
+            "info: myproject: no previous manifest, creating one from scratch\n\
+             error: unknown module source path `./X/Stray.lean`\n",
+        ] {
+            assert!(no_module_has_the_source(output), "{output}");
+        }
+        // A build Lean refused, a module Lake does not know, and no error at all.
+        for output in [
+            "error: Challenge.lean:2:4: unknown package `.`\nerror: build failed\n",
+            "error: unknown module `Extra`\n",
+            "error: unknown package `dev`\n",
+            "error: unknown target `Stray.lean`\n",
+            "Build completed successfully (3 jobs).\n",
+            "",
+        ] {
+            assert!(!no_module_has_the_source(output), "{output}");
+        }
+    }
+
+    #[test]
+    fn only_the_projects_own_module_passes_for_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().canonicalize().unwrap().join("p");
+        let dep = proj.join("deps/dev");
+        let lib = own_lib(&proj);
+        std::fs::create_dir_all(lib.join("My")).unwrap();
+        std::fs::create_dir_all(own_lib(&dep).join("My")).unwrap();
+        std::fs::write(lib.join("My/Challenge.olean"), "").unwrap();
+        std::fs::write(lib.join("Challenge.olean"), "").unwrap();
+        std::fs::write(own_lib(&dep).join("My/Challenge.olean"), "").unwrap();
+        let nested = project_file("My/Challenge.lean");
+        built_as_its_module(&proj, &nested, &lib.join("My/Challenge.olean")).unwrap();
+        // The same file by another spelling of its path.
+        built_as_its_module(&proj, &nested, &lib.join("My/../My/Challenge.olean")).unwrap();
+        // Another module of the project, and the module of that name of a dependency.
+        for other in [
+            lib.join("Challenge.olean"),
+            own_lib(&dep).join("My/Challenge.olean"),
+        ] {
+            let e = built_as_its_module(&proj, &nested, &other)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.starts_with(
+                    "Lake does not build `My/Challenge.lean` as the module `My.Challenge` of \
+                     this project: "
+                ),
+                "{e}"
+            );
+            // What Lake built, and what is read.
+            assert!(e.contains(&format!("`{}`", other.display())), "{e}");
+            let read = lib.join("My/Challenge.olean");
+            assert!(e.contains(&format!("`{}`", read.display())), "{e}");
+        }
+        // The module's place in the project is empty: a library with a `srcDir` builds
+        // `src/Other.lean` as `Other`.
+        std::fs::write(lib.join("Other.olean"), "").unwrap();
+        let moved = project_file("src/Other.lean");
+        let e = built_as_its_module(&proj, &moved, &lib.join("Other.olean"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("as the module `src.Other` of this project"),
+            "{e}"
+        );
+        // A file Lake names and did not make.
+        let e = built_as_its_module(&proj, &nested, &lib.join("My/Missing.olean")).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("and that file cannot be read"),
+            "{e:#}"
+        );
+    }
+
+    fn query(succeeded: bool, stdout: &str, stderr: &str) -> Query {
+        Query {
+            command: "lake query --json ./My/Challenge.lean:olean".to_string(),
+            succeeded,
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_query_that_fails_is_a_build_that_fails() {
+        use crate::advice::kind_of;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("lake.log");
+        let file = project_file("My/Challenge.lean");
+        let lake_said = "error: My/Challenge.lean:1:8: unknown identifier 'secret'\n";
+        let failed = query(false, "", lake_said);
+        // The Challenge's build: its kind, and Lake's words on the terminal.
+        let e = failed
+            .require_its_module(dir.path(), &file, &log, true)
+            .unwrap_err();
+        assert_eq!(kind_of(&e), Kind::PublicBuild);
+        let said = format!("{e:#}");
+        assert!(
+            said.starts_with("`lake query --json ./My/Challenge.lean:olean` failed (full log: "),
+            "{said}"
+        );
+        assert!(said.contains("unknown identifier 'secret'"), "{said}");
+        // The proof's build: its kind, and Lake's words in the log only.
+        std::fs::remove_file(&log).unwrap();
+        let e = failed
+            .require_its_module(dir.path(), &file, &log, false)
+            .unwrap_err();
+        assert_eq!(kind_of(&e), Kind::ProofBuild);
+        let said = format!("{e:#}");
+        assert!(!said.contains("secret"), "{said}");
+        assert!(said.contains(&log.display().to_string()), "{said}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), lake_said);
+    }
+
+    #[test]
+    fn an_answer_that_is_no_path_stays_in_the_log_of_a_private_build() {
+        use crate::advice::kind_of;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("lake.log");
+        let file = project_file("My/Challenge.lean");
+        let odd = query(
+            true,
+            "theorem secret : 1 = 1\n",
+            "warning: unused `secret`\n",
+        );
+        let e = odd
+            .require_its_module(dir.path(), &file, &log, false)
+            .unwrap_err();
+        let said = format!("{e:#}");
+        assert!(!said.contains("secret"), "{said}");
+        assert!(said.contains(&log.display().to_string()), "{said}");
+        let kept = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            kept.contains("theorem secret") && kept.contains("warning: unused"),
+            "{kept}"
+        );
+        // No advice of its own: it is no failed build, and no file in the wrong place.
+        assert_eq!(kind_of(&e), Kind::Other);
+        // The Challenge's is public, and is quoted.
+        let e = odd
+            .require_its_module(dir.path(), &file, &log, true)
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("theorem secret : 1 = 1"), "{e:#}");
+    }
+
+    #[test]
+    fn an_answer_is_held_to_the_module_of_the_project() {
+        use crate::advice::kind_of;
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().canonicalize().unwrap();
+        let log = proj.join("lake.log");
+        let lib = own_lib(&proj);
+        std::fs::create_dir_all(lib.join("My")).unwrap();
+        std::fs::write(lib.join("My/Challenge.olean"), "").unwrap();
+        std::fs::write(lib.join("Challenge.olean"), "").unwrap();
+        let file = project_file("My/Challenge.lean");
+        let answer = |olean: &Path| {
+            let json = serde_json::to_string(&olean.display().to_string()).unwrap();
+            query(true, &format!("{json}\n"), "warning: replayed\n")
+        };
+        answer(&lib.join("My/Challenge.olean"))
+            .require_its_module(&proj, &file, &log, false)
+            .unwrap();
+        let e = answer(&lib.join("Challenge.olean"))
+            .require_its_module(&proj, &file, &log, false)
+            .unwrap_err();
+        assert_eq!(kind_of(&e), Kind::NotItsModule);
+        assert!(!log.exists());
     }
 
     #[test]

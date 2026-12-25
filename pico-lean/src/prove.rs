@@ -434,29 +434,24 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             None
         }
         (None, Some(file)) => {
-            let module = lean::module_name(&project, file)?;
+            let proof = lean::ProjectFile::new(&project, file)?;
             eprintln!(
-                "building and exporting `{}` from module {module}",
-                a.theorem
+                "building and exporting `{}` from module {}",
+                a.theorem, proof.module
             );
-            tc.lake_build(
-                &project,
-                std::slice::from_ref(&module),
-                &out.private("lake.log"),
-                false,
-            )?;
-            Some(module)
+            tc.build(&project, &proof, &[], &out.private("lake.log"), false)?;
+            Some(proof.module)
         }
         (None, None) => bail!("give the proof file, or --export"),
     };
 
-    let pub_targets = public::public_build_targets(&project, &tc, &a.challenge, &a.env_args)?;
     let pub_lake_log = if !no_expect {
         out.private("lake-challenge.log")
     } else {
         public::cache_dir()?.join(format!("lake-public-{}.log", std::process::id()))
     };
-    tc.lake_build(&project, &pub_targets, &pub_lake_log, true)?;
+    let challenge_module =
+        public::build_public(&project, &tc, &a.challenge, &a.env_args, &pub_lake_log)?;
     if no_expect {
         std::fs::remove_file(&pub_lake_log).ok();
     }
@@ -482,7 +477,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                     public::export_challenge_after_build(
                         &project,
                         &tc,
-                        &pub_targets[0],
+                        &challenge_module,
                         &a.theorem,
                         &out.private("challenge.ndjson"),
                     )

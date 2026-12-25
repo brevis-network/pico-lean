@@ -3,7 +3,8 @@
 Every case names its input, how it is driven, the layer that must reject it and why. A case passes
 when the named layer rejects it; a negative case accepted anywhere is a **blocker**. `run_matrix.sh`
 implements the tables of this file (case IDs match), except those of the two sections on split
-proofs, which `run_split.sh` and `run_split_prove.sh` implement.
+proofs, which `run_split.sh` and `run_split_prove.sh` implement, and of the section on files named
+on the command line, which `run_named_files.sh` implements.
 
 ## Layers
 
@@ -400,6 +401,40 @@ ignored, with that reason.
 | `kept::tests` (three); `prove::tests`: `a_kept_proof_is_released_only_as_a_proof_of_what_is_asked_now`, `a_kept_wrap_input_is_wrapped_by_the_next_run`, `a_failure_after_the_proof_says_where_the_proof_is_and_what_releases_it`, `a_split_that_commits_another_statement_writes_no_public_file` | a finished proof is kept under `private/release/`, whole or not at all, in a directory that is its owner's alone, and survives the start of the next run. With the proof of `examples/quick` that the repository ships as the kept proof: it is released, with the checks of a run of its own, when it is a proof of the statement and by the program asked for; it is removed and nothing is written when the statement differs, the program differs, a byte of it was changed, a wrap is asked for, or the save is not whole. A release that fails once the proof exists leaves it kept, says where it is and what releases it, and the next run releases it. With a stand-in gnark backend: a kept wrap input serves the other wrap, a gnark step that fails leaves it as it was, and the next run wraps it; a `--setup` whose gnark run fails before it wrote a key leaves no key directory, so the same command can be repeated (`plonk::tests::a_failed_setup_leaves_no_empty_key_directory`). A proof of another statement, made by this run, is not kept |
 | `splitprove::tests::picos_refusals_name_the_leaf`, `real_leaf_proofs_pico_refuses_what_the_aggregator_does_not_claim` (ignored by default; needs a proved split) | Pico's SDK refuses a run whose sub-proofs are not the aggregator's claims before anything is proved, and this tool's message names the leaf, counted from 1. Nothing in this repository gives Pico's circuits a wrong leaf proof: the SDK refuses first, and what the circuits refuse is held by Pico's own tests |
 | `verify::tests::a_proof_is_checked_only_under_an_id_the_verifier_gave`, `a_wrapped_proof_is_checked_under_each_id_given`, `a_wrapped_proof_of_another_program_of_this_build_is_named`; `main::tests::aggregate_offers_only_the_settings_it_uses`; `vkey::tests::only_the_single_run_guest_is_offered_elf` | `verify` with several `--vkey`; the flags of `aggregate`; `--elf` is named only for the single-run guest |
+
+## Files named on the command line
+
+The Challenge and the proof file are built and exported as the files the command names: Lake is
+given each file's path, then asked which `.olean` it made of that file, and the answer has to be
+the file `leanexport` reads for the module. A `--public-module` is built as a module. These
+cases hold that against other targets of the same name in the Lake workspace. A case of the
+first four that gives another statement or root than the project's own is a **blocker**: the
+statement would come from another file than the one the command was given.
+
+`run_named_files.sh` drives them (any `PL`; no proof is made; a few minutes, most of it the
+first exports of the public environments). The projects are in `fixtures/lean/NamedFiles`:
+`alone` (the Challenge `agreed : 1 + 1 = 2`, its proof and a module `Extra`); the same project
+with a path dependency (`with-lib`, `with-exe`); the dependencies (`dep-lib`: libraries
+`Challenge`, `MyProof` and `Extra`, each with `2 + 2 = 4` under the same theorem name, and a
+module `DepOnly`; `dep-exe`: an executable `Challenge`); and `no-lib`, with files that are
+modules of no library of the project, next to its dependency `dep-stray`, which has a module
+named `Stray.lean`. Each case runs in a fresh copy of them, so nothing an earlier build left
+decides it. The two cases with Lake's artifact cache keep that cache in the scratch directory
+(`LAKE_CACHE_DIR`).
+
+| ID | Case | Driven by | Expected |
+|---|---|---|---|
+| challenge-vs-lib | a dependency's library is named like the Challenge's module | `statement` in `with-lib` | the statement digest of `alone`, not the one `dep-lib` gives by itself |
+| challenge-vs-exe | a dependency's executable is named like the Challenge's module | `statement` in `with-exe` | the statement digest of `alone` |
+| proof-vs-lib | a dependency's library is named like the proof file's module | `prove --execute-only` in `with-lib` | ACCEPT, and the committed statement digest is that of `alone` |
+| public-module-vs-lib | `--public-module Extra`, a module of the project, where a dependency's library is named `Extra` | `env-root` in `with-lib` | the root `alone` gives with the same flag |
+| public-module-of-dep | `--public-module DepOnly`, a module that only the dependency has | `env-root --json` in `with-lib` | the module is among the environment's root modules |
+| artifact-cache-cold | Lake's artifact cache is on (`LAKE_ARTIFACT_CACHE=true`) and empty | `statement` in `alone` | the statement digest of `alone` without the cache |
+| artifact-cache-warm | the same project again from a clean build directory, the cache filled by the case before (an error if it holds no `.olean`) | `statement` in `alone`, after its `.lake` is removed | the same statement digest |
+| challenge-in-no-library | the Challenge is a module of no library, and a dependency has a module named `Stray.lean` | `statement Stray.lean` in `no-lib` | refused (non-zero exit, no statement): "`Stray.lean` is a module of no library of this project" |
+| nested-in-no-library | the same, in a directory | `statement Sub/Stray.lean` in `no-lib` | refused: "`Sub/Stray.lean` is a module of no library of this project" |
+| challenge-as-another-module | the Challenge is in a library with a `srcDir`, so Lake builds it as `Moved`, not `src.Moved` | `statement src/Moved.lean` in `no-lib` | refused: "Lake does not build `src/Moved.lean` as the module `src.Moved` of this project" |
+| proof-in-no-library | the proof file is a module of no library | `prove Stray.lean --execute-only` in `no-lib` | refused, with the `what to do:` line of this refusal |
 
 ## Leak checks
 

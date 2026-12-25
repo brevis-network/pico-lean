@@ -1,0 +1,10 @@
+name = "withlib"
+
+[[lean_lib]]
+name = "Project"
+roots = ["Challenge", "MyProof", "Extra"]
+
+# Its libraries carry the names of this project's three modules.
+[[require]]
+name = "deplib"
+path = "../dep-lib"

@@ -1,0 +1,7 @@
+name = "depstray"
+
+# The module `Stray.lean` (the file `Stray/lean.lean`): what Lake takes the bare target
+# `Stray.lean` for when no module has a source file of that name.
+[[lean_lib]]
+name = "DepStray"
+roots = ["Stray.lean"]
