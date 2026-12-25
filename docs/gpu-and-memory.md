@@ -17,6 +17,10 @@ The distribution's `protoc` may be too old, as Ubuntu 22.04's 3.12.4 is: take an
 cargo install --locked --path pico-lean --features cuda
 ```
 
+This replaces an installed CPU build, which has the same name and place: to keep both, add
+`--root <DIR>`, which installs this one as `<DIR>/bin/pico-lean`. The first run of the new binary
+exports the public environment again ([Prover](prover-reference.md#prover)).
+
 The CUDA bindings hardcode `/usr/local/cuda`: their headers, link path and CUDA-version check all come
 from there. To build against a particular toolkit, make `/usr/local/cuda` point at it and set `PATH`,
 `CUDA_PATH`, `CUDA_LIB_DIR` and `CUDA_VERSION` to that same version, for example:
