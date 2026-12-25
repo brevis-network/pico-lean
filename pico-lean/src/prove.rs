@@ -407,10 +407,14 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     out.require_empty_public()?;
 
     // The private export: the proof module's target and everything it uses.
+    // Run `lake build` steps sequentially first so `.lake/build` has no writer contention, then
+    // run read-only `leanexport` subprocesses, public-environment loading, and Merkle tree
+    // construction concurrently.
     let export_path = out.private("export.ndjson");
-    match (&a.export, &a.file) {
+    let proof_module = match (&a.export, &a.file) {
         (Some(given), _) => {
             std::fs::copy(given, &export_path).with_context(|| format!("`{}`", given.display()))?;
+            None
         }
         (None, Some(file)) => {
             let module = lean::module_name(&project, file)?;
@@ -424,42 +428,72 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                 &out.private("lake.log"),
                 false,
             )?;
-            tc.export(
-                &project,
-                &[module],
-                std::slice::from_ref(&a.theorem),
-                &export_path,
-            )
-            .map_err(|e| {
-                private_error("exporting the proof failed", e, &out.private("export.log"))
-            })?;
+            Some(module)
         }
         (None, None) => bail!("give the proof file, or --export"),
-    }
-    let export = read_export(&export_path)?;
+    };
 
-    let challenge = (!no_expect)
-        .then(|| {
-            public::export_challenge(
-                &project,
-                &tc,
-                &a.challenge,
-                &a.theorem,
-                &out.private("challenge.ndjson"),
-                &out.private("lake-challenge.log"),
-            )
-        })
-        .transpose()?;
-    let env = public::public_env(&project, &tc, &a.challenge, &a.env_args)?;
+    let pub_targets = public::public_build_targets(&project, &tc, &a.challenge, &a.env_args)?;
+    let pub_lake_log = if !no_expect {
+        out.private("lake-challenge.log")
+    } else {
+        public::cache_dir()?.join(format!("lake-public-{}.log", std::process::id()))
+    };
+    tc.lake_build(&project, &pub_targets, &pub_lake_log, true)?;
+    if no_expect {
+        std::fs::remove_file(&pub_lake_log).ok();
+    }
+
+    let (export_res, challenge_res, env_res) = std::thread::scope(|scope| {
+        let export_job = scope.spawn(|| -> Result<Vec<u8>> {
+            if let Some(module) = &proof_module {
+                tc.export(
+                    &project,
+                    std::slice::from_ref(module),
+                    std::slice::from_ref(&a.theorem),
+                    &export_path,
+                )
+                .map_err(|e| {
+                    private_error("exporting the proof failed", e, &out.private("export.log"))
+                })?;
+            }
+            read_export(&export_path)
+        });
+        let challenge_job = scope.spawn(|| {
+            (!no_expect)
+                .then(|| {
+                    public::export_challenge_after_build(
+                        &project,
+                        &tc,
+                        &pub_targets[0],
+                        &a.theorem,
+                        &out.private("challenge.ndjson"),
+                    )
+                })
+                .transpose()
+        });
+        let env_job = scope.spawn(|| -> Result<(public::PublicEnv, stmt::PublicEnvTree)> {
+            let env = public::public_env_after_build(&project, &tc, &a.challenge, &a.env_args)?;
+            let tree = env.tree()?;
+            Ok((env, tree))
+        });
+        (
+            export_job.join().unwrap(),
+            challenge_job.join().unwrap(),
+            env_job.join().unwrap(),
+        )
+    });
+    let export = export_res?;
+    let challenge = challenge_res?;
+    #[allow(unused_mut)]
+    let (env, mut tree) = env_res?;
     let expected = challenge
-        .map(|c| public::expected_statement(&c, &a.theorem, &env))
+        .map(|c| public::expected_statement_with_leaves(&c, &a.theorem, &env, tree.leaves()))
         .transpose()?
         .map(|s| a.checker.stamp(s));
 
     // The full closure is pruned to what the guest needs: public declarations become Merkle
     // members, private ones keep their records (host side, untrusted).
-    #[allow(unused_mut)]
-    let mut tree = env.tree()?;
     #[allow(unused_mut)]
     let mut public_env_root = env.root;
     #[cfg(feature = "test-faults")]
@@ -472,31 +506,31 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     #[cfg(not(feature = "test-faults"))]
     let bypass = None;
     #[allow(unused_mut)]
-    let (guest_export, mut witness) = match bypass {
-        Some(b) => b,
+    let (guest_export, preencoded_bin, mut witness) = match bypass {
+        Some((exp, wit)) => (exp, None, wit),
         None => {
-            let pruned = stmt::pubenv::prune_for_guest(&export, &tree).map_err(|e| {
-                // `sorry` is the axiom `sorryAx`, a public name of Lean's whose unit is not
-                // clean of axioms: the pruner refuses an export that holds it.
-                let sorry = e
-                    .to_string()
-                    .starts_with("policy: sorryAx is a public name ");
-                let said = private_error(
-                    "the private export cannot be split for the guest",
-                    e,
-                    &out.private("prune.log"),
-                );
-                if sorry {
-                    Kind::Sorry.of(said)
-                } else {
-                    said
-                }
-            })?;
-            (pruned.export, pruned.witness)
+            let pruned =
+                stmt::pubenv::prune_for_guest_with_binary(&export, &tree).map_err(|e| {
+                    // `sorry` is the axiom `sorryAx`, a public name of Lean's whose unit is not
+                    // clean of axioms: the pruner refuses an export that holds it.
+                    let sorry = e
+                        .to_string()
+                        .starts_with("policy: sorryAx is a public name ");
+                    let said = private_error(
+                        "the private export cannot be split for the guest",
+                        e,
+                        &out.private("prune.log"),
+                    );
+                    if sorry {
+                        Kind::Sorry.of(said)
+                    } else {
+                        said
+                    }
+                })?;
+            (pruned.export, Some(pruned.export_bin), pruned.witness)
         }
     };
     let guest_export_path = out.private("guest-export.ndjson");
-    std::fs::write(&guest_export_path, &guest_export)?;
     #[allow(unused_mut)]
     let mut request = GuestRequest {
         target: a.theorem.clone(),
@@ -513,22 +547,34 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     // guessed proof.
     let mut salt = [0u8; 32];
     getrandom::getrandom(&mut salt).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
-    let elements =
-        stmt::guest_input_elements(&salt, &request, &guest_export, &witness).map_err(|e| {
-            private_error(
-                "the guest export cannot be encoded",
-                e,
-                &out.private("encode.log"),
-            )
-        })?;
+    let elements = match preencoded_bin {
+        Some(bin) => stmt::guest_input_elements_with_binary(&salt, &request, bin, &witness),
+        None => {
+            stmt::guest_input_elements(&salt, &request, &guest_export, &witness).map_err(|e| {
+                private_error(
+                    "the guest export cannot be encoded",
+                    e,
+                    &out.private("encode.log"),
+                )
+            })?
+        }
+    };
     let (request_path, guest_bin_path, witness_path) = (
         out.private("request.bin"),
         out.private("guest-export.bin"),
         out.private("witness.bin"),
     );
-    std::fs::write(&request_path, &elements[1])?;
-    std::fs::write(&guest_bin_path, &elements[2])?;
-    std::fs::write(&witness_path, &elements[3])?;
+    std::thread::scope(|scope| -> Result<()> {
+        let w0 = scope.spawn(|| std::fs::write(&guest_export_path, &guest_export));
+        let w1 = scope.spawn(|| std::fs::write(&request_path, &elements[1]));
+        let w2 = scope.spawn(|| std::fs::write(&guest_bin_path, &elements[2]));
+        let w3 = scope.spawn(|| std::fs::write(&witness_path, &elements[3]));
+        w0.join().unwrap()?;
+        w1.join().unwrap()?;
+        w2.join().unwrap()?;
+        w3.join().unwrap()?;
+        Ok(())
+    })?;
 
     let elf = a
         .checker
@@ -579,6 +625,11 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         elf_path: a.elf.as_deref(),
         counters: row_counters(a.threads),
     };
+    let mut spec_split: (
+        Option<split::SpeculativeProfile>,
+        Option<Result<split::Prepared<'_>>>,
+    ) = (None, None);
+    let mut prebuilt_prover: Option<std::result::Result<Prover, pico_prover::ProveError>> = None;
     if a.skip_precheck {
         if a.split == Some(SplitMode::Always) {
             return Err(Kind::Usage.of(anyhow::anyhow!(
@@ -600,25 +651,186 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         let heap = heapsim::guest_heap_bytes(&elf)?;
         let expected = expected.as_ref().context("no expected statement")?;
         let limit = if a.ignore_heap_estimate { 0 } else { heap };
-        let outcome = precheck::run(
-            precheck::Input {
-                export: &guest_bin_path,
-                request: &request_path,
-                witness: &witness_path,
-            },
-            expected,
-            limit,
-            a.checker,
-            &out.private("precheck.log"),
-            std::time::Duration::from_secs(a.precheck_timeout.get()),
-        )
-        .map_err(|e| explain_refusal(e, &refused, false))?;
+        let timeout = std::time::Duration::from_secs(a.precheck_timeout.get());
         // Where the proof is one run or nothing, what to do about a run that does not hold it:
         // `--split never` asks for one run, and `--checker both` has no way to several parts.
         let one_run_only = match a.split {
             Some(SplitMode::Never) => Some(NEVER_WAY_OUT),
             None => Some(BOTH_WAY_OUT),
             Some(_) => None,
+        };
+        #[cfg(feature = "test-faults")]
+        let precheck_hang = std::env::var_os(precheck::HANG_VAR).is_some();
+        #[cfg(not(feature = "test-faults"))]
+        let precheck_hang = false;
+
+        let can_speculate_split = !precheck_hang
+            && a.split == Some(SplitMode::Auto)
+            && rayon::current_num_threads() >= 4
+            && (how.mem_gib == 0 || how.mem_gib >= 16);
+        let can_prebuild_cpu_prover = !precheck_hang
+            && !a.execute_only
+            && !cfg!(feature = "cuda")
+            && one_run_only.is_some()
+            && !out.private("kept").exists()
+            && rayon::current_num_threads() >= 4;
+
+        let outcome = if can_speculate_split {
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Condvar, Mutex,
+            };
+            let leaf_elf = crate::vkey::Program::Leaf.embedded_elf().ok();
+            let leaf_heap = if a.ignore_heap_estimate {
+                0
+            } else {
+                heapsim::guest_heap_bytes(leaf_elf.unwrap_or(elf.as_slice()))?
+            };
+            let done_pair = (Mutex::new(false), Condvar::new());
+            let cancel_spec = AtomicBool::new(false);
+            std::thread::scope(|scope| -> Result<precheck::Outcome> {
+                let spec_job = scope.spawn(|| {
+                    let (lock, cvar) = &done_pair;
+                    let guard = lock.lock().unwrap();
+                    let (guard, _) = cvar
+                        .wait_timeout_while(guard, std::time::Duration::from_millis(500), |done| {
+                            !*done
+                        })
+                        .unwrap();
+                    if *guard || cancel_spec.load(Ordering::Relaxed) {
+                        return (None, None);
+                    }
+                    drop(guard);
+                    let Ok(scratch) = public::scratch_dir() else {
+                        return (None, None);
+                    };
+                    let prof_path = scratch.path().join("profile.txt");
+                    let log_path = scratch.path().join("profile.log");
+                    let (prof_opt, prep) = std::thread::scope(|inner| {
+                        let p_job = inner.spawn(|| {
+                            crate::profile::run_cancellable(
+                                precheck::Input {
+                                    export: &guest_bin_path,
+                                    request: &request_path,
+                                    witness: &witness_path,
+                                },
+                                &prof_path,
+                                &log_path,
+                                timeout,
+                                leaf_heap,
+                                &cancel_spec,
+                            )
+                        });
+                        let s_job = inner.spawn(|| {
+                            if cancel_spec.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            Some(split::Prepared::build(
+                                &guest_export,
+                                &tree,
+                                &request.target,
+                            ))
+                        });
+                        (p_job.join().unwrap(), s_job.join().unwrap())
+                    });
+                    if cancel_spec.load(Ordering::Relaxed) {
+                        return (None, None);
+                    }
+                    let spec_prof = prof_opt.map(|result| split::SpeculativeProfile {
+                        _scratch: scratch,
+                        profile_path: prof_path,
+                        log_path,
+                        result,
+                    });
+                    (spec_prof, prep)
+                });
+
+                let pre_res = precheck::run(
+                    precheck::Input {
+                        export: &guest_bin_path,
+                        request: &request_path,
+                        witness: &witness_path,
+                    },
+                    expected,
+                    limit,
+                    a.checker,
+                    &out.private("precheck.log"),
+                    timeout,
+                );
+                // Fast cancellation if precheck errored; if Passed, wait until row band is checked
+                // below before deciding whether to keep or cancel the speculative profile.
+                if pre_res.is_err() {
+                    cancel_spec.store(true, Ordering::Relaxed);
+                }
+                {
+                    let (lock, cvar) = &done_pair;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                let outcome = match pre_res {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = spec_job.join();
+                        return Err(explain_refusal(e, &refused, false));
+                    }
+                };
+                if matches!(outcome, precheck::Outcome::Passed(est) if {
+                    let b = band_of(&est, export_bytes, chunk_log2);
+                    #[cfg(feature = "test-faults")]
+                    let b = crate::witness::faults::one_run_band(&a.faults)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(b);
+                    b.high <= choice_limit
+                }) {
+                    cancel_spec.store(true, Ordering::Relaxed);
+                }
+                spec_split = spec_job.join().unwrap();
+                Ok(outcome)
+            })?
+        } else if can_prebuild_cpu_prover {
+            let (pre_res, built_prover) = std::thread::scope(|scope| {
+                let prover_job = scope.spawn(|| {
+                    let mut b = Prover::builder(&elf)
+                        .shipped_whitelist()
+                        .chunk_size(1 << chunk_log2)
+                        .concurrency(how.concurrency);
+                    if let Some(n) = how.workers {
+                        b = b.emulation_workers(n);
+                    }
+                    b.build()
+                });
+                let pre = precheck::run(
+                    precheck::Input {
+                        export: &guest_bin_path,
+                        request: &request_path,
+                        witness: &witness_path,
+                    },
+                    expected,
+                    limit,
+                    a.checker,
+                    &out.private("precheck.log"),
+                    timeout,
+                );
+                (pre, prover_job.join().unwrap())
+            });
+            let outcome = pre_res.map_err(|e| explain_refusal(e, &refused, false))?;
+            prebuilt_prover = Some(built_prover);
+            outcome
+        } else {
+            precheck::run(
+                precheck::Input {
+                    export: &guest_bin_path,
+                    request: &request_path,
+                    witness: &witness_path,
+                },
+                expected,
+                limit,
+                a.checker,
+                &out.private("precheck.log"),
+                timeout,
+            )
+            .map_err(|e| explain_refusal(e, &refused, false))?
         };
         match outcome {
             precheck::Outcome::OutOfHeap => match a.split {
@@ -721,7 +933,14 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         #[cfg(not(feature = "test-faults"))]
         let (cuts, corrupt_leaf, by_lookups) = (None, None, true);
         let jobs = a.threads.map_or_else(
-            || std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+            || {
+                std::thread::available_parallelism().map_or(1, |n| {
+                    let cpus = n.get();
+                    (cpus / EMULATION_ROW_COUNTERS)
+                        .max(cpus.min(split::MOST_SLICES_AT_ONCE))
+                        .min(split::MOST_LEAVES_AT_ONCE)
+                })
+            },
             |n| n.get(),
         );
         // Every leaf's guest is run in the emulator, which counts its global rows exactly: in a
@@ -761,30 +980,34 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                 None
             }
         };
-        let checked = split::run(&split::RunArgs {
-            dir: &out.private("split"),
-            export_bin: &guest_bin_path,
-            request_bin: &request_path,
-            witness_bin: &witness_path,
-            guest_export: &guest_export,
-            binary_len: elements[2].len() as u64,
-            tree: &tree,
-            request: &request,
-            expected,
-            // The leaf guest's own heap; without its ELF, that of the unsplit guest, which is
-            // linked the same way.
-            guest_heap: heapsim::guest_heap_bytes(leaf_elf.unwrap_or(elf.as_slice()))?,
-            enforce_heap: !a.ignore_heap_estimate,
-            cycles: a.split_cycles.map(|n| n.get()),
-            heap_mib: a.split_heap_mib.map(|n| n.get()),
-            chunk_log2,
-            limit: std::time::Duration::from_secs(a.precheck_timeout.get()),
-            jobs,
-            by_lookups,
-            counter: emulated.as_ref().map(|e| e as &dyn crate::leaf::Counter),
-            cuts,
-            corrupt_leaf,
-        })
+        let checked = split::run(
+            &split::RunArgs {
+                dir: &out.private("split"),
+                export_bin: &guest_bin_path,
+                request_bin: &request_path,
+                witness_bin: &witness_path,
+                guest_export: &guest_export,
+                binary_len: elements[2].len() as u64,
+                tree: &tree,
+                request: &request,
+                expected,
+                // The leaf guest's own heap; without its ELF, that of the unsplit guest, which is
+                // linked the same way.
+                guest_heap: heapsim::guest_heap_bytes(leaf_elf.unwrap_or(elf.as_slice()))?,
+                enforce_heap: !a.ignore_heap_estimate,
+                cycles: a.split_cycles.map(|n| n.get()),
+                heap_mib: a.split_heap_mib.map(|n| n.get()),
+                chunk_log2,
+                limit: std::time::Duration::from_secs(a.precheck_timeout.get()),
+                jobs,
+                by_lookups,
+                counter: emulated.as_ref().map(|e| e as &dyn crate::leaf::Counter),
+                cuts,
+                corrupt_leaf,
+            },
+            spec_split.0.take(),
+            spec_split.1.take(),
+        )
         .map_err(|e| explain_refusal(e, &refused, true))?;
         let parts = checked.leaves.len();
         if !a.execute_only {
@@ -959,7 +1182,10 @@ fn prove(mut a: ProveArgs) -> Result<()> {
              nothing was proved"
         );
     }
-    let mut prover = builder.build().map_err(build_error)?;
+    let mut prover = match prebuilt_prover {
+        Some(res) => res.map_err(build_error)?,
+        None => builder.build().map_err(build_error)?,
+    };
     if counted.is_some() {
         // The cards that prove are known now. The count is this run's only if it was taken on
         // this input, with this program, at this chunk size and for their memory tier.

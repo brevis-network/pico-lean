@@ -420,24 +420,35 @@ pub fn run(a: VerifyArgs) -> Result<Verified, Failure> {
         .map(|v| normalize_vkey(v))
         .collect::<Result<Vec<String>>>()?;
     let committed = read(&a.public_dir, layout::COMMITTED)?;
-    // The program the proof is of: the one of the accepted ids that the bundle names, or that
-    // the wrapped proof verifies under. From here on the two kinds of proof are under one rule.
-    let vkey = if let Some(trust) = &a.wrap {
-        verify_wrapped(&a.public_dir, trust, &accepted, &committed)?
-    } else {
-        verify_compress(&a.public_dir, &accepted, &committed)?
-    };
-    refuse_contradictory_arguments(a.checker, &committed)?;
-
     // The target is the verifier's choice, never the prover's.
     let target = a.theorem;
-    let e = public::expectation(
-        &a.challenge,
-        a.project.as_deref(),
-        &target,
-        &a.env_args,
-        a.checker,
-    )?;
+    // Cryptographic proof verification and Challenge export / public-environment loading are
+    // independent; run them concurrently and evaluate errors in the original order so exit codes
+    // and diagnostics stay unchanged.
+    let (proof_res, expectation_res) = std::thread::scope(|scope| {
+        let proof_job = scope.spawn(|| {
+            if let Some(trust) = &a.wrap {
+                verify_wrapped(&a.public_dir, trust, &accepted, &committed)
+            } else {
+                verify_compress(&a.public_dir, &accepted, &committed)
+            }
+        });
+        let expect_job = scope.spawn(|| {
+            public::expectation(
+                &a.challenge,
+                a.project.as_deref(),
+                &target,
+                &a.env_args,
+                a.checker,
+            )
+        });
+        (proof_job.join().unwrap(), expect_job.join().unwrap())
+    });
+    // The program the proof is of: the one of the accepted ids that the bundle names, or that
+    // the wrapped proof verifies under. From here on the two kinds of proof are under one rule.
+    let vkey = proof_res?;
+    refuse_contradictory_arguments(a.checker, &committed)?;
+    let e = expectation_res?;
     let target_type = crate::pretty::target_type(&e.challenge_export, &target)?;
     // A proof made in several parts commits the single run's statement under the split
     // checker's identity. The program `--vkey` pinned decides what its statement means, and

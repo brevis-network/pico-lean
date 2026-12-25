@@ -29,6 +29,21 @@ impl PublicEnv {
         Ok(tree)
     }
 
+    /// Verify `self.root` against `self.leaves` in parallel and return sorted leaves for binary
+    /// search without cloning `leaves` or storing internal Merkle levels.
+    pub fn verified_leaves(&self) -> Result<std::borrow::Cow<'_, [EnvLeaf]>, Error> {
+        if let Some(computed) = PublicEnvTree::compute_root_if_sorted(&self.leaves)? {
+            if computed != self.root {
+                return Err(Error::Decode(
+                    "cached public environment is corrupt (root mismatch); rerun with --refresh-env"
+                        .into(),
+                ));
+            }
+            return Ok(std::borrow::Cow::Borrowed(&self.leaves));
+        }
+        Ok(std::borrow::Cow::Owned(self.tree()?.into_leaves()))
+    }
+
     pub fn encode_bin(&self) -> Vec<u8> {
         fn put_len(out: &mut Vec<u8>, len: usize) {
             out.extend_from_slice(

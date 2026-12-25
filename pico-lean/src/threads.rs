@@ -47,7 +47,9 @@ fn pool_of(threads: Option<NonZeroUsize>, stack: usize) -> rayon::ThreadPoolBuil
 pub fn build_global_pool(threads: Option<NonZeroUsize>) -> Result<()> {
     pool_of(threads, worker_stack())
         .build_global()
-        .context("setting up the thread pool")
+        .context("setting up the thread pool")?;
+    crate::stmt::set_host_threads(rayon::current_num_threads());
+    Ok(())
 }
 
 /// A thread of this tool's own that does Pico's work: with a stack of [`worker_stack`].

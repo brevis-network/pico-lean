@@ -308,6 +308,8 @@ fn reason_in_private_log(e: anyhow::Error, log: &Path) -> anyhow::Error {
 /// comparison comes first because it needs no prover: it answers before the aggregator's keys
 /// are made, and names the leaf's file.
 pub fn check_leaf_roots(claims: &[Claim], roots: &[ProofWithVk]) -> Result<(), LeafMismatch> {
+    use rayon::prelude::*;
+
     let general = |why: String| LeafMismatch { leaf: None, why };
     if claims.len() != roots.len() {
         return Err(general(format!(
@@ -326,59 +328,70 @@ pub fn check_leaf_roots(claims: &[Claim], roots: &[ProofWithVk]) -> Result<(), L
         })
         .map_err(|e| general(format!("the leaf program's verifier: {e:#}")))?;
     let shipped_root = pico_verifier::shipped_vk_root().map(|word| word.as_canonical_u32());
-    for (i, (claim, root)) in claims.iter().zip(roots).enumerate() {
-        let refuse = |why: String| LeafMismatch { leaf: Some(i), why };
-        let facts: RootFacts =
-            root_facts(root).map_err(|e| refuse(format!("not a root proof: {e:#}")))?;
-        if facts.program != claim.leaf_id {
-            return Err(refuse(format!(
-                "it is a proof of another program ({}), not of the leaf program ({})",
-                id_hex(&facts.program),
-                id_hex(&claim.leaf_id)
-            )));
-        }
-        if facts.committed_digest != claim.record_digest {
-            let why = match claims
-                .iter()
-                .position(|other| other.record_digest == facts.committed_digest)
-            {
-                Some(j) => format!(
-                    "it is the proof of leaf {}: the leaf proofs are in another order than the \
-                     aggregator claims them",
-                    j + 1
-                ),
-                None => format!(
-                    "it committed another record (SHA-256 {}) than the aggregator claims for \
-                     this leaf ({}): it is from another run, of another proof or under another \
-                     public environment",
-                    hex::encode(facts.committed_digest),
-                    hex::encode(claim.record_digest)
-                ),
-            };
-            return Err(refuse(why));
-        }
-        if !facts.complete {
-            return Err(refuse("it is not the proof of a complete run".into()));
-        }
-        if facts.deferred_digest != [0; 8] {
-            return Err(refuse(
-                "its run claimed other proofs itself, which a leaf never does".into(),
-            ));
-        }
-        if facts.vk_root != shipped_root {
-            return Err(refuse(
-                "it was proved under another whitelist than this build's".into(),
-            ));
-        }
-        apex.verify(root)
-            .map_err(|e| refuse(format!("it does not verify: {e}")))?;
+    let verdicts: Vec<Result<(), LeafMismatch>> = claims
+        .par_iter()
+        .zip(roots)
+        .enumerate()
+        .map(|(i, (claim, root))| {
+            let refuse = |why: String| LeafMismatch { leaf: Some(i), why };
+            let facts: RootFacts =
+                root_facts(root).map_err(|e| refuse(format!("not a root proof: {e:#}")))?;
+            if facts.program != claim.leaf_id {
+                return Err(refuse(format!(
+                    "it is a proof of another program ({}), not of the leaf program ({})",
+                    id_hex(&facts.program),
+                    id_hex(&claim.leaf_id)
+                )));
+            }
+            if facts.committed_digest != claim.record_digest {
+                let why = match claims
+                    .iter()
+                    .position(|other| other.record_digest == facts.committed_digest)
+                {
+                    Some(j) => format!(
+                        "it is the proof of leaf {}: the leaf proofs are in another order than the \
+                         aggregator claims them",
+                        j + 1
+                    ),
+                    None => format!(
+                        "it committed another record (SHA-256 {}) than the aggregator claims for \
+                         this leaf ({}): it is from another run, of another proof or under another \
+                         public environment",
+                        hex::encode(facts.committed_digest),
+                        hex::encode(claim.record_digest)
+                    ),
+                };
+                return Err(refuse(why));
+            }
+            if !facts.complete {
+                return Err(refuse("it is not the proof of a complete run".into()));
+            }
+            if facts.deferred_digest != [0; 8] {
+                return Err(refuse(
+                    "its run claimed other proofs itself, which a leaf never does".into(),
+                ));
+            }
+            if facts.vk_root != shipped_root {
+                return Err(refuse(
+                    "it was proved under another whitelist than this build's".into(),
+                ));
+            }
+            apex.verify(root)
+                .map_err(|e| refuse(format!("it does not verify: {e}")))?;
+            Ok(())
+        })
+        .collect();
+    for verdict in verdicts {
+        verdict?;
     }
     Ok(())
 }
 
 fn decode_roots(leaf_roots: &[Vec<u8>]) -> Result<Vec<ProofWithVk>, LeafMismatch> {
-    leaf_roots
-        .iter()
+    use rayon::prelude::*;
+
+    let decoded: Vec<Result<ProofWithVk, LeafMismatch>> = leaf_roots
+        .par_iter()
         .enumerate()
         .map(|(i, envelope)| {
             decode_root_proof_v3(envelope).map_err(|e| LeafMismatch {
@@ -386,7 +399,8 @@ fn decode_roots(leaf_roots: &[Vec<u8>]) -> Result<Vec<ProofWithVk>, LeafMismatch
                 why: format!("it does not decode as a root proof: {e}"),
             })
         })
-        .collect()
+        .collect();
+    decoded.into_iter().collect()
 }
 
 // The stages of the aggregator's proof, as they are named on the terminal.
@@ -484,6 +498,7 @@ fn explain(e: ProveError) -> anyhow::Error {
 /// milliseconds, and it names the leaf and the reason in this tool's words.
 ///
 /// `stage` is told each stage as it starts.
+#[cfg(test)]
 pub fn prove_aggregator(
     settings: &Settings,
     request: &[u8],
@@ -492,8 +507,22 @@ pub fn prove_aggregator(
     wrap: Option<wrap::Plan>,
     stage: &mut dyn FnMut(&'static str, String),
 ) -> Result<AggregatorProof> {
+    prove_aggregator_inner(settings, request, leaf_roots, records, wrap, true, stage)
+}
+
+fn prove_aggregator_inner(
+    settings: &Settings,
+    request: &[u8],
+    leaf_roots: &[Vec<u8>],
+    records: &[Vec<u8>],
+    wrap: Option<wrap::Plan>,
+    verify_claims: bool,
+    stage: &mut dyn FnMut(&'static str, String),
+) -> Result<AggregatorProof> {
+    use rayon::prelude::*;
+
     let aggregated = native_claims(request)?;
-    if !settings.unchecked.own {
+    if verify_claims && !settings.unchecked.own {
         let named = |m: LeafMismatch| match m.leaf {
             Some(i) => anyhow!("the proof given for leaf {}: {}", i + 1, m.why),
             None => anyhow!("{}", m.why),
@@ -505,19 +534,25 @@ pub fn prove_aggregator(
     stage(KEYGEN, String::new());
     let mut prover = aggregator_prover(settings)?;
     stage(SUB_PROOFS, format!("{} leaf proof(s)", leaf_roots.len()));
+    let verified: Vec<Result<_>> = leaf_roots
+        .par_iter()
+        .enumerate()
+        .map(|(i, envelope)| {
+            // The record of the leaf whose place the proof is given in: a proof of another record
+            // is not bound to it.
+            let record = records.get(i).cloned().unwrap_or_default();
+            prover.verify_sub_proof_v3(envelope, record).map_err(|e| {
+                anyhow!(
+                    "the proof given for leaf {} is not a proof of that leaf's record under this \
+                     build's whitelist: {e}",
+                    i + 1
+                )
+            })
+        })
+        .collect();
     let mut sub_proofs = Vec::with_capacity(leaf_roots.len());
-    for (i, envelope) in leaf_roots.iter().enumerate() {
-        // The record of the leaf whose place the proof is given in: a proof of another record
-        // is not bound to it.
-        let record = records.get(i).cloned().unwrap_or_default();
-        let sub_proof = prover.verify_sub_proof_v3(envelope, record).map_err(|e| {
-            anyhow!(
-                "the proof given for leaf {} is not a proof of that leaf's record under this \
-                 build's whitelist: {e}",
-                i + 1
-            )
-        })?;
-        sub_proofs.push(sub_proof);
+    for res in verified {
+        sub_proofs.push(res?);
     }
 
     let to = match &wrap {
@@ -714,15 +749,19 @@ pub fn count_leaves(
 ) -> Result<()> {
     let parts = checked.leaves.len();
     leaves_exist(only, parts)?;
-    let selected: Vec<(usize, _)> = checked
+    let costs = checked.costs();
+    let selected: Vec<(usize, usize, _)> = checked
         .leaves
         .iter()
         .enumerate()
         .filter_map(|(i, done)| {
             let n = i + 1;
-            (!only.is_some_and(|only| !only.contains(&n))).then_some((n, done))
+            (!only.is_some_and(|only| !only.contains(&n))).then_some((i, n, done))
         })
         .collect();
+    if selected.is_empty() {
+        return Ok(());
+    }
     let mut stages = Stages::new(dir, "leaves, emulated");
     let counters = NonZeroUsize::new(rayon::current_num_threads().clamp(1, 4)).unwrap();
     let at_once = count_emulations_at_once(selected.len(), counters);
@@ -761,46 +800,80 @@ pub fn count_leaves(
             String::new()
         }
     };
-    let count = |n, units: &std::ops::Range<usize>| {
+    let check_counted = |n: usize, single_unit: bool, counted: leaf::Counted, seconds: f64| {
+        term.line(&format!(
+            "leaf {n} of {parts}: executed in {seconds:.0} s, {} cycles in {} chunk(s), global \
+             rows {} of the limit of one proof; commits the record of its native check",
+            counted.cycles,
+            counted.chunks,
+            rows::percent(counted.rows, rows::LIMIT)
+        ));
+        let alone = over_row_limit_hint(single_unit);
+        ensure!(
+            counted.rows <= rows::LIMIT,
+            "leaf {n} of {parts} is over the limit of global rows of one proof: it cannot be \
+             proved, and the proof has to be planned again{alone}"
+        );
+        Ok(())
+    };
+    let run_one = |n: usize, units: &std::ops::Range<usize>| -> Result<()> {
         let start = Instant::now();
         let counted = emulator
             .count_stored(units)
             .with_context(|| format!("leaf {n} of {parts}"))?;
-        Ok::<_, anyhow::Error>((n, units.len() == 1, counted, start.elapsed().as_secs_f64()))
+        check_counted(n, units.len() == 1, counted, start.elapsed().as_secs_f64())
     };
-    for batch in selected.chunks(at_once.get()) {
-        let results = if let [(n, done)] = batch {
-            stages.begin(format!("leaf {n}, emulated"));
-            vec![count(*n, &done.units)]
-        } else {
-            stages.begin(format!("{} leaves, emulated in parallel", batch.len()));
-            std::thread::scope(|scope| {
-                let workers: Vec<_> = batch
-                    .iter()
-                    .map(|&(n, done)| scope.spawn(move || count(n, &done.units)))
-                    .collect();
-                workers
-                    .into_iter()
-                    .map(|worker| worker.join().unwrap())
-                    .collect()
-            })
-        };
+    if let &[(_, n, done)] = selected.as_slice() {
+        stages.begin(format!("leaf {n}, emulated"));
+        let res = run_one(n, &done.units);
         stages.end_of_child();
-        for result in results {
-            let (n, single_unit, counted, seconds) = result?;
-            term.line(&format!(
-                "leaf {n} of {parts}: executed in {seconds:.0} s, {} cycles in {} chunk(s), global \
-                 rows {} of the limit of one proof; commits the record of its native check",
-                counted.cycles,
-                counted.chunks,
-                rows::percent(counted.rows, rows::LIMIT)
-            ));
-            let alone = over_row_limit_hint(single_unit);
-            ensure!(
-                counted.rows <= rows::LIMIT,
-                "leaf {n} of {parts} is over the limit of global rows of one proof: it cannot be \
-                 proved, and the proof has to be planned again{alone}"
-            );
+        return res;
+    }
+    // Dynamic LPT work-queue across `at_once` workers: heaviest leaves start first and fast
+    // leaves never wait at a batch barrier before picking up the next leaf.
+    let mut dispatch: Vec<usize> = (0..selected.len()).collect();
+    if at_once.get() > 1 {
+        dispatch.sort_by(|&a, &b| {
+            costs[selected[b].0]
+                .cycles
+                .cmp(&costs[selected[a].0].cycles)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+    stages.begin(format!(
+        "{} leaves, emulated in parallel ({} at a time)",
+        selected.len(),
+        at_once
+    ));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let results: Vec<std::sync::Mutex<Option<Result<()>>>> = selected
+        .iter()
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..at_once.get() {
+            scope.spawn(|| loop {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let step = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&idx) = dispatch.get(step) else {
+                    break;
+                };
+                let (_, n, done) = selected[idx];
+                let res = run_one(n, &done.units);
+                if res.is_err() {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                *results[idx].lock().unwrap() = Some(res);
+            });
+        }
+    });
+    stages.end_of_child();
+    for res in results {
+        if let Some(res) = res.into_inner().unwrap() {
+            res?;
         }
     }
     Ok(())
@@ -1234,20 +1307,33 @@ pub fn prove_leaves(
             let threads = rayon::current_num_threads();
             let workers = cards.len().min(threads);
             if workers >= 2 {
-                let mut pending = Vec::new();
-                for (i, done) in checked.leaves.iter().enumerate() {
-                    let n = i + 1;
-                    if only.is_some_and(|only| !only.contains(&n)) {
-                        continue;
-                    }
-                    let leaf_dir = leaf::leaf_dir(dir, &done.units);
-                    let path = leaf_dir.join(ROOT);
-                    let record = done.checked.record.encode();
-                    if matches!(stored_root(&path, &bundle, &record), Ok(Some(_))) {
-                        continue;
-                    }
-                    pending.push((i, n, leaf_dir));
-                }
+                use rayon::prelude::*;
+
+                let candidates: Vec<(usize, usize, PathBuf, Vec<u8>)> = checked
+                    .leaves
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, done)| {
+                        let n = i + 1;
+                        if only.is_some_and(|only| !only.contains(&n)) {
+                            return None;
+                        }
+                        let leaf_dir = leaf::leaf_dir(dir, &done.units);
+                        let record = done.checked.record.encode().to_vec();
+                        Some((i, n, leaf_dir, record))
+                    })
+                    .collect();
+                let pending: Vec<(usize, usize, PathBuf)> = candidates
+                    .into_par_iter()
+                    .filter_map(|(i, n, leaf_dir, record)| {
+                        let path = leaf_dir.join(ROOT);
+                        if matches!(stored_root(&path, &bundle, &record), Ok(Some(_))) {
+                            None
+                        } else {
+                            Some((i, n, leaf_dir))
+                        }
+                    })
+                    .collect();
                 if pending.len() >= 2 {
                     // No prover in this process before its workers: it would keep its
                     // card's memory from the worker on that card.
@@ -1483,9 +1569,20 @@ fn count_stored(
     bundle: &[u8],
     files: impl Iterator<Item = (PathBuf, Vec<u8>)>,
 ) -> (usize, Vec<(usize, PathBuf, String)>) {
+    use rayon::prelude::*;
+
+    let items: Vec<(PathBuf, Vec<u8>)> = files.collect();
+    let checked = items
+        .into_par_iter()
+        .enumerate()
+        .map(|(i, (path, record))| {
+            let res = stored_root(&path, bundle, &record);
+            (i, path, res)
+        })
+        .collect::<Vec<_>>();
     let (mut proved, mut not) = (0, Vec::new());
-    for (i, (path, record)) in files.enumerate() {
-        match stored_root(&path, bundle, &record) {
+    for (i, path, res) in checked {
+        match res {
             Ok(Some(_)) => proved += 1,
             Ok(None) => {}
             Err(why) => not.push((i, path, why)),
@@ -1594,12 +1691,13 @@ pub fn aggregate(
     let log = dir.join(AGG_LOG);
     let proof = {
         let _quiet = safety::Redirect::to_file(&log)?;
-        prove_aggregator(
+        prove_aggregator_inner(
             settings,
             &request,
             &roots,
             &records,
             wrap,
+            false,
             &mut |name, detail| {
                 stages.begin(format!("aggregator: {name}"));
                 term.line(&match detail.is_empty() {

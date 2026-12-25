@@ -180,6 +180,14 @@ pub struct Pruned {
     pub witness: PublicWitness,
 }
 
+/// [`Pruned`] together with the already-encoded binary (`NDBX\x01`) guest export, avoiding a
+/// second full NDJSON parse on the prover host.
+pub struct PrunedWithBinary {
+    pub export: Vec<u8>,
+    pub export_bin: Vec<u8>,
+    pub witness: PublicWitness,
+}
+
 /// Keep every private unit with everything checking it needs; of the public units keep only what
 /// stating them needs (types, definition values, inductive structure). A kept public theorem's
 /// value is replaced by its own type: a placeholder, since the guest loads public theorems as
@@ -187,14 +195,38 @@ pub struct Pruned {
 /// expressions are renumbered densely in original order. The witness has one entry per member
 /// name of every kept unit.
 pub fn prune_for_guest(full_closure_export: &[u8], tree: &PublicEnvTree) -> Result<Pruned, Error> {
+    let pruned = prune_for_guest_with_binary(full_closure_export, tree)?;
+    Ok(Pruned {
+        export: pruned.export,
+        witness: pruned.witness,
+    })
+}
+
+/// [`prune_for_guest`] producing both the NDJSON guest export and its binary encoding in one
+/// multi-threaded pass.
+pub fn prune_for_guest_with_binary(
+    full_closure_export: &[u8],
+    tree: &PublicEnvTree,
+) -> Result<PrunedWithBinary, Error> {
     if crate::canon::has_unsafe_marker(full_closure_export) {
         return Err(Error::Policy(
             "export has unsafe/partial declarations".into(),
         ));
     }
-    let ef = parse_export(full_closure_export)?;
-    let a = Analysis::new(&ef)?;
-    drop(ef);
+    let (analysis_res, raw_res) = std::thread::scope(|scope| {
+        let a_job = scope.spawn(|| {
+            let ef = parse_export(full_closure_export)?;
+            Analysis::new(&ef)
+        });
+        let r_job = scope.spawn(|| parse_raw_export_parallel(full_closure_export));
+        (a_job.join().unwrap(), r_job.join().unwrap())
+    });
+    let a = analysis_res?;
+    let RawParsedExport {
+        meta_line,
+        meta_bytes,
+        lines: parsed_lines,
+    } = raw_res?;
 
     let n = a.units.len();
     let mut public = vec![false; n];
@@ -248,36 +280,72 @@ pub fn prune_for_guest(full_closure_export: &[u8], tree: &PublicEnvTree) -> Resu
         stack.extend(deps.into_iter().filter(|&d| !keep[d]));
     }
 
+    let mut kept_members = Vec::new();
+    for u in (0..n).filter(|&u| keep[u]) {
+        let (s, e, _) = a.units[u];
+        let is_pub = public[u];
+        for i in s..e {
+            kept_members.push((i, is_pub));
+        }
+    }
+
+    enum MemberProof {
+        Public(Vec<u8>, MembershipProof),
+        Private(Vec<u8>, NonMembershipProof),
+    }
+    let chunks = crate::par_chunks(
+        &kept_members,
+        256,
+        1,
+        |_, slice| -> Result<Vec<MemberProof>, Error> {
+            let mut part = Vec::with_capacity(slice.len());
+            for &(i, is_pub) in slice {
+                let key = &a.keys[i];
+                if is_pub {
+                    let p = tree.membership(key).expect("public key is in the tree");
+                    part.push(MemberProof::Public(key.clone(), p));
+                } else {
+                    let p = tree.non_membership(key).ok_or_else(|| {
+                        Error::Witness(format!(
+                            "private declaration {} reuses a public name",
+                            a.names[i]
+                        ))
+                    })?;
+                    part.push(MemberProof::Private(key.clone(), p));
+                }
+            }
+            Ok(part)
+        },
+    );
+
     let mut witness = PublicWitness {
         leaf_count: tree.len(),
         ..Default::default()
     };
-    let mut keep_key: HashMap<Vec<u8>, bool> = HashMap::new();
-    for u in (0..n).filter(|&u| keep[u]) {
-        let (s, e, _) = a.units[u];
-        for i in s..e {
-            let key = &a.keys[i];
-            if public[u] {
-                witness.public.push((
-                    key.clone(),
-                    tree.membership(key).expect("public key is in the tree"),
-                ));
-            } else {
-                let p = tree.non_membership(key).ok_or_else(|| {
-                    Error::Witness(format!(
-                        "private declaration {} reuses a public name",
-                        a.names[i]
-                    ))
-                })?;
-                witness.private.push((key.clone(), p));
+    let mut keep_key: HashMap<Vec<u8>, bool> = HashMap::with_capacity(kept_members.len());
+    for chunk in chunks {
+        for item in chunk? {
+            match item {
+                MemberProof::Public(key, p) => {
+                    keep_key.insert(key.clone(), true);
+                    witness.public.push((key, p));
+                }
+                MemberProof::Private(key, p) => {
+                    keep_key.insert(key.clone(), false);
+                    witness.private.push((key, p));
+                }
             }
-            keep_key.insert(key.clone(), public[u]);
         }
     }
     drop(a);
 
-    let export = rewrite(full_closure_export, &keep_key)?;
-    Ok(Pruned { export, witness })
+    let (export, export_bin) =
+        rewrite_parsed_with_binary(meta_line, &meta_bytes, parsed_lines, &keep_key)?;
+    Ok(PrunedWithBinary {
+        export,
+        export_bin,
+        witness,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1380,15 +1448,557 @@ enum LeafSelection {
     },
 }
 
+enum ParsedRawLine<'a> {
+    Table {
+        tab: Tab,
+        id: u64,
+        name_entry: Option<(u64, (u64, NamePart))>,
+        refs: Refs,
+        raw: &'a [u8],
+        rec: bin_slicer::BinRec,
+    },
+    Decl {
+        first_name: u64,
+        is_thm: bool,
+        raw: &'a [u8],
+        rec: bin_slicer::BinRec,
+    },
+}
+
+struct RawParsedExport<'a> {
+    meta_line: &'a [u8],
+    meta_bytes: Vec<u8>,
+    lines: Vec<ParsedRawLine<'a>>,
+}
+
+fn parse_raw_export_parallel<'a>(export: &'a [u8]) -> Result<RawParsedExport<'a>, Error> {
+    use bin_slicer::{BackRef, BinRec, RawObj, RawVal};
+
+    let raw_lines: Vec<&'a [u8]> = export
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    let meta_line = *raw_lines
+        .first()
+        .ok_or_else(|| Error::Parse("empty export".into()))?;
+    let meta_obj: RawObj =
+        serde_json::from_slice(meta_line).map_err(|e| Error::Parse(e.to_string()))?;
+    let meta_bytes = match meta_obj.val {
+        RawVal::Meta(m) => bin_slicer::encode_meta(&m),
+        _ => return Err(Error::Parse("first export record is not metadata".into())),
+    };
+
+    let parse_one = |li: usize, line: &'a [u8]| -> Result<ParsedRawLine<'a>, Error> {
+        let obj: RawObj = serde_json::from_slice(line).map_err(|e| Error::Parse(e.to_string()))?;
+        let mut name_entry = None;
+        let (is_decl, is_thm, rec) = match obj.val {
+            RawVal::Meta(_) => {
+                return Err(Error::Parse(format!(
+                    "unexpected metadata record on line {}",
+                    li + 1
+                )));
+            }
+            RawVal::NameStr { pre, str } => {
+                if let Some(BackRef::In(id)) = obj.i {
+                    name_entry =
+                        Some((u64::from(id), (u64::from(pre), NamePart::Str(str.clone()))));
+                }
+                (
+                    false,
+                    false,
+                    BinRec::NameStr {
+                        pre,
+                        s: str.into_boxed_str(),
+                    },
+                )
+            }
+            RawVal::NameNum { pre, i } => {
+                if let Some(BackRef::In(id)) = obj.i {
+                    name_entry =
+                        Some((u64::from(id), (u64::from(pre), NamePart::Num(u64::from(i)))));
+                }
+                (false, false, BinRec::NameNum { pre, i })
+            }
+            RawVal::LevelSucc(l) => (false, false, BinRec::LevelSucc(l)),
+            RawVal::LevelMax(p) => (false, false, BinRec::LevelMax(p)),
+            RawVal::LevelIMax(p) => (false, false, BinRec::LevelIMax(p)),
+            RawVal::LevelParam(n) => (false, false, BinRec::LevelParam(n)),
+            RawVal::NatLit(s) => (
+                false,
+                false,
+                BinRec::NatLit(
+                    nanoda_lib::parser::parse_nat_literal_bytes(&s)
+                        .map_err(Error::Parse)?
+                        .into_boxed_slice(),
+                ),
+            ),
+            RawVal::StrLit(s) => (false, false, BinRec::StrLit(s.into_boxed_str())),
+            RawVal::MData { expr, .. } => (false, false, BinRec::MData(expr)),
+            RawVal::Let {
+                name,
+                ty,
+                value,
+                body,
+                nondep,
+            } => (
+                false,
+                false,
+                BinRec::Let {
+                    name,
+                    ty,
+                    value,
+                    body,
+                    nondep,
+                },
+            ),
+            RawVal::Const { name, levels } => (
+                false,
+                false,
+                BinRec::Const {
+                    name,
+                    levels: levels.into_boxed_slice(),
+                },
+            ),
+            RawVal::App { fun, arg } => (false, false, BinRec::App { fun, arg }),
+            RawVal::Pi {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => (
+                false,
+                false,
+                BinRec::Pi {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                },
+            ),
+            RawVal::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => (
+                false,
+                false,
+                BinRec::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                },
+            ),
+            RawVal::Proj {
+                type_name,
+                idx,
+                structure,
+            } => (
+                false,
+                false,
+                BinRec::Proj {
+                    type_name,
+                    idx,
+                    structure,
+                },
+            ),
+            RawVal::Sort(l) => (false, false, BinRec::Sort(l)),
+            RawVal::BVar(i) => (false, false, BinRec::BVar(i)),
+            RawVal::Axiom {
+                name,
+                uparams,
+                ty,
+                is_unsafe,
+            } => (
+                true,
+                false,
+                BinRec::Axiom {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    is_unsafe,
+                },
+            ),
+            RawVal::Thm {
+                name,
+                uparams,
+                ty,
+                value,
+            } => (
+                true,
+                true,
+                BinRec::Thm {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    value,
+                },
+            ),
+            RawVal::Defn {
+                name,
+                uparams,
+                ty,
+                value,
+                hint,
+                safety,
+            } => (
+                true,
+                false,
+                BinRec::Defn {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    value,
+                    hint,
+                    safety,
+                },
+            ),
+            RawVal::Opaque {
+                name,
+                uparams,
+                ty,
+                value,
+                is_unsafe,
+            } => (
+                true,
+                false,
+                BinRec::Opaque {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    value,
+                    is_unsafe,
+                },
+            ),
+            RawVal::Quot {
+                name,
+                uparams,
+                ty,
+                kind,
+            } => (
+                true,
+                false,
+                BinRec::Quot {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    kind,
+                },
+            ),
+            RawVal::Inductive {
+                ind_vals,
+                ctor_vals,
+                rec_vals,
+            } => (
+                true,
+                false,
+                BinRec::Inductive(Box::new((ind_vals, ctor_vals, rec_vals))),
+            ),
+        };
+        if is_decl {
+            let first_name = rec.first_decl_name_id().unwrap_or(0);
+            return Ok(ParsedRawLine::Decl {
+                first_name,
+                is_thm,
+                raw: line,
+                rec,
+            });
+        }
+        let (tab, id) = match obj.i {
+            Some(BackRef::In(i)) => (Tab::Name, u64::from(i)),
+            Some(BackRef::Il(i)) => (Tab::Level, u64::from(i)),
+            Some(BackRef::Ie(i)) => (Tab::Expr, u64::from(i)),
+            None => return Err(Error::Parse(format!("unknown record on line {}", li + 1))),
+        };
+        let mut refs = Vec::new();
+        rec.push_refs(false, &mut refs);
+        Ok(ParsedRawLine::Table {
+            tab,
+            id,
+            name_entry,
+            refs,
+            raw: line,
+            rec,
+        })
+    };
+
+    let body = &raw_lines[1..];
+    let chunks = crate::par_chunks(body, 2048, 1, |base, slice| {
+        let mut part = Vec::with_capacity(slice.len());
+        for (offset, &line) in slice.iter().enumerate() {
+            part.push(parse_one(1 + base + offset, line)?);
+        }
+        Ok::<_, Error>(part)
+    });
+    let mut parsed = Vec::with_capacity(body.len());
+    for chunk in chunks {
+        parsed.extend(chunk?);
+    }
+    Ok(RawParsedExport {
+        meta_line,
+        meta_bytes,
+        lines: parsed,
+    })
+}
+
+fn emit_remapped_ndjson_line(
+    raw: &[u8],
+    stub_thm: bool,
+    map: &dyn Fn(Tab, u64) -> u64,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let mut v: Value = serde_json::from_slice(raw).map_err(|e| Error::Parse(e.to_string()))?;
+    if stub_thm {
+        if let Some(b) = v.get_mut("thm") {
+            let ty = b.get("type").cloned().unwrap_or(Value::Null);
+            b["value"] = ty;
+        }
+    }
+    remap_refs(&mut v, map);
+    serde_json::to_writer(&mut *out, &v).map_err(|e| Error::Encoding(e.to_string()))?;
+    out.push(b'\n');
+    Ok(())
+}
+
+fn rewrite_parsed_with_binary(
+    meta_line: &[u8],
+    meta_bytes: &[u8],
+    parsed: Vec<ParsedRawLine<'_>>,
+    keep_key: &HashMap<Vec<u8>, bool>,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    enum IndexedLine<'a> {
+        Table {
+            tab: Tab,
+            id: u64,
+            raw: &'a [u8],
+            rec: bin_slicer::BinRec,
+        },
+        KeptDecl {
+            stub_thm: bool,
+            raw: &'a [u8],
+            rec: bin_slicer::BinRec,
+        },
+    }
+
+    let total_lines = parsed.len() + 1;
+    let mut names: HashMap<u64, (u64, NamePart)> = HashMap::new();
+    let mut sparse_refs: [HashMap<u64, Refs>; 3] = Default::default();
+    let mut max_id = [0u64; 3];
+    let mut indexed = Vec::with_capacity(parsed.len());
+    let mut ref_stack: Vec<(Tab, u64)> = Vec::new();
+
+    for item in parsed {
+        match item {
+            ParsedRawLine::Table {
+                tab,
+                id,
+                name_entry,
+                refs,
+                raw,
+                rec,
+            } => {
+                if let Some((nid, entry)) = name_entry {
+                    names.insert(nid, entry);
+                }
+                let ti = tab as usize;
+                max_id[ti] = max_id[ti].max(id);
+                sparse_refs[ti].insert(id, refs);
+                indexed.push(IndexedLine::Table { tab, id, raw, rec });
+            }
+            ParsedRawLine::Decl {
+                first_name,
+                is_thm,
+                raw,
+                rec,
+            } => {
+                let key = json_key(&names, first_name);
+                if let Some(&is_public) = keep_key.get(&key) {
+                    let stub_thm = is_public && is_thm;
+                    rec.push_refs(stub_thm, &mut ref_stack);
+                    indexed.push(IndexedLine::KeptDecl { stub_thm, raw, rec });
+                }
+            }
+        }
+    }
+
+    let cap_bound = (total_lines as u64).saturating_mul(4).saturating_add(64);
+    let is_dense = max_id.iter().all(|&m| m <= cap_bound);
+    let selection = if is_dense {
+        let mut dense: [Vec<Refs>; 3] = Default::default();
+        for ti in 0..3 {
+            dense[ti].resize_with(max_id[ti] as usize + 1, Vec::new);
+            for (id, r) in std::mem::take(&mut sparse_refs[ti]) {
+                dense[ti][id as usize] = r;
+            }
+        }
+        let mut live_bits: [Vec<bool>; 3] = [
+            vec![false; dense[0].len()],
+            vec![false; dense[1].len()],
+            vec![false; dense[2].len()],
+        ];
+        let mut live_ids: [Vec<u64>; 3] = Default::default();
+        while let Some((t, id)) = ref_stack.pop() {
+            if t != Tab::Expr && id == 0 {
+                continue;
+            }
+            let ti = t as usize;
+            let idx = id as usize;
+            if idx >= live_bits[ti].len() || live_bits[ti][idx] {
+                continue;
+            }
+            live_bits[ti][idx] = true;
+            live_ids[ti].push(id);
+            ref_stack.extend_from_slice(&dense[ti][idx]);
+        }
+        let mut remap: [Vec<u64>; 3] = [
+            vec![0; dense[0].len()],
+            vec![0; dense[1].len()],
+            vec![0; dense[2].len()],
+        ];
+        for t in [Tab::Name, Tab::Level, Tab::Expr] {
+            let ti = t as usize;
+            live_ids[ti].sort_unstable();
+            let base = if t == Tab::Expr { 0 } else { 1 };
+            for (k, &id) in live_ids[ti].iter().enumerate() {
+                remap[ti][id as usize] = k as u64 + base;
+            }
+        }
+        LeafSelection::Dense { live_bits, remap }
+    } else {
+        let mut live: [HashSet<u64>; 3] = Default::default();
+        while let Some((t, id)) = ref_stack.pop() {
+            if (t != Tab::Expr && id == 0) || !live[t as usize].insert(id) {
+                continue;
+            }
+            if let Some(r) = sparse_refs[t as usize].get(&id) {
+                ref_stack.extend_from_slice(r);
+            }
+        }
+        let mut maps: [HashMap<u64, u64>; 3] = Default::default();
+        for t in [Tab::Name, Tab::Level, Tab::Expr] {
+            let ti = t as usize;
+            let mut ids: Vec<u64> = live[ti].iter().copied().collect();
+            ids.sort_unstable();
+            let base = if t == Tab::Expr { 0 } else { 1 };
+            if t != Tab::Expr {
+                maps[ti].insert(0, 0);
+            }
+            for (k, id) in ids.into_iter().enumerate() {
+                maps[ti].insert(id, k as u64 + base);
+            }
+        }
+        LeafSelection::Sparse { live, maps }
+    };
+
+    let mut live_items: Vec<(&[u8], bool, &bin_slicer::BinRec)> = Vec::new();
+    match &selection {
+        LeafSelection::Dense { live_bits, .. } => {
+            for item in &indexed {
+                match item {
+                    IndexedLine::KeptDecl { stub_thm, raw, rec } => {
+                        live_items.push((*raw, *stub_thm, rec));
+                    }
+                    IndexedLine::Table { tab, id, raw, rec } => {
+                        let ti = *tab as usize;
+                        let idx = *id as usize;
+                        if idx < live_bits[ti].len() && live_bits[ti][idx] {
+                            live_items.push((*raw, false, rec));
+                        }
+                    }
+                }
+            }
+        }
+        LeafSelection::Sparse { live, .. } => {
+            for item in &indexed {
+                match item {
+                    IndexedLine::KeptDecl { stub_thm, raw, rec } => {
+                        live_items.push((*raw, *stub_thm, rec));
+                    }
+                    IndexedLine::Table { tab, id, raw, rec } => {
+                        if live[*tab as usize].contains(id) {
+                            live_items.push((*raw, false, rec));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut export_bin = Vec::with_capacity(meta_bytes.len() + live_items.len() * 8);
+    export_bin.extend_from_slice(meta_bytes);
+    match &selection {
+        LeafSelection::Dense { remap, .. } => {
+            let map = |t: Tab, i: u64| -> u64 { remap[t as usize][i as usize] };
+            for &(_, stub_thm, rec) in &live_items {
+                rec.encode_mapped(stub_thm, &map, &mut export_bin);
+            }
+        }
+        LeafSelection::Sparse { maps, .. } => {
+            let map = |t: Tab, i: u64| -> u64 {
+                *maps[t as usize]
+                    .get(&i)
+                    .expect("reference to a live record")
+            };
+            for &(_, stub_thm, rec) in &live_items {
+                rec.encode_mapped(stub_thm, &map, &mut export_bin);
+            }
+        }
+    }
+
+    let ndjson_parts =
+        crate::par_chunks(&live_items, 2048, 1, |_, slice| -> Result<Vec<u8>, Error> {
+            let cap: usize = slice.iter().map(|(raw, _, _)| raw.len() + 2).sum();
+            let mut buf = Vec::with_capacity(cap);
+            match &selection {
+                LeafSelection::Dense { remap, .. } => {
+                    let map = |t: Tab, i: u64| -> u64 { remap[t as usize][i as usize] };
+                    for &(raw, stub_thm, _) in slice {
+                        emit_remapped_ndjson_line(raw, stub_thm, &map, &mut buf)?;
+                    }
+                }
+                LeafSelection::Sparse { maps, .. } => {
+                    let map = |t: Tab, i: u64| -> u64 {
+                        *maps[t as usize]
+                            .get(&i)
+                            .expect("reference to a live record")
+                    };
+                    for &(raw, stub_thm, _) in slice {
+                        emit_remapped_ndjson_line(raw, stub_thm, &map, &mut buf)?;
+                    }
+                }
+            }
+            Ok(buf)
+        });
+    let total_ndjson: usize = meta_line.len() + 1 + live_items.len() * 32;
+    let mut export_ndjson = Vec::with_capacity(total_ndjson);
+    export_ndjson.extend_from_slice(meta_line);
+    export_ndjson.push(b'\n');
+    for part in ndjson_parts {
+        export_ndjson.extend_from_slice(&part?);
+    }
+
+    Ok((export_ndjson, export_bin))
+}
+
 impl<'a> LeafSlicer<'a> {
     /// Parse and index `guest_export` once for repeated [`Self::slice_leaf_binary`] and
     /// [`Self::prune_leaf`] calls.
     pub fn new(guest_export: &'a [u8], tree: &'a PublicEnvTree) -> Result<Self, Error> {
-        use bin_slicer::{BackRef, BinRec, RawObj, RawVal};
-
-        let ef = parse_export(guest_export)?;
-        let a = Analysis::new(&ef)?;
-        drop(ef);
+        let (analysis_res, raw_res) = std::thread::scope(|scope| {
+            let a_job = scope.spawn(|| {
+                let ef = parse_export(guest_export)?;
+                Analysis::new(&ef)
+            });
+            let r_job = scope.spawn(|| parse_raw_export_parallel(guest_export));
+            (a_job.join().unwrap(), r_job.join().unwrap())
+        });
+        let a = analysis_res?;
+        let RawParsedExport {
+            meta_line,
+            meta_bytes,
+            lines: parsed_lines,
+        } = raw_res?;
 
         let (public, private) = split_units(&a, tree);
         let n = a.units.len();
@@ -1412,265 +2022,49 @@ impl<'a> LeafSlicer<'a> {
             key_to_unit.insert(k.as_slice(), a.unit_of[i]);
         }
 
-        let raw_lines: Vec<&'a [u8]> = guest_export
-            .split(|&b| b == b'\n')
-            .filter(|l| !l.is_empty())
-            .collect();
-        let meta_line = *raw_lines
-            .first()
-            .ok_or_else(|| Error::Parse("empty export".into()))?;
-        let meta_obj: RawObj =
-            serde_json::from_slice(meta_line).map_err(|e| Error::Parse(e.to_string()))?;
-        let meta_bytes = match meta_obj.val {
-            RawVal::Meta(m) => bin_slicer::encode_meta(&m),
-            _ => return Err(Error::Parse("first export record is not metadata".into())),
-        };
-
+        let raw_line_count = parsed_lines.len() + 1;
         let mut names: HashMap<u64, (u64, NamePart)> = HashMap::new();
         let mut sparse_refs: [HashMap<u64, Refs>; 3] = Default::default();
         let mut max_id = [0u64; 3];
-        let mut lines = Vec::with_capacity(raw_lines.len().saturating_sub(1));
+        let mut lines = Vec::with_capacity(parsed_lines.len());
 
-        for (li, &line) in raw_lines.iter().enumerate().skip(1) {
-            let obj: RawObj =
-                serde_json::from_slice(line).map_err(|e| Error::Parse(e.to_string()))?;
-            let (is_decl, is_thm, rec) = match obj.val {
-                RawVal::Meta(_) => {
-                    return Err(Error::Parse(format!(
-                        "unexpected metadata record on line {}",
-                        li + 1
-                    )));
-                }
-                RawVal::NameStr { pre, str } => {
-                    if let Some(BackRef::In(id)) = obj.i {
-                        names.insert(u64::from(id), (u64::from(pre), NamePart::Str(str.clone())));
-                    }
-                    (
-                        false,
-                        false,
-                        BinRec::NameStr {
-                            pre,
-                            s: str.into_boxed_str(),
-                        },
-                    )
-                }
-                RawVal::NameNum { pre, i } => {
-                    if let Some(BackRef::In(id)) = obj.i {
-                        names.insert(u64::from(id), (u64::from(pre), NamePart::Num(u64::from(i))));
-                    }
-                    (false, false, BinRec::NameNum { pre, i })
-                }
-                RawVal::LevelSucc(l) => (false, false, BinRec::LevelSucc(l)),
-                RawVal::LevelMax(p) => (false, false, BinRec::LevelMax(p)),
-                RawVal::LevelIMax(p) => (false, false, BinRec::LevelIMax(p)),
-                RawVal::LevelParam(n) => (false, false, BinRec::LevelParam(n)),
-                RawVal::NatLit(s) => (
-                    false,
-                    false,
-                    BinRec::NatLit(
-                        nanoda_lib::parser::parse_nat_literal_bytes(&s)
-                            .map_err(Error::Parse)?
-                            .into_boxed_slice(),
-                    ),
-                ),
-                RawVal::StrLit(s) => (false, false, BinRec::StrLit(s.into_boxed_str())),
-                RawVal::MData { expr, .. } => (false, false, BinRec::MData(expr)),
-                RawVal::Let {
-                    name,
-                    ty,
-                    value,
-                    body,
-                    nondep,
-                } => (
-                    false,
-                    false,
-                    BinRec::Let {
-                        name,
-                        ty,
-                        value,
-                        body,
-                        nondep,
-                    },
-                ),
-                RawVal::Const { name, levels } => (
-                    false,
-                    false,
-                    BinRec::Const {
-                        name,
-                        levels: levels.into_boxed_slice(),
-                    },
-                ),
-                RawVal::App { fun, arg } => (false, false, BinRec::App { fun, arg }),
-                RawVal::Pi {
-                    binder_name,
-                    binder_type,
-                    body,
-                    binder_info,
-                } => (
-                    false,
-                    false,
-                    BinRec::Pi {
-                        binder_name,
-                        binder_type,
-                        body,
-                        binder_info,
-                    },
-                ),
-                RawVal::Lam {
-                    binder_name,
-                    binder_type,
-                    body,
-                    binder_info,
-                } => (
-                    false,
-                    false,
-                    BinRec::Lam {
-                        binder_name,
-                        binder_type,
-                        body,
-                        binder_info,
-                    },
-                ),
-                RawVal::Proj {
-                    type_name,
-                    idx,
-                    structure,
-                } => (
-                    false,
-                    false,
-                    BinRec::Proj {
-                        type_name,
-                        idx,
-                        structure,
-                    },
-                ),
-                RawVal::Sort(l) => (false, false, BinRec::Sort(l)),
-                RawVal::BVar(i) => (false, false, BinRec::BVar(i)),
-                RawVal::Axiom {
-                    name,
-                    uparams,
-                    ty,
-                    is_unsafe,
-                } => (
-                    true,
-                    false,
-                    BinRec::Axiom {
-                        name,
-                        uparams: uparams.into_boxed_slice(),
-                        ty,
-                        is_unsafe,
-                    },
-                ),
-                RawVal::Thm {
-                    name,
-                    uparams,
-                    ty,
-                    value,
-                } => (
-                    true,
-                    true,
-                    BinRec::Thm {
-                        name,
-                        uparams: uparams.into_boxed_slice(),
-                        ty,
-                        value,
-                    },
-                ),
-                RawVal::Defn {
-                    name,
-                    uparams,
-                    ty,
-                    value,
-                    hint,
-                    safety,
-                } => (
-                    true,
-                    false,
-                    BinRec::Defn {
-                        name,
-                        uparams: uparams.into_boxed_slice(),
-                        ty,
-                        value,
-                        hint,
-                        safety,
-                    },
-                ),
-                RawVal::Opaque {
-                    name,
-                    uparams,
-                    ty,
-                    value,
-                    is_unsafe,
-                } => (
-                    true,
-                    false,
-                    BinRec::Opaque {
-                        name,
-                        uparams: uparams.into_boxed_slice(),
-                        ty,
-                        value,
-                        is_unsafe,
-                    },
-                ),
-                RawVal::Quot {
-                    name,
-                    uparams,
-                    ty,
-                    kind,
-                } => (
-                    true,
-                    false,
-                    BinRec::Quot {
-                        name,
-                        uparams: uparams.into_boxed_slice(),
-                        ty,
-                        kind,
-                    },
-                ),
-                RawVal::Inductive {
-                    ind_vals,
-                    ctor_vals,
-                    rec_vals,
-                } => (
-                    true,
-                    false,
-                    BinRec::Inductive(Box::new((ind_vals, ctor_vals, rec_vals))),
-                ),
-            };
-            if is_decl {
-                let first = rec.first_decl_name_id().unwrap_or(0);
-                let key = json_key(&names, first);
-                let unit = key_to_unit.get(key.as_slice()).copied();
-                lines.push(SlicerLine::Decl {
-                    unit,
-                    is_thm,
-                    raw: line,
+        for item in parsed_lines {
+            match item {
+                ParsedRawLine::Table {
+                    tab,
+                    id,
+                    name_entry,
+                    refs,
+                    raw,
                     rec,
-                });
-                continue;
+                } => {
+                    if let Some((nid, entry)) = name_entry {
+                        names.insert(nid, entry);
+                    }
+                    let ti = tab as usize;
+                    max_id[ti] = max_id[ti].max(id);
+                    sparse_refs[ti].insert(id, refs);
+                    lines.push(SlicerLine::Table { tab, id, raw, rec });
+                }
+                ParsedRawLine::Decl {
+                    first_name,
+                    is_thm,
+                    raw,
+                    rec,
+                } => {
+                    let key = json_key(&names, first_name);
+                    let unit = key_to_unit.get(key.as_slice()).copied();
+                    lines.push(SlicerLine::Decl {
+                        unit,
+                        is_thm,
+                        raw,
+                        rec,
+                    });
+                }
             }
-            let (t, id) = match obj.i {
-                Some(BackRef::In(i)) => (Tab::Name, u64::from(i)),
-                Some(BackRef::Il(i)) => (Tab::Level, u64::from(i)),
-                Some(BackRef::Ie(i)) => (Tab::Expr, u64::from(i)),
-                None => return Err(Error::Parse(format!("unknown record on line {}", li + 1))),
-            };
-            let mut r = Vec::new();
-            rec.push_refs(false, &mut r);
-            let ti = t as usize;
-            max_id[ti] = max_id[ti].max(id);
-            sparse_refs[ti].insert(id, r);
-            lines.push(SlicerLine::Table {
-                tab: t,
-                id,
-                raw: line,
-                rec,
-            });
         }
 
-        let cap_bound = (raw_lines.len() as u64)
-            .saturating_mul(4)
-            .saturating_add(64);
+        let cap_bound = (raw_line_count as u64).saturating_mul(4).saturating_add(64);
         let is_dense = max_id.iter().all(|&m| m <= cap_bound);
         let dense_refs = if is_dense {
             let mut dense: [Vec<Refs>; 3] = Default::default();
@@ -1700,6 +2094,25 @@ impl<'a> LeafSlicer<'a> {
             dense_refs,
             sparse_refs,
         })
+    }
+
+    /// Borrow the already-computed [`Analysis`] of `guest_export`.
+    pub fn analysis(&self) -> &Analysis {
+        &self.a
+    }
+
+    /// The private units of `guest_export` in checked order, without re-parsing or re-analysing.
+    pub fn private_units(&self) -> Vec<PrivateUnit> {
+        self.private
+            .iter()
+            .map(|&u| {
+                let (s, e, _) = self.a.units[u];
+                PrivateUnit {
+                    names: self.a.names[s..e].to_vec(),
+                    keys: self.a.keys[s..e].to_vec(),
+                }
+            })
+            .collect()
     }
 
     fn select_for_leaf(
@@ -1837,32 +2250,49 @@ impl<'a> LeafSlicer<'a> {
         units: &std::ops::Range<usize>,
     ) -> Result<LeafWitness, Error> {
         let established = |u: usize| !self.public[u] && units.contains(&self.rank[u]);
+        let kept_units: Vec<usize> = (0..self.a.units.len()).filter(|&u| keep[u]).collect();
+        let build_chunk = |slice: &[usize]| -> Result<LeafWitness, Error> {
+            let mut part = LeafWitness {
+                leaf_count: self.tree.len(),
+                ..Default::default()
+            };
+            for &u in slice {
+                let (s, e, _) = self.a.units[u];
+                let is_pub = self.public[u];
+                let is_est = established(u);
+                for i in s..e {
+                    let k = &self.a.keys[i];
+                    if is_pub {
+                        part.public
+                            .push((k.clone(), self.tree.membership(k).unwrap()));
+                    } else if !is_est {
+                        part.assumed.push(k.clone());
+                    } else {
+                        let p = self.tree.non_membership(k).ok_or_else(|| {
+                            Error::Witness(format!(
+                                "private declaration {} reuses a public name",
+                                self.a.names[i]
+                            ))
+                        })?;
+                        part.established.push((k.clone(), p));
+                    }
+                }
+            }
+            Ok(part)
+        };
+        if kept_units.len() <= 256 || crate::host_threads() <= 1 {
+            return build_chunk(&kept_units);
+        }
+        let parts = crate::par_chunks(&kept_units, 256, 1, |_, slice| build_chunk(slice));
         let mut witness = LeafWitness {
             leaf_count: self.tree.len(),
             ..Default::default()
         };
-        for u in (0..self.a.units.len()).filter(|&u| keep[u]) {
-            let (s, e, _) = self.a.units[u];
-            let is_pub = self.public[u];
-            let is_est = established(u);
-            for i in s..e {
-                let k = &self.a.keys[i];
-                if is_pub {
-                    witness
-                        .public
-                        .push((k.clone(), self.tree.membership(k).unwrap()));
-                } else if !is_est {
-                    witness.assumed.push(k.clone());
-                } else {
-                    let p = self.tree.non_membership(k).ok_or_else(|| {
-                        Error::Witness(format!(
-                            "private declaration {} reuses a public name",
-                            self.a.names[i]
-                        ))
-                    })?;
-                    witness.established.push((k.clone(), p));
-                }
-            }
+        for part in parts {
+            let part = part?;
+            witness.public.extend(part.public);
+            witness.assumed.extend(part.assumed);
+            witness.established.extend(part.established);
         }
         Ok(witness)
     }

@@ -406,12 +406,28 @@ pub fn guest_input_elements(
     export_ndjson: &[u8],
     witness: &PublicWitness,
 ) -> Result<Vec<Vec<u8>>, Error> {
-    Ok(vec![
+    Ok(guest_input_elements_with_binary(
+        salt,
+        request,
+        encode_export(export_ndjson)?,
+        witness,
+    ))
+}
+
+/// [`guest_input_elements`] when the binary export has already been encoded during pruning.
+#[cfg(feature = "host")]
+pub fn guest_input_elements_with_binary(
+    salt: &[u8; 32],
+    request: &GuestRequest,
+    export_bin: Vec<u8>,
+    witness: &PublicWitness,
+) -> Vec<Vec<u8>> {
+    vec![
         salt.to_vec(),
         bincode::serialize(request).expect("request serializes"),
-        encode_export(export_ndjson)?,
+        export_bin,
         encode_witness(witness),
-    ])
+    ]
 }
 
 /// A leaf's input as the four elements the leaf guest reads with `read_vec`, in order: salt,
@@ -568,6 +584,72 @@ pub fn decode_witness(b: &[u8]) -> Result<PublicWitness, Error> {
         leaf_count,
         public,
         private,
+    })
+}
+
+#[cfg(feature = "host")]
+static HOST_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Configure the maximum worker thread count used by host-side parallel helpers in this crate.
+#[cfg(feature = "host")]
+pub fn set_host_threads(threads: usize) {
+    HOST_THREADS.store(threads, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "host")]
+pub(crate) fn host_threads() -> usize {
+    let set = HOST_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+    if set > 0 {
+        return set;
+    }
+    if let Some(n) = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n;
+    }
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Process `items` in deterministic order across scoped host threads when large enough.
+/// Every chunk (except possibly a final short slice when `items.len()` is not a multiple of
+/// `align`) has length a multiple of `align` and at least `min_chunk`.
+#[cfg(feature = "host")]
+pub(crate) fn par_chunks<T: Sync, R: Send>(
+    items: &[T],
+    min_chunk: usize,
+    align: usize,
+    f: impl Fn(usize, &[T]) -> R + Sync,
+) -> Vec<R> {
+    let align = align.max(1);
+    let min_chunk = min_chunk.max(align).next_multiple_of(align);
+    let threads = host_threads();
+    if items.len() <= min_chunk || threads <= 1 {
+        return vec![f(0, items)];
+    }
+    let chunk_len = items
+        .len()
+        .div_ceil(threads)
+        .max(min_chunk)
+        .next_multiple_of(align);
+    if items.len() <= chunk_len {
+        return vec![f(0, items)];
+    }
+    let f_ref = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_len)
+            .enumerate()
+            .map(|(ci, chunk)| {
+                let base = ci * chunk_len;
+                scope.spawn(move || f_ref(base, chunk))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("host worker thread panicked"))
+            .collect()
     })
 }
 

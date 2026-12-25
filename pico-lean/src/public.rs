@@ -10,7 +10,7 @@ use crate::{
     advice::Kind,
     checker::Checker,
     lean::{self, Toolchain},
-    stmt::{self, PublicEnvTree, PublicStatement},
+    stmt::{self, PublicStatement},
 };
 
 /// Bumped whenever the cached file's meaning changes.
@@ -202,10 +202,28 @@ fn build_dir_digest(lib: &Path) -> Result<String> {
         }
     }
     files.sort();
+    let chunks: Vec<Result<Vec<u8>>> = {
+        use rayon::prelude::*;
+        files
+            .par_iter()
+            .map(|f| {
+                let rel = f.strip_prefix(lib)?.to_string_lossy();
+                let mut buf = Vec::new();
+                if exists(f)? {
+                    let bytes = std::fs::read(f)
+                        .with_context(|| format!("cannot read `{}`", f.display()))?;
+                    buf.extend_from_slice(&(rel.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(rel.as_bytes());
+                    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(&bytes);
+                }
+                Ok(buf)
+            })
+            .collect()
+    };
     let mut h = Sha256::new();
-    for f in &files {
-        let rel = f.strip_prefix(lib)?.to_string_lossy();
-        hash_file_if_present(&mut h, &rel, f)?;
+    for chunk in chunks {
+        h.update(&chunk?);
     }
     Ok(hex::encode(h.finalize()))
 }
@@ -248,6 +266,23 @@ pub struct EnvArgs {
     pub public_modules: Vec<String>,
 }
 
+/// Targets `lake build` needs for the Challenge and extra `--public-module`s.
+pub(crate) fn public_build_targets(
+    project: &Path,
+    tc: &Toolchain,
+    challenge: &Path,
+    args: &EnvArgs,
+) -> Result<Vec<String>> {
+    let mut targets = vec![lean::module_name(project, challenge)?];
+    // Toolchain modules are prebuilt and are not lake targets; they stay in `modules` below.
+    for m in &args.public_modules {
+        if !tc.ships_module(m) && !targets.contains(m) {
+            targets.push(m.clone());
+        }
+    }
+    Ok(targets)
+}
+
 /// The public environment: everything the Challenge imports (transitively), plus the extra
 /// `--public-module`s. One consistent environment, since the Challenge itself compiles.
 pub fn public_env(
@@ -256,20 +291,24 @@ pub fn public_env(
     challenge: &Path,
     args: &EnvArgs,
 ) -> Result<PublicEnv> {
-    let refresh = args.refresh_env;
     let dir = cache_dir()?;
-    let mut targets = vec![lean::module_name(project, challenge)?];
-    // Toolchain modules are prebuilt and are not lake targets; they stay in `modules` below.
-    targets.extend(
-        args.public_modules
-            .iter()
-            .filter(|m| !tc.ships_module(m))
-            .cloned(),
-    );
+    let targets = public_build_targets(project, tc, challenge, args)?;
     // One log per run: concurrent runs share the cache dir.
     let log = dir.join(format!("lake-public-{}.log", std::process::id()));
     tc.lake_build(project, &targets, &log, true)?;
     std::fs::remove_file(&log).ok();
+    public_env_after_build(project, tc, challenge, args)
+}
+
+/// Load or export [`PublicEnv`] once [`public_build_targets`] have already been built by Lake.
+pub(crate) fn public_env_after_build(
+    project: &Path,
+    tc: &Toolchain,
+    challenge: &Path,
+    args: &EnvArgs,
+) -> Result<PublicEnv> {
+    let refresh = args.refresh_env;
+    let dir = cache_dir()?;
     let mut modules = tc.direct_imports(project, challenge)?;
     modules.extend(args.public_modules.iter().cloned());
     modules.sort();
@@ -348,18 +387,20 @@ pub fn public_env(
     Ok(env)
 }
 
-/// Build `challenge` and export `target` with its dependencies into `out`.
-pub fn export_challenge(
+/// Export `target` from an already-built `challenge_module` into `out`.
+pub(crate) fn export_challenge_after_build(
     project: &Path,
     tc: &Toolchain,
-    challenge: &Path,
+    challenge_module: &str,
     target: &str,
     out: &Path,
-    log: &Path,
 ) -> Result<Vec<u8>> {
-    let module = lean::module_name(project, challenge)?;
-    tc.lake_build(project, std::slice::from_ref(&module), log, true)?;
-    tc.export(project, &[module], &[target.to_string()], out)?;
+    tc.export(
+        project,
+        &[challenge_module.to_string()],
+        &[target.to_string()],
+        out,
+    )?;
     Ok(std::fs::read(out)?)
 }
 
@@ -387,17 +428,21 @@ pub fn expectation(
     let tc = Toolchain::locate(&project)?;
     let scratch = scratch_dir()?;
     let log = challenge_log()?;
-    let challenge_export = export_challenge(
-        &project,
-        &tc,
-        challenge,
-        target,
-        &scratch.path().join("challenge.ndjson"),
-        &log,
-    )?;
+    let targets = public_build_targets(&project, &tc, challenge, env_args)?;
+    tc.lake_build(&project, &targets, &log, true)?;
     // Kept only when the build failed, for the path the error names.
     std::fs::remove_file(&log).ok();
-    let env = public_env(&project, &tc, challenge, env_args)?;
+    let challenge_module = &targets[0];
+    let challenge_out = scratch.path().join("challenge.ndjson");
+    let (challenge_res, env_res) = std::thread::scope(|scope| {
+        let export_job = scope.spawn(|| {
+            export_challenge_after_build(&project, &tc, challenge_module, target, &challenge_out)
+        });
+        let env_job = scope.spawn(|| public_env_after_build(&project, &tc, challenge, env_args));
+        (export_job.join().unwrap(), env_job.join().unwrap())
+    });
+    let challenge_export = challenge_res?;
+    let env = env_res?;
     let statement = checker.stamp(expected_statement(&challenge_export, target, &env)?);
     Ok(Expectation {
         challenge_export,
@@ -406,13 +451,20 @@ pub fn expectation(
 }
 
 /// Units of `export` that use a public name but are not exactly the published unit: some member
-/// names missing from the tree, or a different unit digest. Returns their first member names.
-fn mismatched_public_units(tree: &PublicEnvTree, export: &[u8]) -> Result<Vec<String>> {
+/// names missing from `leaves` (sorted by key), or a different unit digest. Returns their first
+/// member names.
+fn mismatched_public_units(leaves: &[stmt::EnvLeaf], export: &[u8]) -> Result<Vec<String>> {
     let ef = stmt::parse_export(export)?;
     let a = stmt::canon::Analysis::new(&ef)?;
+    let get = |key: &[u8]| {
+        leaves
+            .binary_search_by(|l| l.key.as_slice().cmp(key))
+            .ok()
+            .map(|i| &leaves[i])
+    };
     let mut bad = Vec::new();
     for &(s, e, digest) in &a.units {
-        let hits: Vec<_> = (s..e).filter_map(|i| tree.get(&a.keys[i])).collect();
+        let hits: Vec<_> = (s..e).filter_map(|i| get(&a.keys[i])).collect();
         if !hits.is_empty() && (hits.len() != e - s || hits.iter().any(|l| l.digest != digest)) {
             bad.push(a.names[s].clone());
         }
@@ -427,6 +479,18 @@ pub fn expected_statement(
     target: &str,
     env: &PublicEnv,
 ) -> Result<PublicStatement> {
+    let leaves = env.verified_leaves()?;
+    expected_statement_with_leaves(challenge_export, target, env, &leaves)
+}
+
+/// [`expected_statement`] when `leaves` have already been verified against `env.root` (e.g. via
+/// `env.tree()`).
+pub(crate) fn expected_statement_with_leaves(
+    challenge_export: &[u8],
+    target: &str,
+    env: &PublicEnv,
+    leaves: &[stmt::EnvLeaf],
+) -> Result<PublicStatement> {
     let format = stmt::export_format_version(challenge_export)?;
     ensure!(
         format == env.export_format,
@@ -435,7 +499,7 @@ pub fn expected_statement(
     );
     // A challenge unit that uses a public name must be exactly the published unit. Only
     // digests are compared: the challenge's own `sorry` legitimately reaches unclean public units.
-    let bad = mismatched_public_units(&env.tree()?, challenge_export)?;
+    let bad = mismatched_public_units(leaves, challenge_export)?;
     ensure!(
         bad.is_empty(),
         "the challenge differs from the public environment for {} unit(s) (first: `{}`); was it \
@@ -468,7 +532,7 @@ fn with_ext(path: &Path, ext: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stmt::{AxiomSpec, EnvLeaf};
+    use crate::stmt::{AxiomSpec, EnvLeaf, PublicEnvTree};
 
     #[test]
     fn cache_key_moves_with_every_input() {

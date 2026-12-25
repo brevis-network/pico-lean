@@ -965,7 +965,39 @@ impl Runner for Watches {
 
 #[test]
 fn leaves_are_prepared_a_bounded_number_at_a_time() {
-    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    use std::fmt::Write;
+    let mut ndjson = String::from(
+        "{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"0\",\"version\":\"4.36.0\"}}}\n\
+         {\"il\":1,\"succ\":0}\n\
+         {\"ie\":0,\"sort\":0}\n\
+         {\"ie\":1,\"sort\":1}\n\
+         {\"bvar\":0,\"ie\":2}\n\
+         {\"bvar\":1,\"ie\":3}\n\
+         {\"in\":1,\"str\":{\"pre\":0,\"str\":\"d1\"}}\n\
+         {\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":1,\"type\":2},\"ie\":4}\n\
+         {\"forallE\":{\"binderInfo\":\"default\",\"body\":4,\"name\":1,\"type\":0},\"ie\":5}\n\
+         {\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":2,\"name\":1,\"type\":2}}\n\
+         {\"ie\":7,\"lam\":{\"binderInfo\":\"default\",\"body\":6,\"name\":1,\"type\":0}}\n",
+    );
+    for i in 1..=70 {
+        if i > 1 {
+            writeln!(ndjson, r#"{{"in":{i},"str":{{"pre":0,"str":"d{i}"}}}}"#).unwrap();
+        }
+        if i < 70 {
+            writeln!(
+                ndjson,
+                r#"{{"def":{{"all":[{i}],"hints":"abbrev","levelParams":[],"name":{i},"safety":"safe","type":1,"value":0}}}}"#
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                ndjson,
+                r#"{{"thm":{{"all":[{i}],"levelParams":[],"name":{i},"type":5,"value":7}}}}"#
+            )
+            .unwrap();
+        }
+    }
+    let case = Case::all_private(ndjson.as_bytes(), "d70");
     let want = case.split_statement().unwrap();
     let all: Vec<usize> = (1..case.units()).collect();
     assert!(case.units() > 2 * MOST_LEAVES_AT_ONCE);
@@ -976,19 +1008,16 @@ fn leaves_are_prepared_a_bounded_number_at_a_time() {
         assert_eq!(split.statement.encode(), want);
         runner.most.into_inner()
     };
-    // As many as asked for, up to the bound: 64 threads do not prepare 64 leaves at once.
+    // As many as asked for, up to the bound: 64 threads do not check 64 leaves at once.
     assert_eq!(most(1), 1);
     assert_eq!(most(3), 3);
     assert_eq!(most(64), MOST_LEAVES_AT_ONCE);
     // And the terminal is told the number that are in work, not the number asked for.
-    let line = |jobs| checks_line(46, jobs, true, Path::new("out/private/split"));
+    let line = |jobs| checks_line(69, jobs, true, Path::new("out/private/split"));
+    let expected_cap = format!("69 leaf run(s), {MOST_LEAVES_AT_ONCE} at a time, then");
+    assert!(line(64).contains(&expected_cap), "{}", line(64));
     assert!(
-        line(64).contains("46 leaf run(s), 8 at a time, then"),
-        "{}",
-        line(64)
-    );
-    assert!(
-        line(3).contains("46 leaf run(s), 3 at a time, then"),
+        line(3).contains("69 leaf run(s), 3 at a time, then"),
         "{}",
         line(3)
     );
@@ -1962,4 +1991,46 @@ fn a_leaf_is_not_proved_without_its_own_count_within_the_limit() {
     let term = Terminal::stderr().unwrap();
     let e = splitprove::prove_leaves(&split, &dir, &settings, Some(&[3]), &term).unwrap_err();
     assert!(e.to_string().contains("there is no leaf 3"), "{e}");
+}
+
+#[test]
+fn prepared_split_matches_standalone_table_and_lpt_dispatches_heaviest_first() {
+    let case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let profile = case.profile();
+    let binary_len = stmt::encode_export(&case.guest_export).unwrap().len() as u64;
+
+    let prepared =
+        super::Prepared::build(&case.guest_export, &case.tree, &case.request.target).unwrap();
+    let from_prepared = prepared
+        .pre_table
+        .finish(binary_len, &profile, true)
+        .unwrap();
+    let direct = crate::table::build(
+        &case.guest_export,
+        binary_len,
+        stmt::pubenv::private_units(&case.guest_export, &case.tree).unwrap(),
+        &profile,
+        &case.request.target,
+        true,
+    )
+    .unwrap();
+    assert_eq!(from_prepared.table.units.len(), direct.table.units.len());
+    assert_eq!(from_prepared.table.private, direct.table.private);
+    assert_eq!(from_prepared.keys, direct.keys);
+
+    // Construct two leaves where leaf 2 is much larger than leaf 1, and verify that with
+    // `jobs = 2` the heavier leaf (starting at unit 1, spanning 1..units) starts properly while
+    // `Checked::leaves` still come back in ascending unit order `[0..1, 1..N]`.
+    let leaves = cutter::leaves_at(&case.built.table, &case.built.model, &case.budgets, &[1]);
+    assert_eq!(leaves.len(), 2);
+    assert!(leaves[1].estimate.cycles > leaves[0].estimate.cycles);
+    let job = Job {
+        jobs: 2,
+        ..case.job()
+    };
+    let checked = check(&job, leaves, &InProcess).unwrap();
+    assert_eq!(checked.leaves.len(), 2);
+    assert_eq!(checked.leaves[0].units, 0..1);
+    assert_eq!(checked.leaves[1].units, 1..case.units());
+    assert_eq!(checked.statement.encode(), case.split_statement().unwrap());
 }
