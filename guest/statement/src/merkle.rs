@@ -259,10 +259,9 @@ pub fn verify_non_membership(
     }
 }
 
-/// The tree over sorted, unique leaves.
+/// The tree over sorted, unique leaves (`levels[0]` = padded leaf nodes; last = `[top]`).
 pub struct PublicEnvTree {
     leaves: Vec<EnvLeaf>,
-    /// levels[0] = leaf nodes padded to a power of two; last level = [top].
     levels: Vec<Vec<Digest32>>,
 }
 
@@ -290,99 +289,6 @@ impl PublicEnvTree {
             levels.push(prev.chunks(2).map(|c| inner(&c[0], &c[1])).collect());
         }
         Ok(Self { leaves, levels })
-    }
-
-    #[cfg(feature = "host")]
-    pub fn new(mut leaves: Vec<EnvLeaf>) -> Result<Self, Error> {
-        if !leaves.windows(2).all(|w| w[0].key <= w[1].key) {
-            leaves.sort_by(|a, b| a.key.cmp(&b.key));
-        }
-        for w in leaves.windows(2) {
-            if w[0].key == w[1].key {
-                return Err(Error::Encoding(format!(
-                    "duplicate public name {}",
-                    w[0].name
-                )));
-            }
-        }
-        let n = leaves.len() as u64;
-        let padded = 1usize << depth(n);
-        let mut level = Vec::with_capacity(padded);
-        for part in crate::par_chunks(&leaves, 2048, 1, |_, chunk| {
-            chunk
-                .iter()
-                .map(|l| leaf_node(&l.key, &l.digest, l.axioms_ok))
-                .collect::<Vec<_>>()
-        }) {
-            level.extend(part);
-        }
-        level.resize(padded, ZERO);
-        let mut levels = vec![level];
-        while levels.last().unwrap().len() > 1 {
-            let prev = levels.last().unwrap();
-            let mut next = Vec::with_capacity(prev.len() / 2);
-            for part in crate::par_chunks(prev, 4096, 2, |_, chunk| {
-                chunk
-                    .chunks(2)
-                    .map(|c| inner(&c[0], &c[1]))
-                    .collect::<Vec<_>>()
-            }) {
-                next.extend(part);
-            }
-            levels.push(next);
-        }
-        Ok(Self { leaves, levels })
-    }
-
-    /// Compute the Merkle root directly over `leaves` when already strictly sorted, without
-    /// cloning `leaves` or retaining internal levels. Returns `Ok(None)` if `leaves` is not sorted.
-    #[cfg(feature = "host")]
-    pub fn compute_root_if_sorted(leaves: &[EnvLeaf]) -> Result<Option<Digest32>, Error> {
-        for w in leaves.windows(2) {
-            match w[0].key.cmp(&w[1].key) {
-                std::cmp::Ordering::Less => {}
-                std::cmp::Ordering::Equal => {
-                    return Err(Error::Encoding(format!(
-                        "duplicate public name {}",
-                        w[0].name
-                    )));
-                }
-                std::cmp::Ordering::Greater => return Ok(None),
-            }
-        }
-        if leaves.is_empty() {
-            return Ok(Some(root_of(0, &ZERO)));
-        }
-        let n = leaves.len() as u64;
-        let padded = 1usize << depth(n);
-        let mut cur = Vec::with_capacity(padded);
-        for part in crate::par_chunks(leaves, 2048, 1, |_, chunk| {
-            chunk
-                .iter()
-                .map(|l| leaf_node(&l.key, &l.digest, l.axioms_ok))
-                .collect::<Vec<_>>()
-        }) {
-            cur.extend(part);
-        }
-        cur.resize(padded, ZERO);
-        while cur.len() > 1 {
-            let mut next = Vec::with_capacity(cur.len() / 2);
-            for part in crate::par_chunks(&cur, 4096, 2, |_, chunk| {
-                chunk
-                    .chunks(2)
-                    .map(|c| inner(&c[0], &c[1]))
-                    .collect::<Vec<_>>()
-            }) {
-                next.extend(part);
-            }
-            cur = next;
-        }
-        Ok(Some(root_of(n, &cur[0])))
-    }
-
-    #[cfg(feature = "host")]
-    pub fn into_leaves(self) -> Vec<EnvLeaf> {
-        self.leaves
     }
 
     pub fn len(&self) -> u64 {
@@ -443,5 +349,98 @@ impl PublicEnvTree {
             left: pos.checked_sub(1).map(neighbor),
             right: (pos < self.leaves.len()).then(|| neighbor(pos)),
         })
+    }
+}
+
+#[cfg(feature = "host")]
+impl PublicEnvTree {
+    pub fn new(mut leaves: Vec<EnvLeaf>) -> Result<Self, Error> {
+        if !leaves.windows(2).all(|w| w[0].key <= w[1].key) {
+            leaves.sort_by(|a, b| a.key.cmp(&b.key));
+        }
+        for w in leaves.windows(2) {
+            if w[0].key == w[1].key {
+                return Err(Error::Encoding(format!(
+                    "duplicate public name {}",
+                    w[0].name
+                )));
+            }
+        }
+        let n = leaves.len() as u64;
+        let padded = 1usize << depth(n);
+        let mut level = Vec::with_capacity(padded);
+        for part in crate::par_chunks(&leaves, 2048, 1, |_, chunk| {
+            chunk
+                .iter()
+                .map(|l| leaf_node(&l.key, &l.digest, l.axioms_ok))
+                .collect::<Vec<_>>()
+        }) {
+            level.extend(part);
+        }
+        level.resize(padded, ZERO);
+        let mut levels = vec![level];
+        while levels.last().unwrap().len() > 1 {
+            let prev = levels.last().unwrap();
+            let mut next = Vec::with_capacity(prev.len() / 2);
+            for part in crate::par_chunks(prev, 4096, 2, |_, chunk| {
+                chunk
+                    .chunks(2)
+                    .map(|c| inner(&c[0], &c[1]))
+                    .collect::<Vec<_>>()
+            }) {
+                next.extend(part);
+            }
+            levels.push(next);
+        }
+        Ok(Self { leaves, levels })
+    }
+
+    /// Compute the Merkle root directly over `leaves` when already strictly sorted, without
+    /// cloning `leaves` or retaining internal levels. Returns `Ok(None)` if `leaves` is not sorted.
+    pub fn compute_root_if_sorted(leaves: &[EnvLeaf]) -> Result<Option<Digest32>, Error> {
+        for w in leaves.windows(2) {
+            match w[0].key.cmp(&w[1].key) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => {
+                    return Err(Error::Encoding(format!(
+                        "duplicate public name {}",
+                        w[0].name
+                    )));
+                }
+                std::cmp::Ordering::Greater => return Ok(None),
+            }
+        }
+        if leaves.is_empty() {
+            return Ok(Some(root_of(0, &ZERO)));
+        }
+        let n = leaves.len() as u64;
+        let padded = 1usize << depth(n);
+        let mut cur = Vec::with_capacity(padded);
+        for part in crate::par_chunks(leaves, 2048, 1, |_, chunk| {
+            chunk
+                .iter()
+                .map(|l| leaf_node(&l.key, &l.digest, l.axioms_ok))
+                .collect::<Vec<_>>()
+        }) {
+            cur.extend(part);
+        }
+        cur.resize(padded, ZERO);
+        while cur.len() > 1 {
+            let mut next = Vec::with_capacity(cur.len() / 2);
+            for part in crate::par_chunks(&cur, 4096, 2, |_, chunk| {
+                chunk
+                    .chunks(2)
+                    .map(|c| inner(&c[0], &c[1]))
+                    .collect::<Vec<_>>()
+            }) {
+                next.extend(part);
+            }
+            cur = next;
+        }
+        Ok(Some(root_of(n, &cur[0])))
+    }
+
+    pub fn into_leaves(self) -> Vec<EnvLeaf> {
+        self.leaves
     }
 }

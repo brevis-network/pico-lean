@@ -39,6 +39,13 @@ export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
+`CUDA_VISIBLE_DEVICES` chooses which card(s) to prove on (`0` for a single card, `0,1,2,3` for
+four cards, or unset to use all visible cards). For a proof made in several parts, up to four
+visible cards prove each leaf together in a single process; with more than four visible cards
+(such as an 8-GPU host), `prove` and `prove-leaf` split them into balanced groups of up to four
+cards (two 4-GPU workers on 8 GPUs) and prove multiple leaves in parallel while writing each
+leaf's `root.v3` to disk as it finishes.
+
 A 32 GB card fits every [example in the README](../README.md#examples) (29 GB used); the
 aggregator of `elliptic-logarithm-search` fits it at `--concurrency 1` ([Memory](#memory)). Other
 cards are untested. The leaves of a

@@ -308,7 +308,9 @@ steps also run as commands of their own (`prove-leaf`, `aggregate`).
 One `pico-lean` at a time works on an output directory (`exclusive.rs`). `prove` and
 `aggregate` hold `private/run.lock` alone; `prove-leaf` shares it with other `prove-leaf` runs
 and holds the `root.lock` of the leaf it is proving alone, so a leaf another run is proving is
-skipped. The `prove-leaf` that a `cuda` build starts for each of two or more cards is the one
+skipped. Up to four visible GPUs prove each leaf together in one process; with more than four
+cards and two or more pending leaves, a `cuda` build partitions the cards into balanced groups
+of up to four cards and starts one `prove-leaf` worker per group. That worker is the one
 process that works on a directory another holds alone: started by a `prove`, it takes no lock
 on the directory and works under the one of that `prove`, which waits for it, and it ends
 when that `prove` does. It still holds the lock of each leaf it proves.
@@ -332,11 +334,12 @@ the theorem and the statement digest of the split they work on.
   size and for this prover's memory tier, and within the limit (`leaf::count_before_proving`).
   A planning run takes the tier from `PICO_GPU_MEM`, else 32 GB; a `cuda` build that proves
   takes it from its cards, and makes its prover first, because that is what reads them.
-  A process that starts a worker for each of two or more cards, or only counts for them, does
-  not prove on the cards itself, and must leave them free: a prover keeps its memory pool on a
-  card for as long as its process lives. It asks a child for the tier (the hidden command
-  `__card-tier`, which makes the prover, prints the tier and ends), once, and each worker
-  holds its leaves' counts to the tier of its own card again.
+  A process that starts workers across two or more card groups (five or more visible cards with
+  two or more pending leaves), or only counts for two or more cards, does not prove on the
+  cards itself, and must leave them free: a prover keeps its memory pool on a card for as long
+  as its process lives. It asks a child for the tier (the hidden command `__card-tier`, which
+  makes the prover, prints the tier and ends), once, and each worker holds its leaves' counts
+  to the tier of its own cards again.
 - *Aggregator* (`aggregate`, `prove_aggregator`). The roots are read back from their files.
   Before anything is proved, the claims the aggregator's function returns natively are held
   against each root: the leaf program's id (from the embedded leaf ELF), the SHA-256 of the

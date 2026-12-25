@@ -406,28 +406,12 @@ pub fn guest_input_elements(
     export_ndjson: &[u8],
     witness: &PublicWitness,
 ) -> Result<Vec<Vec<u8>>, Error> {
-    Ok(guest_input_elements_with_binary(
-        salt,
-        request,
-        encode_export(export_ndjson)?,
-        witness,
-    ))
-}
-
-/// [`guest_input_elements`] when the binary export has already been encoded during pruning.
-#[cfg(feature = "host")]
-pub fn guest_input_elements_with_binary(
-    salt: &[u8; 32],
-    request: &GuestRequest,
-    export_bin: Vec<u8>,
-    witness: &PublicWitness,
-) -> Vec<Vec<u8>> {
-    vec![
+    Ok(vec![
         salt.to_vec(),
         bincode::serialize(request).expect("request serializes"),
-        export_bin,
+        encode_export(export_ndjson)?,
         encode_witness(witness),
-    ]
+    ])
 }
 
 /// A leaf's input as the four elements the leaf guest reads with `read_vec`, in order: salt,
@@ -585,6 +569,22 @@ pub fn decode_witness(b: &[u8]) -> Result<PublicWitness, Error> {
         public,
         private,
     })
+}
+
+/// [`guest_input_elements`] when the binary export has already been encoded during pruning.
+#[cfg(feature = "host")]
+pub fn guest_input_elements_with_binary(
+    salt: &[u8; 32],
+    request: &GuestRequest,
+    export_bin: Vec<u8>,
+    witness: &PublicWitness,
+) -> Vec<Vec<u8>> {
+    vec![
+        salt.to_vec(),
+        bincode::serialize(request).expect("request serializes"),
+        export_bin,
+        encode_witness(witness),
+    ]
 }
 
 #[cfg(feature = "host")]
