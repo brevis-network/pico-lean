@@ -108,7 +108,7 @@ pub fn find_or_build(root: &Path, cache: &Path) -> Result<PathBuf> {
             "not building pico-gnark from this source; set PICO_GNARK_BIN or PICO_GNARK_IMAGE",
         )?;
     }
-    check_tools()?;
+    check_tools(root)?;
     let dir = cache.join("gnark");
     // Private: what lands here runs with the witness.
     fs::DirBuilder::new()
@@ -177,15 +177,11 @@ fn build(root: &Path, out: &Path, log_path: &Path) -> Result<()> {
         ws.join("Cargo.toml"),
         cut_workspace(&fs::read_to_string(root.join("Cargo.toml"))?)?,
     )?;
-    let mut cargo = Command::new("cargo");
+    let mut cargo = cargo(root);
     cargo
         .args(["build", "--release", "--package", "field-ffi"])
         .current_dir(&ws)
-        .env("CARGO_TARGET_DIR", ws.join("target"))
-        .env_remove("RUSTUP_TOOLCHAIN");
-    if let Some(channel) = toolchain_channel(root) {
-        cargo.env("RUSTUP_TOOLCHAIN", channel);
-    }
+        .env("CARGO_TARGET_DIR", ws.join("target"));
     run(&mut cargo, &mut log)?;
     let lib = built_lib(&ws.join("target")).context("cargo did not produce libfield_ffi")?;
     fs::copy(&lib, out.join(lib.file_name().unwrap()))?;
@@ -280,8 +276,37 @@ fn toolchain_channel(root: &Path) -> Option<String> {
     })
 }
 
+/// `cargo` as the build runs it: with the Rust toolchain that the toolchain file of `root` names,
+/// whatever rustup would choose in the directory this process stands in.
+fn cargo(root: &Path) -> Command {
+    let mut cargo = Command::new("cargo");
+    cargo.env_remove("RUSTUP_TOOLCHAIN");
+    if let Some(channel) = toolchain_channel(root) {
+        cargo.env("RUSTUP_TOOLCHAIN", channel);
+    }
+    cargo
+}
+
+/// What is wrong with `cargo`, a command from [`cargo`]; `None` if it runs. A cargo that is there
+/// and fails, as rustup's does without a toolchain to run, is reported with its own error.
+fn cargo_missing(mut cargo: Command) -> Option<String> {
+    let out = match cargo.arg("--version").stdin(Stdio::null()).output() {
+        Ok(out) if out.status.success() => return None,
+        Ok(out) => out,
+        Err(_) => return Some("cargo (`cargo` is not on PATH)".into()),
+    };
+    let said = String::from_utf8_lossy(&out.stderr);
+    let mut lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.clone().next();
+    let error = lines.find(|l| l.starts_with("error")).or(first);
+    Some(format!(
+        "a working cargo (`cargo` was found, and `cargo --version` failed: {})",
+        error.map_or(out.status.to_string(), str::to_string)
+    ))
+}
+
 /// Name every missing build tool at once.
-fn check_tools() -> Result<()> {
+fn check_tools(root: &Path) -> Result<()> {
     let version = |prog: &str, arg: &str| {
         Command::new(prog)
             .arg(arg)
@@ -307,9 +332,7 @@ fn check_tools() -> Result<()> {
     if version(cc, "--version").is_none() {
         missing.push(format!("a C compiler (`{cc}` is not on PATH)"));
     }
-    if version("cargo", "--version").is_none() {
-        missing.push("cargo (`cargo` is not on PATH)".into());
-    }
+    missing.extend(cargo_missing(cargo(root)));
     if !missing.is_empty() {
         bail!(
             "--groth16 and --plonk need pico-gnark and none is configured. Building it needs {}. Install {}, {MANUAL}",
@@ -422,6 +445,44 @@ mod tests {
         fs::create_dir_all(host.parent().unwrap()).unwrap();
         fs::write(&host, "").unwrap();
         assert_eq!(built_lib(target), Some(host));
+    }
+
+    #[test]
+    fn cargo_is_checked_as_the_build_runs_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("pico"), tmp.path().join("bin"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let missing = || {
+            let mut cargo = cargo(&root);
+            cargo.env("PATH", &bin);
+            cargo_missing(cargo)
+        };
+        assert_eq!(
+            missing().as_deref(),
+            Some("cargo (`cargo` is not on PATH)"),
+            "no cargo"
+        );
+        // rustup's cargo where no default toolchain is set: it runs only when told which.
+        let stand_in = crate::plonk::tests::stand_in;
+        let body = "[ \"$RUSTUP_TOOLCHAIN\" = nightly-2000-01-01 ] && echo cargo 1.0.0 && exit 0\n\
+                    echo >&2\necho info: looking >&2\n\
+                    echo 'error: no toolchain is chosen' >&2\necho help: choose one >&2\nexit 1\n";
+        stand_in(&bin.join("cargo"), body);
+        let failed = |why: &str| {
+            Some(format!(
+                "a working cargo (`cargo` was found, and `cargo --version` failed: {why})"
+            ))
+        };
+        assert_eq!(missing(), failed("error: no toolchain is chosen"));
+        let toolchain = "[toolchain]\nchannel = \"nightly-2000-01-01\"\n";
+        fs::write(root.join("rust-toolchain"), toolchain).unwrap();
+        assert_eq!(missing(), None);
+        // One that fails with the toolchain too, with an error of its own or without a word.
+        stand_in(&bin.join("cargo"), "echo broken >&2\nexit 1\n");
+        assert_eq!(missing(), failed("broken"));
+        stand_in(&bin.join("cargo"), "exit 3\n");
+        assert_eq!(missing(), failed("exit status: 3"));
     }
 
     #[test]
