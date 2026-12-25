@@ -304,13 +304,13 @@ stored, for example after `lake exe cache get` or after rebuilding the dependenc
 and whenever you compare roots. Without the flag, the environment exported from the earlier files
 is used again.
 
-[`env-roots/roots.json`](env-roots/roots.json) records the roots of each example but
-`elliptic-logarithm-search`, and of Lean core alone, and `check.py` recomputes them: from the
-root of the `pico-lean` checkout, `python3 env-roots/check.py quick lean-core-std lean-core-lean
-sum-list-reverse` for the entries on Lean core, and `ethlib-nonce-reuse` for the one with
-Mathlib (without names it also fails on the example that has no entry, with `--core` or
-`--inputs-only` too). A recorded root is something to compare your own result with, never a
-substitute for computing it from your own Challenge.
+[`env-roots/roots.json`](env-roots/roots.json) records the roots of each example, and of Lean
+core alone, and `check.py` recomputes them: from the root of the `pico-lean` checkout,
+`python3 env-roots/check.py` for all of them, or named: `quick lean-core-std lean-core-lean
+sum-list-reverse` for the entries on Lean core, `ethlib-nonce-reuse` for the one with part of
+Mathlib, `elliptic-logarithm-search ecdlp-sqrt12-search` for the two with all of it, the slow
+ones. A recorded root is something to compare your own result with, never a substitute for
+computing it from your own Challenge.
 With one `pico-lean` build, the same compiled files always give the same root; libraries built
 from source on another platform can give another one. When you set a challenge, publish your
 `env-root` and `statement` output next to it, so that both sides see they agree before anyone

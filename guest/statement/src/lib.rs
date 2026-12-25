@@ -6,8 +6,12 @@
 //! given some), and both sides hash the parsed declarations with [`canon`], so a field the
 //! checker uses is a field the digest binds.
 
+// The two allows are here and not at the lines they cover: the committed guest ELFs record the
+// line numbers of those files at their panics, and a line added above one would move them.
+#[allow(clippy::type_complexity)]
 pub mod canon;
 pub mod checker;
+#[allow(clippy::manual_contains)]
 pub mod merkle;
 #[cfg(feature = "host")]
 pub mod pubenv;

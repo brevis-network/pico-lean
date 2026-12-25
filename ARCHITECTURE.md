@@ -65,7 +65,7 @@ prover.
 | `con-ron-core` (not in the tree) | A git dependency of `guest/conron`, pinned to commit `204009c` of [con-ron](https://github.com/leanprover/con-ron) and used unmodified. |
 | `guest/elf-tests/` | Tests of the prebuilt ELFs: their ids, how they halt, and runs in Pico's emulator against the native checks. |
 | `examples/` | Lake projects, each with a `Challenge.lean` and a `MyProof.lean`. Those listed in `proofs.tsv` also ship a proof in `proof/public/`, made by `regen-proofs.sh`. |
-| `env-roots/` | The recorded public-environment roots of the examples, `elliptic-logarithm-search` excepted (`roots.json`), and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
+| `env-roots/` | The recorded public-environment roots of the examples (`roots.json`), and the script that recomputes them (`check.py`). See [The public-environment root](#the-public-environment-root). |
 | `tests/` | The test matrix ([`tests/MATRIX.md`](tests/MATRIX.md), `run_matrix.sh`), the Groth16 and PLONK tests, Lean fixtures and export generators. |
 | `bench/` | Phase-by-phase measurement of one sample ([`bench/README.md`](bench/README.md)). |
 
@@ -146,7 +146,7 @@ expected statement.
    the site that raises a refusal gives it its kind (`advice::Kind`), and `main.rs` prints the
    kind's lines after the error. Where the kind has a prompt for a coding agent, `prove`
    writes it to `private/agent-prompt.txt`, filled in for the command; the next `prove` on
-   the directory removes it and `refused-declaration.log` before it looks at the proof.
+   the directory removes it and `refused-declaration.log` first, before it looks at anything.
    The profile run, the precheck and the leaf checks call the statement crate's functions, so
    they seal a checked theorem exactly when the guests do: never in the single run, and in a
    leaf by a constant of that crate (`LEAF_SEALS_CHECKED_THEOREMS`), part of the split
@@ -321,8 +321,8 @@ stored, once it has found its project and its toolchain and before it builds any
 (`prove::forget_the_earlier_run`, which says what a new `prove` removes and when): the split
 was checked for the project as it was then, and `prove-leaf` and `aggregate` are to find the
 split of the last `prove` or none. A `prove` that cannot find its project removes no split.
-So `prove` first asks `split::refuse_over_leaf_proofs`, in every mode, before anything is
-removed: no leaf proof is removed. `prove-leaf` and `aggregate` print
+So `prove`, once the earlier run's prompt is gone, asks `split::refuse_over_leaf_proofs`, in
+every mode, before anything of a split is removed: no leaf proof is removed. `prove-leaf` and `aggregate` print
 the theorem and the statement digest of the split they work on.
 
 - *Leaves* (`prove_leaves`, `prove_leaf`). The leaf program, whitelist mode, on the four stored
@@ -825,14 +825,14 @@ memory.
 
 ### Recorded roots
 
-[`env-roots/roots.json`](env-roots/roots.json) records, for each example but
-`elliptic-logarithm-search` and for Lean core alone, the inputs above (toolchain and its commit,
-root modules, package revisions, hashes of the project-local modules and of their lakefile), the
-leaf count, the root, and the command that gives it. `python3 env-roots/check.py` recomputes
-every entry from a clean copy of the project, with an empty cache, and fails on any difference;
-without names it also fails on an example that has no entry (`elliptic-logarithm-search`), so
-name the entries to check (`quick lean-core-std lean-core-lean sum-list-reverse
-ethlib-nonce-reuse`). `--core` restricts it to the entries without packages,
+[`env-roots/roots.json`](env-roots/roots.json) records, for each example and for Lean core
+alone, the inputs above (toolchain and its commit, root modules, package revisions, hashes of the
+project-local modules and of their lakefile), the leaf count, the root, and the command that
+gives it. `python3 env-roots/check.py` recomputes every entry from a clean copy of the project,
+with an empty cache, and fails on any difference, and without names also on an example that has
+no entry. Name entries to check some of them: the two on all of Mathlib
+(`elliptic-logarithm-search`, `ecdlp-sqrt12-search`, about 740,000 leaves each) take most of the
+time ([Tests](#tests) has the figures). `--core` restricts it to the entries without packages,
 `--libs source` builds every library from source with Lake's artifact cache off, and
 `--inputs-only` compares the recorded inputs with the checkout without building anything.
 
@@ -1052,6 +1052,9 @@ gives only the second guest a new id leaves them valid.
 
 ## Tests
 
+- **CI:** `.github/workflows/ci.yml` runs on every pull request and push to `main`: rustfmt on the
+  repository's own crates, clippy on the workspace with warnings refused, and the tests of the
+  statement and conron crates. The rest of this list, the CLI's tests included, is run by hand.
 - **Unit tests:** `cargo test` at the repository root runs the CLI's tests, the statement crate's
   tests (`guest/statement/src/tests.rs` and `guest/statement/tests/`, whose `upstream/` directory holds
   reproducers of nanoda upstream issues) and the tests of the prebuilt ELFs (`guest/elf-tests`,
@@ -1097,11 +1100,12 @@ gives only the second guest a new id leaves them valid.
   aggregator's proof under the same keys, and hold what a verifier who gives both program ids
   accepts and refuses.
 - **Recorded roots:** `python3 env-roots/check.py` recomputes every root in
-  `env-roots/roots.json` from a clean copy of its project (name the entries, `quick
-  lean-core-std lean-core-lean sum-list-reverse ethlib-nonce-reuse`: without names it also
-  fails on `elliptic-logarithm-search`, which has no entry). It needs a `pico-lean`
-  installed from this checkout, elan and network access, and takes about 14 minutes and 9 GB of
-  disk (`--core`: 3 minutes). `--inputs-only` needs none of them and compares the recorded
+  `env-roots/roots.json` from a clean copy of its project. It needs a `pico-lean` installed
+  from this checkout, elan and network access, and takes about 22 minutes, 24 GB of disk and
+  16 GB of memory on a 124-core server, 7 to 9 minutes of it each of the two entries on all of
+  Mathlib (`elliptic-logarithm-search`, `ecdlp-sqrt12-search`). Named, the other five (`quick
+  lean-core-std lean-core-lean sum-list-reverse ethlib-nonce-reuse`) take about 6 minutes (13 when
+  first recorded) and 9 GB; `--core`: 3 minutes. `--inputs-only` needs none of them and compares the recorded
   inputs with the checkout. Run it after changing an example or the toolchain pin, and the full
   check after changing the digest or tree code.
 

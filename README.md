@@ -229,12 +229,14 @@ All under `examples/`. Each is a lake project with `Challenge.lean` and `MyProof
 | `sum-list-reverse` | `Bar.sumList_reverse` | Lean core | A public definition shared through `Defs.lean`, private lemmas, `decide` |
 | `ethlib-nonce-reuse` | `nonceReuse_gives_key_cost` | EthLib, Mathlib | One procedure of at most 7 scalar-field operations returns the private key from any two valid ECDSA signatures that share a nonce and sign different message hashes. The procedure model `Prog`, with its value and cost, is public in `Defs.lean`, so the verifier needs that file too |
 | `elliptic-logarithm-search` | `elliptic_logarithm_search` | an 880-module development, Mathlib | The privacy axis at scale: one agreed statement from a public module, proved by the development's 879 other modules (13,951 private declarations), which take no part in the verification. Proved in several leaves on 8 GPUs; no proof ships |
+| `ecdlp-sqrt12-search` | `ecdlp_sqrt12_search` | a 547-module development, Mathlib | The privacy axis at scale: one agreed statement, proved by a development of which 50 modules reach the verifier and 497, with the 19,847 private declarations the proof uses, stay with the prover. Proved in 99 leaves on 4 GPUs; no proof ships |
 
 `quick` and `sum-list-reverse` ship a proof of their theorem in `proof/public/`, which
 [VERIFYING.md](VERIFYING.md) verifies without proving anything. Only the examples that depend on
 Lean core alone ship a proof: every change of the guest program makes them again, and those two are
 cheap to remake. An example with external dependencies, such as `ethlib-nonce-reuse`, comes as
-source only, with a README that says how to prove and verify it.
+source only, with a README that says how to prove and verify it. `ecdlp-sqrt12-search` ships
+none; its README says how it is run.
 
 `ethlib-nonce-reuse` downloads Mathlib's prebuilt files: run `lake exe cache get` in the example
 first (about 9 GB of disk). Only the ~40 EthLib modules it imports are then built from source, in
@@ -260,17 +262,20 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | `sum-list-reverse` | 81.6M (10) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 | `elliptic-logarithm-search` | 208.5G (24,938), in 20 leaves (its README) | - | 8 GPUs: ~3 h 44 min end to end, 75 GiB host (its README) | 16 s, 2.9 GB |
+| `ecdlp-sqrt12-search` | 904.9G (108,031), in 99 leaves (its README) | - | 4 GPUs: leaves 5 h 26 min in 13 batches and 61.4 GiB host, aggregator 12 min 27 s and 107.5 GiB host; counts 8 h 28 min on a busy CPU host (its README) | 6 min 35 s with the first export of the public environment, 15.0 GiB |
 
 Machines: CPU on a 124-core x86 server, except where a 192-core one is named, at concurrency 4
 (the default only from 284 GiB of RAM; see [Memory](docs/gpu-and-memory.md#memory)); GPU on an RTX
-5090 32 GB. Except for the `elliptic-logarithm-search` row, the prove
+5090 32 GB. Except for the `elliptic-logarithm-search` and `ecdlp-sqrt12-search` rows, the prove
 times and memory come from an earlier guest build that ran more cycles on these examples, so they
 are upper bounds. GPU memory stays about 29 GB whatever the chunk count; CPU memory grows with
 concurrency, about 85 GiB at concurrency 1. The `ethlib-nonce-reuse` GPU time includes about 2.5
 minutes of first public-environment export and precheck. `elliptic-logarithm-search` is proved
 in several parts on one host with 8 GPUs of the same tier, and its time is end to end, from the
 export to the aggregator's proof, the leaves' counts in the emulator included (its README has
-the stages); the other examples ran on one card.
+the stages). `ecdlp-sqrt12-search` was counted on a CPU host and proved on another with 4 GPUs
+of the same tier, in batches between other users' turns, so its figures are by stage, not end
+to end (its README has them); the other examples ran on one card.
 
 With `--checker both` the guest runs longer, because con-ron checks every private declaration
 before nanoda does:

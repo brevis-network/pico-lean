@@ -32,7 +32,8 @@ holds: it certifies that the development type-checks.
 
 ## What the verifier sees
 
-The public environment is Mathlib and that one module. The other 879 modules, 13,951
+The public environment is Mathlib and that one module, about 739,000 leaves in all
+(`env-roots/roots.json` records its root). The other 879 modules, 13,951
 private declarations in all, are the prover's: kernel-checked inside the guest, and neither
 built nor checked on the verifier's side (its `lake` fetches the repository but builds only
 what the Challenge imports).
