@@ -304,7 +304,7 @@ pub const MOST_SLICES_AT_ONCE: usize = 8;
 
 /// The most leaves that are checked and emulated at once, whatever `Job::jobs` asks for.
 /// Slicing itself is bounded separately by [`MOST_SLICES_AT_ONCE`], while emulation concurrency is
-/// further bounded by host RAM (`16 GiB` per emulated leaf).
+/// further bounded by host RAM (see [`crate::rows::emulation_gib`]).
 pub const MOST_LEAVES_AT_ONCE: usize = 32;
 
 /// Run the leaves at `pending`, `job.jobs` at a time and never more than

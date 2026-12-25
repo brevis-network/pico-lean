@@ -9,11 +9,12 @@
 //! follows from the field's order: no prover setting changes it.
 
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Mutex,
+        mpsc, Condvar, Mutex,
     },
 };
 
@@ -24,6 +25,7 @@ use pico_vm::{
     configs::stark_config::KoalaBearPoseidon2,
     emulator::{
         opts::{EmulatorOpts, ReplayWorkers, SnapshotMainMode},
+        record::RecordBehavior,
         riscv::{
             chunk_split::{event_limit_scale, event_limits_off},
             emulator::EmulationError,
@@ -33,13 +35,17 @@ use pico_vm::{
         stdin::EmulatorStdin,
     },
     instances::chiptype::riscv_chiptype::RiscvChipType,
-    machine::chip::MetaChip,
-    mle::machine::{
-        global_logup,
-        riscv::{self, air_name, EmulateError, Kb},
-        shape::MLE_MIN_LOG_HEIGHT,
+    machine::chip::{ChipBehavior, MetaChip},
+    mle::{
+        ledger,
+        machine::{
+            global_logup,
+            riscv::{self, air_id_for, air_name, CatchAllShape, EmulateError, Kb},
+            shape::{is_core_canonical, is_core_catch_all, select_riscv_shape, MLE_MIN_LOG_HEIGHT},
+        },
     },
     primitives::consts::MAX_LOG_NUMBER_OF_CHUNKS,
+    proverchain::riscv::{check_pipeline_ahead, max_pipeline_workers},
 };
 
 /// The most the shares of one run may add up to, in Pico's unit of 1024 rows: 2,076,672.
@@ -182,21 +188,194 @@ pub(crate) fn emulator_opts(chunk_size: u32) -> EmulatorOpts {
     }
 }
 
+/// Host memory allowed for one emulated run with one replay worker, in GiB: its snapshot and
+/// replay emulators plus the records its shaping counters hold. Measured on an 11.2G-cycle leaf
+/// (`1,331` chunks), 4 replay workers peak at `5.14 GiB` RSS (`6.92 GiB` at 8 workers), so
+/// `8 + (workers - 1)` GiB (`11 GiB` at 4 workers) keeps over 2x headroom per active leaf.
+pub const BASE_EMULATION_GIB: u64 = 8;
+
+/// Extra host memory allowed for each additional replay worker of a run (`workers - 1`), in GiB:
+/// one active snapshot memory and one in-flight `EmulationRecord`.
+pub const EXTRA_WORKER_GIB: u64 = 1;
+
+/// Opt-in cross-check variable: when set to a non-empty value other than `"0"`, every
+/// counter-shaped record is also shaped via `riscv::shape_record` on a clone so any height or
+/// global-row mismatch fails the count. Use on a large multi-chunk leaf when upgrading Pico.
+pub const VERIFY_FAST_SHAPE_ENV: &str = "PICO_LEAN_VERIFY_FAST_SHAPE";
+
+/// Most replay workers assigned to one run when automatic thread planning sizes it: measured on an
+/// 11.2G-cycle leaf (`1,331` chunks), 4 replay workers saturate the single interpreted-AOT
+/// snapshot thread (`3m 54.5s`, `5.14 GiB` RSS vs `3m 56.3s`, `6.92 GiB` RSS at 8 workers).
+const MAX_AUTO_REPLAY_WORKERS: usize = 4;
+
+/// Target replay workers per leaf when several leaves are counted concurrently on a multi-core
+/// machine: paired with 1 snapshot thread (~5 active CPU threads per leaf; counter-derived
+/// record shaping takes microseconds per chunk without cloning or extra-record generation).
+const MULTI_LEAF_TARGET_WORKERS: usize = 4;
+
+/// Host memory budget for one emulated run with `workers` replay workers, in GiB.
+pub const fn emulation_gib(workers: usize) -> u64 {
+    BASE_EMULATION_GIB + EXTRA_WORKER_GIB * (workers.saturating_sub(1) as u64)
+}
+
+/// Concurrency and per-run thread split for exact global-row counting on the snapshot pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmulationPlan {
+    /// Runs in the emulator at once.
+    pub at_once: NonZeroUsize,
+    /// Replay workers per run (`emulate_with_pipeline_streaming`).
+    pub workers: NonZeroUsize,
+    /// Record-shaping threads per run (`share`).
+    pub counters: NonZeroUsize,
+}
+
+/// Plan `(at_once, workers, counters)` across `total_threads` and `mem_gib` (`0` when host RAM
+/// could not be read: conservatively runs 1 emulation at a time), capped at `leaf_cap` runs and
+/// this host's `max_pipeline_workers()`.
+///
+/// Row counting deliberately does not read `--emulation-workers`: that flag sizes Pico's prover
+/// pipeline, whereas a single interpreted-AOT snapshot thread during row counting saturates at 4
+/// replay workers and larger per-leaf worker teams only reduce leaf-level concurrency.
+pub fn plan_emulations(total_threads: usize, mem_gib: u64, leaf_cap: usize) -> EmulationPlan {
+    plan_emulations_for(total_threads, max_pipeline_workers(), mem_gib, leaf_cap)
+}
+
+fn plan_emulations_for(
+    total_threads: usize,
+    max_cores: usize,
+    mem_gib: u64,
+    leaf_cap: usize,
+) -> EmulationPlan {
+    let total_threads = total_threads.max(1);
+    let leaf_cap = leaf_cap.clamp(1, crate::split::MOST_LEAVES_AT_ONCE);
+    let max_cores = max_cores.max(1);
+    if verify_fast_shape_enabled() {
+        return plan_verified_emulations(total_threads, max_cores, mem_gib, leaf_cap);
+    }
+    let low_ram = mem_gib < 32;
+
+    let cap = if low_ram { 2 } else { MAX_AUTO_REPLAY_WORKERS }.min(max_cores);
+    let target = if leaf_cap == 1 {
+        total_threads.saturating_sub(1).max(1)
+    } else if total_threads > MULTI_LEAF_TARGET_WORKERS {
+        MULTI_LEAF_TARGET_WORKERS
+    } else {
+        total_threads.saturating_sub(1).max(1)
+    };
+    let mut workers = target.clamp(1, cap);
+    if mem_gib > 0 {
+        while w_exceeds_mem(workers, mem_gib) {
+            workers -= 1;
+        }
+    }
+
+    // Each leaf keeps 1 snapshot thread and `workers` replay workers busy; counter-based shaping
+    // takes < 1 ms per chunk, so 1..2 counter threads consume negligible CPU.
+    let team = (workers + 1).max(1);
+    let by_cpus = if leaf_cap == 1 || total_threads <= team {
+        1
+    } else {
+        ((total_threads + team / 2) / team).max(1)
+    };
+    let by_mem = if mem_gib == 0 {
+        1
+    } else {
+        (mem_gib / emulation_gib(workers).max(1)).max(1) as usize
+    };
+    let at_once = by_cpus.min(by_mem).min(leaf_cap).max(1);
+
+    // When fewer leaves run at once than cores could feed (e.g. a 1..3-leaf split on a large
+    // server, or memory-capped concurrency with spare headroom), let each active leaf use more
+    // replay workers up to the snapshot-thread saturation cap.
+    if !low_ram {
+        let cap = MAX_AUTO_REPLAY_WORKERS.min(max_cores);
+        let boost = (total_threads / at_once)
+            .saturating_sub(1)
+            .clamp(workers, cap);
+        for candidate in (workers + 1..=boost).rev() {
+            if (at_once as u64) * emulation_gib(candidate) <= mem_gib {
+                workers = candidate;
+                break;
+            }
+        }
+    }
+
+    let counters = if total_threads <= 1 {
+        1
+    } else {
+        workers.clamp(1, 2)
+    };
+
+    EmulationPlan {
+        at_once: NonZeroUsize::new(at_once).expect("at least 1"),
+        workers: NonZeroUsize::new(workers).expect("at least 1"),
+        counters: NonZeroUsize::new(counters).expect("at least 1"),
+    }
+}
+
+fn w_exceeds_mem(workers: usize, mem_gib: u64) -> bool {
+    workers > 1 && emulation_gib(workers) > mem_gib
+}
+
+fn verify_fast_shape_enabled() -> bool {
+    std::env::var_os(VERIFY_FAST_SHAPE_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Thread and RAM plan when `PICO_LEAN_VERIFY_FAST_SHAPE=1` also runs `riscv::shape_record` on
+/// every record: `shape_record` clones and augments ~300 MiB records (~1.5 s CPU per chunk), so
+/// each run gets enough shaping `counters` (>= 4x replay `workers`) to drain records faster than
+/// replay workers emit them and keep `emulate_with_pipeline_streaming`'s scope bounded in RAM.
+fn plan_verified_emulations(
+    total_threads: usize,
+    max_cores: usize,
+    mem_gib: u64,
+    leaf_cap: usize,
+) -> EmulationPlan {
+    const VERIFY_GIB_PER_LEAF: u64 = 24;
+    let by_mem = if mem_gib == 0 {
+        1
+    } else {
+        (mem_gib / VERIFY_GIB_PER_LEAF).max(1) as usize
+    };
+    let by_cpus = (total_threads / 10).max(1);
+    let at_once = by_cpus.min(by_mem).min(leaf_cap).max(1);
+    let per_leaf = (total_threads / at_once).max(1);
+    let workers = if per_leaf >= 10 { 2.min(max_cores) } else { 1 };
+    let counters = per_leaf.saturating_sub(workers + 1).clamp(1, 16);
+    EmulationPlan {
+        at_once: NonZeroUsize::new(at_once).expect("at least 1"),
+        workers: NonZeroUsize::new(workers).expect("at least 1"),
+        counters: NonZeroUsize::new(counters).expect("at least 1"),
+    }
+}
+
 /// Run the guest in the emulator as a whitelist-mode prover does, and add up its records' shares
-/// of the global row count.
-///
-/// Pico's SDK hands back no records, so this drives the VM itself, on one interpreter: it makes
-/// the records the prover's emulation makes, buffers up to `counters` records, and hands records
-/// to `counters` shaping threads. The run can hold those two sets of records and the one waiting
-/// to enter the buffer. Shaping a record costs about as much as emulating it.
-///
-/// `stop_over`: a limit after which nothing more is wanted of the run. Once the records
-/// counted so far add up to more, the emulation is stopped and the result is not `complete`.
-/// The counters work behind the emulator, so the run goes a few records past the point.
+/// of the global row count, using `counters` replay workers and `counters` shaping threads.
 pub fn execute(
     elf: &[u8],
     input: &[Vec<u8>],
     chunk_size: u32,
+    counters: NonZeroUsize,
+    stop_over: Option<u64>,
+) -> Result<Executed, ProveError> {
+    execute_with_workers(elf, input, chunk_size, counters, counters, stop_over)
+}
+
+/// Run the guest in Pico's snapshot pipeline (one interpreted-AOT snapshot thread + `workers`
+/// replay workers, streaming records in chunk order to `counters` shaping threads) and add up
+/// its records' shares of the global row count.
+///
+/// Both the snapshot pipeline (`DeferredSplit::AfterEveryChunk`) and the single-interpreter path
+/// produce identical records in identical order; `tests::chunks_as_the_sdk_does` and
+/// `tests::pipeline_matches_serial_interpreter_counts` hold them to each other and to the SDK.
+///
+/// `stop_over`: a limit after which nothing more is wanted of the run. Once the records
+/// counted so far add up to more, the emulation is stopped and the result is not `complete`.
+pub fn execute_with_workers(
+    elf: &[u8],
+    input: &[Vec<u8>],
+    chunk_size: u32,
+    workers: NonZeroUsize,
     counters: NonZeroUsize,
     stop_over: Option<u64>,
 ) -> Result<Executed, ProveError> {
@@ -217,11 +396,33 @@ pub fn execute(
     }
     let stdin = stdin.finalize();
 
+    let workers = NonZeroUsize::new(workers.get().min(max_pipeline_workers().max(1)))
+        .expect("at least one worker");
+    let snapshot_main = match pico_aot_runtime::register_interpreted() {
+        Ok(()) => SnapshotMainMode::Aot,
+        Err(_) => SnapshotMainMode::Interpreter,
+    };
+    let verify_fast_shape = verify_fast_shape_enabled();
+    let mut opts = emulator_opts(chunk_size);
+    opts.snapshot_main = snapshot_main;
+    // When `PICO_LEAN_VERIFY_FAST_SHAPE=1` runs `riscv::shape_record` on every record, only use
+    // the unbounded snapshot pipeline when there are >= 4 shaping counters per replay worker to
+    // keep up with replay output; otherwise fall back to `emulate_with_opts_streaming`, which
+    // backpressures directly on the bounded `records` channel.
+    let use_pipeline = (!verify_fast_shape || counters.get() >= workers.get().saturating_mul(4))
+        && check_pipeline_ahead(workers, &opts).is_ok();
+    if !use_pipeline {
+        opts.snapshot_main = SnapshotMainMode::Interpreter;
+    }
+
     let chips = RiscvChipType::<Kb>::all_chips();
     let params = riscv_params_with_128_bits_security(riscv::DEFAULT_LOG_STACKED_HEIGHT);
     let shares = Mutex::new(Vec::new());
     // What the counters have added up so far, for the emulator to stop on.
     let so_far = AtomicU64::new(0);
+    // Tracks uncounted in-flight records so an early-stop run (`stop_over.is_some()`) never
+    // admits new records past busy counters before re-checking `so_far > limit`.
+    let in_flight = (Mutex::new(0usize), Condvar::new());
     // Bounded buffer of `counters` records: overlaps emulation with `counters` concurrent
     // record-shaping threads while capping in-flight unshaped records in RAM.
     let (records, queue) = mpsc::sync_channel::<(usize, EmulationRecord)>(counters.get());
@@ -233,39 +434,70 @@ pub fn execute(
                 .spawn_scoped(scope, || loop {
                     let next = queue.lock().unwrap().recv();
                     let Ok((index, record)) = next else { break };
-                    let counted = (index, record.is_cpu_chunk, share(&chips, &params, record));
+                    let counted = (
+                        index,
+                        record.is_cpu_chunk,
+                        share(&chips, &params, record, verify_fast_shape),
+                    );
                     if let Ok(share) = &counted.2 {
                         so_far.fetch_add(*share, Ordering::Relaxed);
                     }
                     shares.lock().unwrap().push(counted);
+                    if stop_over.is_some() {
+                        let (lock, cvar) = &in_flight;
+                        let mut active = lock.lock().unwrap();
+                        *active = active.saturating_sub(1);
+                        cvar.notify_one();
+                    }
                 })
                 .expect("a row counter could not be started");
         }
         let mut index = 0;
         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            riscv::emulate_with_opts_streaming(
-                program,
-                &stdin,
-                emulator_opts(chunk_size),
-                |record| {
-                    if stop_over.is_some_and(|limit| so_far.load(Ordering::Relaxed) > limit) {
+            let mut on_record = |record: EmulationRecord| {
+                if let Some(limit) = stop_over {
+                    let (lock, cvar) = &in_flight;
+                    let mut active = lock.lock().unwrap();
+                    while *active >= counters.get() && so_far.load(Ordering::Relaxed) <= limit {
+                        active = cvar.wait(active).unwrap();
+                    }
+                    if so_far.load(Ordering::Relaxed) > limit {
+                        drop(active);
                         // Not a panic: no hook runs, and `catch_unwind` below takes it.
                         std::panic::resume_unwind(Box::new(PassedTheLimit));
                     }
-                    index += 1;
-                    // A counter that panicked is gone; the others still take records.
-                    let _ = records.send((index, record));
-                },
-            )
+                    *active += 1;
+                }
+                index += 1;
+                // A counter that panicked is gone; the others still take records.
+                let _ = records.send((index, record));
+            };
+            if use_pipeline {
+                riscv::emulate_with_pipeline_streaming(
+                    program,
+                    &stdin,
+                    opts,
+                    workers,
+                    &mut on_record,
+                )
+            } else {
+                riscv::emulate_with_opts_streaming(program, &stdin, opts, &mut on_record)
+            }
         }));
         drop(records);
         run
     });
     // `None`: the run was stopped over its limit, and did not end.
     let run = match run {
-        Err(payload) if payload.is::<PassedTheLimit>() => None,
-        run => Some(
-            run.map_err(|payload| ProveError::EmulationAborted(panic_message(&*payload)))?
+        Err(payload) if payload.is::<PassedTheLimit>() => {
+            if use_pipeline {
+                ledger::drop_records(Vec::new());
+            }
+            None
+        }
+        run => {
+            let out = run
+                .map_err(|payload| ProveError::EmulationAborted(panic_message(&*payload)))?
                 .map_err(|e| match e {
                     EmulateError::Emulation(EmulationError::UnsupportedSyscall(code)) => {
                         ProveError::UnsupportedSyscall {
@@ -275,8 +507,12 @@ pub fn execute(
                         }
                     }
                     e => ProveError::Emulate(e),
-                })?,
-        ),
+                })?;
+            if use_pipeline {
+                ledger::drop_records(Vec::new());
+            }
+            Some(out)
+        }
     };
 
     let mut shares = shares.into_inner().unwrap();
@@ -321,21 +557,237 @@ pub fn execute(
     })
 }
 
-/// A record's share of the global row count: the whitelist shape the prover pins it to
-/// (`shape_record`, which the GPU pipeline calls on every record), then Pico's count over that
-/// shape's heights. Pico panics on a record no provable shape holds; the panic's message is the
-/// error.
+/// A record's share of the global row count: the whitelist shape the prover pins it to, then
+/// Pico's count over that shape's heights.
+///
+/// Computed directly from the record's execution-history counters (matching Pico's GPU preparer
+/// `select_shape_from_counter` / `MLE_SHAPE_CROSSCHECK` without cloning the 300 MiB record or
+/// running the host extra-record pass); falls back to `riscv::shape_record` only for non-CPU
+/// deferred records in non-`cuda` builds. Pico panics on a record no provable shape holds; the
+/// panic's message is the error.
 fn share(
     chips: &[MetaChip<Kb, RiscvChipType<Kb>>],
     params: &SystemParams,
     mut record: EmulationRecord,
+    verify_fast_shape: bool,
 ) -> Result<u64, String> {
-    std::panic::catch_unwind(AssertUnwindSafe(|| {
+    std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<u64, String> {
+        if let Some(shape) = &record.shape {
+            return Ok(share_of_shape(params, |chip| {
+                shape.inner.get(chip).copied()
+            }));
+        }
+        if let Some(natural) = fast_natural_heights(&record) {
+            let selected = select_shape_without_cloning(chips, &record, &natural);
+            let fast = share_of_shape(params, |chip| {
+                selected
+                    .iter()
+                    .find(|(name, _)| name == chip)
+                    .map(|(_, h)| *h)
+            });
+            if verify_fast_shape {
+                let mut check = record;
+                riscv::shape_record(chips, &mut check);
+                let shape = check.shape.as_ref().expect("shape_record sets the shape");
+                let slow = share_of_shape(params, |chip| shape.inner.get(chip).copied());
+                let fast_map: BTreeMap<&str, usize> =
+                    selected.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                let slow_map: BTreeMap<&str, usize> =
+                    shape.inner.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                if fast != slow || fast_map != slow_map {
+                    return Err(format!(
+                        "fast shape (share={fast}, shape={fast_map:?}) disagrees with \
+                         shape_record (share={slow}, shape={slow_map:?}) on cpu_chunk={}",
+                        check.is_cpu_chunk
+                    ));
+                }
+            }
+            return Ok(fast);
+        }
         riscv::shape_record(chips, &mut record);
         let shape = record.shape.as_ref().expect("shape_record sets the shape");
-        share_of_shape(params, |chip| shape.inner.get(chip).copied())
+        Ok(share_of_shape(params, |chip| {
+            shape.inner.get(chip).copied()
+        }))
     }))
-    .map_err(|payload| panic_message(&*payload))
+    .map_err(|payload| panic_message(&*payload))?
+}
+
+fn fast_natural_heights(record: &EmulationRecord) -> Option<BTreeMap<String, usize>> {
+    #[cfg(feature = "cuda")]
+    {
+        if record.is_cpu_chunk && record.history.is_none() {
+            return None;
+        }
+        let counter = pico_vm::instances::preparer::precompute_event_size::<Kb>(record);
+        Some(pico_vm::mle::machine::shape::mle_natural_heights_from_counter(record, &counter))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        use pico_vm::{
+            chips::chips::riscv_memory::{
+                copy::event::MemoryCopyEvent, local::traces::local_mem_global_events,
+            },
+            emulator::riscv::{history_fill::DerivedRows, syscalls::precompiles::PrecompileEvent},
+            instances::compiler::shapes::riscv_shape::precompile_kind_rows,
+            primitives::consts::{
+                ADD_DATAPAR, BITWISE_DATAPAR, DIVREM_DATAPAR, LOCAL_MEMORY_DATAPAR, LT_DATAPAR,
+                MEMORY_RW_DATAPAR, MUL_DATAPAR, SLL_DATAPAR, SR_DATAPAR, SUB_DATAPAR,
+            },
+        };
+        if !record.is_cpu_chunk {
+            let init_len = record.memory_initialize_events.len();
+            let fin_len = record.memory_finalize_events.len();
+            if (init_len > 0 || fin_len > 0) && record.precompile_events.is_empty() {
+                let mut out = BTreeMap::new();
+                if init_len > 0 {
+                    out.insert("MemoryInitialize".to_string(), init_len);
+                }
+                if fin_len > 0 {
+                    out.insert("MemoryFinalize".to_string(), fin_len);
+                }
+                out.insert(
+                    "Global".to_string(),
+                    record.global_lookup_events.len() + init_len + fin_len,
+                );
+                return Some(out);
+            }
+            if init_len > 0 || fin_len > 0 {
+                return None;
+            }
+            let total_precompiles: usize =
+                record.precompile_events.events.values().map(Vec::len).sum();
+            for (kind, control, code) in [
+                (
+                    "ShaCompress",
+                    "ShaCompressControl",
+                    SyscallCode::SHA_COMPRESS,
+                ),
+                ("ShaExtend", "ShaExtendControl", SyscallCode::SHA_EXTEND),
+            ] {
+                let Some(events) = record.precompile_events.get_events(code) else {
+                    continue;
+                };
+                if events.is_empty() || events.len() != total_precompiles {
+                    continue;
+                }
+                let mut local_mem_events = 0usize;
+                let mut local_global = 0usize;
+                for (_, ev) in events {
+                    let accesses = match ev {
+                        PrecompileEvent::ShaCompress(e) => e.local_mem_access.as_slice(),
+                        PrecompileEvent::ShaExtend(e) => e.local_mem_access.as_slice(),
+                        _ => return None,
+                    };
+                    local_mem_events += accesses.len();
+                    local_global +=
+                        local_mem_global_events(accesses.iter(), &record.program.memory_image);
+                }
+                let mut out = BTreeMap::new();
+                out.insert(control.to_string(), events.len());
+                out.insert(kind.to_string(), precompile_kind_rows(kind, events.len()));
+                out.insert("SyscallPrecompile".to_string(), events.len());
+                out.insert(
+                    "MemoryLocal".to_string(),
+                    local_mem_events.div_ceil(LOCAL_MEMORY_DATAPAR),
+                );
+                out.insert(
+                    "Global".to_string(),
+                    record.global_lookup_events.len() + local_global + events.len(),
+                );
+                return Some(out);
+            }
+            return None;
+        }
+        if !record.precompile_events.is_empty() {
+            return None;
+        }
+        let history = record.history.as_ref()?;
+        let header = DerivedRows::of(history, &record.program);
+        let lists = &history.chip_steps;
+        let local = record.cpu_local_memory_access.len();
+        let memory_copy_rows: usize = record
+            .memory_copy_events
+            .iter()
+            .map(MemoryCopyEvent::rows)
+            .sum();
+        let global_lookups = record.global_lookup_events.len()
+            + record.memory_initialize_events.len()
+            + record.memory_finalize_events.len()
+            + local_mem_global_events(
+                record.cpu_local_memory_access.iter(),
+                &record.program.memory_image,
+            )
+            + history.syscalls.len();
+        Some(
+            [
+                ("Cpu", history.steps.len()),
+                ("DivRem", lists.divrem.len().div_ceil(DIVREM_DATAPAR)),
+                (
+                    "Add",
+                    (header.add as usize + header.divrem_add as usize).div_ceil(ADD_DATAPAR),
+                ),
+                ("Sub", (header.sub as usize).div_ceil(SUB_DATAPAR)),
+                ("Addw", (header.addw as usize).div_ceil(ADD_DATAPAR)),
+                ("Subw", (header.subw as usize).div_ceil(SUB_DATAPAR)),
+                ("Bitwise", lists.bitwise.len().div_ceil(BITWISE_DATAPAR)),
+                ("Mul", lists.mul.len().div_ceil(MUL_DATAPAR)),
+                ("ShiftRight", lists.shift_right.len().div_ceil(SR_DATAPAR)),
+                ("ShiftLeft", lists.shift_left.len().div_ceil(SLL_DATAPAR)),
+                (
+                    "LessThan",
+                    (lists.lt.len() + lists.branch.len()).div_ceil(LT_DATAPAR),
+                ),
+                ("MemoryLocal", local.div_ceil(LOCAL_MEMORY_DATAPAR)),
+                (
+                    "MemoryReadWrite",
+                    lists.memory.len().div_ceil(MEMORY_RW_DATAPAR),
+                ),
+                ("MemoryUnaligned", history.unaligned.len()),
+                ("Global", global_lookups),
+                ("SyscallRiscv", history.syscalls.len()),
+                ("Ecall", lists.ecall.len()),
+            ]
+            .into_iter()
+            .chain((memory_copy_rows > 0).then_some(("MemoryCopy", memory_copy_rows)))
+            .map(|(name, rows)| (name.to_string(), rows))
+            .collect(),
+        )
+    }
+}
+
+fn select_shape_without_cloning(
+    chips: &[MetaChip<Kb, RiscvChipType<Kb>>],
+    record: &EmulationRecord,
+    natural: &BTreeMap<String, usize>,
+) -> Vec<(String, usize)> {
+    let present: Vec<String> = chips
+        .iter()
+        .filter(|chip| {
+            let name = chip.name();
+            air_id_for(&name).is_some()
+                && ((record.is_cpu_chunk && is_core_canonical(&name)) || chip.is_active(record))
+        })
+        .map(|chip| chip.name())
+        .collect();
+    let selected = select_riscv_shape(&present, natural, record.is_cpu_chunk);
+    let refuses_catch_all =
+        cfg!(feature = "cuda") || !std::env::var("MLE_FORCE_CATCH_ALL").is_ok_and(|v| v == "1");
+    if record.is_cpu_chunk && is_core_catch_all(&selected) && refuses_catch_all {
+        let natural = natural
+            .iter()
+            .map(|(name, rows)| format!("{name}={rows}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        panic!(
+            "{}",
+            CatchAllShape {
+                chunk: record.chunk_index(),
+                natural,
+            }
+        );
+    }
+    selected
 }
 
 /// The share of a record proved at the given log height per chip:
@@ -649,5 +1101,143 @@ mod tests {
         assert!(0 < counted && counted < rows, "{counted} of {rows}");
         assert!(stopped.chunks < whole.chunks, "{}", stopped.chunks);
         assert!(stopped.committed_bytes.is_empty() && stopped.cycles == 0);
+    }
+
+    #[test]
+    fn plan_emulations_scales_across_cores_and_memory() {
+        // Unknown memory (0 GiB) runs 1 leaf at a time and caps replay workers to 2.
+        let unknown = plan_emulations_for(62, 62, 0, 32);
+        assert_eq!(unknown.at_once.get(), 1);
+        assert_eq!(unknown.workers.get(), 2);
+
+        // Single-core host never oversubscribes.
+        let one = plan_emulations_for(1, 1, 128, 32);
+        assert_eq!(
+            (one.at_once.get(), one.workers.get(), one.counters.get()),
+            (1, 1, 1)
+        );
+
+        // 8 GiB host steps down from 2 workers (9 GiB) to 1 worker (8 GiB) so budget fits RAM.
+        let ram8 = plan_emulations_for(16, 16, 8, 32);
+        assert_eq!(
+            (ram8.at_once.get(), ram8.workers.get(), ram8.counters.get()),
+            (1, 1, 1)
+        );
+
+        // 32 GiB host runs 2 leaves at a time with 4 replay workers each (2 * 11 GiB <= 32 GiB).
+        let ram32 = plan_emulations_for(32, 32, 32, 32);
+        assert_eq!(
+            (
+                ram32.at_once.get(),
+                ram32.workers.get(),
+                ram32.counters.get()
+            ),
+            (2, 4, 2)
+        );
+        assert!((ram32.at_once.get() as u64) * emulation_gib(ram32.workers.get()) <= 32);
+
+        // 64 GiB host with 32 threads runs 5 leaves at a time (5 * 11 GiB <= 64 GiB).
+        let ram64 = plan_emulations_for(32, 32, 64, 32);
+        assert_eq!(
+            (
+                ram64.at_once.get(),
+                ram64.workers.get(),
+                ram64.counters.get()
+            ),
+            (5, 4, 2)
+        );
+
+        // Large multi-core hosts divide threads across ~5-thread leaf teams (1 snapshot + 4 replay
+        // workers; microsecond counter-based shaping needs at most 2 sleeping counter threads)
+        // when many leaves are pending, and cap per-leaf workers at 4 when 1 leaf is pending.
+        let many_62 = plan_emulations_for(62, 62, 920, 25);
+        assert_eq!(
+            (
+                many_62.at_once.get(),
+                many_62.workers.get(),
+                many_62.counters.get()
+            ),
+            (12, 4, 2)
+        );
+
+        let many_124 = plan_emulations_for(124, 124, 920, 25);
+        assert_eq!(
+            (
+                many_124.at_once.get(),
+                many_124.workers.get(),
+                many_124.counters.get()
+            ),
+            (25, 4, 2)
+        );
+
+        let single_62 = plan_emulations_for(62, 62, 920, 1);
+        assert_eq!(
+            (
+                single_62.at_once.get(),
+                single_62.workers.get(),
+                single_62.counters.get()
+            ),
+            (1, 4, 2)
+        );
+    }
+
+    /// Snapshot-pipeline row counting (`execute_with_workers`) and zero-clone counter-derived
+    /// record shaping produce the exact same per-record shape, share, cycles, chunk count,
+    /// committed bytes and global row count as `emulate_with_opts_streaming` +
+    /// `riscv::shape_record` (including the `verify_fast_shape` cross-check path).
+    #[test]
+    #[cfg_attr(
+        not(pico_lean_embedded_elf),
+        ignore = "needs the guest ELFs (guest/elf), which this build does not embed"
+    )]
+    fn pipeline_matches_serial_interpreter_counts() {
+        let elf = crate::checker::Checker::Nanoda.load_elf(None).unwrap();
+        let input = small_guest_input();
+        let chips = RiscvChipType::<Kb>::all_chips();
+        let params = params();
+        for chunk_size in [1 << 18, 1 << 23] {
+            let program = Compiler::new(SourceType::RISCV, &elf).unwrap().compile();
+            let mut stdin = EmulatorStdin::new_builder::<KoalaBearPoseidon2>();
+            for element in &input {
+                stdin.write_slice(element);
+            }
+            let stdin = stdin.finalize();
+            let mut serial_rows = 0u64;
+            let serial = riscv::emulate_with_opts_streaming(
+                program,
+                &stdin,
+                emulator_opts(chunk_size),
+                |mut record| {
+                    assert!(
+                        fast_natural_heights(&record).is_some(),
+                        "fast_natural_heights missed record (cpu={})",
+                        record.is_cpu_chunk
+                    );
+                    let fast = share(&chips, &params, record.clone(), false).unwrap();
+                    let checked = share(&chips, &params, record.clone(), true).unwrap();
+                    assert_eq!(fast, checked, "chunk_size={chunk_size}");
+                    riscv::shape_record(&chips, &mut record);
+                    let shape = record.shape.as_ref().expect("shape_record sets the shape");
+                    let slow = share_of_shape(&params, |chip| shape.inner.get(chip).copied());
+                    assert_eq!(fast, slow, "chunk_size={chunk_size}");
+                    serial_rows += slow;
+                },
+            )
+            .unwrap();
+
+            let piped = execute_with_workers(
+                &elf,
+                &input,
+                chunk_size,
+                NonZeroUsize::new(4).unwrap(),
+                NonZeroUsize::new(2).unwrap(),
+                None,
+            )
+            .unwrap();
+            assert!(piped.complete);
+            assert_eq!(piped.committed_bytes, serial.committed_bytes);
+            assert_eq!((piped.cycles, piped.chunks), (serial.cycles, serial.chunks));
+            assert_eq!(piped.rows.unwrap(), serial_rows);
+        }
     }
 }

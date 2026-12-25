@@ -635,13 +635,19 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     let mut uncounted = String::new();
     let export_bytes = elements[2].len() as u64;
     let (exe, private) = (std::env::current_exe()?, out.private.clone());
+    let total_threads = a.threads.map_or_else(
+        || std::thread::available_parallelism().map_or(1, |n| n.get()),
+        |n| n.get(),
+    );
+    let one_plan = rows::plan_emulations(total_threads, how.mem_gib, 1);
     let emulator = onerun::Emulator {
         exe: &exe,
         files: [&request_path, &guest_bin_path, &witness_path],
         private: &private,
         checker: a.checker,
         elf_path: a.elf.as_deref(),
-        counters: row_counters(a.threads),
+        workers: Some(one_plan.workers),
+        counters: one_plan.counters,
     };
     let mut spec_split: (
         Option<split::SpeculativeProfile>,
@@ -719,7 +725,14 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                         return (None, None);
                     }
                     drop(guard);
-                    let Ok(scratch) = public::scratch_dir() else {
+                    let mut scratch_builder = tempfile::Builder::new();
+                    scratch_builder.prefix(layout::PROFILE_STAGING);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        scratch_builder.permissions(std::fs::Permissions::from_mode(0o700));
+                    }
+                    let Ok(scratch) = scratch_builder.tempdir_in(&out.private) else {
                         return (None, None);
                     };
                     let prof_path = scratch.path().join("profile.txt");
@@ -952,30 +965,26 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         );
         #[cfg(not(feature = "test-faults"))]
         let (cuts, corrupt_leaf, by_lookups) = (None, None, true);
-        let jobs = a.threads.map_or_else(
-            || {
-                std::thread::available_parallelism().map_or(1, |n| {
-                    let cpus = n.get();
-                    (cpus / EMULATION_ROW_COUNTERS)
-                        .max(cpus.min(split::MOST_SLICES_AT_ONCE))
-                        .min(split::MOST_LEAVES_AT_ONCE)
-                })
-            },
-            |n| n.get(),
-        );
+        let split_plan =
+            rows::plan_emulations(total_threads, how.mem_gib, split::MOST_LEAVES_AT_ONCE);
+        let jobs = (split_plan.at_once.get().saturating_mul(2))
+            .max(total_threads.min(split::MOST_SLICES_AT_ONCE))
+            .min(total_threads.max(1))
+            .min(split::MOST_LEAVES_AT_ONCE);
         // Every leaf's guest is run in the emulator, which counts its global rows exactly: in a
         // dry run to show them, and before the leaves are proved so that none is proved over
         // the limit of one proof. The leaf guest is the embedded one.
         let leaf_elf = crate::vkey::Program::Leaf.embedded_elf().ok();
         let emulated = match leaf_elf {
             Some(_) => {
-                let counters = EMULATION_ROW_COUNTERS.min(jobs).max(1);
-                let at_once = emulations_at_once(how.mem_gib, jobs);
+                let (at_once, workers, counters) =
+                    (split_plan.at_once, split_plan.workers, split_plan.counters);
                 let tier = planning_tier();
                 eprintln!(
                     "each leaf's guest is run in the emulator, for its exact count of global \
                      rows on GPU cards of the {} GB tier (PICO_GPU_MEM={}gb counts for {}): \
-                     {at_once} at a time, {counters} row counter(s) each",
+                     {at_once} at a time, {workers} replay worker(s) and {counters} row \
+                     counter(s) each",
                     crate::leaf::tier_gb(tier),
                     crate::leaf::tier_gb(other_tier(tier)),
                     match tier {
@@ -983,14 +992,17 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                         GpuMemoryTier::Tier24GB => "cards of 30 GiB or more",
                     }
                 );
-                Some(crate::leaf::Emulated::new(
-                    std::env::current_exe()?,
-                    out.private("split"),
-                    chunk_log2,
-                    std::num::NonZeroUsize::new(counters).expect("at least one"),
-                    std::num::NonZeroUsize::new(at_once).expect("at least one"),
-                    tier,
-                ))
+                Some(
+                    crate::leaf::Emulated::new(
+                        std::env::current_exe()?,
+                        out.private("split"),
+                        chunk_log2,
+                        counters,
+                        at_once,
+                        tier,
+                    )
+                    .with_workers(workers),
+                )
             }
             None => {
                 eprintln!(
@@ -1090,6 +1102,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         );
         return Ok(());
     }
+    drop(spec_split);
     let mut stdin = Stdin::new();
     for e in &elements {
         stdin.write_bytes(e);
@@ -1901,25 +1914,6 @@ const GROTH16_WRAP_MS: u64 = 120_000;
 /// The same for PLONK, whose gnark prover takes about a minute and a half and reads a larger key.
 const PLONK_WRAP_MS: u64 = 240_000;
 
-/// Threads that shape the records of one emulated leaf while its emulator goes on.
-const EMULATION_ROW_COUNTERS: usize = 4;
-/// Host memory one emulated leaf is allowed for, in GiB: its emulator and the records its
-/// counters hold. Runs of 10 to 15 G cycles have peaked at 12 GiB.
-const EMULATION_GIB: u64 = 16;
-
-/// How many leaves are in the emulator at once: as many as leaf checks are in work at once,
-/// within the host's memory. A leaf is emulated inside its check, and the split check has no
-/// more than `split::MOST_LEAVES_AT_ONCE` of them in work whatever `--threads` says.
-fn emulations_at_once(mem_gib: u64, jobs: usize) -> usize {
-    let jobs = jobs.min(split::MOST_LEAVES_AT_ONCE);
-    let by_memory = if mem_gib == 0 {
-        1
-    } else {
-        (mem_gib / EMULATION_GIB) as usize
-    };
-    by_memory.clamp(1, jobs.max(1))
-}
-
 /// The memory tier a planning run counts the leaves for: the one a process without a card
 /// proves at, `PICO_GPU_MEM` or else the 32 GB tier. It is read from the variable and not from
 /// Pico's config of the process, which latches on its first reading: a `cuda` build's prover
@@ -2199,16 +2193,6 @@ fn rows_of_a_dry_run(
         ),
         None => format!("global rows of this run: not counted ({uncounted})"),
     }
-}
-
-/// Threads that shape the records of the single run in the emulator: as for a leaf, and no
-/// more than the run was given.
-fn row_counters(threads: Option<std::num::NonZeroUsize>) -> std::num::NonZeroUsize {
-    let jobs = threads.map_or_else(
-        || std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
-        |n| n.get(),
-    );
-    std::num::NonZeroUsize::new(EMULATION_ROW_COUNTERS.min(jobs).max(1)).expect("at least one")
 }
 
 /// The guest's cycles as the native check predicts them: loading the binary export, then what
@@ -3149,11 +3133,19 @@ mod tests {
 
     #[test]
     fn leaves_are_emulated_as_memory_allows() {
-        let at_once = super::emulations_at_once;
-        // 16 GiB a leaf; never more than leaf checks at once, never none, one when the host's
-        // memory is unknown.
-        assert_eq!([at_once(15, 8), at_once(16, 8), at_once(47, 8)], [1, 1, 2]);
-        // Nor more than the split check has in work at once, whatever was asked for.
+        let at_once = |mem_gib, leaf_cap| {
+            crate::rows::plan_emulations(256, mem_gib, leaf_cap)
+                .at_once
+                .get()
+        };
+        let w_gib =
+            crate::rows::emulation_gib(crate::rows::plan_emulations(256, 64, 8).workers.get());
+        // Bounded by host RAM (`rows::emulation_gib`), never none, one when RAM is unknown.
+        assert_eq!(
+            [at_once(8, 8), at_once(18, 8), at_once(64, 8)],
+            [1, 2, (64 / w_gib) as usize]
+        );
+        // Nor more than `MOST_LEAVES_AT_ONCE`, whatever leaf cap was asked for.
         assert_eq!(at_once(1024, 64), crate::split::MOST_LEAVES_AT_ONCE);
         assert_eq!(
             [at_once(1024, 8), at_once(1024, 1), at_once(0, 8)],

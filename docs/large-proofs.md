@@ -150,7 +150,7 @@ An example from an earlier guest build:
 $ pico-lean prove MyProof.lean --theorem Bar.sumList_reverse --challenge Challenge.lean \
     --out out --split always --split-cycles 20000000 --execute-only
 ...
-each leaf's guest is run in the emulator, for its exact count of global rows on GPU cards of the 32 GB tier (PICO_GPU_MEM=24gb counts for cards under 30 GiB): 8 at a time, 4 row counter(s) each
+each leaf's guest is run in the emulator, for its exact count of global rows on GPU cards of the 32 GB tier (PICO_GPU_MEM=24gb counts for cards under 30 GiB): 8 at a time, 4 replay worker(s) and 2 row counter(s) each
 ...
 estimate, in one run: guest heap 3 of 1909 MiB; about 94.4M cycles, 47.5M of it loading
 split plan: 5 leaf run(s) and one aggregator run; a leaf is filled until the high end of its global rows reaches 95% of the limit, or 1622 MiB of heap, or 20.0M cycles
@@ -180,11 +180,12 @@ plan's figures are estimates, and nothing is refused on them: not on the rows, a
 not on the heap, which the leaf's own check under the heap model settles (step 4). The count
 of step 5 is Pico's own. It is exact for the leaf program, the input, the chunk size
 (`--chunk-size-log2`; a run takes more rows at 2^22 than at 2^23) and the GPU memory tier it
-was taken for, and it is kept in each leaf's directory with all four. Emulating a leaf with
-the count is slower than emulating it alone; it needs no GPU, and a host emulates as many
-leaves at once as it has 16 GiB of memory for, eight at most (fewer with a smaller
-`--threads`). `prove-leaf --execute-only` counts stored leaves in batches, with up to four
-shaping threads per leaf and the same memory cap and eight-leaf limit. On a CUDA build, up to
+was taken for, and it is kept in each leaf's directory with all four. Each leaf is counted on
+Pico's snapshot pipeline without a GPU; a host emulates as many leaves at once as its thread
+budget and memory budget allow (`8 + (workers - 1)` GiB per leaf, i.e. 11 GiB with 4 replay
+workers, up to 32 leaves at once; fewer with a smaller `--threads`). `prove-leaf --execute-only`
+counts stored leaves in batches with up to four replay workers and two shaping threads per leaf
+under the same memory and 32-leaf limits. On a CUDA build, up to
 four visible GPUs prove each leaf together in one process; with more than four visible GPUs and
 two or more pending leaves, `prove` and `prove-leaf` partition the cards into balanced groups of
 up to four GPUs (for example, two 4-GPU `prove-leaf` workers on an 8-GPU host) and balance

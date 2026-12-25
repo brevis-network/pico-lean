@@ -22,8 +22,10 @@ pico-verifier = { git = "https://github.com/brevis-network/pico", rev = "4354494
 pico-lean-statement = { path = "../guest/statement" }
 # The second checker of `--checker both`, as its guest runs it.
 pico-lean-conron = { path = "../guest/conron" }
-# Same build as pico-prover's, for `riscv_vm_vk_for_elf` (the guest id without proving keygen).
-pico-vm = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false, features = ["rayon", "strict"] }
+# Same build as pico-prover's, for `riscv_vm_vk_for_elf` (the guest id without proving keygen)
+# and `emulate_with_pipeline_streaming` on the interpreted AOT snapshot runtime (`rows.rs`).
+pico-vm = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false, features = ["rayon", "strict", "aot-emulator"] }
+pico-aot-runtime = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false }
 # Same build as pico-vm's (no feature of its own): the RISC-V machine's parameters, which
 # Pico's count of a chunk's cross-chunk rows takes (`rows.rs`), and the field and engine traits
 # of the checks on a leaf's root (`splitprove.rs`).

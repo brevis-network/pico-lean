@@ -531,6 +531,8 @@ pub struct Emulated {
     /// log2 of the instructions per chunk the leaves will be proved with: the count is that of
     /// a proof at this chunk size.
     pub chunk_log2: u8,
+    /// Replay workers of the snapshot pipeline (`None`: match `counters`).
+    pub workers: Option<NonZeroUsize>,
     /// Threads that shape a run's records while its emulator goes on.
     pub counters: NonZeroUsize,
     /// The memory tier of the cards that will prove the leaves: the child is told to emulate
@@ -554,6 +556,7 @@ impl Emulated {
             exe,
             root,
             chunk_log2,
+            workers: None,
             counters,
             tier,
             slots: Mutex::new(at_once.get()),
@@ -561,15 +564,25 @@ impl Emulated {
         }
     }
 
-    /// The child that emulates the leaf in `dir`: told the chunk size, its counters and, by
-    /// `PICO_GPU_MEM`, the memory tier to emulate for.
+    /// Set the replay-worker count passed to each `__leaf-emulate` child process.
+    pub fn with_workers(mut self, workers: NonZeroUsize) -> Self {
+        self.workers = Some(workers);
+        self
+    }
+
+    /// The child that emulates the leaf in `dir`: told the chunk size, its counters (and optional
+    /// replay workers) and, by `PICO_GPU_MEM`, the memory tier to emulate for.
     fn child(&self, dir: &Path) -> Command {
         let mut child = precheck::child_of_this_process(&self.exe);
         child
             .arg("__leaf-emulate")
             .arg(dir)
             .arg(self.chunk_log2.to_string())
-            .arg(self.counters.to_string())
+            .arg(self.counters.to_string());
+        if let Some(workers) = self.workers {
+            child.arg("--workers").arg(workers.to_string());
+        }
+        child
             .env("PICO_GPU_MEM", format!("{}gb", tier_gb(self.tier)))
             .stdin(Stdio::null());
         child
@@ -646,14 +659,24 @@ impl Emulated {
 /// commit the record the native check wrote there. Prints the run's cycles, chunks and exact
 /// global row count. What the guest prints, and one line per record of the run, go to stderr,
 /// which the parent points at a private log.
-pub fn emulate_in_process(dir: &Path, chunk_log2: u8, counters: NonZeroUsize) -> Result<()> {
+pub fn emulate_in_process(
+    dir: &Path,
+    chunk_log2: u8,
+    counters: NonZeroUsize,
+    workers: Option<NonZeroUsize>,
+) -> Result<()> {
     precheck::end_with_parent();
     let elf = crate::vkey::Program::Leaf.embedded_elf()?;
     let input = read_input(dir)?;
     let record = std::fs::read(dir.join(RECORD))?;
     // To its end, whatever it comes to: a leaf over the limit is cut again by its exact count.
-    let run = crate::rows::execute(elf, &input, 1 << chunk_log2, counters, None)
-        .map_err(|e| anyhow::anyhow!("the leaf guest did not accept its input: {e}"))?;
+    let run = match workers {
+        Some(w) => {
+            crate::rows::execute_with_workers(elf, &input, 1 << chunk_log2, w, counters, None)
+        }
+        None => crate::rows::execute(elf, &input, 1 << chunk_log2, counters, None),
+    }
+    .map_err(|e| anyhow::anyhow!("the leaf guest did not accept its input: {e}"))?;
     ensure!(
         run.committed_bytes == record,
         "the leaf guest committed other bytes than the record of the native check"

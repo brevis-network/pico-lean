@@ -31,6 +31,8 @@ const PUBLIC_STAGING: &str = "public-new-";
 /// The start of the name of the directory under `private/` that a finished proof is saved into,
 /// before it is moved into place as the kept proof (`kept.rs`).
 pub const KEPT_FILLING: &str = "release.tmp-";
+/// The start of the name of a speculative split-profile staging directory under `private/`.
+pub const PROFILE_STAGING: &str = "profile-";
 /// The start of the name under which what stood in the place of `public/` at the end of a run,
 /// and was not empty, is kept under `private/` until the next run.
 const PUBLIC_REPLACED: &str = "public-replaced-";
@@ -110,9 +112,10 @@ impl Layout {
 
     /// Create both directories, `private/` readable by the owner only. Stale public files from an
     /// earlier run are removed first, so a failed run never leaves an old proof looking current,
-    /// and so is what a killed run left behind under `private/`: a wrap's staging directory, a
-    /// directory of public files or of a proof being saved that was never moved into place,
-    /// and what an earlier run found in the place of `public/`. A kept proof stays.
+    /// and so is what a killed run left behind under `private/`: a wrap's or speculative profile's
+    /// staging directory, a directory of public files or of a proof being saved that was never
+    /// moved into place, and what an earlier run found in the place of `public/`. A kept proof
+    /// stays.
     pub fn create(&self) -> Result<()> {
         for d in [&self.public, &self.private] {
             std::fs::create_dir_all(d)
@@ -135,7 +138,7 @@ impl Layout {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let is_dir = entry.file_type()?.is_dir();
-            let unfinished = [WRAP_STAGING, PUBLIC_STAGING, KEPT_FILLING];
+            let unfinished = [WRAP_STAGING, PUBLIC_STAGING, KEPT_FILLING, PROFILE_STAGING];
             if is_dir && unfinished.iter().any(|p| name.starts_with(p)) {
                 std::fs::remove_dir_all(entry.path())?;
             } else if name.starts_with(PUBLIC_REPLACED) {
@@ -361,10 +364,14 @@ mod tests {
         std::fs::create_dir(l.private("wrap-AbCd12")).unwrap();
         std::fs::write(l.private("wrap-AbCd12/wrap_groth16_witness.json"), b"x").unwrap();
         std::fs::write(l.private("wrap-notes.txt"), b"x").unwrap();
-        // A run killed while it saved its proof, or while it wrote its public files.
+        // A run killed while it saved its proof, wrote its public files, or ran a speculative
+        // split profile.
         std::fs::create_dir(l.private("release.tmp-4321")).unwrap();
         std::fs::write(l.private("release.tmp-4321/proof.bin"), b"x").unwrap();
         std::fs::create_dir(l.private("public-new-0123456789abcdef")).unwrap();
+        std::fs::create_dir(l.private("profile-9876")).unwrap();
+        std::fs::write(l.private("profile-9876/profile.txt"), b"x").unwrap();
+        std::fs::write(l.private("profile-notes.txt"), b"x").unwrap();
         // A proof that was saved whole stays: the next run looks at it.
         std::fs::create_dir(l.private("release")).unwrap();
         std::fs::write(l.private("release/proof.bin"), b"x").unwrap();
@@ -374,6 +381,7 @@ mod tests {
         assert!(!l.private("wrap-AbCd12").exists() && l.private("wrap-notes.txt").exists());
         assert!(!l.private("release.tmp-4321").exists());
         assert!(!l.private("public-new-0123456789abcdef").exists());
+        assert!(!l.private("profile-9876").exists() && l.private("profile-notes.txt").exists());
         assert!(l.private("release/proof.bin").exists());
         assert_eq!(private_beside(&l.public), l.private);
         #[cfg(unix)]
