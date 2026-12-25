@@ -19,19 +19,29 @@
 # when the run ended with the refusal named, and `ERROR` for anything else. Exit status 1 if any
 # row differs from its expectation or no row ran.
 #
+# Two cases turn Lake's artifact cache on (`LAKE_ARTIFACT_CACHE=true`), with the cache in the
+# scratch directory (`LAKE_CACHE_DIR`): Lake then keeps what it builds in the cache, and
+# `pico-lean` has to have it put into the build directory all the same.
+#
 # Environment:
 #   PL  pico-lean binary                      (default: pico-lean on PATH)
-#   W   scratch directory for the project copies and the outputs (default: a temporary directory)
+#   W   scratch directory for the project copies and the outputs (default: a temporary directory,
+#       removed at the end unless a row differs: then it is kept, for the logs of the cases)
 # Usage: run_named_files.sh [case-regex]
 set -uo pipefail
 PL=${PL:-pico-lean}
 ONLY=${1:-.}
 HERE=$(cd "$(dirname "$0")" && pwd)
+# Both are used from inside the project copies: absolute from here on.
+[[ $PL == */* ]] && PL=$(cd "$(dirname "$PL")" && pwd)/$(basename "$PL")
+KEEP=1
 if [[ -z ${W:-} ]]; then
   W=$(mktemp -d "${TMPDIR:-/tmp}/pico-lean-named-files.XXXXXXXX")
-  trap 'rm -rf "$W"' EXIT
+  KEEP=0
+  trap 'if [[ $KEEP == 0 ]]; then rm -rf "$W"; else echo "the logs of this run are kept in $W" >&2; fi' EXIT
 fi
 mkdir -p "$W"
+W=$(cd "$W" && pwd)
 
 # A fresh copy of the projects for one case; prints the copy's directory.
 fresh() {
@@ -64,7 +74,7 @@ whose() {
 fails=0; rows=0
 row() { # case expected observed
   local verdict=ok
-  [[ $2 == "$3" ]] || { verdict=DIFFERS; fails=$((fails + 1)); }
+  [[ $2 == "$3" ]] || { verdict=DIFFERS; fails=$((fails + 1)); KEEP=1; }
   rows=$((rows + 1))
   printf '%-28s %-7s expected=%-22s observed=%s\n' "$1" "$verdict" "$2" "$3"
 }
@@ -74,6 +84,7 @@ want() { [[ $1 =~ $ONLY ]]; }
 OWN=$(statement_digest_in ref-own alone)
 DEP=$(statement_digest_in ref-dep dep-lib)
 if [[ -z $OWN || -z $DEP || $OWN == "$DEP" ]]; then
+  KEEP=1
   echo "no reference statements: see $W/ref-own.log and $W/ref-dep.log" >&2
   exit 1
 fi
@@ -113,6 +124,27 @@ if want public-module-of-dep; then
   (cd "$d/with-lib" && "$PL" env-root --json --public-module DepOnly Challenge.lean \
     2>"$W/public-module-of-dep.log") | grep -q '"DepOnly"' && got=listed
   row public-module-of-dep listed "$got"
+fi
+
+# Lake's artifact cache on: a fresh project with the cache empty, then the same project from a
+# clean build directory, which Lake fills from the cache. Both times the statement is the one
+# of the project without the cache.
+if want artifact-cache; then
+  d=$(fresh artifact-cache)
+  cache=$W/lake-cache
+  rm -rf "$cache"
+  with_cache() {
+    (cd "$d/alone" && LAKE_ARTIFACT_CACHE=true LAKE_CACHE_DIR="$cache" \
+      "$PL" statement Challenge.lean --theorem agreed 2>>"$W/artifact-cache.log") | digest
+  }
+  row artifact-cache-cold own "$(whose "$(with_cache)" "$OWN" "$DEP")"
+  got=ERROR
+  # Without a cached file the second run would be a first one.
+  if [[ -n $(find "$cache" -name '*.olean' -print -quit 2>/dev/null) ]]; then
+    rm -rf "$d/alone/.lake"
+    got=$(whose "$(with_cache)" "$OWN" "$DEP")
+  fi
+  row artifact-cache-warm own "$got"
 fi
 
 # refused <case> <kind> <words of the refusal> <pico-lean arguments...>: run in a fresh

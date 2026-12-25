@@ -210,8 +210,9 @@ roots = ["Challenge"]    # add each local module the Challenge imports
 ```
 
 `verify` builds the file you give as `--challenge`, which Lake has to build as a module of
-your project: `roots` makes it one here. A library, an executable or a module of a dependency
-that carries the same name never stands in for it.
+your project, under the module name its path from the project root gives: `roots` makes it one
+here. A library, an executable or a module of a dependency that carries the same name never
+stands in for it.
 
 If the project depends on Mathlib, run `lake exe cache get` in it first (on Linux after
 `ulimit -n 65536`, as in [The EthLib example](#the-ethlib-example)): `verify` builds the

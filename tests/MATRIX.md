@@ -417,8 +417,10 @@ first exports of the public environments). The projects are in `fixtures/lean/Na
 with a path dependency (`with-lib`, `with-exe`); the dependencies (`dep-lib`: libraries
 `Challenge`, `MyProof` and `Extra`, each with `2 + 2 = 4` under the same theorem name, and a
 module `DepOnly`; `dep-exe`: an executable `Challenge`); and `no-lib`, with files that are
-modules of no library of the project. Each case runs in a fresh copy of them, so nothing an
-earlier build left decides it.
+modules of no library of the project, next to its dependency `dep-stray`, which has a module
+named `Stray.lean`. Each case runs in a fresh copy of them, so nothing an earlier build left
+decides it. The two cases with Lake's artifact cache keep that cache in the scratch directory
+(`LAKE_CACHE_DIR`).
 
 | ID | Case | Driven by | Expected |
 |---|---|---|---|
@@ -427,6 +429,8 @@ earlier build left decides it.
 | proof-vs-lib | a dependency's library is named like the proof file's module | `prove --execute-only` in `with-lib` | ACCEPT, and the committed statement digest is that of `alone` |
 | public-module-vs-lib | `--public-module Extra`, a module of the project, where a dependency's library is named `Extra` | `env-root` in `with-lib` | the root `alone` gives with the same flag |
 | public-module-of-dep | `--public-module DepOnly`, a module that only the dependency has | `env-root --json` in `with-lib` | the module is among the environment's root modules |
+| artifact-cache-cold | Lake's artifact cache is on (`LAKE_ARTIFACT_CACHE=true`) and empty | `statement` in `alone` | the statement digest of `alone` without the cache |
+| artifact-cache-warm | the same project again from a clean build directory, the cache filled by the case before (an error if it holds no `.olean`) | `statement` in `alone`, after its `.lake` is removed | the same statement digest |
 | challenge-in-no-library | the Challenge is a module of no library, and a dependency has a module named `Stray.lean` | `statement Stray.lean` in `no-lib` | refused (non-zero exit, no statement): "`Stray.lean` is a module of no library of this project" |
 | nested-in-no-library | the same, in a directory | `statement Sub/Stray.lean` in `no-lib` | refused: "`Sub/Stray.lean` is a module of no library of this project" |
 | challenge-as-another-module | the Challenge is in a library with a `srcDir`, so Lake builds it as `Moved`, not `src.Moved` | `statement src/Moved.lean` in `no-lib` | refused: "Lake does not build `src/Moved.lean` as the module `src.Moved` of this project" |
