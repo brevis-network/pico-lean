@@ -50,6 +50,9 @@ kinds! {
     ProofBuild,
     /// Lean does not accept the Challenge, or a module named with `--public-module`.
     PublicBuild,
+    /// Lake does not build the Challenge or the proof file as the module of this project that
+    /// its path stands for.
+    NotItsModule,
     /// The Challenge declares no theorem of the name given as `--theorem`.
     TheoremNotInChallenge,
     /// The project pins another toolchain than the one accepted.
@@ -108,6 +111,12 @@ impl Kind {
             Kind::PublicBuild => {
                 "fix what Lean reports above, in the Challenge or in a module named with \
                  --public-module, until `lake build` accepts it"
+            }
+            Kind::NotItsModule => {
+                "make the file a module of a library of this project, under the module name \
+                 its path from the project root gives: name that module in the `roots` of a \
+                 `lean_lib` of the project's lakefile, as `MyProject.Challenge` for \
+                 `MyProject/Challenge.lean`"
             }
             Kind::TheoremNotInChallenge => {
                 "give --theorem the full name, namespaces included, of a theorem the Challenge \
@@ -186,6 +195,7 @@ impl Kind {
     fn in_the_guide_as(self) -> Option<&'static str> {
         Some(match self {
             Kind::ProofBuild | Kind::PublicBuild => "| `` `lake build …` failed `` |",
+            Kind::NotItsModule => "| `` `…` is a module of no library of this project ``",
             Kind::TheoremNotInChallenge => "| `challenge: policy: declaration … not found` |",
             Kind::Toolchain => "| ``lean-toolchain pins `…`, but pico-lean supports only",
             Kind::OtherStatement => {

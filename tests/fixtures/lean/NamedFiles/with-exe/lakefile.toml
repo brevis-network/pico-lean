@@ -1,0 +1,10 @@
+name = "withexe"
+
+[[lean_lib]]
+name = "Project"
+roots = ["Challenge", "MyProof", "Extra"]
+
+# Its executable carries the name of this project's Challenge.
+[[require]]
+name = "depexe"
+path = "../dep-exe"

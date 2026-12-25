@@ -1,0 +1,5 @@
+name = "alone"
+
+[[lean_lib]]
+name = "Project"
+roots = ["Challenge", "MyProof", "Extra"]

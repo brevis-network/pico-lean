@@ -1,0 +1,16 @@
+name = "deplib"
+
+# Three libraries named like the modules of the project that requires this package, each with
+# another statement under the same theorem name.
+[[lean_lib]]
+name = "Challenge"
+
+[[lean_lib]]
+name = "MyProof"
+
+[[lean_lib]]
+name = "Extra"
+
+# A module that only this package has.
+[[lean_lib]]
+name = "DepOnly"

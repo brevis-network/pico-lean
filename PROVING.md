@@ -81,6 +81,10 @@ The rules:
 
 - **The two files declare the same theorem**: the same full name (`Foo.my_add_comm`) and the
   same statement. The verifier checks your proof against their own copy of `Challenge.lean`.
+- **The two files are built as the files you name.** Lake has to build each as a module of
+  this project, under the module name its path from the project root gives: `roots` above
+  makes them modules of the library. A library, an executable or a module of a dependency that
+  carries the same name never stands in for either.
 - **A definition the statement uses lives in one module that both files import**, and the
   verifier needs that module too; `examples/sum-list-reverse` does this with `Defs.lean`, listed
   in `roots` on both sides. A definition written out in each file can come out under different
@@ -127,6 +131,12 @@ library the proof uses beyond them (Mathlib, say) is public only if both sides n
 check: make the statement's module public, never a proof's. `examples/elliptic-logarithm-search`
 is this layout (its `lakefile.lean` writes the `require` as
 `require «…» from git "<url>" @ "<commit>"`).
+
+The development may have a library, an executable or a module named like `Challenge.lean` or
+`MyProof.lean`: the two files of your project are the ones built and exported. If either file
+imports, directly or not, a module of the development that has the name of one of the two and
+another content, Lake refuses the build (`could not disambiguate the module`): give your file
+a module name of its own, as `MyProject/Challenge.lean` with `MyProject.Challenge` in `roots`.
 
 **What is public.** Everything `Challenge.lean` imports is the public environment: the verifier
 has it too, and the guest takes its declarations without checking them again. What your proof
@@ -286,6 +296,7 @@ section; and `prompt: …`, where it has written a prompt for a coding agent (be
 | What you see | Why | What to do |
 |---|---|---|
 | `` `lake build …` failed `` | Lean itself does not accept the proof file (details in `out/private/lake.log`), or the Challenge or a module named with `--public-module` (details on the terminal) | run `lake build` in the project and fix what it reports |
+| `` `…` is a module of no library of this project ``, or ``Lake does not build `…` as the module `…` of this project`` | the Challenge or the proof file is in no `lean_lib` of the project, or Lake builds it elsewhere than as the module its path from the project root names (a library with a `srcDir`, a file of a dependency) | name the file's module in the `roots` of a `lean_lib` of the project, as `MyProject.Challenge` for `MyProject/Challenge.lean` |
 | `challenge: policy: declaration … not found` | the Challenge has no theorem of the name given as `--theorem` | give the theorem's full name |
 | ``lean-toolchain pins `…`, but pico-lean supports only `leanprover/lean4:v4.36.0` `` | only Lean v4.36.0 is accepted | move the project to v4.36.0 |
 | `native precheck accepted the proof, but for a different statement than the challenge's` | the two files do not state the same theorem, or a definition the statement uses differs between them | make the statements identical; put shared definitions in one module both import |

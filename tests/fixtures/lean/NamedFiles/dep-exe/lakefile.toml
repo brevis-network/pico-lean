@@ -1,0 +1,6 @@
+name = "depexe"
+
+# An executable named like the Challenge of the project that requires this package. Its root
+# module is `Challenge`, with another statement under the same theorem name.
+[[lean_exe]]
+name = "Challenge"

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     advice::Kind,
     checker::Checker,
-    lean::{self, Toolchain},
+    lean::{self, LakeTarget, Toolchain},
     stmt::{self, PublicStatement},
 };
 
@@ -266,21 +266,28 @@ pub struct EnvArgs {
     pub public_modules: Vec<String>,
 }
 
-/// Targets `lake build` needs for the Challenge and extra `--public-module`s.
-pub(crate) fn public_build_targets(
+/// `lake build` of the Challenge's file and of the extra `--public-module`s, with Lake's output
+/// in `log`. Returns the Challenge's module, which is then exported by name: Lake built it from
+/// the file `challenge`, or this fails. A `--public-module` is a module name, and may be a
+/// dependency's.
+pub(crate) fn build_public(
     project: &Path,
     tc: &Toolchain,
     challenge: &Path,
     args: &EnvArgs,
-) -> Result<Vec<String>> {
-    let mut targets = vec![lean::module_name(project, challenge)?];
+    log: &Path,
+) -> Result<String> {
+    let challenge = lean::ProjectFile::new(project, challenge)?;
     // Toolchain modules are prebuilt and are not lake targets; they stay in `modules` below.
+    let mut extra = Vec::new();
     for m in &args.public_modules {
-        if !tc.ships_module(m) && !targets.contains(m) {
-            targets.push(m.clone());
+        let target = LakeTarget::module(m);
+        if !tc.ships_module(m) && *m != challenge.module && !extra.contains(&target) {
+            extra.push(target);
         }
     }
-    Ok(targets)
+    tc.build(project, &challenge, &extra, log, true)?;
+    Ok(challenge.module)
 }
 
 /// The public environment: everything the Challenge imports (transitively), plus the extra
@@ -292,15 +299,14 @@ pub fn public_env(
     args: &EnvArgs,
 ) -> Result<PublicEnv> {
     let dir = cache_dir()?;
-    let targets = public_build_targets(project, tc, challenge, args)?;
     // One log per run: concurrent runs share the cache dir.
     let log = dir.join(format!("lake-public-{}.log", std::process::id()));
-    tc.lake_build(project, &targets, &log, true)?;
+    build_public(project, tc, challenge, args, &log)?;
     std::fs::remove_file(&log).ok();
     public_env_after_build(project, tc, challenge, args)
 }
 
-/// Load or export [`PublicEnv`] once [`public_build_targets`] have already been built by Lake.
+/// Load or export [`PublicEnv`] once [`build_public`] has built what it is made of.
 pub(crate) fn public_env_after_build(
     project: &Path,
     tc: &Toolchain,
@@ -428,15 +434,13 @@ pub fn expectation(
     let tc = Toolchain::locate(&project)?;
     let scratch = scratch_dir()?;
     let log = challenge_log()?;
-    let targets = public_build_targets(&project, &tc, challenge, env_args)?;
-    tc.lake_build(&project, &targets, &log, true)?;
+    let challenge_module = build_public(&project, &tc, challenge, env_args, &log)?;
     // Kept only when the build failed, for the path the error names.
     std::fs::remove_file(&log).ok();
-    let challenge_module = &targets[0];
     let challenge_out = scratch.path().join("challenge.ndjson");
     let (challenge_res, env_res) = std::thread::scope(|scope| {
         let export_job = scope.spawn(|| {
-            export_challenge_after_build(&project, &tc, challenge_module, target, &challenge_out)
+            export_challenge_after_build(&project, &tc, &challenge_module, target, &challenge_out)
         });
         let env_job = scope.spawn(|| public_env_after_build(&project, &tc, challenge, env_args));
         (export_job.join().unwrap(), env_job.join().unwrap())
