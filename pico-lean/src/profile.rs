@@ -180,7 +180,7 @@ impl Profile {
 }
 
 /// Where the lookups of the profile at `profile` are: one record per checked declaration.
-fn lookups_path(profile: &Path) -> PathBuf {
+pub(crate) fn lookups_path(profile: &Path) -> PathBuf {
     let mut name = profile.as_os_str().to_owned();
     name.push(".lookups");
     PathBuf::from(name)
@@ -232,6 +232,28 @@ fn decode_lookups(bytes: &[u8], rows: &[Row]) -> Result<Vec<Vec<u32>>> {
 /// `heap`: the heap of the guest that checks a leaf, 0 for none. The profile has no limit on
 /// the run, but a declaration whose own check moves the model's pointer by more than that heap
 /// ends it at once, with the error [`precheck::OneDeclarationOverHeap`]: no leaf could hold it.
+fn finish_child(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    out: &Path,
+    log: &Path,
+    heap: u64,
+) -> Result<Profile> {
+    if status.code() == Some(heapsim::EXIT_ONE_DECLARATION_OVER_HEAP) {
+        let at = precheck::Progress::read(&precheck::Progress::path_for(out));
+        return Err(precheck::OneDeclarationOverHeap::read(stdout, heap, at).into());
+    }
+    precheck::not_a_verdict(status, "the native check")?;
+    if !status.success() {
+        return Err(anyhow::Error::new(precheck::Rejected {
+            status,
+            log: log.to_path_buf(),
+            at: precheck::Progress::read(&precheck::Progress::path_for(out)),
+        }));
+    }
+    Profile::read(out)
+}
+
 pub fn run(
     export: &Path,
     request: &Path,
@@ -258,19 +280,98 @@ pub fn run(
             log.display()
         )));
     };
-    if status.code() == Some(heapsim::EXIT_ONE_DECLARATION_OVER_HEAP) {
-        let at = precheck::Progress::read(&precheck::Progress::path_for(out));
-        return Err(precheck::OneDeclarationOverHeap::read(&stdout, heap, at).into());
+    finish_child(status, &stdout, out, log, heap)
+}
+
+/// Like [`run`], but polls `cancel` so a speculative profile started during `--split auto`
+/// precheck can be terminated immediately (`None`) when the proof settles without splitting.
+pub fn run_cancellable(
+    input: precheck::Input<'_>,
+    out: &Path,
+    log: &Path,
+    limit: Duration,
+    heap: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Result<Profile>> {
+    use std::{
+        io::Read,
+        process::Stdio,
+        sync::{atomic::Ordering, mpsc},
+        time::Instant,
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return None;
     }
-    precheck::not_a_verdict(status, "the native check")?;
-    if !status.success() {
-        return Err(anyhow::Error::new(precheck::Rejected {
-            status,
-            log: log.to_path_buf(),
-            at: precheck::Progress::read(&precheck::Progress::path_for(out)),
-        }));
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let log_file = match std::fs::File::create(log) {
+        Ok(f) => f,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let mut cmd = precheck::child_of_this_process(&exe);
+    cmd.arg("__profile")
+        .args([input.export, input.request, input.witness, out])
+        .arg(heap.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log_file);
+    let mut child = match cmd.spawn().context("cannot run the profile") {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut pipe = child.stdout.take().expect("stdout is piped");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = pipe.read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(res);
+    });
+    let start = Instant::now();
+    let poll = Duration::from_millis(50);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Some(Err(crate::advice::Kind::Timeout.of(anyhow::anyhow!(
+                "the native check timed out after {} s and was stopped; details in {} (private). \
+                 Nothing was proved. If the proof needs longer, raise --precheck-timeout <SECONDS>",
+                limit.as_secs(),
+                log.display()
+            ))));
+        }
+        let wait_for = poll.min(limit - elapsed);
+        match rx.recv_timeout(wait_for) {
+            Ok(read) => {
+                let status = match child.wait() {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e.into())),
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let stdout = match read {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e.into())),
+                };
+                return Some(finish_child(status, &stdout, out, log, heap));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    Profile::read(out)
 }
 
 /// The child: the single check with a checked theorem sealed from then on, as every leaf checks,

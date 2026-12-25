@@ -204,14 +204,48 @@ pub fn wanted(job: &Job<'_>, units: &Range<usize>) -> Option<HashSet<Vec<u8>>> {
     Some(wanted)
 }
 
+struct SliceLimiter {
+    slots: Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+impl SliceLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            slots: Mutex::new(limit.max(1)),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Guard<'a>(&'a SliceLimiter);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                *self.0.slots.lock().unwrap() += 1;
+                self.0.freed.notify_one();
+            }
+        }
+        let mut free = self.slots.lock().unwrap();
+        while *free == 0 {
+            free = self.freed.wait(free).unwrap();
+        }
+        *free -= 1;
+        drop(free);
+        let _guard = Guard(self);
+        f()
+    }
+}
+
 fn run_one(
     job: &Job<'_>,
     slicer: &stmt::pubenv::LeafSlicer<'_>,
+    slice_limiter: &SliceLimiter,
     runner: &dyn Runner,
     units: &Range<usize>,
 ) -> Result<Ran, Failure> {
     let build = |wanted: Option<&HashSet<Vec<u8>>>| {
-        LeafInput::build_from_slicer(slicer, job.request, units.clone(), wanted)
+        slice_limiter
+            .run(|| LeafInput::build_from_slicer(slicer, job.request, units.clone(), wanted))
     };
     let wanted = wanted(job, units);
     let mut input = build(wanted.as_ref())?;
@@ -264,14 +298,19 @@ fn run_one(
     })
 }
 
-/// The most leaves that are prepared and checked at once, whatever `Job::jobs` asks for.
-/// Preparing a leaf's input parses the unsplit export, and holds about six times its size:
-/// 2.3 GiB a leaf on a proof whose export is 384 MB.
-pub const MOST_LEAVES_AT_ONCE: usize = 8;
+/// Maximum leaves actively slicing their binary input at the same instant, bounding transient
+/// remapping buffers while checked / emulated leaves proceed concurrently.
+pub const MOST_SLICES_AT_ONCE: usize = 8;
+
+/// The most leaves that are checked and emulated at once, whatever `Job::jobs` asks for.
+/// Slicing itself is bounded separately by [`MOST_SLICES_AT_ONCE`], while emulation concurrency is
+/// further bounded by host RAM (`16 GiB` per emulated leaf).
+pub const MOST_LEAVES_AT_ONCE: usize = 32;
 
 /// Run the leaves at `pending`, `job.jobs` at a time and never more than
-/// [`MOST_LEAVES_AT_ONCE`]; results in the order of `pending`. Once
-/// a leaf has ended the run (an error, a refusal or a crash), no further leaf is started: a
+/// [`MOST_LEAVES_AT_ONCE`]; results in the order of `pending`. When running in parallel, leaves
+/// with higher predicted cycle counts are dispatched first (LPT) to avoid heavy-leaf tail stalls.
+/// Once a leaf has ended the run (an error, a refusal or a crash), no further leaf is started: a
 /// leaf's check and its emulation can take minutes each, and the run fails either way. A leaf
 /// that was not started has no result.
 fn run_pending(
@@ -281,25 +320,36 @@ fn run_pending(
     slots: &[Slot],
     pending: &[usize],
 ) -> Vec<Option<Result<Ran, Failure>>> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let next = Mutex::new(0);
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let at_once = job
+        .jobs
+        .min(MOST_LEAVES_AT_ONCE)
+        .clamp(1, pending.len().max(1));
+    let mut dispatch: Vec<usize> = (0..pending.len()).collect();
+    if at_once > 1 && dispatch.len() > 1 {
+        dispatch.sort_by(|&a, &b| {
+            slots[pending[b]]
+                .estimate
+                .cycles
+                .cmp(&slots[pending[a]].estimate.cycles)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+    let slice_limiter = SliceLimiter::new(MOST_SLICES_AT_ONCE);
+    let next = AtomicUsize::new(0);
     let over = AtomicBool::new(false);
     let results: Vec<Mutex<Option<Result<Ran, Failure>>>> =
         pending.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
-        let at_once = job.jobs.min(MOST_LEAVES_AT_ONCE);
-        for _ in 0..at_once.clamp(1, pending.len().max(1)) {
+        for _ in 0..at_once {
             scope.spawn(|| loop {
                 if over.load(Ordering::Relaxed) {
                     break;
                 }
-                let k = {
-                    let mut next = next.lock().unwrap();
-                    *next += 1;
-                    *next - 1
-                };
-                let Some(&slot) = pending.get(k) else { break };
-                let ran = run_one(job, slicer, runner, &slots[slot].units);
+                let step = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&k) = dispatch.get(step) else { break };
+                let slot = pending[k];
+                let ran = run_one(job, slicer, &slice_limiter, runner, &slots[slot].units);
                 let ends_the_run = match &ran {
                     Ok(ran) => matches!(
                         ran.outcome,
@@ -331,6 +381,39 @@ fn max_rounds(units: usize) -> usize {
     units + 2
 }
 
+/// Pre-indexed [`stmt::pubenv::LeafSlicer`] and static [`crate::table::PreBuilt`] graph built
+/// from `guest_export` once, in parallel with `pico-lean __profile`.
+pub struct Prepared<'a> {
+    slicer: stmt::pubenv::LeafSlicer<'a>,
+    pre_table: crate::table::PreBuilt,
+}
+
+impl<'a> Prepared<'a> {
+    pub fn build(
+        guest_export: &'a [u8],
+        tree: &'a PublicEnvTree,
+        target: &str,
+    ) -> anyhow::Result<Self> {
+        let slicer = stmt::pubenv::LeafSlicer::new(guest_export, tree)?;
+        let pre_table = crate::table::PreBuilt::new(
+            guest_export,
+            slicer.analysis(),
+            slicer.private_units(),
+            target,
+        )?;
+        Ok(Self { slicer, pre_table })
+    }
+}
+
+/// A speculative `__profile` run executed in a temporary directory while `--split auto` precheck
+/// was still running.
+pub struct SpeculativeProfile {
+    pub _scratch: tempfile::TempDir,
+    pub profile_path: PathBuf,
+    pub log_path: PathBuf,
+    pub result: anyhow::Result<crate::profile::Profile>,
+}
+
 /// Check the split `cut` of the job's proof: every leaf through `runner`, then the aggregator.
 ///
 /// A leaf over the leaf guest's heap, or over the row limit, is cut in two near the middle of
@@ -343,6 +426,15 @@ fn max_rounds(units: usize) -> usize {
 pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Checked, Failure> {
     let slicer =
         stmt::pubenv::LeafSlicer::new(job.guest_export, job.tree).map_err(anyhow::Error::from)?;
+    check_with_slicer(job, &slicer, cut, runner)
+}
+
+fn check_with_slicer(
+    job: &Job<'_>,
+    slicer: &stmt::pubenv::LeafSlicer<'_>,
+    cut: Vec<Leaf>,
+    runner: &dyn Runner,
+) -> Result<Checked, Failure> {
     let mut slots: Vec<Slot> = cut
         .into_iter()
         .map(|l| Slot {
@@ -366,7 +458,7 @@ pub fn check(job: &Job<'_>, cut: Vec<Leaf>, runner: &dyn Runner) -> Result<Check
         if pending.is_empty() {
             break;
         }
-        let ran = run_pending(job, &slicer, runner, &slots, &pending);
+        let ran = run_pending(job, slicer, runner, &slots, &pending);
         // From the last leaf to the first, so that cutting one in two moves no leaf that is
         // still to be looked at.
         for (&i, result) in pending.iter().zip(ran).rev() {
@@ -799,21 +891,76 @@ fn checks_line(leaves: usize, jobs: usize, emulated: bool, dir: &Path) -> String
 }
 
 /// The split precheck of `pico-lean prove`: profile the unsplit check, cut, check every leaf
-/// and the aggregator natively, and require the expected statement. The plan and the progress go
-/// to stderr without a private name; what names declarations goes to files under `a.dir`.
-pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
+/// and the aggregator natively, and require the expected statement. Reuses an optional
+/// speculative profile and pre-indexed [`Prepared`] built while `--split auto` precheck was
+/// running; otherwise builds [`Prepared`] concurrently with `pico-lean __profile`.
+pub fn run<'a>(
+    a: &RunArgs<'a>,
+    spec_profile: Option<SpeculativeProfile>,
+    spec_prepared: Option<anyhow::Result<Prepared<'a>>>,
+) -> anyhow::Result<Checked> {
     clear(a.dir)?;
     eprintln!("native check with a profile of every private declaration (nanoda, same checker as the guest)");
-    let profile = crate::profile::run(
-        a.export_bin,
-        a.request_bin,
-        a.witness_bin,
-        &a.dir.join("profile.txt"),
-        &a.dir.join("profile.log"),
-        a.limit,
-        if a.enforce_heap { a.guest_heap } else { 0 },
-    )
-    .map_err(|e| one_declaration_over_heap(e, a))?;
+    let dst_profile = a.dir.join("profile.txt");
+    let dst_log = a.dir.join("profile.log");
+    let (profile_res, prepared_res) = match (spec_profile, spec_prepared) {
+        (Some(spec), Some(prep)) => {
+            let _ = std::fs::copy(&spec.log_path, &dst_log);
+            let _ = std::fs::copy(&spec.profile_path, &dst_profile);
+            let _ = std::fs::copy(
+                crate::profile::lookups_path(&spec.profile_path),
+                crate::profile::lookups_path(&dst_profile),
+            );
+            let rewritten = spec.result.map_err(|e| {
+                if let Some(rej) = e.downcast_ref::<crate::precheck::Rejected>() {
+                    return anyhow::Error::new(crate::precheck::Rejected {
+                        status: rej.status,
+                        log: dst_log.clone(),
+                        at: rej.at,
+                    });
+                }
+                if crate::advice::kind_of(&e) == Kind::Timeout {
+                    return Kind::Timeout.of(anyhow::anyhow!(
+                        "the native check timed out after {} s and was stopped; details in {} (private). \
+                         Nothing was proved. If the proof needs longer, raise --precheck-timeout <SECONDS>",
+                        a.limit.as_secs(),
+                        dst_log.display()
+                    ));
+                }
+                e
+            });
+            (rewritten, Some(prep))
+        }
+        (None, Some(prep)) => {
+            let prof = crate::profile::run(
+                a.export_bin,
+                a.request_bin,
+                a.witness_bin,
+                &dst_profile,
+                &dst_log,
+                a.limit,
+                if a.enforce_heap { a.guest_heap } else { 0 },
+            );
+            (prof, Some(prep))
+        }
+        _ => std::thread::scope(|scope| {
+            let prof_job = scope.spawn(|| {
+                crate::profile::run(
+                    a.export_bin,
+                    a.request_bin,
+                    a.witness_bin,
+                    &dst_profile,
+                    &dst_log,
+                    a.limit,
+                    if a.enforce_heap { a.guest_heap } else { 0 },
+                )
+            });
+            let prep_job =
+                scope.spawn(|| Prepared::build(a.guest_export, a.tree, &a.request.target));
+            (prof_job.join().unwrap(), Some(prep_job.join().unwrap()))
+        }),
+    };
+    let profile = profile_res.map_err(|e| one_declaration_over_heap(e, a))?;
     let children = crate::leaf::Children {
         exe: std::env::current_exe()?,
         root: a.dir.to_path_buf(),
@@ -821,7 +968,7 @@ pub fn run(a: &RunArgs<'_>) -> anyhow::Result<Checked> {
         limit: a.limit,
         corrupt: a.corrupt_leaf,
     };
-    run_profiled(a, &profile, &children)
+    run_profiled_with(a, &profile, prepared_res, &children)
 }
 
 /// The profile's stop at a declaration whose own check needs more than a leaf's whole heap, as
@@ -856,9 +1003,19 @@ fn one_declaration_over_heap(e: anyhow::Error, a: &RunArgs<'_>) -> anyhow::Error
 /// anything is cut, and the one the aggregator commits over the leaves, before anything of
 /// the split is stored. Neither stands for the other: the first is of one run of the checker,
 /// the second of the leaves that will be proved.
+#[cfg(test)]
 fn run_profiled(
     a: &RunArgs<'_>,
     profile: &crate::profile::Profile,
+    runner: &dyn Runner,
+) -> anyhow::Result<Checked> {
+    run_profiled_with(a, profile, None, runner)
+}
+
+fn run_profiled_with<'a>(
+    a: &RunArgs<'a>,
+    profile: &crate::profile::Profile,
+    prepared: Option<anyhow::Result<Prepared<'a>>>,
     runner: &dyn Runner,
 ) -> anyhow::Result<Checked> {
     use anyhow::{bail, ensure};
@@ -877,26 +1034,52 @@ fn run_profiled(
              environment does not match"
         )));
     }
-    let built = stmt::pubenv::private_units(a.guest_export, a.tree)
-        .map_err(anyhow::Error::from)
-        .and_then(|private| {
-            crate::table::build(
-                a.guest_export,
-                a.binary_len,
-                private,
-                profile,
-                &a.request.target,
-                a.by_lookups,
-            )
-        })
-        .map_err(|e| {
-            let log = private_log("table.log", &format!("{e:#}"));
-            anyhow::anyhow!(
-                "the costs of the private declarations could not be tabulated; details in {} \
-                 (private)",
-                log.display()
-            )
-        })?;
+    let (built, existing_slicer) = match prepared {
+        Some(prep) => {
+            let Prepared { slicer, pre_table } = prep.map_err(|e| {
+                let log = private_log("table.log", &format!("{e:#}"));
+                anyhow::anyhow!(
+                    "the costs of the private declarations could not be tabulated; details in {} \
+                     (private)",
+                    log.display()
+                )
+            })?;
+            let built = pre_table
+                .finish(a.binary_len, profile, a.by_lookups)
+                .map_err(|e| {
+                    let log = private_log("table.log", &format!("{e:#}"));
+                    anyhow::anyhow!(
+                        "the costs of the private declarations could not be tabulated; details in {} \
+                         (private)",
+                        log.display()
+                    )
+                })?;
+            (built, Some(slicer))
+        }
+        None => {
+            let built = stmt::pubenv::private_units(a.guest_export, a.tree)
+                .map_err(anyhow::Error::from)
+                .and_then(|private| {
+                    crate::table::build(
+                        a.guest_export,
+                        a.binary_len,
+                        private,
+                        profile,
+                        &a.request.target,
+                        a.by_lookups,
+                    )
+                })
+                .map_err(|e| {
+                    let log = private_log("table.log", &format!("{e:#}"));
+                    anyhow::anyhow!(
+                        "the costs of the private declarations could not be tabulated; details in {} \
+                         (private)",
+                        log.display()
+                    )
+                })?;
+            (built, None)
+        }
+    };
     let unsplit_cycles = built.model.cycles(
         a.binary_len,
         profile.bytes - profile.ready.bytes,
@@ -973,7 +1156,11 @@ fn run_profiled(
         jobs: a.jobs,
         counter: a.counter,
     };
-    let checked = check(&job, leaves, runner).map_err(|f| match f.private {
+    let checked = match &existing_slicer {
+        Some(slicer) => check_with_slicer(&job, slicer, leaves, runner),
+        None => check(&job, leaves, runner),
+    }
+    .map_err(|f| match f.private {
         Some(private) => {
             let log = private_log("failure.log", &private);
             let said = anyhow::anyhow!(

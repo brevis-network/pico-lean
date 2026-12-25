@@ -253,6 +253,309 @@ impl Records {
     }
 }
 
+/// The static graph and unit layout of `guest_export` that depend only on the export and its
+/// [`Analysis`], ready to be built concurrently while `pico-lean __profile` runs in a child.
+pub struct PreBuilt {
+    unit_of: Vec<usize>,
+    rank: Vec<u32>,
+    units: Vec<Unit>,
+    positions: Vec<u32>,
+    position_of: HashMap<String, usize>,
+    always: Vec<u32>,
+    terms: Terms,
+    header_bytes: u32,
+    raw_total: u64,
+    target: Option<(u32, Vec<u32>)>,
+    keys: Vec<Vec<Vec<u8>>>,
+}
+
+enum ParsedTableLine {
+    Table {
+        tab: Tab,
+        id: u64,
+        size: u32,
+        fixed: u32,
+        refs: Vec<u32>,
+    },
+    Decl {
+        size: u32,
+        record: DeclarationRecord,
+    },
+}
+
+impl PreBuilt {
+    /// Build the static export graph reusing an existing [`Analysis`] and parallel line parsing.
+    pub fn new(
+        guest_export: &[u8],
+        a: &Analysis,
+        private: Vec<PrivateUnit>,
+        target: &str,
+    ) -> Result<Self> {
+        use rayon::prelude::*;
+
+        // Units in export order; the analysis lists inductive blocks first.
+        let mut order: Vec<usize> = (0..a.units.len()).collect();
+        order.sort_unstable_by_key(|&u| a.units[u].0);
+        let mut rank = vec![0u32; a.units.len()];
+        for (r, &u) in order.iter().enumerate() {
+            rank[u] = r as u32;
+        }
+        let rank_of = |declaration: usize| rank[a.unit_of[declaration]];
+        let mut units: Vec<Unit> = order
+            .iter()
+            .map(|&u| {
+                let (s, e, _) = a.units[u];
+                let deps = |lists: &[&Vec<Vec<Option<usize>>>]| -> Vec<u32> {
+                    let mut out: Vec<u32> = lists
+                        .iter()
+                        .flat_map(|list| list[s..e].iter().flatten().flatten())
+                        .map(|&d| rank_of(d))
+                        .filter(|&d| d != rank[u])
+                        .collect();
+                    out.sort_unstable();
+                    out.dedup();
+                    out
+                };
+                Unit {
+                    name: a.names[s].clone(),
+                    declarations: (e - s) as u32,
+                    iface_deps: deps(&[&a.type_deps, &a.meaning_deps]),
+                    proof_deps: deps(&[&a.proof_deps]),
+                    ..Unit::default()
+                }
+            })
+            .collect();
+
+        let lines: Vec<&[u8]> = guest_export
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .collect();
+        let header_bytes = match lines.first() {
+            Some(&meta) => {
+                let v: Value =
+                    serde_json::from_slice(meta).context("line 1 of the guest export")?;
+                binary_size(&v)
+            }
+            None => 0,
+        };
+        let mut raw_total = u64::from(header_bytes);
+
+        let body = if lines.is_empty() {
+            &[][..]
+        } else {
+            &lines[1..]
+        };
+        let parse_line = |(idx, &line): (usize, &&[u8])| -> Result<ParsedTableLine> {
+            let number = idx + 1;
+            let v: Value = serde_json::from_slice(line)
+                .with_context(|| format!("line {} of the guest export", number + 1))?;
+            let size = binary_size(&v);
+            let id = [("in", Tab::Name), ("il", Tab::Level), ("ie", Tab::Expr)]
+                .into_iter()
+                .find_map(|(key, tab)| Some((tab, v.get(key)?.as_u64()?)));
+            if let Some((tab, id)) = id {
+                let mut refs = Vec::new();
+                record_refs(&v, &mut refs)?;
+                let fixed = size.saturating_sub(reference_bytes(&refs));
+                return Ok(ParsedTableLine::Table {
+                    tab,
+                    id,
+                    size,
+                    fixed,
+                    refs,
+                });
+            }
+            let record = declaration_record(&v, size)?
+                .with_context(|| format!("line {} of the guest export is no record", number + 1))?;
+            Ok(ParsedTableLine::Decl { size, record })
+        };
+
+        let parsed_lines: Vec<Result<ParsedTableLine>> = if body.len() >= 4096 {
+            body.par_iter().enumerate().map(parse_line).collect()
+        } else {
+            body.iter().enumerate().map(parse_line).collect()
+        };
+
+        let mut tables: [Records; 3] = Default::default();
+        let mut next_unit = 0;
+        for item in parsed_lines {
+            match item? {
+                ParsedTableLine::Table {
+                    tab,
+                    id,
+                    size,
+                    fixed,
+                    refs,
+                } => {
+                    raw_total += u64::from(size);
+                    tables[tab as usize].add(id, fixed, &refs)?;
+                }
+                ParsedTableLine::Decl { size, record } => {
+                    raw_total += u64::from(size);
+                    let unit = units
+                        .get_mut(next_unit)
+                        .context("the export has more declaration records than units")?;
+                    ensure!(
+                        unit.declarations == record.declarations,
+                        "the declaration records of the export do not line up with its units"
+                    );
+                    unit.record_bytes = record.bytes;
+                    unit.iface_roots = record.iface;
+                    unit.proof_roots = record.proof;
+                    next_unit += 1;
+                }
+            }
+        }
+        ensure!(
+            next_unit == units.len(),
+            "the export has fewer declaration records than units"
+        );
+
+        // Join the three tables into one graph.
+        let offset = [
+            0,
+            tables[0].size.len() as u32,
+            (tables[0].size.len() + tables[1].size.len()) as u32,
+        ];
+        let node = |tagged: u32| -> Result<u32> {
+            let (tab, id) = ((tagged >> 30) as usize, tagged & ((1 << 30) - 1));
+            ensure!(
+                (id as usize) < tables[tab].size.len(),
+                "the export refers to a record it does not have"
+            );
+            Ok(offset[tab] + id)
+        };
+        let mut terms = Terms::default();
+        terms.tables(offset[1], offset[2]);
+        let mut refs = Vec::new();
+        for table in &tables {
+            for id in 0..table.size.len() {
+                refs.clear();
+                for &r in table.refs_of(id) {
+                    refs.push(node(r)?);
+                }
+                terms.push(table.size[id], &refs);
+            }
+        }
+        for unit in &mut units {
+            for root in unit.iface_roots.iter_mut().chain(&mut unit.proof_roots) {
+                *root = node(*root)?;
+            }
+        }
+
+        // The units the target's statement reaches: its type's, then theirs through types and
+        // values, as the statement digest walks them.
+        let target = a.find_key(&stmt::name_key_of_str(target)).map(|t| {
+            let mut reached = vec![false; a.units.len()];
+            let mut todo: Vec<usize> = a.type_deps[t].iter().flatten().copied().collect();
+            while let Some(d) = todo.pop() {
+                let u = a.unit_of[d];
+                if d == t || std::mem::replace(&mut reached[u], true) {
+                    continue;
+                }
+                let (s, e, _) = a.units[u];
+                for m in s..e {
+                    todo.extend(a.type_deps[m].iter().chain(&a.meaning_deps[m]).flatten());
+                }
+            }
+            let own = rank_of(t);
+            let statement: Vec<u32> = (0..a.units.len())
+                .filter(|&u| reached[u] && rank[u] != own)
+                .map(|u| rank[u])
+                .collect();
+            (own, statement)
+        });
+        let keys: Vec<Vec<Vec<u8>>> = order
+            .iter()
+            .map(|&u| a.keys[a.units[u].0..a.units[u].1].to_vec())
+            .collect();
+
+        // The private units in checked order, as the statement crate's pruner numbers them.
+        let mut positions = Vec::new();
+        let mut position_of = HashMap::new();
+        for (position, unit) in private.into_iter().enumerate() {
+            let first = unit.keys.first().context("a private unit without a name")?;
+            let declaration = a
+                .find_key(first)
+                .context("a private unit is not in the export")?;
+            positions.push(rank_of(declaration));
+            for name in unit.names {
+                position_of.insert(name, position);
+            }
+        }
+        let always = stmt::KERNEL_NAMES
+            .iter()
+            .filter_map(|k| a.find_key(&stmt::name_key_of_str(k)))
+            .map(rank_of)
+            .collect();
+
+        Ok(Self {
+            unit_of: a.unit_of.clone(),
+            rank,
+            units,
+            positions,
+            position_of,
+            always,
+            terms,
+            header_bytes,
+            raw_total,
+            target,
+            keys,
+        })
+    }
+
+    /// Fold the measurements and lookups from `profile` into this pre-built graph.
+    pub fn finish(mut self, binary_len: u64, profile: &Profile, by_lookups: bool) -> Result<Built> {
+        let rank_of = |declaration: usize| self.rank[self.unit_of[declaration]];
+        ensure!(
+            profile.lookups.is_empty() || profile.lookups.len() == profile.rows.len(),
+            "the profile's lookups do not line up with its rows"
+        );
+        for (k, row) in profile.rows.iter().enumerate() {
+            let declaration = row.index as usize;
+            ensure!(
+                declaration < self.unit_of.len(),
+                "the profile has a row for a declaration the export does not have"
+            );
+            let own = rank_of(declaration);
+            let unit = &mut self.units[own as usize];
+            unit.check_bytes += row.bytes;
+            unit.check_requests += row.requests;
+            unit.check_live = unit
+                .check_live
+                .max(row.live_peak.saturating_sub(row.live_before));
+            unit.stack = unit.stack.max(row.stack);
+            for &found in profile.lookups.get(k).into_iter().flatten() {
+                ensure!(
+                    (found as usize) < self.unit_of.len(),
+                    "the profile has a lookup of a declaration the export does not have"
+                );
+                unit.lookups.push(rank_of(found as usize));
+            }
+            unit.lookups.sort_unstable();
+            unit.lookups.dedup();
+            unit.lookups.retain(|&u| u != own);
+        }
+
+        let table = Table {
+            units: self.units,
+            private: self.positions,
+            always: self.always,
+            terms: self.terms,
+            header_bytes: self.header_bytes,
+            byte_scale: binary_len as f64 / self.raw_total.max(1) as f64,
+            by_lookups: by_lookups && !profile.lookups.is_empty(),
+            target: self.target,
+        };
+        Ok(Built {
+            table,
+            model: CostModel::default(),
+            position_of: self.position_of,
+            keys: self.keys,
+        })
+    }
+}
+
 /// Build the table of `guest_export` (NDJSON, as the pruner wrote it for the unsplit guest),
 /// whose binary form has `binary_len` bytes, from the rows of its profile run. `private` are
 /// its private units in checked order (`pubenv::private_units`), the numbering the pruner cuts
@@ -267,213 +570,7 @@ pub fn build(
     by_lookups: bool,
 ) -> Result<Built> {
     let a = Analysis::new(&stmt::parse_export(guest_export)?)?;
-    // Units in export order; the analysis lists inductive blocks first.
-    let mut order: Vec<usize> = (0..a.units.len()).collect();
-    order.sort_unstable_by_key(|&u| a.units[u].0);
-    let mut rank = vec![0u32; a.units.len()];
-    for (r, &u) in order.iter().enumerate() {
-        rank[u] = r as u32;
-    }
-    let rank_of = |declaration: usize| rank[a.unit_of[declaration]];
-    let mut units: Vec<Unit> = order
-        .iter()
-        .map(|&u| {
-            let (s, e, _) = a.units[u];
-            // The units the members refer to through the given dependency lists.
-            let deps = |lists: &[&Vec<Vec<Option<usize>>>]| -> Vec<u32> {
-                let mut out: Vec<u32> = lists
-                    .iter()
-                    .flat_map(|list| list[s..e].iter().flatten().flatten())
-                    .map(|&d| rank_of(d))
-                    .filter(|&d| d != rank[u])
-                    .collect();
-                out.sort_unstable();
-                out.dedup();
-                out
-            };
-            Unit {
-                name: a.names[s].clone(),
-                declarations: (e - s) as u32,
-                iface_deps: deps(&[&a.type_deps, &a.meaning_deps]),
-                proof_deps: deps(&[&a.proof_deps]),
-                ..Unit::default()
-            }
-        })
-        .collect();
-
-    // The records of the export: the three tables, and one entry per declaration record, which
-    // are the units in export order.
-    let mut tables: [Records; 3] = Default::default();
-    let mut raw_total = 0u64;
-    let mut header_bytes = 0;
-    let mut next_unit = 0;
-    let mut refs = Vec::new();
-    for (number, line) in guest_export
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty())
-        .enumerate()
-    {
-        let v: Value = serde_json::from_slice(line)
-            .with_context(|| format!("line {} of the guest export", number + 1))?;
-        let size = binary_size(&v);
-        raw_total += u64::from(size);
-        if number == 0 {
-            header_bytes = size; // the meta line
-            continue;
-        }
-        let id = [("in", Tab::Name), ("il", Tab::Level), ("ie", Tab::Expr)]
-            .into_iter()
-            .find_map(|(key, tab)| Some((tab, v.get(key)?.as_u64()?)));
-        if let Some((tab, id)) = id {
-            refs.clear();
-            record_refs(&v, &mut refs)?;
-            let fixed = size.saturating_sub(reference_bytes(&refs));
-            tables[tab as usize].add(id, fixed, &refs)?;
-            continue;
-        }
-        let record = declaration_record(&v, size)?
-            .with_context(|| format!("line {} of the guest export is no record", number + 1))?;
-        let unit = units
-            .get_mut(next_unit)
-            .context("the export has more declaration records than units")?;
-        ensure!(
-            unit.declarations == record.declarations,
-            "the declaration records of the export do not line up with its units"
-        );
-        unit.record_bytes = record.bytes;
-        unit.iface_roots = record.iface;
-        unit.proof_roots = record.proof;
-        next_unit += 1;
-    }
-    ensure!(
-        next_unit == units.len(),
-        "the export has fewer declaration records than units"
-    );
-
-    // Join the three tables into one graph.
-    let offset = [
-        0,
-        tables[0].size.len() as u32,
-        (tables[0].size.len() + tables[1].size.len()) as u32,
-    ];
-    let node = |tagged: u32| -> Result<u32> {
-        let (tab, id) = ((tagged >> 30) as usize, tagged & ((1 << 30) - 1));
-        ensure!(
-            (id as usize) < tables[tab].size.len(),
-            "the export refers to a record it does not have"
-        );
-        Ok(offset[tab] + id)
-    };
-    let mut terms = Terms::default();
-    terms.tables(offset[1], offset[2]);
-    for table in &tables {
-        for id in 0..table.size.len() {
-            refs.clear();
-            for &r in table.refs_of(id) {
-                refs.push(node(r)?);
-            }
-            terms.push(table.size[id], &refs);
-        }
-    }
-    for unit in &mut units {
-        for root in unit.iface_roots.iter_mut().chain(&mut unit.proof_roots) {
-            *root = node(*root)?;
-        }
-    }
-
-    // What the profile measured, per unit, and what the unit's checks looked up.
-    ensure!(
-        profile.lookups.is_empty() || profile.lookups.len() == profile.rows.len(),
-        "the profile's lookups do not line up with its rows"
-    );
-    for (k, row) in profile.rows.iter().enumerate() {
-        let declaration = row.index as usize;
-        ensure!(
-            declaration < a.unit_of.len(),
-            "the profile has a row for a declaration the export does not have"
-        );
-        let own = rank_of(declaration);
-        let unit = &mut units[own as usize];
-        unit.check_bytes += row.bytes;
-        unit.check_requests += row.requests;
-        unit.check_live = unit
-            .check_live
-            .max(row.live_peak.saturating_sub(row.live_before));
-        unit.stack = unit.stack.max(row.stack);
-        for &found in profile.lookups.get(k).into_iter().flatten() {
-            ensure!(
-                (found as usize) < a.unit_of.len(),
-                "the profile has a lookup of a declaration the export does not have"
-            );
-            unit.lookups.push(rank_of(found as usize));
-        }
-        unit.lookups.sort_unstable();
-        unit.lookups.dedup();
-        unit.lookups.retain(|&u| u != own);
-    }
-
-    // The units the target's statement reaches: its type's, then theirs through types and
-    // values, as the statement digest walks them.
-    let target = a.find_key(&stmt::name_key_of_str(target)).map(|t| {
-        let mut reached = vec![false; a.units.len()];
-        let mut todo: Vec<usize> = a.type_deps[t].iter().flatten().copied().collect();
-        while let Some(d) = todo.pop() {
-            let u = a.unit_of[d];
-            if d == t || std::mem::replace(&mut reached[u], true) {
-                continue;
-            }
-            let (s, e, _) = a.units[u];
-            for m in s..e {
-                todo.extend(a.type_deps[m].iter().chain(&a.meaning_deps[m]).flatten());
-            }
-        }
-        let own = rank_of(t);
-        let statement: Vec<u32> = (0..a.units.len())
-            .filter(|&u| reached[u] && rank[u] != own)
-            .map(|u| rank[u])
-            .collect();
-        (own, statement)
-    });
-    let keys: Vec<Vec<Vec<u8>>> = order
-        .iter()
-        .map(|&u| a.keys[a.units[u].0..a.units[u].1].to_vec())
-        .collect();
-
-    // The private units in checked order, as the statement crate's pruner numbers them.
-    let mut positions = Vec::new();
-    let mut position_of = HashMap::new();
-    for (position, unit) in private.into_iter().enumerate() {
-        let first = unit.keys.first().context("a private unit without a name")?;
-        let declaration = a
-            .find_key(first)
-            .context("a private unit is not in the export")?;
-        positions.push(rank_of(declaration));
-        for name in unit.names {
-            position_of.insert(name, position);
-        }
-    }
-    let always = stmt::KERNEL_NAMES
-        .iter()
-        .filter_map(|k| a.find_key(&stmt::name_key_of_str(k)))
-        .map(rank_of)
-        .collect();
-
-    let table = Table {
-        units,
-        private: positions,
-        always,
-        terms,
-        header_bytes,
-        byte_scale: binary_len as f64 / raw_total.max(1) as f64,
-        by_lookups: by_lookups && !profile.lookups.is_empty(),
-        target,
-    };
-    Ok(Built {
-        table,
-        model: CostModel::default(),
-        position_of,
-        keys,
-    })
+    PreBuilt::new(guest_export, &a, private, target)?.finish(binary_len, profile, by_lookups)
 }
 
 #[cfg(test)]

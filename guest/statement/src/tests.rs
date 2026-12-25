@@ -1825,3 +1825,150 @@ mod raw_merkle {
         }
     }
 }
+
+#[cfg(feature = "host")]
+#[test]
+fn parallel_merkle_tree_and_verified_leaves_match_single_threaded() {
+    let mut leaves: Vec<EnvLeaf> = (0..10_000u32)
+        .rev()
+        .map(|i| {
+            let name = format!("Pkg.Mod.decl_{i:05}");
+            let mut digest = [0u8; 32];
+            digest[..4].copy_from_slice(&i.to_le_bytes());
+            EnvLeaf {
+                key: name_key_of_str(&name),
+                name,
+                digest,
+                axioms_ok: i % 7 != 0,
+            }
+        })
+        .collect();
+
+    crate::set_host_threads(1);
+    let seq_tree = PublicEnvTree::new(leaves.clone()).unwrap();
+    crate::set_host_threads(8);
+    let par_tree = PublicEnvTree::new(leaves.clone()).unwrap();
+    // Pre-sorted fast-path must match unsorted construction bit-for-bit.
+    let presorted_tree = PublicEnvTree::new(seq_tree.leaves().to_vec()).unwrap();
+    assert_eq!(seq_tree.root(), par_tree.root());
+    assert_eq!(seq_tree.root(), presorted_tree.root());
+
+    for probe in [
+        "Pkg.Mod.decl_00000",
+        "Pkg.Mod.decl_04096",
+        "Pkg.Mod.decl_09999",
+    ] {
+        let key = name_key_of_str(probe);
+        assert_eq!(seq_tree.membership(&key), par_tree.membership(&key));
+    }
+    for missing in ["Pkg.Mod.decl_00000_x", "Pkg.Mod.zz"] {
+        let key = name_key_of_str(missing);
+        assert_eq!(seq_tree.non_membership(&key), par_tree.non_membership(&key));
+    }
+
+    let sorted_env = crate::pubenv::cache::PublicEnv {
+        root: par_tree.root(),
+        export_format: "3.1.0".into(),
+        axiom_whitelist: vec![],
+        modules: vec!["Pkg.Mod".into()],
+        leaves: par_tree.leaves().to_vec(),
+    };
+    let borrowed = sorted_env.verified_leaves().unwrap();
+    assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(borrowed.len(), 10_000);
+
+    // Unsorted in-memory PublicEnv falls back cleanly to owned sorted leaves.
+    let unsorted_env = crate::pubenv::cache::PublicEnv {
+        leaves: leaves.clone(),
+        ..crate::pubenv::cache::PublicEnv {
+            root: par_tree.root(),
+            export_format: "3.1.0".into(),
+            axiom_whitelist: vec![],
+            modules: vec!["Pkg.Mod".into()],
+            leaves: vec![],
+        }
+    };
+    let owned = unsorted_env.verified_leaves().unwrap();
+    assert_eq!(&*owned, par_tree.leaves());
+
+    // Corrupted root is rejected by verified_leaves without cloning leaves.
+    let mut bad_root_env = sorted_env;
+    bad_root_env.root[0] ^= 1;
+    assert!(bad_root_env.verified_leaves().is_err());
+
+    // Duplicate key is rejected in both sorted and unsorted paths.
+    leaves.push(leaves[0].clone());
+    assert!(PublicEnvTree::new(leaves).is_err());
+    crate::set_host_threads(0);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn parallel_strip_unsafe_and_prune_with_binary_parity() {
+    use std::fmt::Write;
+
+    // Build a > 1.2 MiB export exercising multi-chunk parallel `strip_unsafe`.
+    let mut big = String::with_capacity(1_400_000);
+    writeln!(
+        big,
+        r#"{{"meta":{{"exporter":{{"name":"lean4export","version":"3.1.0"}},"format":{{"version":"3.1.0"}},"lean":{{"githash":"0","version":"4.36.0"}}}}}}"#
+    )
+    .unwrap();
+    writeln!(big, r#"{{"ie":0,"sort":0}}"#).unwrap();
+    for i in 1..=12_000u32 {
+        writeln!(
+            big,
+            r#"{{"in":{i},"str":{{"pre":0,"str":"long_decl_identifier_{i:06}"}}}}"#
+        )
+        .unwrap();
+        if i % 5 == 0 {
+            writeln!(
+                big,
+                r#"{{"def":{{"all":[{i}],"hints":"opaque","levelParams":[],"name":{i},"safety":"unsafe","type":0,"value":0}}}}"#
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                big,
+                r#"{{"def":{{"all":[{i}],"hints":"opaque","levelParams":[],"name":{i},"safety":"safe","type":0,"value":0}}}}"#
+            )
+            .unwrap();
+        }
+    }
+    assert!(big.len() > (1 << 20));
+
+    crate::set_host_threads(1);
+    let (seq_clean, seq_dropped) = crate::canon::strip_unsafe(big.as_bytes()).unwrap();
+    crate::set_host_threads(8);
+    let (par_clean, par_dropped) = crate::canon::strip_unsafe(big.as_bytes()).unwrap();
+    assert_eq!(seq_dropped, 2_400);
+    assert_eq!(par_dropped, seq_dropped);
+    assert_eq!(par_clean, seq_clean);
+
+    // Verify `prune_for_guest_with_binary` matches single-threaded `prune_for_guest` +
+    // `encode_export` byte-for-byte on `Str.ndjson`.
+    let str_export = include_bytes!("../tests/split/Str.ndjson");
+    let str_env = crate::pubenv::build_public_env_with(str_export, None, false).unwrap();
+    let str_public: Vec<EnvLeaf> = str_env
+        .tree
+        .leaves()
+        .iter()
+        .filter(|leaf| !leaf.name.split('.').any(|part| part == "Priv"))
+        .cloned()
+        .collect();
+    let str_tree = PublicEnvTree::new(str_public).unwrap();
+
+    crate::set_host_threads(1);
+    let seq_pruned = crate::pubenv::prune_for_guest_with_binary(str_export, &str_tree).unwrap();
+    crate::set_host_threads(8);
+    let par_pruned = crate::pubenv::prune_for_guest_with_binary(str_export, &str_tree).unwrap();
+    crate::set_host_threads(0);
+
+    assert_eq!(seq_pruned.export, par_pruned.export);
+    assert_eq!(seq_pruned.export_bin, par_pruned.export_bin);
+    assert_eq!(seq_pruned.witness, par_pruned.witness);
+    assert_eq!(
+        par_pruned.export_bin,
+        encode_export(&par_pruned.export).unwrap()
+    );
+}

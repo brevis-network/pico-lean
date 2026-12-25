@@ -123,9 +123,7 @@ pub(crate) fn has_unsafe_marker_reference(export_ndjson: &[u8]) -> bool {
 /// Returns the filtered export and the number of records dropped.
 #[cfg(feature = "host")]
 pub fn strip_unsafe(export_ndjson: &[u8]) -> Result<(Vec<u8>, usize), Error> {
-    let mut out = Vec::with_capacity(export_ndjson.len());
-    let mut dropped = 0;
-    for line in export_ndjson.split_inclusive(|&b| b == b'\n') {
+    fn filter_line(line: &[u8]) -> Result<Option<&[u8]>, Error> {
         let body = line.strip_suffix(b"\n").unwrap_or(line);
         let is_decl = [
             b"\"def\"".as_slice(),
@@ -139,11 +137,48 @@ pub fn strip_unsafe(export_ndjson: &[u8]) -> Result<(Vec<u8>, usize), Error> {
             let v: serde_json::Value =
                 serde_json::from_slice(body).map_err(|e| Error::Parse(format!("record: {e}")))?;
             if record_unsafe(&v) {
-                dropped += 1;
-                continue;
+                return Ok(None);
             }
         }
-        out.extend_from_slice(line);
+        Ok(Some(line))
+    }
+
+    if export_ndjson.len() < (1 << 20) || crate::host_threads() <= 1 {
+        let mut out = Vec::with_capacity(export_ndjson.len());
+        let mut dropped = 0;
+        for line in export_ndjson.split_inclusive(|&b| b == b'\n') {
+            match filter_line(line)? {
+                Some(kept) => out.extend_from_slice(kept),
+                None => dropped += 1,
+            }
+        }
+        return Ok((out, dropped));
+    }
+
+    let lines: Vec<&[u8]> = export_ndjson.split_inclusive(|&b| b == b'\n').collect();
+    let parts = crate::par_chunks(
+        &lines,
+        4096,
+        1,
+        |_, chunk| -> Result<(Vec<u8>, usize), Error> {
+            let cap: usize = chunk.iter().map(|l| l.len()).sum();
+            let mut buf = Vec::with_capacity(cap);
+            let mut dropped = 0;
+            for &line in chunk {
+                match filter_line(line)? {
+                    Some(kept) => buf.extend_from_slice(kept),
+                    None => dropped += 1,
+                }
+            }
+            Ok((buf, dropped))
+        },
+    );
+    let mut out = Vec::with_capacity(export_ndjson.len());
+    let mut dropped = 0;
+    for part in parts {
+        let (buf, d) = part?;
+        out.extend_from_slice(&buf);
+        dropped += d;
     }
     Ok((out, dropped))
 }
