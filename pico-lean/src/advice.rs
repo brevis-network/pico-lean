@@ -86,6 +86,8 @@ kinds! {
     Locked,
     /// The guest refused its input, or Pico did not make the proof.
     GuestOrProver,
+    /// A card ran out of memory while Pico set up or proved on it.
+    CardMemory,
     /// The proof was made, and what came after it failed: the proof is kept.
     ProofKept,
     /// The command line, the environment or the build of this binary rules the run out.
@@ -148,6 +150,7 @@ impl Kind {
                  lemmas; or name its module with --public-module if it may be public"
             }
             Kind::GuestOrProver => "read the log named above for the reason",
+            Kind::CardMemory => "prove with `--concurrency 1`, or on a card with more free memory",
             Kind::Toolchain
             | Kind::UnfoldsPrivateTheorem
             | Kind::OneRunOnly
@@ -195,6 +198,7 @@ impl Kind {
             Kind::LeafProofsKept => "holds the proof of … leaf(s) from an earlier run `` |",
             Kind::Locked => "| `another pico-lean is working on this output directory` |",
             Kind::GuestOrProver => "| `the guest rejected the input or proving failed: …",
+            Kind::CardMemory => "| an error with `a card ran out of memory: …` in it |",
             Kind::ProofKept => "then `The proof itself was made, and is kept in",
             Kind::Other => "**Any other refusal**",
             Kind::Usage => return None,
@@ -296,6 +300,35 @@ impl<T> RefusedAs<T> for Result<T> {
 /// The kind of `e`.
 pub fn kind_of(e: &anyhow::Error) -> Kind {
     e.downcast_ref::<Refusal>().map_or(Kind::Other, |r| r.kind)
+}
+
+/// How an error says that a card ran out of memory: Pico's own words for it.
+const CARD_MEMORY: &str = "a card ran out of memory";
+
+/// `e`, an error of Pico's prover or of a child that ran it, as a [`Kind::CardMemory`] that says so
+/// if a card ran out of memory; any other error comes back as it is.
+pub fn card_memory(e: anyhow::Error) -> anyhow::Error {
+    let said = format!("{e:#}");
+    if said.contains(CARD_MEMORY) {
+        Kind::CardMemory.of(e)
+    } else if allocation_failed(&said) {
+        Kind::CardMemory.of(anyhow::anyhow!("{CARD_MEMORY}: {said}"))
+    } else {
+        e
+    }
+}
+
+/// Whether `said` is an allocation on a card that failed, as CUDA and Pico's card library word it:
+/// the status's name, its text, or its number, 2, which the library gives negated. Memory of the
+/// host that CUDA pins fails with the same status, and its messages name the host.
+fn allocation_failed(said: &str) -> bool {
+    const NUMBER: &str = "gpu_api::Error #-2";
+    let by_number = said
+        .match_indices(NUMBER)
+        .any(|(at, _)| !said[at + NUMBER.len()..].starts_with(|c: char| c.is_ascii_digit()));
+    let of_the_host = ["host", "Host", "pinned"].iter().any(|w| said.contains(w));
+    !of_the_host
+        && (by_number || said.contains("ErrorMemoryAllocation") || said.contains("out of memory"))
 }
 
 /// The lines a refused `prove`, `prove-leaf` or `aggregate` prints after `error: ...`.
@@ -889,6 +922,42 @@ mod tests {
         // A context put on later leaves the kind readable.
         let e = e.context("this proof takes several parts");
         assert_eq!(kind_of(&e), Kind::Sorry);
+    }
+
+    #[test]
+    fn a_card_out_of_memory_is_told_from_other_failures() {
+        let of = |said: &str| card_memory(anyhow::anyhow!("{said}"));
+        // Pico's words for it, and a child's error that has them.
+        for said in [
+            "a card ran out of memory: riscv-0: device allocation failed",
+            "GPU worker on device `1` failed: error: leaf 2 of 4: a card ran out of memory: …",
+        ] {
+            assert_eq!(kind_of(&of(said)), Kind::CardMemory, "{said}");
+            assert_eq!(of(said).to_string(), said);
+        }
+        // The failed allocation in the words of CUDA and of the card library.
+        for said in [
+            "device allocation failed: Cuda(CudaError { code: 2, name: \
+             \"cudaErrorMemoryAllocation\", message: \"out of memory\" })",
+            "called `Result::unwrap()` on an `Err` value: ErrorMemoryAllocation",
+            "Addw: the history entry failed: gpu_api::Error #-2",
+            "cudaMallocAsync(&p, n, s)@trace.cu:9 failed: \"out of memory\"",
+        ] {
+            let e = Kind::GuestOrProver.of(of(said).context("leaf 1 of 2"));
+            assert_eq!(kind_of(&e), Kind::CardMemory, "{said}");
+            let text = format!("leaf 1 of 2: a card ran out of memory: {said}");
+            assert_eq!(format!("{e:#}"), text);
+            assert!(lines(&e)[0].contains("--concurrency 1"));
+        }
+        // The host's memory, and a failure of another kind.
+        for said in [
+            "pinned host allocation failed: ErrorMemoryAllocation",
+            "chunk 6: the constraints do not hold",
+            "Addw: the history entry failed: gpu_api::Error #-201",
+        ] {
+            assert_eq!(kind_of(&of(said)), Kind::Other, "{said}");
+            assert_eq!(of(said).to_string(), said);
+        }
     }
 
     #[test]

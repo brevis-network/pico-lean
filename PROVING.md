@@ -304,6 +304,7 @@ section; and `prompt: …`, where it has written a prompt for a coding agent (be
 | `` `…/private/split` holds the proof of … leaf(s) from an earlier run `` | `prove` was repeated on a directory with leaf proofs | `pico-lean prove-leaf`, then `aggregate` (section 5) |
 | `another pico-lean is working on this output directory` | one `prove` or `aggregate` at a time works on a directory | wait for it, or give another `--out` |
 | `the guest rejected the input or proving failed: … (guest output in out/private/prove.log, private)` | the guest's own run, or Pico's prover, stopped on something the native check does not see; the log has the reason | read the log |
+| an error with `a card ran out of memory: …` in it | the card had less free memory than the proof takes: another process holds part of it, or too many chunk proofs are in flight | prove with `--concurrency 1`, or on a card with more free memory ([Memory](docs/gpu-and-memory.md#memory)); a proof in several parts goes on from the leaf proofs it has (section 5) |
 | an error, then `The proof itself was made, and is kept in out/private/release (private)` | the proof was made, and what came after it failed: the gnark step of a wrap, or the writing of `out/public` | remove the cause the first line names, then run the same command again: it releases the kept proof in seconds, without proving again (after a `prove` in several parts: `pico-lean aggregate out`) |
 
 **Any other refusal** ends with the `guide:` line alone. Most are about the command, the

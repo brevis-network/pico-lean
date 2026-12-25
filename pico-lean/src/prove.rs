@@ -629,7 +629,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         Option<split::SpeculativeProfile>,
         Option<Result<split::Prepared<'_>>>,
     ) = (None, None);
-    let mut prebuilt_prover: Option<std::result::Result<Prover, pico_prover::ProveError>> = None;
+    let mut prebuilt_prover: Option<Result<Prover>> = None;
     if a.skip_precheck {
         if a.split == Some(SplitMode::Always) {
             return Err(Kind::Usage.of(anyhow::anyhow!(
@@ -798,7 +798,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                     if let Some(n) = how.workers {
                         b = b.emulation_workers(n);
                     }
-                    b.build()
+                    caught(|| b.build())
                 });
                 let pre = precheck::run(
                     precheck::Input {
@@ -1104,7 +1104,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                     let _quiet = safety::Redirect::to_file(&log)?;
                     builder.execute_chunked(stdin)
                 };
-                let execution = execution.map_err(|e| guest_failed(e, &log))?;
+                let execution = execution.map_err(|e| guest_failed(e.into(), &log))?;
                 (
                     execution.cycles.to_string(),
                     execution.chunks.to_string(),
@@ -1184,7 +1184,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     }
     let mut prover = match prebuilt_prover {
         Some(res) => res.map_err(build_error)?,
-        None => builder.build().map_err(build_error)?,
+        None => caught(|| builder.build()).map_err(build_error)?,
     };
     if counted.is_some() {
         // The cards that prove are known now. The count is this run's only if it was taken on
@@ -1230,7 +1230,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     let (fresh, committed) = if let Some(wrap) = wrap {
         let bundle = {
             let _quiet = safety::Redirect::to_file(&log)?;
-            prover.prove_evm(stdin)
+            caught(|| prover.prove_evm(stdin))
         }
         .map_err(|e| guest_failed(e, &log))?;
         drop(prover);
@@ -1240,7 +1240,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     } else {
         let proof = {
             let _quiet = safety::Redirect::to_file(&log)?;
-            prover.prove_to(stdin, Phase::Compress)
+            caught(|| prover.prove_to(stdin, Phase::Compress))
         }
         .map_err(|e| guest_failed(e, &log))?;
         chunks(&proof);
@@ -2236,21 +2236,56 @@ fn private_error(what: &str, e: impl std::fmt::Display, log: &Path) -> anyhow::E
     }
 }
 
-/// Names an unloadable guest ELF as such; other errors pass through.
-fn build_error(e: pico_prover::ProveError) -> anyhow::Error {
-    match e {
-        pico_prover::ProveError::InvalidElf(why) => {
-            anyhow::anyhow!("the guest ELF could not be loaded: {why}")
-        }
-        e => e.into(),
+/// Runs `work`, a call into Pico's prover, and returns a panic in it as an error that names its
+/// cause. Not every failure of the prover comes back as an error: a card that runs out of memory
+/// can be a panic. While the process proves, its output goes to the private log, a panic's message
+/// with it, so that a panic let through would end the command without a word on the terminal.
+pub(crate) fn caught<T, E: Into<anyhow::Error>>(
+    work: impl FnOnce() -> std::result::Result<T, E>,
+) -> Result<T> {
+    // What `work` was using is dropped with the error, and not used again.
+    let e = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(Ok(done)) => return Ok(done),
+        Ok(Err(e)) => e.into(),
+        Err(panic) => anyhow::anyhow!("Pico's prover panicked: {}", panic_message(&*panic)),
+    };
+    Err(advice::card_memory(e))
+}
+
+/// The message of a panic for the terminal: its first line, cut to 300 characters. The values
+/// that a failed assertion compared stand on the lines after it, and can come from the private
+/// run: they are in the log alone.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    let said = match (panic.downcast_ref::<String>(), panic.downcast_ref::<&str>()) {
+        (Some(said), _) => said.as_str(),
+        (_, Some(said)) => said,
+        _ => "",
+    };
+    match said.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(line) => line.chars().take(300).collect(),
+        None => "without a message".into(),
     }
 }
 
-fn guest_failed(e: pico_prover::ProveError, log: &Path) -> anyhow::Error {
-    if matches!(e, pico_prover::ProveError::InvalidElf(_)) {
+/// Names an unloadable guest ELF as such; other errors pass through.
+fn build_error(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref() {
+        Some(pico_prover::ProveError::InvalidElf(why)) => {
+            anyhow::anyhow!("the guest ELF could not be loaded: {why}")
+        }
+        _ => e,
+    }
+}
+
+fn guest_failed(e: anyhow::Error, log: &Path) -> anyhow::Error {
+    if let Some(pico_prover::ProveError::InvalidElf(_)) = e.downcast_ref() {
         return build_error(e);
     }
-    Kind::GuestOrProver.naming(
+    let kind = match advice::kind_of(&e) {
+        Kind::Other => Kind::GuestOrProver,
+        known => known,
+    };
+    kind.naming(
         anyhow::anyhow!(
             "the guest rejected the input or proving failed: {e} (guest output in {}, private)",
             log.display()
@@ -2338,6 +2373,50 @@ mod tests {
             !plan.contains("cuda") && !plan.contains("GPU") && !plan.contains("--gpu"),
             "{plan}"
         );
+    }
+
+    /// A panic in the prover is an error with its cause, and of a kind with advice.
+    #[test]
+    fn a_panic_of_the_prover_is_an_error_that_names_its_cause() {
+        use super::*;
+        let log = Path::new("out/private/prove.log");
+        let failed = |work: fn() -> Result<()>| guest_failed(caught(work).unwrap_err(), log);
+        let status = "Cuda(CudaError { name: \"cudaErrorMemoryAllocation\" })";
+        let e = failed(|| {
+            let allocated: std::result::Result<(), _> =
+                Err("Cuda(CudaError { name: \"cudaErrorMemoryAllocation\" })".to_string());
+            allocated.map_err(|e| panic!("device allocation failed: {e}\nnot this line"))
+        });
+        assert_eq!(advice::kind_of(&e), Kind::CardMemory);
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "the guest rejected the input or proving failed: a card ran out of memory: Pico's \
+                 prover panicked: device allocation failed: {status} (guest output in \
+                 out/private/prove.log, private)"
+            )
+        );
+        // An assertion: what it compared stays in the log.
+        let e = failed(|| {
+            assert_eq!(17, 4 + 4, "chunk 6");
+            Ok(())
+        });
+        assert_eq!(advice::kind_of(&e), Kind::GuestOrProver);
+        let said = e.to_string();
+        assert!(said.contains("Pico's prover panicked: assertion"), "{said}");
+        assert!(said.contains("chunk 6 (guest output in"), "{said}");
+        assert!(!said.contains("17"), "{said}");
+        // A long message is cut; one that is no text is still an error; an error stays one.
+        let e = caught(|| -> Result<()> { panic!("{}", "x".repeat(4000)) }).unwrap_err();
+        assert_eq!(e.to_string().matches('x').count(), 300);
+        let e = caught(|| -> Result<()> { std::panic::panic_any(5u8) }).unwrap_err();
+        assert!(e.to_string().ends_with("without a message"), "{e}");
+        assert_eq!(caught(|| anyhow::Ok(7)).unwrap(), 7);
+        let e = caught(|| -> Result<()> { bail!("refused") }).unwrap_err();
+        assert_eq!(e.to_string(), "refused");
+        let elf = || Err::<(), _>(pico_prover::ProveError::InvalidElf("no header".into()));
+        let e = build_error(caught(elf).unwrap_err()).to_string();
+        assert_eq!(e, "the guest ELF could not be loaded: no header");
     }
 
     #[test]
