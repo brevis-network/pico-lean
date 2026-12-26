@@ -651,17 +651,52 @@ pub struct Toolchain {
 /// The variable by which Lake is told not to fetch the prebuilt build of a package by itself.
 const NO_CACHE: &str = "LAKE_NO_CACHE";
 
-/// What is said on the terminal when a build fails in a run in which this tool kept Lake
-/// from fetching prebuilt builds: the failure can be a package that cannot be compiled
-/// here. It names no file and quotes nothing of the build.
-const NO_PREBUILT_BUILDS: &str = "note: pico-lean does not let Lake fetch prebuilt builds of \
-    packages by itself: a package that is not built yet is compiled from its sources. If the \
-    build failed because a package cannot be compiled on this machine, get its build first, \
+/// Whether `value`, the `LAKE_NO_CACHE` of the user's environment, says what Lake is to do:
+/// it is one of the words Lake reads as yes or as no. A variable that is there without a
+/// value, or with another word, is to Lake a variable that is not set.
+fn says_what_lake_is_to_do(value: Option<&std::ffi::OsStr>) -> bool {
+    const WORDS: [&str; 12] = [
+        "y", "yes", "t", "true", "on", "1", "n", "no", "f", "false", "off", "0",
+    ];
+    value
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|word| WORDS.contains(&word.to_lowercase().as_str()))
+}
+
+/// Whether the user has said, with `LAKE_NO_CACHE`, what Lake is to do.
+fn the_user_chose_for_lake() -> bool {
+    says_what_lake_is_to_do(std::env::var_os(NO_CACHE).as_deref())
+}
+
+/// What is added to the error of a failed build in a run in which this tool kept Lake from
+/// fetching prebuilt builds, unless the build failed in the file it was for alone: the
+/// failure can then be a package that cannot be compiled here. It says for which case it
+/// is, names no file and quotes nothing of the build.
+const NO_PREBUILT_BUILDS: &str = "note: for the case that what failed to compile is a package \
+    the project depends on, and not a file of the project: pico-lean does not let Lake fetch \
+    prebuilt builds of packages by itself, so a package that is not built yet is compiled \
+    from its sources. A package that cannot be compiled on this machine is to be got first, \
     outside pico-lean: `lake exe cache get` where the project uses Mathlib's cache, or `lake \
-    clean <package>` and then the `lake build` command named below, which run by itself \
-    fetches a prebuilt build for a package that has no build directory. Then run this \
-    again: what is built already is used as it is. `LAKE_NO_CACHE=false` in the environment \
-    turns this off";
+    clean <package>` and then the `lake build` command above, which run by itself fetches a \
+    prebuilt build for a package that has no build directory, if one is offered (the \
+    package's release, or a build from Lean's package index). Then run this again: what is \
+    built already is used as it is. `LAKE_NO_CACHE=false` in the environment turns this off";
+
+/// Whether Lake's output `text` of a failed build names, as what failed, the module `module`
+/// and nothing else: the build failed in the file it was for.
+fn failed_in_the_file_alone(text: &str, module: &str) -> bool {
+    let failed: Vec<&str> = text
+        .lines()
+        .skip_while(|line| line.trim() != "Some required targets logged failures:")
+        .skip(1)
+        .map_while(|line| line.strip_prefix("- "))
+        .map(str::trim)
+        .collect();
+    !failed.is_empty()
+        && failed
+            .iter()
+            .all(|target| unquoted(target) == unquoted(module))
+}
 
 /// What a run with `--from-source` gives Lake, in a directory of the run alone.
 struct FromSource {
@@ -822,7 +857,7 @@ impl Toolchain {
     /// Whether it is this tool, and not the user or `--from-source`, that keeps Lake from
     /// fetching the prebuilt build of a package ([`Toolchain::lake`]).
     fn keeps_lake_from_fetching(&self) -> bool {
-        self.from_source.is_none() && std::env::var_os(NO_CACHE).is_none()
+        self.from_source.is_none() && !the_user_chose_for_lake()
     }
 
     fn path_env(&self) -> Result<OsString> {
@@ -859,7 +894,8 @@ impl Toolchain {
     /// that asks for its release or that Lean's package index serves a build of, and such
     /// files stand for the package's sources as a compiled file in a repository would. A
     /// package that is not built yet is compiled from its sources, and what is built
-    /// already is used as it is. A user who sets the variable has it their way.
+    /// already is used as it is. A user who sets the variable to a word Lake reads has it
+    /// their way ([`says_what_lake_is_to_do`]).
     ///
     /// After [`Toolchain::compile_from_source`], Lake is also kept from the ways it has of
     /// getting a compiled file without compiling it: it does not fetch the prebuilt archive
@@ -879,7 +915,7 @@ impl Toolchain {
         }
         // Lake fetches no prebuilt build of a package by itself, unless the user says what
         // it is to do: a package that is not built yet is compiled from its sources.
-        if std::env::var_os(NO_CACHE).is_none() {
+        if !the_user_chose_for_lake() {
             lake.env(NO_CACHE, "true");
         }
         if let Some(from_source) = &self.from_source {
@@ -1011,16 +1047,19 @@ impl Toolchain {
                     log.display()
                 )));
             }
-            // Whatever the build is of, the user is told that no prebuilt build was fetched.
-            if self.keeps_lake_from_fetching() {
-                eprintln!("{NO_PREBUILT_BUILDS}");
-            }
             let kind = if show_tail {
                 Kind::PublicBuild
             } else {
                 Kind::ProofBuild
             };
-            return Err(kind.of(lake_failed(&command, log, &text, show_tail)));
+            let mut failed = lake_failed(&command, log, &text, show_tail);
+            // Where something else failed than the file itself, it can be a package that
+            // Lake, left to itself, would have fetched built: the user is told, after the
+            // error, that none was fetched.
+            if self.keeps_lake_from_fetching() && !failed_in_the_file_alone(&text, &file.module) {
+                failed = anyhow!("{failed}\n{NO_PREBUILT_BUILDS}");
+            }
+            return Err(kind.of(failed));
         }
         // After the build: Lake has fetched the dependencies by then, at the manifest's
         // revisions, and can itself have put files into a library directory, where it unpacks
@@ -3361,11 +3400,11 @@ mod tests {
         let env = env_of(&tc.lake(dir.path()).unwrap());
         assert_eq!(env["LAKE_RESTORE_ARTIFACTS"].as_deref(), Some("true"));
         assert!(only_from_source.iter().all(|name| !env.contains_key(*name)));
-        if std::env::var_os(NO_CACHE).is_none() {
+        if the_user_chose_for_lake() {
+            assert!(!env.contains_key(NO_CACHE) && !tc.keeps_lake_from_fetching());
+        } else {
             assert_eq!(env[NO_CACHE].as_deref(), Some("true"));
             assert!(tc.keeps_lake_from_fetching());
-        } else {
-            assert!(!env.contains_key(NO_CACHE) && !tc.keeps_lake_from_fetching());
         }
         assert!(!NO_PREBUILT_BUILDS.contains('\n') && NO_PREBUILT_BUILDS.starts_with("note: "));
         // What is no name of a package is refused before Lake is run, as the user's to
@@ -4096,6 +4135,58 @@ mod tests {
             check_dependencies(&project, &libraries, &loaded(&["library", "x:y"])).unwrap_err(),
             "the name of the package `x:y`",
         );
+    }
+
+    #[test]
+    fn a_variable_without_a_word_lake_reads_is_not_the_users_choice() {
+        use std::ffi::OsStr;
+        for word in [
+            "true", "TRUE", "1", "on", "y", "yes", "t", "false", "0", "off", "No", "n", "f",
+        ] {
+            assert!(says_what_lake_is_to_do(Some(OsStr::new(word))), "{word}");
+        }
+        for word in ["", " ", "2", "maybe", "true "] {
+            assert!(!says_what_lake_is_to_do(Some(OsStr::new(word))), "`{word}`");
+        }
+        assert!(!says_what_lake_is_to_do(None));
+    }
+
+    #[test]
+    fn the_line_on_prebuilt_builds_is_not_for_a_failure_in_the_file_itself() {
+        let failed = |targets: &str| {
+            format!(
+                "✖ [3/6] Building Lib.Defs (184ms)\nerror: Lib/Defs.lean:1:0: no\n\
+                 Some required targets logged failures:\n{targets}error: build failed\n"
+            )
+        };
+        assert!(failed_in_the_file_alone(
+            &failed("- Challenge\n"),
+            "Challenge"
+        ));
+        assert!(failed_in_the_file_alone(
+            &failed("- My.«odd-name»\n"),
+            "My.odd-name"
+        ));
+        // Another module failed, or one more: it can be a package's.
+        assert!(!failed_in_the_file_alone(
+            &failed("- Lib.Defs\n"),
+            "Challenge"
+        ));
+        assert!(!failed_in_the_file_alone(
+            &failed("- Challenge\n- Lib.Defs\n"),
+            "Challenge"
+        ));
+        assert!(!failed_in_the_file_alone(
+            &failed("- library/extraDep\n"),
+            "Challenge"
+        ));
+        // Lake did not say what failed.
+        assert!(!failed_in_the_file_alone(&failed(""), "Challenge"));
+        assert!(!failed_in_the_file_alone(
+            "error: no such file\n",
+            "Challenge"
+        ));
+        assert!(NO_PREBUILT_BUILDS.starts_with("note: for the case that"));
     }
 
     #[test]
