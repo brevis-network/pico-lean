@@ -453,6 +453,64 @@ if want manifest-entry-not-loaded; then
   row manifest-entry-not-loaded honest,honest "$got"
 fi
 
+# A package that is required by one that Lake loads after it. The project requires `first`
+# and then `second`; `second` requires `third`, which requires `first`; `first` requires
+# `library`, whose module the Challenge imports. Lake loads all four, and what it answers for
+# the packages the project depends on, directly or not, leaves `library` out. Each package of
+# the manifest is asked for by its name: the workspace is the honest one. With `library`
+# building outside its checkout and a source of it edited, it is held to its repository.
+# requiring <name> <require>...: a package without modules that requires the packages given,
+# as a repository.
+requiring() {
+  local name=$1 spec at; shift
+  rm -rf "$W/src/$name"; mkdir -p "$W/src/$name"
+  {
+    printf 'name = "%s"\n' "$name"
+    for spec in "$@"; do
+      at=${spec#*=git:}
+      printf '\n[[require]]\nname = "%s"\ngit = "%s"\nrev = "%s"\n' "${spec%%=*}" "${at%@*}" "${at##*@}"
+    done
+  } > "$W/src/$name/lakefile.toml"
+  repository "$name" "$W/src/$name"
+}
+if want required-by-a-later-package; then
+  for outside in "" yes; do
+    d=$W/required-later${outside:+-outside}
+    rm -rf "$W/src/later"; package library "$W/src/later"
+    [[ -n $outside ]] &&
+      printf 'name = "library"\nbuildDir = "../../outside"\n\n[[lean_lib]]\nname = "Lib"\nroots = ["Lib.Defs"]\n' \
+        > "$W/src/later/lakefile.toml"
+    repository library "$W/src/later"
+    requiring first "library=$(at_head library)"
+    requiring third "first=$(at_head first)"
+    requiring second "third=$(at_head third)"
+    project "$d" "$ROOTS" "first=$(at_head first)" "second=$(at_head second)"
+    if [[ -z $outside ]]; then
+      got=$(observed required-by-a-later-package "$d")
+      # The case is the one meant: Lake loads `library` and does not name it.
+      (cd "$d" && lake query --json @:transDeps 2>/dev/null | grep -q library) && got=$got,named-by-lake
+      row required-by-a-later-package honest "$got"
+    else
+      got=$(observed required-by-a-later-package-outside-before "$d")
+      cp "$OTHER/Lib/Defs.lean" "$d/.lake/packages/library/Lib/Defs.lean"
+      row required-by-a-later-package-outside honest,refuse:local-changes \
+        "$got,$(observed required-by-a-later-package-outside "$d")"
+    fi
+  done
+fi
+
+# Two packages that require each other, as `path` dependencies beside the project: Lake loads
+# both, and the workspace is the honest one.
+if want packages-that-require-each-other; then
+  d=$W/each-other/project
+  rm -rf "$W/each-other"; mkdir -p "$W/each-other/alpha" "$W/each-other/beta"
+  package library "$W/each-other/library"
+  printf 'name = "alpha"\n\n[[require]]\nname = "beta"\npath = "../beta"\n' > "$W/each-other/alpha/lakefile.toml"
+  printf 'name = "beta"\n\n[[require]]\nname = "alpha"\npath = "../alpha"\n' > "$W/each-other/beta/lakefile.toml"
+  project "$d" "$ROOTS" library=path:../library alpha=path:../alpha
+  row packages-that-require-each-other honest "$(observed packages-that-require-each-other "$d")"
+fi
+
 # A git dependency whose lakefile puts its build directory outside its checkout, in the
 # project's `.lake`: Lake loads the package all the same, and it is held to its repository as
 # any other. With a source edited in the checkout it is refused.

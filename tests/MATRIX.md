@@ -541,7 +541,10 @@ case also fails if it is served an environment that was exported from other file
 | git-dependency-untracked-file | a file in the checkout that the repository neither tracks nor ignores | refused the same way |
 | hyphenated-name | a git dependency named `my-lib`: the manifest has `«my-lib»`, the checkout is `.lake/packages/my-lib` | `honest` |
 | manifest-entry-not-loaded | the manifest has an entry for `shadowing`, which no lakefile requires any more; its checkout is there with a file edited, and then is not there | `honest` both times |
-| build-directory-outside | a git dependency whose lakefile has `buildDir = "../../outside"`, so that it builds in the project's `.lake` and not in its checkout; then a source of the checkout is edited | `honest`; then refused: "the dependency `library` has local changes": Lake says which packages it loads, whatever their build directories |
+| required-by-a-later-package | the project requires `first`, then `second`; `second` requires `third`, which requires `first`; `first` requires `library`. Lake loads all four, and its list of what the project depends on (`@:transDeps`) leaves `library` out | `honest`: each package of the manifest is asked for by its name |
+| required-by-a-later-package-outside | the same with `buildDir = "../../outside"` in `library`; then a source of its checkout is edited | `honest`; then refused: "the dependency `library` has local changes" |
+| packages-that-require-each-other | two `path` dependencies beside the project, each requiring the other | `honest` |
+| build-directory-outside | a git dependency whose lakefile has `buildDir = "../../outside"`, so that it builds in the project's `.lake` and not in its checkout; then a source of the checkout is edited | `honest`; then refused: "the dependency `library` has local changes": Lake has a package of its name, wherever it builds |
 | colon-in-the-project-path | the project is under a directory `co:lon`; before and after a source of its git dependency is edited | refused both times: "the project's directory `…` has a `:` in it" |
 | colon-in-a-package-name | a git dependency required as `co:lib`, whose checkout is `.lake/packages/co:lib`; before and after an edit | refused both times: "the name of the package `co:lib` has a `:` in it" |
 | lake-directory-a-link | the project's `.lake` is moved to another directory and a link is in its place | `honest` before and after |
@@ -600,7 +603,8 @@ packages of the workspace (`manifest_packages`, `a_repository_with_compiled_file
 `a_file_taken_out_of_the_index_under_lakes_directory_is_a_change`,
 `git_is_asked_whatever_the_environment_says`, `the_changes_git_lists`,
 `a_git_dependency_is_held_to_a_repository_of_its_own`,
-`a_package_that_lake_does_not_load_is_not_asked_about`, `lake_names_the_packages_it_loads`,
+`a_package_that_lake_does_not_load_is_not_asked_about`,
+`lake_answers_with_what_each_package_requires`,
 `a_package_lake_loads_is_held_to_its_repository_wherever_it_builds`,
 `a_colon_in_what_lake_joins_into_its_list_is_refused`,
 `a_library_is_of_a_package_by_the_path_lake_prints`,
