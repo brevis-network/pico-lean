@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    advice::{Kind, RefusedAs},
+    advice::Kind,
     checker::Checker,
     lean::{self, Toolchain},
     stmt::{self, PublicStatement},
@@ -93,17 +93,20 @@ fn cache_key(binary: &str, toolchain_version: &str, files: &str, modules: &[Stri
     hex::encode(&h.finalize()[..16])
 }
 
-/// Digest of the compiled files that `named` lists, which are all an export reads besides
-/// the toolchain's own library: of each file the module it is a part of, the suffix it is
-/// read by, and the SHA-256 of its content. Where a file is on disk does not enter. Two
-/// exports with the same digest read the same bytes under the same names, so a file that has
-/// changed is never given an environment that was exported from what it was before.
+/// Digest of the compiled files the export of the public environment reads besides the
+/// toolchain's own library: those `named` lists, without the Challenge's own module where
+/// no `--public-module` is it or imports it ([`lean::Named::files_besides_the_file`]). Of
+/// each file the module it is a part of, the suffix it is read by, and the SHA-256 of its
+/// content. Where a file is on disk does not enter. Two exports with the same digest read
+/// the same bytes under the same names, so a file that has changed is never given an
+/// environment that was exported from what it was before; and an edit of the Challenge,
+/// which the environment is not exported from, leaves the digest as it is.
 ///
 /// The content is hashed, and no hash that Lake keeps of it is trusted: Lake's own are 64
 /// bits wide and not cryptographic.
 fn files_digest(named: &lean::Named) -> Result<String> {
     use rayon::prelude::*;
-    let files: Vec<_> = named.files().collect();
+    let files: Vec<_> = named.files_besides_the_file().collect();
     let contents: Vec<Result<[u8; 32]>> = files
         .par_iter()
         .map(|(_, _, file)| file_digest(file))
@@ -147,9 +150,10 @@ pub struct EnvArgs {
     /// must pass the same ones).
     #[arg(long = "public-module", value_name = "MODULE")]
     pub public_modules: Vec<String>,
-    /// Compile this package of the Lake workspace from its sources in this run, and use no
-    /// compiled file there is for it (repeatable): for a package whose compiled files you do
-    /// not take on trust. Its build directory is removed first.
+    /// Compile this package of the Lake workspace from its sources in this run (repeatable):
+    /// for a package whose compiled files you do not take on trust. Its build directory is
+    /// removed first, Lake fetches no prebuilt files by itself in the run, and a build in
+    /// which it would unpack a prebuilt archive is refused.
     #[arg(long = "from-source", value_name = "PACKAGE")]
     pub from_source: Vec<String>,
 }
@@ -182,7 +186,11 @@ pub(crate) fn build_public(
             extra.push(m.clone());
         }
     }
-    let named = tc.build(project, &challenge, &extra, log, true)?;
+    let mut named = tc.build(project, &challenge, &extra, log, true)?;
+    // The Challenge's own module as a `--public-module`: the environment is exported from it.
+    if args.public_modules.contains(&challenge.module) {
+        named.the_file_is_read();
+    }
     Ok(BuiltPublic {
         module: challenge.module,
         named,
@@ -344,8 +352,7 @@ pub fn expectation(
 ) -> Result<Expectation> {
     let project = lean::find_project(challenge, project)?;
     let mut tc = Toolchain::locate(&project)?;
-    tc.compile_from_source(&project, &env_args.from_source)
-        .refused_as(Kind::Usage)?;
+    tc.compile_from_source(&project, &env_args.from_source)?;
     let scratch = scratch_dir()?;
     let log = challenge_log()?;
     let built = build_public(&project, &tc, challenge, env_args, &log)?;

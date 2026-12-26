@@ -531,8 +531,7 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
     out.require_empty_public()?;
 
     // `--from-source`: what is compiled of the packages named goes, before anything is built.
-    tc.compile_from_source(&project, &a.env_args.from_source)
-        .refused_as(Kind::Usage)?;
+    tc.compile_from_source(&project, &a.env_args.from_source)?;
 
     // The private export: the proof module's target and everything it uses.
     // Run `lake build` steps sequentially first so `.lake/build` has no writer contention, then
@@ -569,7 +568,9 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
     // Challenge, as links in two directories of this run, and no directory of the workspace.
     let proof = proof
         .map(|(module, named)| {
-            let modules = lean::ModuleDir::at(out.private(MODULES_OF_THE_PROOF), &named)?;
+            // What cannot be shown names a module of the proof: it goes to the log.
+            let modules = lean::ModuleDir::at(out.private(MODULES_OF_THE_PROOF), &named)
+                .map_err(|e| lean::in_the_log(e, "the proof file", &out.private("lake.log")))?;
             Ok::<_, anyhow::Error>((module, modules))
         })
         .transpose()?;

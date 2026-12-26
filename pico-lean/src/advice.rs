@@ -61,10 +61,14 @@ kinds! {
     /// A library directory of the workspace has an entry under a root name of the toolchain's
     /// own library.
     ToolchainName,
-    /// A git dependency's repository carries compiled files.
+    /// The repository of a git dependency, or the project's own, carries compiled files.
     CompiledInRepository,
     /// A git dependency's checkout is not what its repository has at the pinned revision.
     DependencyChanged,
+    /// Lake uses a package that `lake-manifest.json` does not account for.
+    UnpinnedPackage,
+    /// In a run with `--from-source`, a package asks Lake for a prebuilt archive of its build.
+    PrebuiltArchive,
     /// The Challenge declares no theorem of the name given as `--theorem`.
     TheoremNotInChallenge,
     /// The project pins another toolchain than the one accepted.
@@ -138,17 +142,34 @@ impl Kind {
                  Lake builds it, or remove the import"
             }
             Kind::ToolchainName => {
-                "remove what is named above; if a package of the workspace builds it, give \
-                 that package's modules another root name"
+                "remove what is named above, and with it what Lake compiled while it was \
+                 there, which Lake would not compile again by itself: `lake clean` removes \
+                 the build directory of every package of the workspace (fetch a downloaded \
+                 cache again after it); if a package of the workspace builds what is named, \
+                 give that package's modules another root name"
             }
             Kind::CompiledInRepository => {
-                "require a revision of that dependency whose repository tracks no file under \
-                 `.lake` and no `.olean` file, and run `lake update`"
+                "for a dependency, require a revision of it whose repository tracks no file \
+                 under `.lake`, no `.olean` file and no `.ltar` file, and run `lake update`; \
+                 for the project itself, take the files named above out of its repository \
+                 and delete them"
             }
             Kind::DependencyChanged => {
                 "restore the checkout of that dependency (`git status` in the directory named \
                  above shows what differs), or commit the change, push it and pin the new \
                  revision with `lake update`"
+            }
+            Kind::UnpinnedPackage => {
+                "have Lake load every package as `lake-manifest.json` pins it: delete \
+                 `.lake/package-overrides.json` if it is named above, and require a package \
+                 that is to come from a directory with `path` in the lakefile, so that the \
+                 manifest says so"
+            }
+            Kind::PrebuiltArchive => {
+                "that package cannot be compiled from its sources in a run with \
+                 `--from-source` while its lakefile asks for its prebuilt archive: use a \
+                 revision of it that does not, or leave `--from-source` away and take the \
+                 compiled files Lake fetches for the workspace on trust"
             }
             Kind::TheoremNotInChallenge => {
                 "give --theorem the full name, namespaces included, of a theorem the Challenge \
@@ -241,6 +262,10 @@ impl Kind {
                 "| ``the dependency `…` carries compiled files in its repository``"
             }
             Kind::DependencyChanged => "| ``the dependency `…` has local changes: …``",
+            Kind::UnpinnedPackage => "is of no package that `lake-manifest.json` pins`` |",
+            Kind::PrebuiltArchive => {
+                "| ``--from-source: Lake was about to unpack a prebuilt archive …`` |"
+            }
             Kind::TheoremNotInChallenge => "| `challenge: policy: declaration … not found` |",
             Kind::Toolchain => "| ``lean-toolchain pins `…`, but pico-lean supports only",
             Kind::OtherStatement => {
