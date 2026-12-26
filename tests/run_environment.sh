@@ -19,8 +19,8 @@
 # else; some rows add a word or a count for what else they look at. The rows that expect
 # `planted` or `other` say why below: two show the state a case starts from;
 # `forged-in-place`, `prebuilt-archive` and `release-archive` show what Lake itself takes,
-# which is what `--from-source` is for; and `toolchain-module-removed` shows what the advice
-# of a refusal is for. Exit
+# which is what `--from-source` is for; and `toolchain-module-removed` and
+# `toolchain-module-cached-cleaned` show what the advice of a refusal is for. Exit
 # status 1 if any row differs from its expectation or no row ran.
 #
 # Needs `lake`, `git`, `curl` and `tar` on PATH beside the pico-lean binary.
@@ -118,7 +118,8 @@ observed_root() {
 
 # project <dir> <roots> <require>...: the fixture `project` in <dir>, with a lakefile that has
 # its modules <roots> and requires the packages given, in this order. A require is
-# `<name>=path:<directory>` or `<name>=git:<url>@<commit>`.
+# `<name>=path:<directory>`, `<name>=copy:<directory>` (a path dependency that Lake copies
+# into its directory of packages) or `<name>=git:<url>@<commit>`.
 project() {
   local dir=$1 roots=$2 spec name how at; shift 2
   mkdir -p "$dir"
@@ -129,6 +130,7 @@ project() {
       name=${spec%%=*}; how=${spec#*=}
       case $how in
         path:*) printf '\n[[require]]\nname = "%s"\npath = "%s"\n' "$name" "${how#path:}" ;;
+        copy:*) printf '\n[[require]]\nname = "%s"\npath = "%s"\ncopy = true\n' "$name" "${how#copy:}" ;;
         git:*)
           at=${how#git:}
           printf '\n[[require]]\nname = "%s"\ngit = "%s"\nrev = "%s"\n' "$name" "${at%@*}" "${at##*@}" ;;
@@ -363,6 +365,24 @@ if want toolchain-module; then
     row toolchain-module-removed other "$(got toolchain-module-removed)"
     (cd "$d/project" && lake clean) >> "$W/setup.log" 2>&1
     row toolchain-module-cleaned honest "$(got toolchain-module-cleaned)"
+
+    # The same with Lake's artifact cache on. What Lake compiled while the entry was there
+    # is in the cache as well, under a record that does not cover the toolchain's modules:
+    # after `lake clean` alone Lake takes it from there again. `lake cache clean` removes it.
+    c=$d-cache
+    project "$c/project" "$roots" library=path:../library shadowing=path:../shadowing
+    package library "$c/library"; package shadowing "$c/shadowing"
+    planted=$c/shadowing/$LIB
+    mkdir -p "$planted" && cp -R "$tc_lib/Init" "$planted/Init" && cp "$tc_lib"/Init.olean* "$planted/" &&
+      cp -f "$altered"/lib/Init/Data/Range/Basic.* "$planted/Init/Data/Range/"
+    cached() { LAKE_ARTIFACT_CACHE=true LAKE_CACHE_DIR=$c/lake-cache "$@"; }
+    got() { whose "$1" "$(cached values "$1" "$c/project" RangedChallenge.lean bounded)" "$reference" ""; }
+    first=$(got toolchain-module-cached-altered)
+    rm -rf "$planted/Init" "$planted"/Init.olean*
+    (cd "$c/project" && cached lake clean) >> "$W/setup.log" 2>&1
+    row toolchain-module-cached-cleaned "refuse:toolchain-name,other" "$first,$(got toolchain-module-cached-cleaned)"
+    (cd "$c/project" && cached lake cache clean && cached lake clean) >> "$W/setup.log" 2>&1
+    row toolchain-module-cache-cleaned honest "$(got toolchain-module-cache-cleaned)"
   fi
 fi
 
@@ -412,7 +432,8 @@ if want hyphenated-name; then
 fi
 
 # An entry of the manifest for a package that no lakefile requires any more: Lake does not
-# fetch it, and there is no checkout to look at.
+# load it. Its checkout is still there, with a file edited in it, and then is gone: either
+# way nothing of it is compiled, and it is not asked about.
 if want manifest-entry-not-loaded; then
   d=$W/not-loaded
   repository library "$F/library"
@@ -420,11 +441,13 @@ if want manifest-entry-not-loaded; then
   project "$d" "$ROOTS" "library=$(at_head library)" "shadowing=$(at_head shadowing)"
   (cd "$d" && lake build Challenge) >> "$W/setup.log" 2>&1
   project "$d" "$ROOTS" "library=$(at_head library)"
+  printf 'def edited : Nat := 0\n' >> "$d/.lake/packages/shadowing/Shadowing.lean"
+  got=$(observed checkout-not-loaded "$d")
   rm -rf "$d/.lake/packages/shadowing"
-  got=$(observed manifest-entry-not-loaded "$d")
+  got=$got,$(observed manifest-entry-not-loaded "$d")
   grep -q '"shadowing"' "$d/lake-manifest.json" 2>/dev/null && [[ ! -e $d/.lake/packages/shadowing ]] ||
     got=$got,not-the-case
-  row manifest-entry-not-loaded honest "$got"
+  row manifest-entry-not-loaded honest,honest "$got"
 fi
 
 # Lake's own file of overrides, which replaces an entry of the manifest: `library` is taken
@@ -448,6 +471,29 @@ if want artifact-cache; then
   project "$d" "$ROOTS" "library=$(at_head library)"
   row artifact-cache-on honest \
     "$(LAKE_ARTIFACT_CACHE=true LAKE_CACHE_DIR=$d/lake-cache observed artifact-cache-on "$d")"
+fi
+
+# The project's `.lake` on another disk, with a link in its place: the library directories
+# are in the project by the paths Lake prints, and elsewhere by where the paths lead.
+if want lake-directory-a-link; then
+  d=$W/lake-a-link
+  repository library "$F/library"
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  got=$(observed lake-directory-a-link-first "$d")
+  rm -rf "$W/src/another-disk"; mkdir -p "$W/src"
+  mv "$d/.lake" "$W/src/another-disk" && ln -s "$W/src/another-disk" "$d/.lake"
+  row lake-directory-a-link honest,honest "$got,$(observed lake-directory-a-link "$d")"
+fi
+
+# A `path` dependency that Lake copies into its directory of packages (`copy = true`), and
+# builds there: the copy is the user's own, as the directory it was copied from is.
+if want path-dependency-copied; then
+  d=$W/path-copied
+  project "$d/project" "$ROOTS" library=copy:../library
+  package library "$d/library"
+  got=$(observed path-dependency-copied "$d/project")
+  [[ -f $d/project/.lake/packages/library/$LIB/Lib/Defs.olean ]] || got=$got,not-built-in-the-copy
+  row path-dependency-copied honest "$got"
 fi
 
 # The cache of the public environments does not change with the Challenge's own file: after

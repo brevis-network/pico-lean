@@ -534,11 +534,15 @@ case also fails if it is served an environment that was exported from other file
 | toolchain-module-altered | the whole of `Init` in the library directory of `shadowing`, with `Init.Data.Range.Basic` compiled from a source in which a range starts at 1 where none is given; Lake compiles `Ranged` (`def bound := [:3].start`) against it | refused, for `Init` |
 | toolchain-module-removed | the entry removed and nothing else | `other`: Lake finds `Ranged` built and the altered value stays. This is what the refusal's advice is for, and what no later run can tell |
 | toolchain-module-cleaned | then `lake clean`, as the refusal says | `honest` |
+| toolchain-module-cached-cleaned | the same case with Lake's artifact cache on; the entry removed and `lake clean` | refused while the entry is there; then `other`: Lake takes the module back from its cache |
+| toolchain-module-cache-cleaned | then `lake cache clean` and `lake clean`, as the refusal says for a cache that is on | `honest` |
 | git-dependency, git-dependency-restored | `library` as a git dependency, as Lake fetched and built it; and again after the changes of the next three rows are undone | `honest` |
 | git-dependency-edited, -edited-refresh | a source of the checkout is edited; with the stored environment, and with `--refresh-env` | refused: "the dependency `library` has local changes: `Lib/Defs.lean`" |
 | git-dependency-untracked-file | a file in the checkout that the repository neither tracks nor ignores | refused the same way |
 | hyphenated-name | a git dependency named `my-lib`: the manifest has `«my-lib»`, the checkout is `.lake/packages/my-lib` | `honest` |
-| manifest-entry-not-loaded | the manifest has an entry for `shadowing`, which no lakefile requires any more; its checkout is not there | `honest` |
+| manifest-entry-not-loaded | the manifest has an entry for `shadowing`, which no lakefile requires any more; its checkout is there with a file edited, and then is not there | `honest` both times |
+| lake-directory-a-link | the project's `.lake` is moved to another directory and a link is in its place | `honest` before and after |
+| path-dependency-copied | `library` is a `path` dependency with `copy = true`, which Lake builds in its copy under `.lake/packages` | `honest` |
 | package-override | `.lake/package-overrides.json` replaces `library` by a directory with the other value | `honest` before; then refused: "the package `library` is not the one `lake-manifest.json` pins" |
 | artifact-cache-on | the git-dependency project with `LAKE_ARTIFACT_CACHE=true` and a cache directory of the case | `honest` |
 | challenge-edited | `env-root` and `statement`, a theorem added to the Challenge, both again, in a cache of the case's own | `honest` both times; the environment is exported once, and not again after the edit |
@@ -564,11 +568,13 @@ case also fails if it is served an environment that was exported from other file
 
 Rows that expect `planted` or `other` show what is not closed, or the state a case starts from:
 the `-before` rows, `forged-in-place`, `prebuilt-archive` and `release-archive` (what Lake
-itself takes, which `--from-source` is for) and `toolchain-module-removed`. Of the first two
-rows, `planted-required-last` gives `honest` whatever the exporter reads first, since the real
-module's package is ahead in the search order; it is the twin of `planted-required-first`, and
-so is `moved-from-a-dependency-last` of `-first`. `artifact-cache-on`, `git-dependency`,
-`from-source` and `sysroot-variable` hold what honest projects already had.
+itself takes, which `--from-source` is for), `toolchain-module-removed` and
+`toolchain-module-cached-cleaned` (what the advice of the refusal is for). Lake writes the
+manifest in the reverse order of the requirements, so the package that is required last is
+searched first: of the paired rows, `planted-required-last` and `moved-from-a-dependency-last`
+are the ones an exporter that searches by name fails, and their `-first` twins give `honest`
+on any exporter. `artifact-cache-on` and `git-dependency` hold what honest projects already
+had.
 
 `lean::tests` holds the parts: Lake's answers (`lake_answers_a_query_with_a_path_and_a_setup_for_each_target`,
 `what_is_read_is_what_the_setups_list`, `what_a_module_of_the_module_system_reads_is_what_its_importer_is_given`,
@@ -584,10 +590,15 @@ packages of the workspace (`manifest_packages`, `a_repository_with_compiled_file
 `a_file_taken_out_of_the_index_under_lakes_directory_is_a_change`,
 `git_is_asked_whatever_the_environment_says`, `the_changes_git_lists`,
 `a_git_dependency_is_held_to_a_repository_of_its_own`,
-`an_entry_of_the_manifest_that_lake_did_not_load_is_not_asked_about`,
+`a_package_that_lake_does_not_load_is_not_asked_about`,
+`a_library_is_of_a_package_by_the_path_lake_prints`,
+`a_package_whose_build_directory_is_a_link_is_in_its_place`,
 `an_override_of_the_manifest_is_refused`,
-`compiled_files_in_the_projects_own_repository_are_refused`), and `--from-source`
-(`from_source_takes_package_names_and_has_lake_compile_locally`); `public::tests` the cache key
+`compiled_files_in_the_projects_own_repository_are_refused`), Lake's own Lean
+(`lake_is_not_told_of_another_lean`), and `--from-source`
+(`from_source_takes_package_names_and_has_lake_compile_locally`,
+`a_tar_that_does_not_run_as_it_has_to_is_no_tar_of_a_run`,
+`the_calls_of_the_tar_of_a_run_are_on_record`); `public::tests` the cache key
 (`files_digest_is_of_the_names_and_the_content`).
 
 ## Leak checks
