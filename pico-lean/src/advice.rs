@@ -56,6 +56,11 @@ kinds! {
     /// Lake does not build the Challenge or the proof file as the module of this project that
     /// its path stands for.
     NotItsModule,
+    /// A file imports a module that no package of the workspace declares.
+    UndeclaredModule,
+    /// A library directory of the workspace has an entry under a root name of the toolchain's
+    /// own library.
+    ToolchainName,
     /// A git dependency's repository carries compiled files.
     CompiledInRepository,
     /// A git dependency's checkout is not what its repository has at the pinned revision.
@@ -127,6 +132,14 @@ impl Kind {
                  its path from the project root gives: name that module in the `roots` of a \
                  `lean_lib` of the project's lakefile, as `MyProject.Challenge` for \
                  `MyProject/Challenge.lean`"
+            }
+            Kind::UndeclaredModule => {
+                "declare that module in a library of the package that has its source, so that \
+                 Lake builds it, or remove the import"
+            }
+            Kind::ToolchainName => {
+                "remove what is named above; if a package of the workspace builds it, give \
+                 that package's modules another root name"
             }
             Kind::CompiledInRepository => {
                 "require a revision of that dependency whose repository tracks no file under \
@@ -222,6 +235,8 @@ impl Kind {
         Some(match self {
             Kind::ProofBuild | Kind::PublicBuild => "| `` `lake build …` failed `` |",
             Kind::NotItsModule => "| `` `…` is a module of no library of this project ``",
+            Kind::UndeclaredModule => "is imported, and Lake names no compiled file for it`` |",
+            Kind::ToolchainName => "of the toolchain's own library`` |",
             Kind::CompiledInRepository => {
                 "| ``the dependency `…` carries compiled files in its repository``"
             }
