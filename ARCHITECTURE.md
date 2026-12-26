@@ -829,15 +829,19 @@ follows them:
    A module that Lake compiled while such an entry was there and finds built now is not
    compiled again: Lake's record of a module does not cover the toolchain's modules it
    imports. The refusal therefore says to remove the entry together with what was compiled
-   beside it; nothing can tell later that it was. The exporter's toolchain library is the
+   beside it, from the build directories and, where it is on, from Lake's artifact cache;
+   nothing can tell later that it was. The exporter's toolchain library is the
    pinned toolchain's whatever `LEAN_SYSROOT` says.
 3. **Every package is the one the manifest pins** (`lean::check_dependencies`, after each
    build). Lake's file of overrides (`.lake/package-overrides.json`), which replaces
    entries of the manifest, is refused, and so is a library directory Lake compiles against
    that is in no package the manifest accounts for: not in the project, not in a `path`
-   dependency, not in a checked checkout (`UnpinnedPackage`). An entry of the manifest that
-   Lake has not fetched is a package no lakefile requires, and is passed over. A git
-   dependency that Lake has fetched is its repository at the pinned commit: its checkout is
+   dependency, not in a checked checkout (`UnpinnedPackage`). A library is in a package's
+   directory by the path Lake prints for it, so a build directory that is a link to another
+   disk is in its place. The library directories also say which packages Lake loads: a git
+   dependency of the manifest with none in its checkout is one that no lakefile requires as
+   the workspace is configured, and is passed over, whether or not a checkout of it is
+   there. A git dependency that Lake loads is its repository at the pinned commit: its checkout is
    at the manifest's commit, has no local change (`git status`, with untracked files listed
    whatever the user's settings; what git does not track under a package's `.lake`, and a
    `.DS_Store`, aside), has no file that git's index marks as one not to compare, and its
@@ -856,9 +860,12 @@ follows them:
    `LAKE_ARTIFACT_CACHE=false`, and with an empty directory of the run as `LAKE_CACHE_DIR`,
    because a package's own lakefile can turn the artifact cache on for itself. No setting
    keeps Lake from an archive that a lakefile asks for by name (`needs = [":release"]`), or
-   from one that is kept beside the build directory: the run puts a `tar` that fails first
-   on Lake's `PATH`, so a build that would unpack an archive fails, and is refused
-   (`PrebuiltArchive`). A package whose own build runs `tar` cannot be built in such a run.
+   from one that is kept beside the build directory: the run puts a `tar` first on Lake's
+   `PATH` that records its call and fails. It is a link to `pico-lean` itself, which acts as
+   that `tar` under the name, so it runs wherever the tool does, and it is run once when it
+   is made. The run unpacks no archive, and where the build needs one it fails there and is
+   refused (`PrebuiltArchive`). A package whose own build runs `tar` cannot be built in such
+   a run, and the workspace is configured without the options an earlier `lake -K…` gave it.
 
 What is taken on trust: the code a dependency runs when it is built; what Lake finds built
 and takes for up to date in a package that is not named with `--from-source` (a cache the
@@ -867,7 +874,8 @@ tool's own build, a module from its artifact cache), since Lake compares a recor
 inputs and never the compiled file with its source; the project's own directory as the user
 left it, with its build directory, Lake's compiled lakefiles under `.lake/config` and the
 directories of its `path` dependencies (the copy Lake made of one, where the manifest says
-`copy`); and the toolchain as installed.
+`copy`), whose repositories are not looked at; and the toolchain as installed, with which
+Lake compiles whatever the environment says of another Lean.
 
 ## The public-environment root
 
