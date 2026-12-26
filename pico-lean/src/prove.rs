@@ -549,11 +549,15 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         axiom_whitelist: env.axiom_whitelist.clone(),
         public_env_root,
     };
+    let env_root = env.root;
     #[cfg(feature = "test-faults")]
     for f in &a.faults {
         crate::witness::faults::apply(f, &export, &tree, &mut request, &mut witness)?;
         eprintln!("test fault applied: {f}");
     }
+    // Raw unpruned export and PublicEnv leaf records are no longer needed once pruned & hashed.
+    drop(export);
+    drop(env);
 
     // Fresh per proof, never written anywhere: it keeps the trace commitments from confirming a
     // guessed proof.
@@ -571,6 +575,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             })?
         }
     };
+    drop(witness);
     let (request_path, guest_bin_path, witness_path) = (
         out.private("request.bin"),
         out.private("guest-export.bin"),
@@ -957,6 +962,10 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         not_with_a_split(elf_unused_by_a_split).with_context(|| several_parts(&reason))?;
         eprintln!("checking the proof in several parts: {reason}");
         let expected = expected.as_ref().context("no expected statement")?;
+        let binary_len = elements[2].len() as u64;
+        // Encoded unsplit input vectors are already on disk (`request.bin`, `guest-export.bin`,
+        // `witness.bin`) and are never read in-memory again on the split path.
+        drop(elements);
         #[cfg(feature = "test-faults")]
         let (cuts, corrupt_leaf, by_lookups) = (
             crate::witness::faults::split_at(&a.faults)?,
@@ -1019,7 +1028,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                 request_bin: &request_path,
                 witness_bin: &witness_path,
                 guest_export: &guest_export,
-                binary_len: elements[2].len() as u64,
+                binary_len,
                 tree: &tree,
                 request: &request,
                 expected,
@@ -1041,6 +1050,13 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             spec_split.1.take(),
         )
         .map_err(|e| explain_refusal(e, &refused, true))?;
+        // Release split-planning structures (`guest_export`, `PublicEnvTree`, `LeafSlicer` arenas)
+        // and trim trailing glibc heap pages before leaf/aggregator proving and optional gnark wrap.
+        drop(emulated);
+        drop(request);
+        drop(guest_export);
+        drop(tree);
+        safety::trim_host_heap();
         let parts = checked.leaves.len();
         if !a.execute_only {
             // The proofs of a split: every leaf from the input its native check was given,
@@ -1188,7 +1204,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     let one_run_lines = |vkey: &str, out: &Layout| {
         println!("proved `{}`", a.theorem);
         println!("vkey: {vkey}");
-        println!("public env root: {}", stmt::hex32(&env.root));
+        println!("public env root: {}", stmt::hex32(&env_root));
         println!(
             "hand to the verifier: {} (never {})",
             out.public.display(),
@@ -1255,6 +1271,10 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         );
     }
     let vk_bundle = prover.vk_bundle()?;
+    drop(elements);
+    drop(request);
+    drop(guest_export);
+    drop(tree);
     let chunks = |proof: &pico_prover::Proof| {
         if let Some(n) = proof.chunk_count() {
             eprintln!("proved: {n} chunk proof(s)");
@@ -1269,6 +1289,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         }
         .map_err(|e| guest_failed(e, &log))?;
         drop(prover);
+        safety::trim_host_heap();
         chunks(bundle.proof());
         let committed = bundle.proof().committed();
         (Fresh::Wrapped(Box::new(bundle), wrap), committed)
@@ -1278,6 +1299,8 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             caught(|| prover.prove_to(stdin, Phase::Compress))
         }
         .map_err(|e| guest_failed(e, &log))?;
+        drop(prover);
+        safety::trim_host_heap();
         chunks(&proof);
         let committed = proof.committed();
         (Fresh::Compress(proof.export_compress_v5()?.0), committed)
@@ -1509,6 +1532,8 @@ fn hand_over(
     match (&finished.proof, wrap) {
         (kept::Proof::WrapInput(input), Some(wrap)) => {
             let proof_file = wrap.system().proof_file();
+            // Return freed prover and EvmBundle heap arenas to the OS before spawning pico-gnark.
+            safety::trim_host_heap();
             // gnark's proof is checked there against the id and the committed bytes.
             let data = wrap.prove(input, out, vkey, &finished.committed)?;
             out.write_public(proof_file, data)?;
