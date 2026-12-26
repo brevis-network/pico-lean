@@ -1332,13 +1332,8 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
                 Some(_) => private.join(onerun::LOG),
                 None => log,
             };
-            return Err(Kind::GuestOrProver.naming(
-                anyhow::anyhow!(
-                    "the guest committed nothing (guest output in {}, private)",
-                    log.display()
-                ),
-                &log,
-            ));
+            let said = "the guest committed nothing".to_string();
+            return Err(with_its_log(said, Kind::GuestOrProver, &log, asked_as));
         }
         out.write_public(layout::COMMITTED, &committed_bytes)?;
         let found = PublicStatement::decode(&committed_bytes)?;
@@ -2677,17 +2672,25 @@ fn guest_failed(e: anyhow::Error, log: &Path, asked: Asked) -> anyhow::Error {
         known => known,
     };
     let said = format!("the guest rejected the input or proving failed: {e}");
+    with_its_log(said, kind, log, asked)
+}
+
+/// `said`, the error of a run of the guest, with the log the guest and Pico wrote into while
+/// it ran: named if something is in it. A run can end without a word in its log, and the
+/// reader is not sent to an empty file.
+fn with_its_log(said: String, kind: Kind, log: &Path, asked: Asked) -> anyhow::Error {
     if std::fs::metadata(log).is_ok_and(|log| log.len() > 0) {
         return kind.naming(
             anyhow::anyhow!("{said} (guest output in {}, private)", log.display()),
             log,
         );
     }
-    // A run can end without a word in its log: the reader is not sent to an empty file.
-    let way_on = match asked.skipped_precheck {
+    // Only where the failure may be the guest's refusal: an error of a known kind, such as a
+    // card out of memory, has its own way on.
+    let way_on = match asked.skipped_precheck && kind == Kind::GuestOrProver {
         true => {
-            ". The native check, which --skip-precheck left out, stops at what the guest \
-             refuses and says why: run the command without --skip-precheck"
+            ". If the guest refused the proof, the native check, which --skip-precheck left \
+             out, stops at the same and says why: run the command without --skip-precheck"
         }
         false => "",
     };
@@ -2831,8 +2834,8 @@ mod tests {
     }
 
     // The lines after the error of a failed run send the reader to its log only if the run
-    // wrote into it. With `--skip-precheck` an empty log has a way on: the native check that
-    // was left out.
+    // wrote into it. With `--skip-precheck` an empty log has a way on, the native check that
+    // was left out, for a failure that may be the guest's refusal.
     #[test]
     fn a_failed_run_names_its_log_only_if_the_log_holds_something() {
         use super::*;
@@ -2865,13 +2868,37 @@ mod tests {
             assert!(!advice::lines(&e).iter().any(|line| line == read_the_log));
             let said = failed(true).to_string();
             assert!(
-                said.contains("is empty). The native check, which --skip-precheck left out,")
-                    && said.ends_with("run the command without --skip-precheck"),
+                said.contains(
+                    "is empty). If the guest refused the proof, the native check, which \
+                     --skip-precheck left out,"
+                ) && said.ends_with("run the command without --skip-precheck"),
                 "{said}"
             );
             assert!(!advice::lines(&failed(true))
                 .iter()
                 .any(|line| line == read_the_log));
+            // A failure of a known kind is not the guest's refusal: its own way on stands
+            // alone.
+            let asked = Asked {
+                checker: Checker::Nanoda,
+                skipped_precheck: true,
+            };
+            let card = Kind::CardMemory.of(anyhow::anyhow!("a card ran out of memory"));
+            let e = guest_failed(card, log, asked);
+            assert_eq!(advice::kind_of(&e), Kind::CardMemory);
+            let said = e.to_string();
+            assert!(
+                said.ends_with("is empty)") && !said.contains("--skip-precheck"),
+                "{said}"
+            );
+            // A dry run whose guest committed nothing ends the same way.
+            let nothing = || "the guest committed nothing".to_string();
+            let said = with_its_log(nothing(), Kind::GuestOrProver, log, asked).to_string();
+            assert!(
+                said.starts_with("the guest committed nothing (the guest and Pico wrote nothing")
+                    && said.ends_with("run the command without --skip-precheck"),
+                "{said}"
+            );
         }
         // A log with the guest's words in it is named, with or without the precheck.
         std::fs::write(log, "panicked at ...\n").unwrap();
@@ -2991,8 +3018,10 @@ mod tests {
         );
         assert_eq!(
             advice::lines(&e)[0],
-            "what to do: prove it in several parts: run the same command with `--split \
-             always`, in place of `--split never` where it has that"
+            "what to do: prove it in several parts: run the command again with `--split \
+             always`, in place of `--split never` where it has that, and without \
+             `--skip-precheck`, `--elf` and `--checker`, which a proof in several parts does \
+             not take"
         );
         // The second checker has no leaf program: its way out is the default checker's.
         let e = failed(Checker::Both);

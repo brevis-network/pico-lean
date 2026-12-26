@@ -1124,6 +1124,11 @@ gives only the second guest a new id leaves them valid.
 - **Files named on the command line:** `tests/run_named_files.sh` (no proof) holds that the
   Challenge and the proof file are built and exported as the files given, whatever else in the
   Lake workspace carries their names. See "Files named on the command line" in the matrix.
+- **The proof of an earlier run:** `tests/run_earlier_proofs.sh` (no proof is made) starts
+  `prove` and `aggregate` on output directories whose `public/` holds a shipped proof, and
+  holds that a run refused at its start leaves the proof there and that any other run moves
+  it under `private/earlier/`, where it still verifies. See "The proof of an earlier run" in
+  the matrix.
 - **Split proofs:** `tests/run_split.sh` drives `prove --execute-only` with and without
   `--split`, `prove-leaf --execute-only` and the refusals of `prove-leaf` and `aggregate` on the
   two small examples (natively and with the guests in the emulator, no proof; needs the

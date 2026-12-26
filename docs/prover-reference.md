@@ -112,6 +112,8 @@ there, so the default proof, a Groth16 wrap and a PLONK wrap of one statement ca
 from one `--out`. A directory under `private/earlier/` holds exactly the public files of the
 run that made the proof, and nothing private: copy it to hand it over, and `verify` takes it
 where it is, as it takes `public/` (`pico-lean verify out/private/earlier/compress ...`).
+A default proof gives no zero-knowledge guarantee there either: hand it over only where you
+would hand over a default proof.
 Nothing is put back: if the run that moved a proof ends with an error, `public/` stays empty,
 so that no old proof looks like the result of the failed run, and the error ends with where
 the earlier proof is.
@@ -146,7 +148,8 @@ nor removes a kept proof. Under a wrap what is kept is gnark's input, which serv
 (see [the two wrap sections](wraps.md)).
 
 The guest's own stdout/stderr goes to `out/private/prove.log`, not the terminal. `private/` holds
-your proof in clear: keep it or delete it, but never share it. `prove` makes it readable by its
+your proof in clear: keep it or delete it, but never share it. Before you delete it, copy out of
+`private/earlier/` what you still want: the proofs that later runs moved out of `public/`. `prove` makes it readable by its
 owner alone, and `prove-leaf` and `aggregate` set that again, so a directory copied to another
 machine is closed before anything is written into it. The salt of an unsplit run is not
 written anywhere.

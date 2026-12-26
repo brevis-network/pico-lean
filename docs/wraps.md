@@ -96,8 +96,8 @@ pico-lean verify out/private/earlier/compress --challenge Challenge.lean \
   --theorem Quick.eq_chain --vkey "$VK"
 ```
 
-The default proof is not zero-knowledge there either: send it only where you would send a
-default proof. A run that is refused for its keys, its SRS or its backend moves nothing.
+The default proof gives no zero-knowledge guarantee there either: send it only where you
+would send a default proof. A run that is refused for its keys, its SRS or its backend moves nothing.
 
 **Each wrap proves again.** `prove --groth16` and `prove --plonk` run the guest and prove it
 through Pico's wrap; they do not start from a default proof that `public/` holds.

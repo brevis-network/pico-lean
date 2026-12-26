@@ -171,8 +171,9 @@ impl Kind {
                  lemmas; or name its module with --public-module if it may be public"
             }
             Kind::RowsOverOneRun => {
-                "prove it in several parts: run the same command with `--split always`, in \
-                 place of `--split never` where it has that"
+                "prove it in several parts: run the command again with `--split always`, in \
+                 place of `--split never` where it has that, and without `--skip-precheck`, \
+                 `--elf` and `--checker`, which a proof in several parts does not take"
             }
             // Where the run left nothing in its log, the refusal's own words are the answer.
             Kind::GuestOrProver if !named => return None,

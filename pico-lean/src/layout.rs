@@ -1,4 +1,6 @@
-//! The two output directories of `prove`. Only `public/` is ever handed to a verifier.
+//! The two output directories of `prove`. `public/` is what is handed to a verifier. Of
+//! `private/`, only a proof that a later run moved to `private/earlier/` can be: its directory
+//! there holds the files `public/` held.
 
 use std::{
     io::Write,

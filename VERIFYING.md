@@ -43,10 +43,10 @@ The limits of each part are in
 | For a Groth16 or PLONK proof | also Go 1.24 or later on `PATH`, and the network on the first such run: `verify` then builds the gnark backend, `pico-gnark`, from the Pico source Cargo fetched for the install, with Go, the C compiler and Cargo (about a minute; it downloads Go modules and crates), and keeps it in the cache directory. A `pico-gnark` on `PATH`, or `PICO_GNARK_BIN` or `PICO_GNARK_IMAGE`, is used instead ([Optional Groth16 wrap](docs/wraps.md#optional-groth16-wrap)). And the verifying key, from a source you trust and never from the proof directory. The default proof needs none of this |
 | Rust | [rustup](https://rustup.rs); it fetches the nightly that the repository's `rust-toolchain` file names |
 | Lean | [elan](https://github.com/leanprover/elan) with `leanprover/lean4:v4.36.0`, exactly: no other version is accepted |
-| Disk | About 6.8 GB to install. Once `pico-lean` is installed, only the Lean toolchain (3.3 GB) and the binary are still needed. The first verification of a project also writes its public environment to a cache: 14 MB for Lean core, after 350 MB of temporary files |
+| Disk | About 6.8 GB to install. Once `pico-lean` is installed, only the Lean toolchain (3.3 GB) and the binary are still needed for the default proof. The first verification of a project also writes its public environment to a cache: 14 MB for Lean core, after 350 MB of temporary files |
 | Memory | 1.1 GB at peak to verify a Challenge that imports only Lean core. The build needs more: its largest compiler process reaches 3.2 GB, and Cargo runs one per core |
 | Time | Install: about 2 minutes on 32 cores, most of it the build, which is about 11 CPU-minutes. First verification of a project that imports only Lean core: under a minute. Later ones: under 2 s |
-| Network | To install (about 1.4 GB) and to fetch a project's lake dependencies, if it has any. Verifying itself needs none |
+| Network | To install (about 1.4 GB) and to fetch a project's lake dependencies, if it has any. Verifying the default proof needs none |
 
 ## Install
 
@@ -188,7 +188,7 @@ difference can make verification fail.
 | The dependency revisions: `lean-toolchain`, the lakefile and `lake-manifest.json` | With the Challenge's imports they define the public environment, and everything in it is taken as true. Choose them yourself, or check every URL and revision in them: a manifest can point a library at a fork that holds a false theorem |
 | The `--public-module` list (usually empty) | Each module on it joins the public environment wholesale. You decide the list; add only modules you have locally and trust |
 | The guest program id (`--vkey`) | It names the program that checked the proof. Take it from a source you trust, never from the prover or from an ELF the prover sent |
-| The `pico-lean` commit | Both sides build from the same commit. A prover on another one may run another guest or another Pico revision; the proof is then rejected after all the proving is done: with exit 3 or 4, or with exit 5 on `checker_id` if you pinned the program id of the prover's version |
+| The `pico-lean` commit | Both sides build from the same commit. A prover on another one may run another guest or another Pico revision; the proof is then rejected after all the proving is done, with exit 3 or 4; if you pinned the program id of the prover's version, it can fail with exit 5 on `checker_id` |
 
 Write the Challenge and its local modules yourself, or read them as you would a contract: a
 definition the statement uses can change what it says, and a theorem in a local module is accepted
@@ -298,7 +298,7 @@ guest proves in one run only: there is no aggregator id to give with it.
 | Guest program id | The README's Install section, at a commit of this repository you trust. `pico-lean vkey` prints the id of the default guest embedded in your build, the committed `guest/elf/pico-lean-guest.elf`. To check that this ELF is what the source compiles to, rebuild it on Linux x86_64 ([Do I need to install Pico?](docs/rebuilding-the-guests.md#do-i-need-to-install-pico)); a build on macOS gives another id |
 | Lean toolchain | `leanprover/lean4:v4.36.0` as elan downloads it from Lean's release server. `verify` requires the project's `lean-toolchain` to pin exactly this |
 | Library revisions | Your project's `lake-manifest.json`, and the compiled files Lake builds or downloads for those revisions (`lake exe cache get` for Mathlib). A downloaded cache is trusted as is. For the strictest check, build the dependencies from source and then pass `--refresh-env` (next section) |
-| `pico-lean` | Your own build of a commit you trust. `--locked` holds every crate to `Cargo.lock`; Pico is pinned by git revision in `pico-lean/Cargo.toml`. A proof from a build of another commit fails when the guest or the Pico revision differs: with exit 3 or 4 under the ids of your own build, and with exit 5 on `checker_id` under the id of the other build's guest |
+| `pico-lean` | Your own build of a commit you trust. `--locked` holds every crate to `Cargo.lock`; Pico is pinned by git revision in `pico-lean/Cargo.toml`. A proof from a build of another commit fails when the guest or the Pico revision differs: with exit 3 or 4 under the ids of your own build. Under the id of the other build's guest it can fail with exit 5 on `checker_id` |
 | Public-environment cache | Written by your own first run, under `$PICO_LEAN_CACHE`, else `$XDG_CACHE_HOME/pico-lean`, else `~/.cache/pico-lean`; later runs read the environment from it. Never copy it from anyone. `pico-lean` refuses a cache directory that another user owns or that everyone can write |
 
 What rests on each of them is in ARCHITECTURE.md's

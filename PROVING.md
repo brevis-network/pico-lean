@@ -228,8 +228,10 @@ is what the two of you agreed on before, and none of it is taken from the proof 
 `pico-lean` commit, and where you used them, `--checker both` and the kind of wrap. A
 dependency the Challenge imports has to be one the verifier can fetch at the pinned revision.
 For a wrap the verifier also needs the verifying key from a source they trust
-([wraps](docs/wraps.md)). The table with the reason for each is in VERIFYING.md,
-[Verify a proof someone sends you](VERIFYING.md#verify-a-proof-someone-sends-you).
+([wraps](docs/wraps.md)). VERIFYING.md has the reasons: the table in
+[Verify a proof someone sends you](VERIFYING.md#verify-a-proof-someone-sends-you) for the
+Challenge, the theorem's name, the revisions, the `--public-module` list and the commit, and
+the text after it for `--checker both` and the wraps.
 
 The verifier runs, in their own project with their own `Challenge.lean`:
 
@@ -329,11 +331,11 @@ that the proof is still there and is the earlier run's, or where this run moved 
 | `one private declaration alone needs more than the … MiB of guest heap a leaf has`, or `… alone takes … units of global rows in the emulator …, and one proof has 2076672`; details in `out/private/split/failure.log` | one declaration is over a leaf's heap, or over the global rows of one proof, by itself | the same (prompt 2) |
 | from `prove-leaf --execute-only`: `leaf N of M is over the limit of global rows of one proof: … the proof has to be planned again`, then `hint: this leaf is one declaration …` | the leaf's count is over the limit, and it has one declaration, so no cut helps | plan again with `--split always --execute-only`: that run names the declaration in `out/private/split/failure.log` and writes prompt 2 |
 | with `--split never` or `--checker both`: `one run does not hold this proof: …`, or `the guest would run out of heap: …` | one run cannot hold the proof | without `--split never`, and without `--checker both`, the proof is made in several parts |
-| `one run does not hold this proof: the run's chunks hold too many cross-chunk events for one proof: …`, after the proving | `prove` chose one run on its estimate, without a count, and the run's global rows passed the limit of one proof while it was proved | prove it in several parts: the same command with `--split always` (section 5) |
+| `one run does not hold this proof: the run's chunks hold too many cross-chunk events for one proof: …`, after the proving | `prove` took one run without a count, on its estimate or, with `--skip-precheck`, without one, and the run's global rows passed the limit of one proof while it was proved | prove it in several parts: the command with `--split always`, and without `--skip-precheck`, `--elf` and `--checker`, which a proof in several parts does not take (section 5) |
 | `native precheck timed out after 1800 s and was stopped` | the native check takes longer than the limit | `--precheck-timeout <SECONDS>` |
 | `` `…/private/split` holds the proof of … leaf(s) from an earlier run `` | `prove` was repeated on a directory with leaf proofs | `pico-lean prove-leaf`, then `aggregate` (section 5) |
 | `another pico-lean is working on this output directory` | one `prove` or `aggregate` at a time works on a directory | wait for it, or give another `--out` |
-| `the guest rejected the input or proving failed: …` | the guest's own run, or Pico's prover, stopped on something the native check does not see. The error names `out/private/prove.log` where the run wrote into it, and says so where the log is empty | read the log; where it is empty and the run had `--skip-precheck`, run without that option: the native check then stops at what the guest refuses, and its log has the reason |
+| `the guest rejected the input or proving failed: …` | the guest's own run, or Pico's prover, stopped on something the native check does not see. The error names `out/private/prove.log` where the run wrote into it, and says so where the log is empty | read the log; where it is empty and the run had `--skip-precheck`, run without that option: if the guest refused the proof, the native check stops at the same, and its log has the reason |
 | an error with `a card ran out of memory: …` in it | the card had less free memory than the proof takes: another process holds part of it, or `--concurrency` or `PROVE_CONCURRENCY` put too many chunk proofs on it at once | prove on a card with more free memory, or with `--concurrency 1` where a higher one was set ([Memory](docs/gpu-and-memory.md#memory)); a proof in several parts goes on from the leaf proofs it has (section 5) |
 | an error, then `The proof itself was made, and is kept in out/private/release (private)` | the proof was made, and what came after it failed: the gnark step of a wrap, or the writing of `out/public` | remove the cause the first line names, then run the same command again: it releases the kept proof in seconds, without proving again (after a `prove` in several parts: `pico-lean aggregate out`) |
 

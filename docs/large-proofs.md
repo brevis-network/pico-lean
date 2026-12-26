@@ -110,8 +110,10 @@ The options of `prove` for a proof in several parts:
   run did not hold a proof it was chosen for. In the first case above `prove` takes one run
   on the estimate, without a count, and a run whose rows are then over the limit is refused
   by Pico while it is proved: `prove` ends with `one run does not hold this proof: the run's
-  chunks hold too many cross-chunk events for one proof: ...`. The same command with `--split
-  always` proves it in several parts: the plan is cut by the same estimate, every leaf is
+  chunks hold too many cross-chunk events for one proof: ...`. So can a run with
+  `--skip-precheck`, which has no estimate to choose on. The command with `--split always`,
+  and without `--skip-precheck`, `--elf` and `--checker`, which a proof in several parts does
+  not take, proves it in several parts: the plan is cut by the same estimate, every leaf is
   then counted in the emulator, and a leaf the count finds over the limit is cut again
   (below). It also shows a split on a proof that needs none.
 - The count of a single run is kept in `out/private/emulated.txt` with what it was taken on:
