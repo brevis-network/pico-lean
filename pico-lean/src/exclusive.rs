@@ -190,6 +190,37 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A lock that was dropped a moment ago is asked for again until it is given, for this
+    /// long at most.
+    const FREE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Ask for a lock that this test has just dropped, or that excludes one it has just
+    /// dropped, until it is given.
+    ///
+    /// A lock belongs to the open file, and a child process shares the files of this one from
+    /// its creation until it executes its program. Other tests of this binary start children:
+    /// one created while a lock was held here keeps it alive for that moment after the drop,
+    /// and a request made in it is answered "another holds it". The commands never ask again
+    /// for a lock they dropped, so only these tests meet the moment. A request that is to be
+    /// refused is not asked through here: its answer does not depend on the moment.
+    fn once_free(ask: impl Fn() -> Result<Option<Lock>>) -> Lock {
+        let since = std::time::Instant::now();
+        loop {
+            match ask() {
+                Ok(Some(lock)) => return lock,
+                // Held by another: so answers a leaf's lock, and a worker under its holder.
+                Ok(None) => {}
+                Err(e) if crate::advice::kind_of(&e) == crate::advice::Kind::Locked => {}
+                Err(e) => panic!("{e:#}"),
+            }
+            assert!(
+                since.elapsed() < FREE_WITHIN,
+                "the lock is still held {FREE_WITHIN:?} after it was dropped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn a_second_run_on_a_directory_is_refused_while_the_first_holds_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -206,12 +237,12 @@ mod tests {
         drop(alone);
         // Shared: with other shared holders, and not with one that wants it alone.
         let (one, two) = (
-            run_lock(private, true).unwrap(),
+            once_free(|| run_lock(private, true).map(Some)),
             run_lock(private, true).unwrap(),
         );
         assert!(run_lock(private, false).is_err());
         drop((one, two));
-        run_lock(private, false).unwrap();
+        once_free(|| run_lock(private, false).map(Some));
     }
 
     #[test]
@@ -228,7 +259,7 @@ mod tests {
         assert!(for_command(&out, false, false).is_err());
         drop(proving);
         // Two `prove-leaf` share the directory; `aggregate` and `prove` do not get in.
-        let leaves = for_command(&out, true, false).unwrap().unwrap();
+        let leaves = once_free(|| for_command(&out, true, false));
         let more = for_command(&out, true, false).unwrap().unwrap();
         assert!(for_command(&out, false, false).is_err());
         assert!(for_command(&out, false, true).is_err());
@@ -267,7 +298,7 @@ mod tests {
         // Nobody holds it alone: the worker shares it like every `prove-leaf`, whatever it
         // was told, and what wants the directory alone waits for it.
         for told in [false, true] {
-            let worker = for_worker(&out, told).unwrap().unwrap();
+            let worker = once_free(|| for_worker(&out, told));
             let beside = for_command(&out, true, false).unwrap().unwrap();
             assert!(for_command(&out, false, false).is_err());
             assert!(for_command(&out, false, true).is_err());
@@ -275,7 +306,7 @@ mod tests {
         }
 
         // An `aggregate` holds it alone, and did not start this worker.
-        let other = for_command(&out, false, false).unwrap().unwrap();
+        let other = once_free(|| for_command(&out, false, false));
         assert!(for_worker(&out, false).is_err());
         drop(other);
     }
@@ -286,7 +317,7 @@ mod tests {
         let held = leaf_lock(dir.path()).unwrap().unwrap();
         assert!(leaf_lock(dir.path()).unwrap().is_none());
         drop(held);
-        assert!(leaf_lock(dir.path()).unwrap().is_some());
+        once_free(|| leaf_lock(dir.path()));
     }
 
     #[test]
