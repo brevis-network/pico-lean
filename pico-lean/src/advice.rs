@@ -165,9 +165,10 @@ impl Kind {
             }
             Kind::UnpinnedPackage => {
                 "have Lake load every package as `lake-manifest.json` pins it: delete \
-                 `.lake/package-overrides.json` if it is named above, and require a package \
+                 `.lake/package-overrides.json` if it is named above, require a package \
                  that is to come from a directory with `path` in the lakefile, so that the \
-                 manifest says so"
+                 manifest says so, and run `lake update` where the manifest has no entry \
+                 for a package"
             }
             Kind::PrebuiltArchive => {
                 "that package cannot be compiled from its sources in a run with \
