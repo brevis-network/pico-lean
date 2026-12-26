@@ -95,6 +95,8 @@ refusal_in() {
   elif grep -qF 'is of no package that `lake-manifest.json` pins' "$1"; then echo refuse:unpinned-library
   elif grep -qF 'Lake was about to unpack a prebuilt archive' "$1"; then echo refuse:prebuilt-archive
   elif grep -qF 'does not let Lake fetch prebuilt builds' "$1"; then echo refuse:not-built-here
+  elif grep -qF 'has a `:` in it' "$1"; then echo refuse:colon
+  elif grep -qE '`lake build [^`]*` failed' "$1"; then echo refuse:build
   else echo ERROR; fi
 }
 # whose <case> <observed values> <honest values> <planted values>
@@ -451,6 +453,41 @@ if want manifest-entry-not-loaded; then
   row manifest-entry-not-loaded honest,honest "$got"
 fi
 
+# A git dependency whose lakefile puts its build directory outside its checkout, in the
+# project's `.lake`: Lake loads the package all the same, and it is held to its repository as
+# any other. With a source edited in the checkout it is refused.
+if want build-directory-outside; then
+  d=$W/build-outside
+  rm -rf "$W/src/outside"; package library "$W/src/outside"
+  printf 'name = "library"\nbuildDir = "../../outside"\n\n[[lean_lib]]\nname = "Lib"\nroots = ["Lib.Defs"]\n' \
+    > "$W/src/outside/lakefile.toml"
+  repository library "$W/src/outside"
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  got=$(observed build-directory-outside-before "$d")
+  cp "$OTHER/Lib/Defs.lean" "$d/.lake/packages/library/Lib/Defs.lean"
+  row build-directory-outside honest,refuse:local-changes "$got,$(observed build-directory-outside "$d")"
+fi
+
+# A `:` in what Lake joins into its list of library directories, where it separates the
+# entries: in the path of the project, and in the name of a package, which is the name of its
+# checkout. The list cannot be read then, and the run is refused, before and after a source
+# of the dependency is edited.
+if want colon; then
+  repository library "$F/library"
+  d=$W/co:lon/project
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  got=$(observed colon-in-the-project-path-before "$d")
+  [[ -d $d/.lake/packages/library ]] || (cd "$d" && lake build Challenge) >> "$W/setup.log" 2>&1
+  cp "$OTHER/Lib/Defs.lean" "$d/.lake/packages/library/Lib/Defs.lean"
+  row colon-in-the-project-path refuse:colon,refuse:colon "$got,$(observed colon-in-the-project-path "$d")"
+  d=$W/colon-name
+  project "$d" "$ROOTS" "co:lib=$(at_head library)"
+  got=$(observed colon-in-a-package-name-before "$d")
+  [[ -d "$d/.lake/packages/co:lib" ]] || (cd "$d" && lake build Challenge) >> "$W/setup.log" 2>&1
+  cp "$OTHER/Lib/Defs.lean" "$d/.lake/packages/co:lib/Lib/Defs.lean" 2>/dev/null || got=$got,no-checkout
+  row colon-in-a-package-name refuse:colon,refuse:colon "$got,$(observed colon-in-a-package-name "$d")"
+fi
+
 # Lake's own file of overrides, which replaces an entry of the manifest: `library` is taken
 # from a directory with the other value, and the checkout the manifest pins is not used.
 if want package-override; then
@@ -563,6 +600,45 @@ if want module-archive-by-git; then
   fi
 fi
 
+# The same over two repositories. `library` keeps its library directory in the checkout of
+# another package, `carrier`, and tracks the archive of the other value; `carrier` tracks the
+# record of the sources' build, which is no compiled file, and ignores what Lake unpacks. Each
+# package Lake loads is held to its repository, wherever it builds: `library` is refused.
+if want module-archive-by-two-repositories; then
+  d=$W/module-archive-two
+  lakefile='name = "library"\nbuildDir = "out"\nleanLibDir = "../../carrier/store"\n\n[[lean_lib]]\nname = "Lib"\nroots = ["Lib.Defs"]\n'
+  for value in sources other; do
+    rm -rf "$W/src/two-$value"; package library "$W/src/two-$value/library"
+    [[ $value == other ]] && cp "$OTHER/Lib/Defs.lean" "$W/src/two-$value/library/Lib/Defs.lean"
+    printf "$lakefile" > "$W/src/two-$value/library/lakefile.toml"
+    (cd "$W/src/two-$value/library" && lake build Lib.Defs:ltar) >> "$W/setup.log" 2>&1
+  done
+  if [[ -f $W/src/two-other/library/out/ir/Lib/Defs.ltar && -f $W/src/two-sources/carrier/store/Lib/Defs.trace ]]; then
+    rm -rf "$W/src/two"; package library "$W/src/two/library"
+    printf "$lakefile" > "$W/src/two/library/lakefile.toml"
+    repository library "$W/src/two/library"
+    mkdir -p "$W/git/library/out/ir/Lib"
+    cp "$W/src/two-other/library/out/ir/Lib/Defs.ltar" "$W/git/library/out/ir/Lib/"
+    printf '/.lake\n/out/**\n!/out/ir/Lib/Defs.ltar\n' > "$W/git/library/.gitignore"
+    git -C "$W/git/library" add -f .gitignore out/ir/Lib/Defs.ltar &&
+      commit "$W/git/library" "an archive of the module" &&
+      git -C "$W/git/library" push -q "$W/git/library.git" main
+    mkdir -p "$W/src/two/carrier/store/Lib"
+    printf 'name = "carrier"\n' > "$W/src/two/carrier/lakefile.toml"
+    repository carrier "$W/src/two/carrier"
+    cp "$W/src/two-sources/carrier/store/Lib/Defs.trace" "$W/git/carrier/store/Lib/"
+    printf '/.lake\n/store/**\n!/store/Lib/Defs.trace\n' > "$W/git/carrier/.gitignore"
+    git -C "$W/git/carrier" add -f .gitignore store/Lib/Defs.trace &&
+      commit "$W/git/carrier" "the record of a build" &&
+      git -C "$W/git/carrier" push -q "$W/git/carrier.git" main
+    project "$d" "$ROOTS" "library=$(at_head library)" "carrier=$(at_head carrier)"
+    row module-archive-by-two-repositories refuse:compiled-in-repository \
+      "$(observed module-archive-by-two-repositories "$d")"
+  else
+    row module-archive-by-two-repositories refuse:compiled-in-repository ERROR
+  fi
+fi
+
 # A prebuilt archive, which Lake left to itself downloads and unpacks for a dependency whose
 # lakefile asks for one (`preferReleaseBuild`) and that has no build directory yet. The archive
 # holds the forged output. The tool does not let Lake fetch it: the package is compiled from
@@ -582,11 +658,25 @@ if want prebuilt-archive; then
     tar -czf "$release/releases/download/v1/build.tar.gz" -C "$W/git/library/.lake/build" .
   project "$d" "$ROOTS" "library=$(at_head library)"
   project "$d-fetched" "$ROOTS" "library=$(at_head library)"
+  project "$d-empty" "$ROOTS" "library=$(at_head library)"
   row prebuilt-archive honest "$(observed prebuilt-archive "$d")"
+  # A variable that is there with no value is not the user's word: Lake reads it as not set.
+  row prebuilt-archive-empty-variable honest \
+    "$(LAKE_NO_CACHE= observed prebuilt-archive-empty-variable "$d-empty")"
   row prebuilt-archive-fetched planted \
     "$(LAKE_NO_CACHE=false observed prebuilt-archive-fetched "$d-fetched")"
   row prebuilt-archive-from-source honest \
     "$(LAKE_NO_CACHE=false observed prebuilt-archive-from-source "$d-fetched" --from-source library)"
+fi
+
+# A mistake in the user's own file: the build of the Challenge fails in the Challenge itself,
+# and the line about prebuilt builds, which is for a package that cannot be compiled, is not
+# printed.
+if want mistake-in-the-own-file; then
+  d=$W/own-mistake
+  project "$d" "$ROOTS" library=path:../ref-honest/library
+  printf '\ntheorem wrong : (1 : Nat) = 2 := rfl\n' >> "$d/Challenge.lean"
+  row mistake-in-the-own-file refuse:build "$(observed mistake-in-the-own-file "$d")"
 fi
 
 # A package that cannot be compiled on this machine: `Lib.Defs` of this `library` runs a tool

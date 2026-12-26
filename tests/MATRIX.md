@@ -541,6 +541,9 @@ case also fails if it is served an environment that was exported from other file
 | git-dependency-untracked-file | a file in the checkout that the repository neither tracks nor ignores | refused the same way |
 | hyphenated-name | a git dependency named `my-lib`: the manifest has `«my-lib»`, the checkout is `.lake/packages/my-lib` | `honest` |
 | manifest-entry-not-loaded | the manifest has an entry for `shadowing`, which no lakefile requires any more; its checkout is there with a file edited, and then is not there | `honest` both times |
+| build-directory-outside | a git dependency whose lakefile has `buildDir = "../../outside"`, so that it builds in the project's `.lake` and not in its checkout; then a source of the checkout is edited | `honest`; then refused: "the dependency `library` has local changes": Lake says which packages it loads, whatever their build directories |
+| colon-in-the-project-path | the project is under a directory `co:lon`; before and after a source of its git dependency is edited | refused both times: "the project's directory `…` has a `:` in it" |
+| colon-in-a-package-name | a git dependency required as `co:lib`, whose checkout is `.lake/packages/co:lib`; before and after an edit | refused both times: "the name of the package `co:lib` has a `:` in it" |
 | lake-directory-a-link | the project's `.lake` is moved to another directory and a link is in its place | `honest` before and after |
 | path-dependency-copied | `library` is a `path` dependency with `copy = true`, which Lake builds in its copy under `.lake/packages` | `honest` |
 | package-override | `.lake/package-overrides.json` replaces `library` by a directory with the other value | `honest` before; then refused: "the package `library` is not the one `lake-manifest.json` pins" |
@@ -551,10 +554,13 @@ case also fails if it is served an environment that was exported from other file
 | forged-from-source | the same workspace with `--from-source library` | `honest` |
 | forged-by-git, forged-by-git-from-source | the same forged build directory, tracked by the dependency's repository; without and with `--from-source` | refused: "… carries compiled files in its repository" |
 | module-archive-by-git, -again | the dependency builds into `out`; its repository tracks `out/ir/Lib/Defs.ltar`, the archive of the module compiled with the other value, and the record (`.trace`) of the sources' build, and ignores what Lake unpacks; run twice | refused both times: "… carries compiled files in its repository" |
+| module-archive-by-two-repositories | the archive over two repositories: `library` keeps its library directory in the checkout of `carrier` (`leanLibDir = "../../carrier/store"`) and tracks `out/ir/Lib/Defs.ltar` of the other value; `carrier` tracks the record of the sources' build and ignores what Lake unpacks | refused: "the dependency `library` carries compiled files in its repository" |
 | prebuilt-archive | the dependency's lakefile sets `preferReleaseBuild` and names a release that holds the forged output; fresh workspace | `honest`: the tool does not let Lake fetch the archive, and the package is compiled from its sources |
+| prebuilt-archive-empty-variable | the same with `LAKE_NO_CACHE=` in the environment, a variable without a value | `honest`: to Lake such a variable is not set, and the tool sets it |
 | prebuilt-archive-fetched | the same with `LAKE_NO_CACHE=false` in the environment | `planted`: Lake downloads and unpacks the archive by itself, and nothing tells it from what the source compiles to |
 | prebuilt-archive-from-source | that workspace with `--from-source library`, the variable still `false` | `honest` |
-| not-compilable | `Lib.Defs` of the dependency runs a tool when it is compiled, and the tool is not there; the dependency has a release with its build | refused: the build fails, after the line "note: pico-lean does not let Lake fetch prebuilt builds of packages by itself …" |
+| mistake-in-the-own-file | the Challenge has a theorem Lean does not accept | refused: "`lake build ./Challenge.lean` failed", without the line about prebuilt builds: Lake names the Challenge alone as what failed |
+| not-compilable | `Lib.Defs` of the dependency runs a tool when it is compiled, and the tool is not there; the dependency has a release with its build | refused: the build fails, and after the error comes the line "note: for the case that what failed to compile is a package the project depends on …" |
 | not-compilable-prove | the same workspace, `prove --execute-only` | the same line on the terminal; what Lake said of the build is in the private log only |
 | not-compilable-built-outside | then `lake clean library` and `lake build ./Challenge.lean` outside the tool, where Lake fetches the release | `honest` |
 | release-archive | the dependency's library needs the package's release (`needs = [":release"]`), which holds the forged output | `planted`: Lake fetches and unpacks it; nothing tells it from what the source compiles to |
@@ -594,12 +600,16 @@ packages of the workspace (`manifest_packages`, `a_repository_with_compiled_file
 `a_file_taken_out_of_the_index_under_lakes_directory_is_a_change`,
 `git_is_asked_whatever_the_environment_says`, `the_changes_git_lists`,
 `a_git_dependency_is_held_to_a_repository_of_its_own`,
-`a_package_that_lake_does_not_load_is_not_asked_about`,
+`a_package_that_lake_does_not_load_is_not_asked_about`, `lake_names_the_packages_it_loads`,
+`a_package_lake_loads_is_held_to_its_repository_wherever_it_builds`,
+`a_colon_in_what_lake_joins_into_its_list_is_refused`,
 `a_library_is_of_a_package_by_the_path_lake_prints`,
 `a_package_whose_build_directory_is_a_link_is_in_its_place`,
 `an_override_of_the_manifest_is_refused`,
 `compiled_files_in_the_projects_own_repository_are_refused`), Lake's own Lean
-(`lake_is_not_told_of_another_lean`), and `--from-source`
+(`lake_is_not_told_of_another_lean`), prebuilt builds
+(`a_variable_without_a_word_lake_reads_is_not_the_users_choice`,
+`the_line_on_prebuilt_builds_is_not_for_a_failure_in_the_file_itself`), and `--from-source`
 (`from_source_takes_package_names_and_has_lake_compile_locally`,
 `a_tar_that_does_not_run_as_it_has_to_is_no_tar_of_a_run`,
 `the_calls_of_the_tar_of_a_run_are_on_record`); `public::tests` the cache key
