@@ -58,6 +58,8 @@ kinds! {
     NotItsModule,
     /// A git dependency's repository carries compiled files.
     CompiledInRepository,
+    /// A git dependency's checkout is not what its repository has at the pinned revision.
+    DependencyChanged,
     /// The Challenge declares no theorem of the name given as `--theorem`.
     TheoremNotInChallenge,
     /// The project pins another toolchain than the one accepted.
@@ -129,6 +131,11 @@ impl Kind {
             Kind::CompiledInRepository => {
                 "require a revision of that dependency whose repository tracks no file under \
                  `.lake` and no `.olean` file, and run `lake update`"
+            }
+            Kind::DependencyChanged => {
+                "restore the checkout of that dependency (`git status` in the directory named \
+                 above shows what differs), or commit the change, push it and pin the new \
+                 revision with `lake update`"
             }
             Kind::TheoremNotInChallenge => {
                 "give --theorem the full name, namespaces included, of a theorem the Challenge \
@@ -218,6 +225,7 @@ impl Kind {
             Kind::CompiledInRepository => {
                 "| ``the dependency `…` carries compiled files in its repository``"
             }
+            Kind::DependencyChanged => "| ``the dependency `…` has local changes: …``",
             Kind::TheoremNotInChallenge => "| `challenge: policy: declaration … not found` |",
             Kind::Toolchain => "| ``lean-toolchain pins `…`, but pico-lean supports only",
             Kind::OtherStatement => {

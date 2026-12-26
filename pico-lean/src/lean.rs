@@ -448,6 +448,8 @@ struct ManifestPackage {
     dir: Option<String>,
     #[serde(rename = "subDir", default)]
     sub_dir: Option<String>,
+    #[serde(default)]
+    rev: Option<String>,
 }
 
 /// A lake dependency as `lake-manifest.json` lists it.
@@ -460,6 +462,8 @@ pub struct Dependency {
     /// Of a git dependency, the checkout of its repository: `root`, or the directory `root`
     /// is in for a package in a subdirectory.
     checkout: Option<PathBuf>,
+    /// Of a git dependency, the commit the manifest pins.
+    rev: Option<String>,
 }
 
 /// The project's lake dependencies, as `lake-manifest.json` lists them.
@@ -496,19 +500,22 @@ fn parse_manifest(project: &Path, text: &str) -> Result<Vec<Dependency>> {
                 root,
                 is_path,
                 checkout,
+                rev: p.rev.filter(|_| !is_path),
             })
         })
         .collect()
 }
 
 /// Hold the project's git dependencies to their repositories: refuse one whose repository
-/// carries compiled files. A `path` dependency is a directory of the user's own, and is taken
-/// as it is.
+/// carries compiled files, and one whose checkout is not what the repository has at the
+/// revision the manifest pins. A `path` dependency is a directory of the user's own, and is
+/// taken as it is.
 pub fn check_dependencies(project: &Path) -> Result<()> {
     for dep in dependencies(project)? {
         if let Some(checkout) = &dep.checkout {
             require_own_repository(&dep.name, checkout)?;
             refuse_tracked_compiled_files(&dep.name, checkout)?;
+            refuse_local_changes(&dep.name, checkout, dep.rev.as_deref())?;
         }
     }
     Ok(())
@@ -604,6 +611,57 @@ fn refuse_tracked_compiled_files(name: &str, checkout: &Path) -> Result<()> {
         first_of(&tracked),
         checkout.display()
     )))
+}
+
+/// Refuse the git dependency `name` if its checkout is not what its repository has at `rev`,
+/// the commit the manifest pins: it is at another commit, a file the repository tracks is
+/// changed, or a file is there that the repository neither tracks nor ignores. Lake builds
+/// a checkout as it finds it, so the sources that are compiled would not be the pinned ones.
+fn refuse_local_changes(name: &str, checkout: &Path, rev: Option<&str>) -> Result<()> {
+    let head = git(checkout, &["rev-parse", "HEAD"])?;
+    let head = String::from_utf8_lossy(&head).trim().to_string();
+    if let Some(rev) = rev.filter(|rev| *rev != head) {
+        return Err(Kind::DependencyChanged.of(anyhow!(
+            "the dependency `{name}` is checked out at `{head}`, and `lake-manifest.json` pins \
+             `{rev}` (in `{}`)",
+            checkout.display()
+        )));
+    }
+    let status = git(checkout, &["status", "--porcelain=v1", "-z"])?;
+    let changed = changed_files(&status);
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(Kind::DependencyChanged.of(anyhow!(
+        "the dependency `{name}` has local changes: {} (in `{}`). Lake builds the checkout as \
+         it is, and the manifest pins what the repository has at `{head}`",
+        first_of(&changed),
+        checkout.display()
+    )))
+}
+
+/// The files that `git status --porcelain=v1 -z` lists: changed, added, removed, or neither
+/// tracked nor ignored. Not among them is what is under a directory `.lake`: Lake's own
+/// output, which a repository without a `.gitignore` shows as untracked.
+fn changed_files(status: &[u8]) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
+    while let Some(entry) = entries.next() {
+        // `XY <path>`, and after a rename or a copy the path it was made from, as an entry
+        // of its own.
+        let (state, path) = entry.split_at(entry.len().min(3));
+        if state.iter().take(2).any(|s| matches!(s, b'R' | b'C')) {
+            entries.next();
+        }
+        let path = String::from_utf8_lossy(path).into_owned();
+        if !Path::new(&path)
+            .components()
+            .any(|c| c.as_os_str() == ".lake")
+        {
+            files.push(path);
+        }
+    }
+    files
 }
 
 /// The error of a `lake` command that failed, its output `text` being in `log`. The tail of
@@ -1077,7 +1135,7 @@ mod tests {
     #[test]
     fn manifest_packages() {
         let text = r#"{"version":"1.2.0","packagesDir":".lake/packages","packages":[
-            {"type":"git","name":"mathlib","subDir":null},
+            {"type":"git","name":"mathlib","rev":"0f1e2d","subDir":null},
             {"type":"git","name":"sub","subDir":"lib"},
             {"type":"path","name":"local","dir":"../local"}]}"#;
         let p = Path::new("/proj");
@@ -1089,6 +1147,7 @@ mod tests {
                 root: PathBuf::from("/proj/.lake/packages/mathlib"),
                 is_path: false,
                 checkout: Some(PathBuf::from("/proj/.lake/packages/mathlib")),
+                rev: Some("0f1e2d".to_string()),
             }
         );
         // A package in a subdirectory of its repository: the checkout is the repository's.
@@ -1097,6 +1156,7 @@ mod tests {
             deps[1].checkout,
             Some(PathBuf::from("/proj/.lake/packages/sub"))
         );
+        assert_eq!(deps[1].rev, None);
         assert_eq!(deps[2].root, PathBuf::from("/proj/../local"));
         assert_eq!(deps[2].checkout, None);
         assert_eq!(
@@ -1121,23 +1181,35 @@ mod tests {
         );
     }
 
+    /// Write the manifest of `project`: its one git dependency, `library`, pinned at the
+    /// commit its checkout is at.
+    fn pin_the_checkout(project: &Path) {
+        let checkout = project.join(".lake/packages/library");
+        let head = git(&checkout, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(
+            project.join("lake-manifest.json"),
+            format!(
+                r#"{{"version":"1.2.0","packagesDir":".lake/packages","packages":[
+                {{"type":"git","name":"library","rev":"{}","subDir":null}}]}}"#,
+                String::from_utf8(head).unwrap().trim()
+            ),
+        )
+        .unwrap();
+    }
+
     /// A project in `dir` with one git dependency, `library`, checked out with one source
-    /// file and one commit; the project's directory and the checkout.
+    /// file and one commit, which the manifest pins; the project's directory and the
+    /// checkout.
     fn project_with_a_git_dependency(dir: &Path) -> (PathBuf, PathBuf) {
         let project = dir.canonicalize().unwrap().join("project");
         let checkout = project.join(".lake/packages/library");
         std::fs::create_dir_all(checkout.join("Lib")).unwrap();
-        std::fs::write(
-            project.join("lake-manifest.json"),
-            r#"{"version":"1.2.0","packagesDir":".lake/packages","packages":[
-                {"type":"git","name":"library","rev":"0","subDir":null}]}"#,
-        )
-        .unwrap();
         std::fs::write(checkout.join("Lib/Defs.lean"), "def secret : Nat := 1\n").unwrap();
         std::fs::write(checkout.join(".gitignore"), "/.lake\n").unwrap();
         git_do(&checkout, &["init", "-q"]);
         git_do(&checkout, &["add", "-A"]);
         git_do(&checkout, &["commit", "-q", "-m", "sources"]);
+        pin_the_checkout(&project);
         (project, checkout)
     }
 
@@ -1158,6 +1230,7 @@ mod tests {
             &["add", "-f", ".lake/build/lib/lean/Lib/Defs.olean"],
         );
         git_do(&checkout, &["commit", "-q", "-m", "a compiled file"]);
+        pin_the_checkout(&project);
         let e = check_dependencies(&project).unwrap_err();
         assert_eq!(kind_of(&e), Kind::CompiledInRepository);
         let said = format!("{e:#}");
@@ -1227,7 +1300,81 @@ mod tests {
             std::fs::write(at, "").unwrap();
             git_do(&checkout, &["add", "-f", file]);
         }
+        git_do(&checkout, &["commit", "-q", "-m", "more sources"]);
+        pin_the_checkout(&project);
         check_dependencies(&project).unwrap();
+    }
+
+    #[test]
+    fn a_checkout_with_local_changes_is_refused() {
+        use crate::advice::kind_of;
+        let refusal = |project: &Path| {
+            let e = check_dependencies(project).unwrap_err();
+            assert_eq!(kind_of(&e), Kind::DependencyChanged);
+            format!("{e:#}")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (project, checkout) = project_with_a_git_dependency(dir.path());
+        check_dependencies(&project).unwrap();
+        // What Lake writes into a package is no change, with a `.gitignore` for it or
+        // without one, and neither is a file the repository ignores.
+        std::fs::create_dir_all(checkout.join(".lake/build/lib/lean")).unwrap();
+        std::fs::write(checkout.join(".lake/build/lib/lean/Lib.olean"), "").unwrap();
+        check_dependencies(&project).unwrap();
+        git_do(&checkout, &["rm", "-q", ".gitignore"]);
+        git_do(&checkout, &["commit", "-q", "-m", "no .gitignore"]);
+        pin_the_checkout(&project);
+        check_dependencies(&project).unwrap();
+        // A source that is edited.
+        std::fs::write(checkout.join("Lib/Defs.lean"), "def secret : Nat := 2\n").unwrap();
+        let said = refusal(&project);
+        assert!(
+            said.starts_with("the dependency `library` has local changes: `Lib/Defs.lean` (in `"),
+            "{said}"
+        );
+        // The edit staged, and with it a file the repository does not have.
+        git_do(&checkout, &["add", "Lib/Defs.lean"]);
+        std::fs::write(checkout.join("Lib/More.lean"), "def more : Nat := 3\n").unwrap();
+        let said = refusal(&project);
+        assert!(
+            said.contains("has local changes: `Lib/Defs.lean` and 1 more (in `"),
+            "{said}"
+        );
+        // The edit committed: the checkout is clean, and no longer at the pinned commit.
+        git_do(&checkout, &["add", "Lib"]);
+        git_do(&checkout, &["commit", "-q", "-m", "an edit"]);
+        let said = refusal(&project);
+        assert!(
+            said.starts_with("the dependency `library` is checked out at `")
+                && said.contains("`, and `lake-manifest.json` pins `"),
+            "{said}"
+        );
+        // Pinned there, it passes; a file removed from it does not.
+        pin_the_checkout(&project);
+        check_dependencies(&project).unwrap();
+        std::fs::remove_file(checkout.join("Lib/More.lean")).unwrap();
+        assert!(refusal(&project).contains("has local changes: `Lib/More.lean` (in `"));
+    }
+
+    #[test]
+    fn the_changes_git_lists() {
+        let files = |status: &[u8]| changed_files(status);
+        assert!(files(b"").is_empty());
+        assert_eq!(
+            files(b" M Lib/Defs.lean\0?? Lib/New file.lean\0D  Old.lean\0"),
+            ["Lib/Defs.lean", "Lib/New file.lean", "Old.lean"]
+        );
+        // A rename is one change, listed with the name the file has now.
+        assert_eq!(
+            files(b"R  New.lean\0Old.lean\0 M Other.lean\0"),
+            ["New.lean", "Other.lean"]
+        );
+        // Lake's directory, of the package and of a package in a subdirectory; a file that
+        // merely has the name in it is a change.
+        assert_eq!(
+            files(b"?? .lake/\0?? sub/.lake/\0?? .lake/build/x\0?? x.lake/\0?? .lakefile\0"),
+            ["x.lake/", ".lakefile"]
+        );
     }
 
     #[test]
