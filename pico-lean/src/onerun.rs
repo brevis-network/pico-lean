@@ -189,6 +189,8 @@ pub struct Emulator<'a> {
     pub checker: Checker,
     /// The guest given with `--elf`, for a run that is not of an embedded guest.
     pub elf_path: Option<&'a Path>,
+    /// Replay workers of the snapshot pipeline (`None`: match `counters`).
+    pub workers: Option<NonZeroUsize>,
     /// Threads that shape the run's records while its emulator goes on.
     pub counters: NonZeroUsize,
 }
@@ -210,6 +212,9 @@ impl Emulator<'_> {
             .arg(limit.to_string());
         if let Some(elf) = self.elf_path {
             child.arg(elf);
+        }
+        if let Some(workers) = self.workers {
+            child.arg("--workers").arg(workers.to_string());
         }
         child
             .env("PICO_GPU_MEM", format!("{}gb", leaf::tier_gb(run.tier)))
@@ -291,6 +296,7 @@ pub fn emulate_in_process(
     files: [&Path; 3],
     chunk_log2: u8,
     counters: NonZeroUsize,
+    workers: Option<NonZeroUsize>,
     checker: Checker,
     stop_over: u64,
     elf: Option<&Path>,
@@ -303,8 +309,18 @@ pub fn emulate_in_process(
     for file in files {
         input.push(std::fs::read(file).with_context(|| format!("`{}`", file.display()))?);
     }
-    let run = crate::rows::execute(&elf, &input, 1 << chunk_log2, counters, Some(stop_over))
-        .map_err(|e| anyhow!("the guest did not accept its input: {e}"))?;
+    let run = match workers {
+        Some(w) => crate::rows::execute_with_workers(
+            &elf,
+            &input,
+            1 << chunk_log2,
+            w,
+            counters,
+            Some(stop_over),
+        ),
+        None => crate::rows::execute(&elf, &input, 1 << chunk_log2, counters, Some(stop_over)),
+    }
+    .map_err(|e| anyhow!("the guest did not accept its input: {e}"))?;
     let rows = run
         .rows
         .map_err(|why| anyhow!("a record of the run has no shape the prover takes: {why}"))?;

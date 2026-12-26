@@ -307,6 +307,8 @@ enum Cmd {
         dir: PathBuf,
         chunk_log2: u8,
         counters: std::num::NonZeroUsize,
+        #[arg(long)]
+        workers: Option<std::num::NonZeroUsize>,
     },
     /// The memory tier of the cards, learned as a process that proves leaves learns it, for a
     /// process that keeps off the cards itself. Prints the tier in GB.
@@ -333,6 +335,8 @@ enum Cmd {
         stop_over: u64,
         /// The guest's ELF, where it is not the checker's embedded one.
         elf: Option<PathBuf>,
+        #[arg(long)]
+        workers: Option<std::num::NonZeroUsize>,
     },
 }
 
@@ -710,7 +714,8 @@ fn run(cmd: Cmd) -> ExitCode {
             dir,
             chunk_log2,
             counters,
-        } => leaf::emulate_in_process(&dir, chunk_log2, counters),
+            workers,
+        } => leaf::emulate_in_process(&dir, chunk_log2, counters, workers),
         Cmd::CardTier {
             chunk_log2,
             concurrency,
@@ -725,10 +730,12 @@ fn run(cmd: Cmd) -> ExitCode {
             checker,
             stop_over,
             elf,
+            workers,
         } => onerun::emulate_in_process(
             [&request, &export, &witness],
             chunk_log2,
             counters,
+            workers,
             checker,
             stop_over,
             elf.as_deref(),
@@ -755,7 +762,21 @@ fn workers_of(cmd: &Cmd) -> Option<Option<std::num::NonZeroUsize>> {
         // Nothing of Pico's is on its path. It prints what `verify` checks against, and is
         // kept with it.
         Cmd::Statement { .. } => Some(None),
-        // A guest in Pico's emulator, in a child process.
+        // A guest in Pico's emulator, in a child process: bound its Rayon pool to its share of
+        // threads when `--workers` names its replay workers, so N concurrent emulation children
+        // do not each spawn a full-machine Rayon pool.
+        Cmd::LeafEmulate {
+            workers: Some(w),
+            counters,
+            ..
+        }
+        | Cmd::RunEmulate {
+            workers: Some(w),
+            counters,
+            ..
+        } => Some(std::num::NonZeroUsize::new(
+            w.get().saturating_add(counters.get()).clamp(2, 32),
+        )),
         Cmd::LeafEmulate { .. } | Cmd::RunEmulate { .. } => Some(None),
         // Pico's prover, made on the cards in a child process to learn their memory tier.
         Cmd::CardTier { .. } => Some(None),
@@ -1412,6 +1433,10 @@ mod tests {
         );
         // The children that run a guest in the emulator, and not those of the native checks.
         assert_eq!(workers(&["__leaf-emulate", "leaf", "23", "4"]), Some(None));
+        assert_eq!(
+            workers(&["__leaf-emulate", "leaf", "23", "4", "--workers", "3"]),
+            count(7)
+        );
         assert_eq!(workers(&["__card-tier", "23"]), Some(None));
         let told = ["--concurrency", "1", "--emulation-workers", "2"];
         let tier = [&["__card-tier", "22"][..], &told].concat();

@@ -2694,6 +2694,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "libc",
+ "pico-aot-runtime",
  "pico-lean-conron",
  "pico-lean-statement",
  "pico-mle-core",

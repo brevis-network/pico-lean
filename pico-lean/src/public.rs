@@ -410,9 +410,16 @@ pub(crate) fn export_challenge_after_build(
     Ok(std::fs::read(out)?)
 }
 
-/// A fresh private scratch directory (unpredictable name, owner-only), removed on drop.
+/// A fresh private scratch directory (unpredictable name, owner-only on Unix), removed on drop.
 pub fn scratch_dir() -> Result<tempfile::TempDir> {
-    Ok(tempfile::Builder::new().prefix("pico-lean-").tempdir()?)
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("pico-lean-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir()?)
 }
 
 /// What a verifier expects for `target`: its own Challenge export and the statement it implies.
@@ -795,5 +802,14 @@ mod tests {
         assert!(PublicEnv::decode_bin(&trailing).is_err());
 
         assert!(PublicEnv::decode_bin(&encoded[..encoded.len() - 1]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir().unwrap();
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

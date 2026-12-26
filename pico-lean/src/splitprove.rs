@@ -719,28 +719,6 @@ fn leaves_exist(only: Option<&[usize]>, parts: usize) -> Result<()> {
     Ok(())
 }
 
-/// Concurrent leaf emulations for `count_leaves`, bounded by host RAM (16 GiB per emulation),
-/// CPU threads (4 shaping threads per emulation), `split::MOST_LEAVES_AT_ONCE`, and `selected`.
-fn count_emulations_at_once(selected: usize, counters: NonZeroUsize) -> NonZeroUsize {
-    const GIB_PER_LEAF: u64 = 16;
-    let cpus = std::thread::available_parallelism()
-        .map(NonZeroUsize::get)
-        .unwrap_or(1);
-    let by_cpus = (cpus.min(rayon::current_num_threads()) / counters).max(1);
-    let mem_gib = crate::prove::host_mem_gib();
-    let by_mem = if mem_gib == 0 {
-        1
-    } else {
-        (mem_gib / GIB_PER_LEAF).max(1) as usize
-    };
-    let cap = by_cpus
-        .min(by_mem)
-        .min(crate::split::MOST_LEAVES_AT_ONCE)
-        .min(selected.max(1))
-        .max(1);
-    NonZeroUsize::new(cap).expect("not zero")
-}
-
 /// Count the stored leaves in the emulator and save each count for `prove_leaves`.
 /// Only one batch is started at a time, and an error stops subsequent batches.
 pub fn count_leaves(
@@ -766,13 +744,17 @@ pub fn count_leaves(
         return Ok(());
     }
     let mut stages = Stages::new(dir, "leaves, emulated");
-    let counters = NonZeroUsize::new(rayon::current_num_threads().clamp(1, 4)).unwrap();
-    let at_once = count_emulations_at_once(selected.len(), counters);
+    let total_threads = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(rayon::current_num_threads().max(1));
+    let plan = rows::plan_emulations(total_threads, crate::prove::host_mem_gib(), selected.len());
+    let at_once = plan.at_once;
     let emulator = leaf::Emulated::new(
         std::env::current_exe()?,
         dir.to_path_buf(),
         settings.chunk_log2,
-        counters,
+        plan.counters,
         at_once,
         // Counted for the tier this machine proves at. The prover a `cuda` build makes to
         // learn it is not kept: nothing is proved here. With two or more cards it is made
@@ -782,7 +764,8 @@ pub fn count_leaves(
         } else {
             proving_tier(&mut None, settings, term, &mut stages)?
         },
-    );
+    )
+    .with_workers(plan.workers);
     term.line(&format!(
         "counting for GPU cards of the {} GB tier, the one this machine proves at",
         leaf::tier_gb(emulator.tier)
