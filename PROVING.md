@@ -221,7 +221,17 @@ of proving again; for a proof made in several parts that command is `pico-lean a
 
 ## 4. Hand it over
 
-Send `out/public`. The verifier runs, in their own project with their own `Challenge.lean`:
+Send `out/public`: it is all the verifier needs from the proving. Everything else they need
+is what the two of you agreed on before, and none of it is taken from the proof directory:
+`Challenge.lean` and every project-local module it imports, the theorem's full name,
+`lean-toolchain`, the lakefile and `lake-manifest.json`, the `--public-module` list, the
+`pico-lean` commit, and where you used them, `--checker both` and the kind of wrap. A
+dependency the Challenge imports has to be one the verifier can fetch at the pinned revision.
+For a wrap the verifier also needs the verifying key from a source they trust
+([wraps](docs/wraps.md)). The table with the reason for each is in VERIFYING.md,
+[Verify a proof someone sends you](VERIFYING.md#verify-a-proof-someone-sends-you).
+
+The verifier runs, in their own project with their own `Challenge.lean`:
 
 ```sh
 pico-lean verify out/public --theorem Foo.my_add_comm --challenge Challenge.lean \

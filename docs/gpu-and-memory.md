@@ -56,7 +56,8 @@ cards (two 4-GPU workers on 8 GPUs) and prove multiple leaves in parallel while 
 leaf's `root.v3` to disk as it finishes.
 
 A 32 GB card fits every [example in the README](../README.md#examples) (29 GB used); the
-aggregator of `elliptic-logarithm-search` fits it at `--concurrency 1` ([Memory](#memory)). Other
+aggregator of `elliptic-logarithm-search` fits it at one chunk proof in flight, which is the
+default of a GPU build ([Memory](#memory)). Other
 cards are untested. The leaves of a
 proof made in several parts are counted for the memory tier of the cards that prove them (see
 [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)).
@@ -79,12 +80,13 @@ count; a guest with fewer chunks than the concurrency peaks lower, e.g. `quick` 
 higher on the one-chunk `quick`. The knobs:
 
 - `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. With `--gpu`
-  the default is Pico's own for a card, whatever the host's RAM. On a CPU build it is the
+  the default is Pico's own for a card, which is 1, whatever the host's RAM: a GPU proof
+  needs no `--concurrency`, the aggregator's included. On a CPU build it is the
   largest N up to 4 whose modelled peak (85 GiB, plus 63 GiB per further chunk, at 2^23; 62 plus
   55 at 2^22), plus 10 GiB, fits in detected RAM: at 2^23, 1 below 158 GiB, 2 below 221 GiB,
   3 below 284 GiB, else 4. Lower means less memory, slower proving, on the GPU as well: the
   aggregator of `examples/elliptic-logarithm-search` ran out of memory on a 32 GB card at a
-  higher setting and proved at `--concurrency 1`.
+  higher setting and proved at 1.
 - `--chunk-size-log2 22|23`: instructions per chunk. 2^22 peaks about 24 GiB lower at
   `--concurrency 1`, more at higher concurrency, but makes about 1.7x as many chunks. The
   program id is the same for both. The

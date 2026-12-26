@@ -273,7 +273,7 @@ in them, so "L1" here is the leaf precheck and the native aggregator walk; the l
 emulator only.
 
 `run_split.sh` drives the CLI (`PL` built with `test-faults`; several minutes). It prints one
-line per case, 47 in all. SP21 to SP30 hold behaviours of `prove-leaf`, `aggregate` and the start
+line per case, 51 in all. SP21 to SP30 hold behaviours of `prove-leaf`, `aggregate` and the start
 of `prove`; the script looks in the binary for the message of each behaviour, and a case whose
 behaviour the binary does not have prints SKIP with the reason, counted in the last line. Run
 it with `NO_SKIP=1`, which makes such a case fail.
@@ -375,7 +375,7 @@ ignored, with that reason.
 | `a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_reach`, `a_leaf_whose_whole_reach_is_over_the_heap_is_cut_and_not_refused` | a table damaged so that a leaf's reduced input lacks what it needs: the leaf is refused by its own check, run again with its whole reach, counted (`refused_when_reduced`, `plan.json`) and reported in the run's summary; the undamaged run reports 0. If the whole reach is over the heap, the leaf is cut in two and the run goes on |
 | `a_split_run_holds_the_statement_to_the_challenges_twice` | a split run compares the statement with the Challenge's twice: after the unsplit check, where a proof of another statement ends the run before any leaf is checked, and after the aggregator's walk. In both cases nothing of the split is stored |
 | `a_plan_is_not_made_over_leaf_proofs`, `prove::tests::prove_is_refused_over_leaf_proofs_before_anything_is_touched`, `prove::tests::the_commands_on_a_stored_split_say_what_it_is_for` | a directory that holds a leaf's `root.v3` is not cleared, for a new plan or by a `prove` that removes an earlier run's split, and the refusal names the two ways on; without a leaf proof it is cleared and made 0700, or removed; `prove` asks in every mode, before it empties `public/` or exports; `prove-leaf` and `aggregate` name the theorem and the statement digest of the split they work on |
-| `leaves_are_prepared_a_bounded_number_at_a_time`, `no_leaf_is_started_after_one_has_ended_the_run` | at most 8 leaves are in work at once whatever `--threads` says, and the terminal names that number; after a leaf's error, refusal or crash no further leaf is started |
+| `leaves_are_prepared_a_bounded_number_at_a_time`, `no_leaf_is_started_after_one_has_ended_the_run` | at most 32 leaves are in work at once whatever `--threads` says, and the terminal names that number; after a leaf's error, refusal or crash no further leaf is started |
 | `a_stored_split_reads_back_and_a_changed_one_is_refused` | `split::load` returns the stored split, and refuses another statement beside it, a plan that has lost a leaf, a record that is not the one its lists give, and a directory that holds no split |
 | `a_leaf_is_not_proved_without_its_own_count_within_the_limit` | `prove_leaves` does not prove a leaf that was never run in the emulator, nor one whose count is over the limit, of another chunk size or of another input; `--uncounted` admits none of the last three; a leaf number that does not exist is an error |
 | `a_tampered_leaf_input_is_refused_by_the_leaf_check` | a flipped Merkle sibling, a trailing byte, a missing witness entry: refused by `check_leaf`, with the host sending the input unexamined |

@@ -40,6 +40,7 @@ The limits of each part are in
 |---|---|
 | OS | Linux x86_64 or macOS on Apple silicon |
 | Tools | `git`, `curl` and a C compiler reachable as `cc` |
+| For a Groth16 or PLONK proof | also Go 1.24 or later on `PATH`, and the network on the first such run: `verify` then builds the gnark backend, `pico-gnark`, from the Pico source Cargo fetched for the install, with Go, the C compiler and Cargo (about a minute; it downloads Go modules and crates), and keeps it in the cache directory. A `pico-gnark` on `PATH`, or `PICO_GNARK_BIN` or `PICO_GNARK_IMAGE`, is used instead ([Optional Groth16 wrap](docs/wraps.md#optional-groth16-wrap)). And the verifying key, from a source you trust and never from the proof directory. The default proof needs none of this |
 | Rust | [rustup](https://rustup.rs); it fetches the nightly that the repository's `rust-toolchain` file names |
 | Lean | [elan](https://github.com/leanprover/elan) with `leanprover/lean4:v4.36.0`, exactly: no other version is accepted |
 | Disk | About 6.8 GB to install. Once `pico-lean` is installed, only the Lean toolchain (3.3 GB) and the binary are still needed. The first verification of a project also writes its public environment to a cache: 14 MB for Lean core, after 350 MB of temporary files |
@@ -191,7 +192,13 @@ difference can make verification fail.
 
 Write the Challenge and its local modules yourself, or read them as you would a contract: a
 definition the statement uses can change what it says, and a theorem in a local module is accepted
-as it stands, so allow only definitions there or check each theorem. Building these files runs
+as it stands, so allow only definitions there or check each theorem. The same holds for the
+modules of a required development that the Challenge imports: when the Challenge only names a
+statement defined there (`theorem t : Dev.statement := sorry`), the content of what is proved
+is in that development, at the revision `lake-manifest.json` pins. Read the module that
+defines the statement and every definition it uses, at that revision, as you would local
+modules; every theorem of the development's modules that the Challenge imports is taken as
+true. Building these files runs
 their code on your machine (`#eval`, `initialize`, macros, the lakefile), so read a Challenge you
 did not write before building it.
 
@@ -236,7 +243,11 @@ root, and then an honest proof is rejected with exit 5, on `public_env_root`.
 
 Everything it prints before the JSON is the theorem's type, from your own files. That print leaves
 out implicit arguments and does not expand definitions: what was proved is what your
-`Challenge.lean` and its local modules say. `verify` reads `proof.bin`, `bundle.bin` and
+`Challenge.lean` and its local modules say, together with the modules of the agreed
+dependencies that define what they name. For a Challenge that only names a statement of a
+required development the print is one name, such as `theorem t : Dev.statement`, and the
+statement itself is in that development's modules at the agreed revision: those are what to
+read. `verify` reads `proof.bin`, `bundle.bin` and
 `committed.bin` from the directory; `statement.json` is informational and never read. For a
 Groth16 proof see [Optional Groth16 wrap](docs/wraps.md#optional-groth16-wrap), and for a
 PLONK proof [Optional PLONK wrap](docs/wraps.md#optional-plonk-wrap).
@@ -328,8 +339,12 @@ what recomputing it establishes.
 
 ## Failures
 
-`verify` checks the proof first (exits 3 and 4), then builds your Challenge (exit 1), then compares
-statements (exit 5). Only exit 0 is an acceptance.
+`verify` reads `committed.bin`, then works on both sides at once: it checks the proof while it
+builds your Challenge, exports it and loads the public environment, and it waits for both. So
+building the Challenge runs its code on your machine whatever the proof is worth, and a
+damaged proof is reported only when that build has ended. The verdicts come in a fixed order:
+the proof's first (exits 3 and 4), then a failure on your Lean side (exit 1), then the
+comparison of the statements (exit 5). Only exit 0 is an acceptance.
 
 | Exit | Output starts with | Meaning | What to do |
 |---|---|---|---|

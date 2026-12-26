@@ -571,6 +571,10 @@ on which con-ron overflows the guest's stack.
 4. Print the theorem's type, pretty-printed from the verifier's own export (`pretty::target_type`),
    and `VERIFIED`.
 
+Steps 1 and 2 run at the same time, and `verify` waits for both: the Challenge is built and
+exported whatever the proof is worth. Their results are then taken in the order above, so a
+proof that fails step 1 is reported with exit 3 or 4 even where step 2 failed too.
+
 `statement.json` is never read. The exit codes (`verify::Failure::exit_code`) are listed in
 [VERIFYING.md](VERIFYING.md#failures).
 

@@ -146,7 +146,11 @@ A split run:
    checks looked up in step 1, those of the names the checker treats specially (such as `Nat`,
    `String` and `List.cons`) and, for the leaf that proves the theorem, those its statement
    needs. It runs the leaf's check natively on that input under a model of the guest's heap,
-   up to eight leaves at a time. A leaf that runs out of heap there is cut in two, and both
+   several leaves at a time: twice as many as are counted at once in step 5, no fewer than
+   eight where it has eight threads for this, never more than those threads, and 32 at most.
+   Its threads for checking and counting the leaves are the host's (or `--threads`), less
+   those set aside for the workers of the cards where `prove --gpu` proves leaves while it
+   counts (below). A leaf that runs out of heap there is cut in two, and both
    halves go through this step again. One declaration that is over the heap alone cannot be
    proved in any cut: `prove` stops, and its name is in `out/private/split/failure.log`;
 5. runs every leaf's guest in the emulator on the same input, with `--execute-only` and
@@ -195,7 +199,9 @@ of step 5 is Pico's own. It is exact for the leaf program, the input, the chunk 
 was taken for, and it is kept in each leaf's directory with all four. Each leaf is counted on
 Pico's snapshot pipeline without a GPU; a host emulates as many leaves at once as its thread
 budget and memory budget allow (`8 + (workers - 1)` GiB per leaf, i.e. 11 GiB with 4 replay
-workers, up to 32 leaves at once; fewer with a smaller `--threads`). `prove-leaf --execute-only`
+workers, up to 32 leaves at once; fewer with a smaller `--threads`). Where `prove --gpu`
+proves leaves while it counts (below), the counting has the threads and the memory that are
+not set aside for the workers of the cards. `prove-leaf --execute-only`
 counts stored leaves in batches with up to four replay workers and two shaping threads per leaf
 under the same memory and 32-leaf limits. On a CUDA build, up to
 four visible GPUs prove each leaf together in one process; with more than four visible GPUs and
@@ -235,8 +241,9 @@ estimate were fitted to this checker: 13 leaves, 75.0 G cycles in all
 3.3 times the cycles planned for it (12.0 to 25.6 G), and the 7 over the rows limit were cut in
 two by step 5: 20 leaves, 208.5 G cycles in 24,938 chunks, the largest 14.6 G cycles in 1,749
 chunks (94% of the limit). The leaf proofs took 70 min on the 8 cards, each leaf on all of them,
-and the aggregator's 3 min 55 s at `--concurrency 1`: at the default it ran out of memory on a
-32 GB card, and `aggregate out --gpu --concurrency 1` made it from the stored leaf proofs
+and the aggregator's 3 min 55 s at `--concurrency 1`: at the default of that build, which was
+higher, it ran out of memory on a 32 GB card, and `aggregate out --gpu --concurrency 1` made
+it from the stored leaf proofs. A GPU build's default is now 1
 ([Memory](gpu-and-memory.md#memory)). The same proof on the build before
 this checker typed `let` as Lean's kernel does took 222.7 G cycles in 31 leaves (the largest 9.7 G
 cycles, 1,184 chunks), and on the earlier, recursive checker 176.1 G in 32 leaves of at most
