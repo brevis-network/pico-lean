@@ -112,6 +112,9 @@ The options of `prove` for a proof in several parts:
 - `--split-heap-mib N` (default 85% of the guest's heap): the heap budget of one leaf.
   `--split-cycles N` (no default): a cap on the predicted cycles of one leaf, for leaves
   smaller than the row limit allows.
+- `--no-overlap`: finish counting every leaf's global rows before starting GPU leaf proving,
+  rather than proving counted leaves on the GPU while the remaining leaves are still being
+  counted on the CPU.
 
 A split run:
 
@@ -189,7 +192,11 @@ under the same memory and 32-leaf limits. On a CUDA build, up to
 four visible GPUs prove each leaf together in one process; with more than four visible GPUs and
 two or more pending leaves, `prove` and `prove-leaf` partition the cards into balanced groups of
 up to four GPUs (for example, two 4-GPU `prove-leaf` workers on an 8-GPU host) and balance
-pending leaves across them while sharing the parent's thread budget.
+pending leaves across them while sharing the parent's thread budget. When a host has enough CPU
+threads and memory for both, `prove --gpu` warms one persistent worker process per card group
+when step 5 begins, proves settled leaves into temporary `.part` files as their counts finish,
+and renames verified leaf proofs into place once `plan.json` is written (smaller hosts, and runs
+with `--no-overlap`, finish step 5 first and then prove the leaves).
 
 **What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
 what its checks look up, and the declarations of the names the checker treats specially. That is

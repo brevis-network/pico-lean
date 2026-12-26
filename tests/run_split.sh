@@ -283,6 +283,7 @@ change_stored() { has 'another pico-lean is working on this output directory'; }
 change_replan() { has 'from an earlier run, and a new `prove` on this directory would delete them'; }
 change_forget() { has 'removes the split an earlier run stored'; }
 change_tier() { has 'were counted for cards of the '; }
+change_stream_overlap() { has '__prove-leaf-stream'; }
 # with <id> <change>...: whether the binary has every change the case needs. If not: the case's
 # line, and nothing of an earlier run of the case left for SP8 to read.
 with() {
@@ -723,6 +724,57 @@ PY
     grep -q 'no checked split here' "$D/stderr-leaf2" && grep -q 'no checked split here' "$D/stderr-agg2" &&
     grep -q 'lake build' "$D/stderr4" && ok=1
   record SP45 $ok "stored rc=$r1, prove-leaf rc=$l1 (as a card's worker; split, kept proof and prompt left=$left1); after a prove without its project (rc=$r0): split kept=$kept0; after a prove of the changed statement (rc=$r2): split gone=$gone2, prove-leaf rc=$l2, aggregate rc=$a2; after a refused prove (rc=$r4): gone=$gone4"
+fi
+
+# SP46: streaming GPU workers (`PICO_LEAN_PRETEND_CARDS=8`) that fail mid-stream do NOT abort CPU
+# leaf row counting or wedge `<OUT>`: `split::run` still commits `plan.json`, no orphaned `root.v3`
+# or `.part` file is left behind, `prove` exits 1 with the unmasked GPU worker error, and
+# `prove-leaf --execute-only` as well as `--no-overlap` work cleanly afterwards.
+if with SP46 stream_overlap; then
+  D=$W/SP46; rm -rf "$D"; mkdir -p "$D"; cp -r "$HERE/../examples/quick" "$D/proj"
+  rm -rf "$D/proj/proof" "$D/proj/.lake"
+  (cd "$D/proj" && PICO_LEAN_PRETEND_CARDS=8 PICO_LEAN_TEST_STREAM=fail-all \
+      "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+      --out "$D/out" --split always --split-cycles 100000) >"$D/stdout" 2>"$D/stderr"; r1=$?
+  roots=$(find "$D/out/private/split" -name 'root.v3' 2>/dev/null | wc -l | tr -d ' ')
+  parts=$(find "$D/out/private/split" -name 'root.v3.part' 2>/dev/null | wc -l | tr -d ' ')
+  "$PL" prove-leaf "$D/out" --execute-only >"$D/leaf.stdout" 2>"$D/leaf.stderr"; r2=$?
+  (cd "$D/proj" && PICO_LEAN_PRETEND_CARDS=8 PICO_LEAN_TEST_STREAM=fail-all \
+      "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+      --out "$D/out2" --split always --split-cycles 100000 --no-overlap --execute-only) \
+      >"$D/noov.stdout" 2>"$D/noov.stderr"; r3=$?
+  ok=0
+  [[ $r1 == 1 && -f $D/out/private/split/plan.json && $roots == 0 && $parts == 0 && $r2 == 0 && $r3 == 0 ]] &&
+    grep -q 'warming 2 GPU leaf worker(s) (8 GPU(s) total)' "$D/stderr" &&
+    grep -q 'GPU worker on device .* failed' "$D/stderr" &&
+    ! grep -q 'warming .* GPU leaf worker' "$D/noov.stderr" && ok=1
+  record SP46 $ok "pretend 8 cards mid-stream fail: rc=$r1, plan.json kept, roots=$roots, parts=$parts, prove-leaf rc=$r2, --no-overlap rc=$r3"
+fi
+
+# SP47: when `split::run` fails AFTER streaming workers have already written `root.v3.part` files
+# (here on `sum-list-reverse` with `--split-cycles 65000000 --fault leaf-row-limit:5000`, where
+# round 1 settles `leaf-000005-000006` at ~3,104 rows and writes `root.v3.part` while halving the
+# multi-declaration >5,000-row leaves into round 2, where a single-declaration ~10,040-row leaf
+# refuses the split prior to `plan.json`), `abort_before_plan` cleans up all `.part` files, leaves
+# zero `root.v3` files, and the next `prove` on the same `<OUT>` runs cleanly without wedging.
+if with SP47 stream_overlap; then
+  D=$W/SP47; rm -rf "$D"; mkdir -p "$D"
+  (cd "$S" && PICO_LEAN_PRETEND_CARDS=8 PICO_LEAN_TEST_STREAM=write-part-only \
+      "$PL" prove MyProof.lean --theorem $ST --challenge Challenge.lean \
+      --out "$D/out" --split always --split-cycles 65000000 --fault leaf-row-limit:5000) \
+      >"$D/stdout" 2>"$D/stderr"; r1=$?
+  plan1=0; [[ -e $D/out/private/split/plan.json ]] && plan1=1
+  roots=$(find "$D/out/private/split" -name 'root.v3' 2>/dev/null | wc -l | tr -d ' ')
+  parts=$(find "$D/out/private/split" -name 'root.v3.part' 2>/dev/null | wc -l | tr -d ' ')
+  (cd "$S" && "$PL" prove MyProof.lean --theorem $ST --challenge Challenge.lean \
+      --out "$D/out" --split always --split-cycles 20000000 --execute-only) \
+      >"$D/stdout2" 2>"$D/stderr2"; r2=$?
+  ok=0
+  [[ $r1 == 1 && $plan1 == 0 && $roots == 0 && $parts == 0 && $r2 == 0 && -f $D/out/private/split/plan.json ]] &&
+    grep -q 'warming 2 GPU leaf worker(s) (8 GPU(s) total)' "$D/stderr" &&
+    grep -q 'staged in .*root\.v3\.part' "$D/stderr" &&
+    grep -q 'one private declaration alone takes' "$D/stderr" && ok=1
+  record SP47 $ok "pre-plan refusal after streaming .part: rc=$r1, plan1=$plan1, roots=$roots, parts=$parts, next prove rc=$r2"
 fi
 
 # SP8: no private name on the terminal in any of the runs above.

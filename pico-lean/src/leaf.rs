@@ -514,9 +514,9 @@ pub fn count_before_proving(
 
 /// Runs a leaf's guest in the emulator on its input, for the run's exact global row count.
 pub trait Counter: Sync {
-    /// `record` is what the native check of `input` returned. The guest must commit exactly
-    /// these bytes: an error says that it did not, or that it refused the input.
-    fn count(&self, units: &Range<usize>, input: &LeafInput, record: &[u8]) -> Result<Counted>;
+    /// `record` is what the native check of the leaf's stored input returned. The guest must
+    /// commit exactly these bytes: an error says that it did not, or that it refused the input.
+    fn count(&self, units: &Range<usize>, record: &[u8]) -> Result<Counted>;
 }
 
 const EMULATE_LOG: &str = "emulate.log";
@@ -590,7 +590,7 @@ impl Emulated {
 }
 
 impl Counter for Emulated {
-    fn count(&self, units: &Range<usize>, _input: &LeafInput, _record: &[u8]) -> Result<Counted> {
+    fn count(&self, units: &Range<usize>, _record: &[u8]) -> Result<Counted> {
         self.count_stored(units)
     }
 }
