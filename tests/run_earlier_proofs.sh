@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Hold `pico-lean` to what it does with the proof of an earlier run. A later `prove` or
+# `aggregate` on the same output directory first checks what it can be refused for without a
+# build, and changes nothing if it is refused there. Otherwise it takes `public/` over, and a
+# proof that `public/` holds is moved to its place under `private/earlier/`, not deleted.
+# The cases start from the proofs that ship in examples/, copied into an output directory as
+# the run that made them released them. No proof is made.
+#
+#   <case> <ok|DIFFERS> expected=<...> observed=<...>
+#
+# Observed is the exit status of the command, then where the proof is afterwards, if `verify`
+# accepts it there:
+#   public        in `public/`, as before the command: nothing was moved
+#   earlier       in `private/earlier/compress`, and `public/` is empty
+#   earlier+dry   the same, and `public/` holds the two files of a dry run
+#   LOST          in neither place, or `verify` does not accept it
+# and then what the command said of it: `:moved` for the line of the run that moved it,
+# `:moved+again` where a failed run named the place once more after its error, `:replaced`
+# where the line says that it took the place of a proof moved there before. Exit status 1 if
+# any row differs from its expectation or no row ran.
+#
+# Environment:
+#   PL  pico-lean binary, built without `cuda`: no command here is given `--gpu`
+#                                             (default: pico-lean on PATH)
+#   W   scratch directory for the project copies and the outputs (default: a temporary
+#       directory, removed at the end unless a row differs: then it is kept, for the logs)
+# Usage: run_earlier_proofs.sh [case-regex]
+set -uo pipefail
+ulimit -c 0
+PL=${PL:-pico-lean}
+ONLY=${1:-.}
+HERE=$(cd "$(dirname "$0")" && pwd)
+# Used from inside the project copies: absolute from here on.
+[[ $PL == */* ]] && PL=$(cd "$(dirname "$PL")" && pwd)/$(basename "$PL")
+KEEP=1
+if [[ -z ${W:-} ]]; then
+  W=$(mktemp -d "${TMPDIR:-/tmp}/pico-lean-earlier.XXXXXXXX")
+  KEEP=0
+  trap 'if [[ $KEEP == 0 ]]; then rm -rf "$W"; else echo "the logs of this run are kept in $W" >&2; fi' EXIT
+fi
+mkdir -p "$W"
+W=$(cd "$W" && pwd)
+
+Q=$W/quick; S=$W/sum-list-reverse
+rm -rf "$Q" "$S"
+cp -r "$HERE/../examples/quick" "$Q"
+cp -r "$HERE/../examples/sum-list-reverse" "$S"
+# A copy whose proof file Lean does not accept: the helper is used at the wrong type.
+B=$W/broken; rm -rf "$B"; cp -r "$Q" "$B"
+sed -i.bak 's/h₁.trans (symm_aux h₂)/h₁.trans h₂/' "$B/MyProof.lean"
+QT=Quick.eq_chain; ST=Bar.sumList_reverse
+VK=$("$PL" vkey 2>/dev/null)
+PROVE=(MyProof.lean --theorem "$QT" --challenge Challenge.lean)
+
+fails=0; rows=0
+# An output directory in which an earlier run released the shipped proof of an example.
+released() { # out example-dir
+  rm -rf "$1"; mkdir -p "$1/public"
+  cp "$2"/proof/public/* "$1/public/"
+}
+verifies() { # proof-dir project theorem
+  (cd "$2" && "$PL" verify "$1" --theorem "$3" --challenge Challenge.lean --vkey "$VK") >"$W/verify.log" 2>&1
+}
+# Where the proof is after a command, and what the command said of it.
+observed() { # out log [project theorem]
+  local out=$1 log=$2 proj=${3:-$Q} thm=${4:-$QT} at said="" lines
+  local slot=$out/private/earlier/compress
+  if [[ -e $out/public/proof.bin && ! -e $out/private/earlier ]]; then
+    at=public
+    verifies "$out/public" "$proj" "$thm" || at=LOST
+  elif [[ -e $slot/proof.bin && ! -e $out/public/proof.bin && ! -e $out/public/bundle.bin &&
+      $(LC_ALL=C ls -A1 "$slot") == $'bundle.bin\ncommitted.bin\nproof.bin\nstatement.json' ]]; then
+    case $(LC_ALL=C ls -A1 "$out/public") in
+      "") at=earlier ;;
+      $'committed.bin\nstatement.json') at=earlier+dry ;;
+      *) at=LOST ;;
+    esac
+    verifies "$slot" "$proj" "$thm" || at=LOST
+  else
+    at=LOST
+  fi
+  lines=$(grep -c '^earlier proof: ' "$log")
+  if grep -q '^earlier proof: .*in place of the one an earlier run moved there' "$log"; then said=:replaced
+  elif [[ $lines == 2 ]] && grep -q '^earlier proof: the COMPRESS proof that `public/` held when this run started is in ' "$log"; then said=:moved+again
+  elif [[ $lines == 1 ]]; then said=:moved
+  elif [[ $lines != 0 ]]; then said=:ERROR
+  fi
+  echo "$at$said"
+}
+row() { # name expected observed
+  local verdict=ok
+  if [[ $3 != "$2" ]]; then verdict=DIFFERS; fails=$((fails + 1)); KEEP=1; fi
+  rows=$((rows + 1))
+  printf '%-26s %-7s expected=%-24s observed=%s\n' "$1" "$verdict" "$2" "$3"
+}
+# case <name> <expected> <project> -- <pico-lean arguments, the output directory as OUT>
+case_() {
+  local name=$1 want=$2 proj=$3; shift 4
+  [[ $name =~ $ONLY ]] || return 0
+  local out=$W/$name/out args=()
+  released "$out" "$Q"
+  for a in "$@"; do args+=("${a//OUT/$out}"); done
+  (cd "$proj" && "$PL" "${args[@]}") >"$W/$name/log" 2>&1
+  row "$name" "$want" "rc=$? $(observed "$out" "$W/$name/log")"
+}
+
+# Refused before anything is changed: nothing is moved, and the proof verifies where it was.
+case_ wrap-without-keys "rc=1 public" "$Q" -- prove "${PROVE[@]}" --out OUT --groth16 --keys "$W/no-such-keys"
+case_ plonk-without-srs "rc=1 public" "$Q" -- prove "${PROVE[@]}" --out OUT --plonk \
+  --keys "$W/new-keys" --setup --srs "$W/no-such-srs"
+case_ no-such-file "rc=1 public" "$Q" -- prove Missing.lean --theorem "$QT" --challenge Challenge.lean --out OUT
+case_ split-with-skip-precheck "rc=1 public" "$Q" -- prove "${PROVE[@]}" --out OUT --split always --skip-precheck
+if [[ foreign-file =~ $ONLY ]]; then
+  out=$W/foreign-file/out; released "$out" "$Q"; echo mine >"$out/public/notes.txt"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out") >"$W/foreign-file/log" 2>&1; rc=$?
+  kept=$([[ -e $out/public/notes.txt ]] && grep -q 'Nothing was changed' "$W/foreign-file/log" && echo " notes.txt-left")
+  row foreign-file "rc=1 public notes.txt-left" "rc=$rc $(observed "$out" "$W/foreign-file/log")$kept"
+fi
+
+# Refused, or done, after the run took `public/` over: the proof is in its place under
+# `private/`, verifies from there, and a run that failed says where it is once more.
+case_ other-theorem "rc=1 earlier:moved+again" "$Q" -- prove MyProof.lean --theorem Quick.eq_chian \
+  --challenge Challenge.lean --out OUT
+case_ proof-does-not-compile "rc=1 earlier:moved+again" "$B" -- prove "${PROVE[@]}" --out OUT
+case_ dry-run "rc=0 earlier+dry:moved" "$Q" -- prove "${PROVE[@]}" --out OUT --execute-only
+
+# A second dry run finds no proof in `public/`: it moves nothing, and the place is as it was.
+if [[ dry-run-again =~ $ONLY ]]; then
+  out=$W/dry-run-again/out; released "$out" "$Q"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$W/dry-run-again/log1" 2>&1
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$W/dry-run-again/log" 2>&1
+  row dry-run-again "rc=0 earlier+dry" "rc=$? $(observed "$out" "$W/dry-run-again/log")"
+fi
+
+# A place is replaced by a later proof of the same kind, and the line says so: here the
+# shipped proof of another example, put into `public/` after the first was moved.
+if [[ replaced =~ $ONLY ]]; then
+  out=$W/replaced/out; released "$out" "$Q"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$W/replaced/log1" 2>&1
+  rm -f "$out"/public/*; cp "$S"/proof/public/* "$out/public/"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$W/replaced/log" 2>&1
+  row replaced "rc=0 earlier+dry:replaced" "rc=$? $(observed "$out" "$W/replaced/log" "$S" "$ST")"
+fi
+
+# `aggregate` over a stored split: without the leaf proofs, and with a wrap whose keys are
+# not there, it is refused before it changes anything.
+if [[ aggregate =~ $ONLY ]]; then
+  out=$W/aggregate/out; rm -rf "$out"; mkdir -p "$W/aggregate"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --split always --split-cycles 100000 \
+    --execute-only) >"$W/aggregate/plan.log" 2>&1
+  if [[ -f $out/private/split/plan.json ]]; then
+    rm -f "$out"/public/*; cp "$Q"/proof/public/* "$out/public/"
+    "$PL" aggregate "$out" >"$W/aggregate/log" 2>&1; rc=$?
+    why=$(grep -q 'has no proof yet' "$W/aggregate/log" && echo " no-leaf-proof")
+    row aggregate-no-leaf-proof "rc=1 public no-leaf-proof" "rc=$rc $(observed "$out" "$W/aggregate/log")$why"
+    "$PL" aggregate "$out" --groth16 --keys "$W/no-such-keys" >"$W/aggregate/log2" 2>&1
+    row aggregate-without-keys "rc=1 public" "rc=$? $(observed "$out" "$W/aggregate/log2")"
+  else
+    row aggregate-no-leaf-proof "rc=1 public no-leaf-proof" "ERROR (no split was stored)"
+  fi
+fi
+
+if [[ $rows == 0 ]]; then echo "no case matches '$ONLY'" >&2; exit 1; fi
+exit $((fails > 0))

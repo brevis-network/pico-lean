@@ -162,8 +162,8 @@ fn runner_command(runner: &Runner, work: &Path) -> Result<(std::process::Command
 
 impl Options {
     /// Refuse configuration errors before doing any expensive work, as groth16.rs does: the key
-    /// directory, the keys' proof system and whitelist, the SRS directory, a clean public/, and a
-    /// backend that can do it.
+    /// directory, the keys' proof system and whitelist, the SRS directory, and a backend that
+    /// can do it.
     pub fn prepare(self, public: &Path) -> Result<Plan> {
         let keys = groth16::resolve_keys(
             &self.keys,
@@ -196,7 +196,6 @@ impl Options {
                 manifest_test_only(&keys)?
             }
         };
-        groth16::require_clean_public(public, "--plonk")?;
         let runner = backend()?;
         // What Docker would refuse to mount, found now and not after the proof.
         runner.require_mountable_work(public)?;
@@ -520,16 +519,8 @@ pub(crate) mod tests {
             "{}",
             prepare()
         );
-        // Keys that would do, and a public/ that already holds something.
+        // Keys that would do: --srs belongs to a setup.
         write(serde_json::json!({"vk_root": shipped_root(), "proof_system": "plonk"}));
-        fs::write(out.public("stray"), "x").unwrap();
-        assert!(
-            prepare().contains("clean output directory for --plonk"),
-            "{}",
-            prepare()
-        );
-        fs::remove_file(out.public("stray")).unwrap();
-        // --srs belongs to a setup.
         let err = prepare_err(
             Options {
                 keys: keys.clone(),

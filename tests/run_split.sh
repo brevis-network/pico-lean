@@ -335,9 +335,9 @@ if with SP23 stored; then
   record SP23 $ok "rc=$RC $(grep -oE 'chunk size [^,]*' "$D/stderr"); with the flag rc=$r2 $(grep -oE 'chunk size [^,]*' "$D/stderr2")"
 fi
 
-# SP24: a refused `aggregate` leaves no file of an earlier run in public/ (the proof, and the
-# statement's two files with it: `aggregate` starts on public/ as `prove` does), and a
-# directory without a stored split is left as it is.
+# SP24: an `aggregate` that is refused for its stored split changes nothing of an earlier run:
+# what public/ holds stays, and nothing is moved under private/earlier/. A directory without a
+# stored split is left as it is.
 if with SP24 stored; then
   D=$W/SP24; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
   echo earlier >"$D/out/public/proof.bin"; echo earlier >"$D/out/public/bundle.bin"
@@ -349,8 +349,8 @@ PY
   mkdir -p "$D/none/public"; echo earlier >"$D/none/public/proof.bin"
   "$PL" aggregate "$D/none" >"$D/stdout2" 2>"$D/stderr2"; r2=$?
   ok=0
-  [[ $RC == 1 && -d $D/out/public && -z $(ls -A "$D/out/public") &&
-     $r2 == 1 && -e $D/none/public/proof.bin ]] && ok=1
+  [[ $RC == 1 && $(LC_ALL=C ls -A1 "$D/out/public") == $'bundle.bin\ncommitted.bin\nproof.bin\nstatement.json' &&
+     ! -e $D/out/private/earlier && $r2 == 1 && -e $D/none/public/proof.bin ]] && ok=1
   record SP24 $ok "refused rc=$RC, earlier proof $([[ -e $D/out/public/proof.bin ]] && echo left || echo gone); no split rc=$r2"
 fi
 

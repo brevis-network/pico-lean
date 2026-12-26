@@ -94,24 +94,16 @@ pub(crate) fn resolve_keys(keys: &Path, setup: bool, public: &Path, hint: &str) 
     Ok(keys)
 }
 
-/// A wrap releases its proof into a public/ that holds nothing else yet.
-pub(crate) fn require_clean_public(public: &Path, flag: &str) -> Result<()> {
-    ensure!(
-        fs::read_dir(public)?.next().is_none(),
-        "use a clean output directory for {flag}"
-    );
-    Ok(())
-}
-
 impl Options {
-    /// Refuse configuration errors before doing any expensive work. --setup creates its
-    /// directory exclusively at the point of use, even if another prover raced this check.
+    /// Refuse configuration errors before doing any expensive work, and before the run changes
+    /// anything in its output directory: `public` may still hold the files of an earlier run.
+    /// --setup creates its directory exclusively at the point of use, even if another prover
+    /// raced this check.
     pub fn prepare(self, public: &Path) -> Result<Plan> {
         let keys = resolve_keys(&self.keys, self.setup, public, "use --setup only for tests")?;
         if !self.setup {
             check_setup_root(&keys, "Groth16")?;
         }
-        require_clean_public(public, "--groth16")?;
         if self.setup {
             eprintln!("WARNING: --setup generates local test keys. A verifier must never trust a prover's setup.");
         }
@@ -515,8 +507,8 @@ mod tests {
     }
 
     // The refusals of `prepare` on reuse, reached through `prepare` itself: keys for another
-    // whitelist, keys of the other proof system, a key file missing, a public/ that is not
-    // empty. The backend is looked for last, so none is needed here.
+    // whitelist, keys of the other proof system, a key file missing. The backend is looked for
+    // last, so none is needed here.
     #[test]
     fn reused_keys_are_checked_before_anything_is_proved() {
         let tmp = tempfile::tempdir().unwrap();
@@ -553,14 +545,6 @@ mod tests {
         fs::write(&manifest, plonk.to_string()).unwrap();
         assert!(
             prepare().contains("set up for plonk, not for Groth16"),
-            "{}",
-            prepare()
-        );
-        // Keys that would do, and a public/ that already holds something.
-        fs::write(&manifest, serde_json::json!({"vk_root": root}).to_string()).unwrap();
-        fs::write(out.public("stray"), "x").unwrap();
-        assert!(
-            prepare().contains("clean output directory for --groth16"),
             "{}",
             prepare()
         );

@@ -208,6 +208,11 @@ forward them either. A proof made in several parts ends with
 ``proved `Foo.my_add_comm` in N leaf proof(s) and an aggregator proof`` instead, and its `vkey:`
 line is the aggregator program's id (section 5).
 
+A later run on the same `--out` puts its own files into `out/public`: another proof, a wrap,
+and a dry run too. The proof that was there is not deleted: it is moved to
+`out/private/earlier/` first, and a line says where
+([Prover](docs/prover-reference.md#prover)).
+
 A run that fails after the proof was made, because the output directory could not be written
 or the gnark step of a wrap failed, has not lost the proof. The error says that it is kept
 under `out/private/release`, and the same command, run again, releases it in seconds instead

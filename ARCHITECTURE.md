@@ -188,8 +188,18 @@ expected statement.
    statement, the aggregator's program id, `verify_compress`); a proof that fails one is not
    kept. Then the gnark step of a wrap and the public files. A failure there leaves the proof
    kept, and the error says where it is and what releases it.
-   `public/` was empty when the run began, after the files of an earlier run were removed
-   (`Layout::require_empty_public`). The run's files are
+   `public/` was empty when the run began (`Layout::require_empty_public`): `prove` takes it
+   over from the earlier run (`Layout::create`) once nothing refuses the run that can be seen
+   without a build, which is checked first (the options, the project, the files given, a file
+   in `public/` that this tool did not write, the guest, the settings, and the keys, the SRS
+   and the backend of a wrap: `Layout::require_own_public`, `wrap::Options::prepare`). A proof
+   that `public/` holds is then moved, with the files beside it, to its kind's place under
+   `private/earlier/` (`compress`, `groth16`, `plonk`): copied into a new directory there,
+   which takes the place, and only then removed from `public/`. One line says so, and the
+   error of a run that fails afterwards ends with it again (`advice::with_earlier`). A place
+   is replaced only by a later proof of its kind. Files without a proof among them, a dry
+   run's, are removed. Nothing is put back after a failure: `public/` stays empty, so no old
+   proof looks like the failed run's. The run's files are
    written into a new directory under `private/` (`Layout::write_public`), which is moved into
    place as `public/` (`Layout::publish`); what stood there is moved under `private/` first,
    and named in a warning if it was not an empty directory. `public/` must then hold exactly
@@ -201,9 +211,13 @@ expected statement.
    then: the kind of proof asked for, the expected statement, the program asked for, and for a
    COMPRESS proof `verify_compress`. Anything else that is kept is removed there, with a line.
    `aggregate` starts on `public/` as `prove` does, in a directory that holds a stored split
-   (`prove::start_on_public`): it removes the files an earlier run of this tool left, whichever
-   they are, and the staging of a killed wrap, and then requires `public/` to be empty. What
-   refuses the command from its flags, such as `--gpu` in the wrong build, comes before that.
+   (`prove::aggregate_stored`): it moves a proof an earlier run left there to its place under
+   `private/earlier/`, removes a dry run's files and the staging of a killed wrap, and then
+   requires `public/` to be empty. What refuses the command comes before that: its flags, such
+   as `--gpu` in the wrong build, a file in `public/` that this tool did not write, a stored
+   split that is not there or cannot be read (`split::load`), the keys and the backend of a
+   wrap, and a leaf without its proof file (`splitprove::require_leaf_proofs`; not asked
+   where an aggregator's proof is kept, which is released without the leaves).
 
 **In several parts** (`split::run`). When one run of the guest does not fit (the precheck ends
 over the guest's heap, or the run's global rows are over the limit of one proof, by the
@@ -323,10 +337,12 @@ when that `prove` does. It still holds the lock of each leaf it proves.
 The locks are the operating system's: they go with the process, and the files stay.
 On a file system without locks a run warns and goes on. A leaf's proof is written whole or
 not at all, under a temporary name first. Every `prove` removes the split an earlier run
-stored, once it has found its project and its toolchain and before it builds anything
+stored, once it has found its project and its toolchain and has checked what it can be
+refused for without a build, and before it builds anything
 (`prove::forget_the_earlier_run`, which says what a new `prove` removes and when): the split
 was checked for the project as it was then, and `prove-leaf` and `aggregate` are to find the
-split of the last `prove` or none. A `prove` that cannot find its project removes no split.
+split of the last `prove` or none. A `prove` that cannot find its project, or that is
+refused for its options or the keys of its wrap, removes no split.
 So `prove`, once the earlier run's prompt is gone, asks `split::refuse_over_leaf_proofs`, in
 every mode, before anything of a split is removed: no leaf proof is removed. `prove-leaf` and `aggregate` print
 the theorem and the statement digest of the split they work on.
@@ -618,6 +634,7 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | `public/statement.json` | all | informational JSON; never read by `verify` |
 | `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700; `prove-leaf` and `aggregate` set the mode again, and `private/split/` and each leaf's directory are made with it) |
 | `private/agent-prompt.txt` | all | after a refused `prove` whose kind has one: the prompt for a coding agent, filled in for the command; it names the declaration the check stopped at, where the tool knows it |
+| `private/earlier/compress/`, `private/earlier/groth16/`, `private/earlier/plonk/` | all | the proof that `public/` held when a later run took it over, by its kind, with the files that were beside it: exactly the public files of the run that made it, and nothing private. Each is replaced only when a later proof of the same kind is moved there. `private/earlier/new-*` is such a proof being copied; the next run removes one that a killed run left |
 | `private/release/` | all | a finished proof from the moment it is made until it is in `public/`: the COMPRESS proof, or gnark's input for a wrap, with the bundle and the committed bytes. Removed when the proof is released; what a failed release leaves is released or removed by the next run of the command |
 | `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with a copy of the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
 | `private/public-new-*`, `private/public-replaced-*` | all | the directory a run's public files are written into before it is moved into place as `public/`; and what stood in the place of `public/` at that moment, if it was not an empty directory. Both removed by the next run |

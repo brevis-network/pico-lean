@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::{layout::Layout, prove::ProveArgs};
+use crate::{
+    layout::{Earlier, Layout},
+    prove::ProveArgs,
+};
 
 /// The guide's section on refusals, as the `guide:` line gives it. `tests::the_guide_line` holds
 /// the section's number, its title and the link's anchor to the heading in `PROVING.md`.
@@ -269,6 +272,7 @@ impl Kind {
             named,
             declaration,
             prompt: None,
+            earlier: Vec::new(),
         })
     }
 }
@@ -285,6 +289,8 @@ pub struct Refusal {
     declaration: Option<String>,
     /// The prompt this run wrote, and the output directory it is under.
     prompt: Option<(PathBuf, PathBuf)>,
+    /// Where each proof is that this run moved out of `public/` before it failed.
+    earlier: Vec<String>,
 }
 
 impl Refusal {
@@ -377,6 +383,9 @@ pub fn lines(e: &anyhow::Error) -> Vec<String> {
             file.display(),
             shell_word(&out.to_string_lossy())
         ));
+    }
+    for earlier in refusal.map_or(&[][..], |r| &r.earlier) {
+        lines.push(format!("earlier proof: {earlier}"));
     }
     lines
 }
@@ -617,6 +626,21 @@ pub fn with_prompt(mut e: anyhow::Error, asked: Option<&Asked>) -> anyhow::Error
     // Best effort, like the file that names the declaration: the refusal stands without it.
     if std::fs::write(&file, text).is_ok() {
         refusal.prompt = Some((file, asked.out.clone()));
+    }
+    e
+}
+
+/// For the error of a run that had moved the proof of an earlier run out of `public/`
+/// (`Layout::create`): note where that proof is, for the last of the [`lines`]. After such a
+/// run `public/` is empty, and the proof it held is not lost. The error comes back in every
+/// case, with the kind it has.
+pub fn with_earlier(e: anyhow::Error, earlier: &[Earlier]) -> anyhow::Error {
+    if earlier.is_empty() {
+        return e;
+    }
+    let mut e = Kind::Other.of(e);
+    if let Some(refusal) = e.downcast_mut::<Refusal>() {
+        refusal.earlier = earlier.iter().map(Earlier::after_an_error).collect();
     }
     e
 }

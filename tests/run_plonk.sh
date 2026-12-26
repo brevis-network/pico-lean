@@ -53,6 +53,11 @@ prove=("$PL" prove "$tmp/prover/MyProof.lean" --theorem Quick.eq_chain
     --challenge "$tmp/prover/Challenge.lean" "${ck[@]}")
 "${prove[@]}" --out "$tmp/out" --plonk "${key_args[@]}"
 [[ $(LC_ALL=C ls -A1 "$pub") == $'committed.bin\nproof.plonk\nstatement.json' ]]
+# What public/ held is not in the wrap's public/, and not deleted: each proof file is in the
+# place of its kind under private/.
+[[ $(LC_ALL=C ls -A1 "$tmp/out/private/earlier") == $'compress\ngroth16' ]]
+[[ $(LC_ALL=C ls -A1 "$tmp/out/private/earlier/compress") == $'bundle.bin\nproof.bin' ]]
+[[ $(LC_ALL=C ls -A1 "$tmp/out/private/earlier/groth16") == $'bundle.bin\nproof.data' ]]
 cp "$keys/vk" "$tmp/trusted-vk"
 verify=("$PL" verify "$pub" --theorem Quick.eq_chain --challenge "$tmp/verifier/Challenge.lean")
 verify_own=("${verify[@]}" "${ck[@]}")
@@ -146,19 +151,34 @@ if [[ $checker == nanoda ]]; then
         because "under $agg_vk"
     done
     # `aggregate` makes the proof again from the stored leaf proofs, wrapped when asked: the
-    # files of the run before are replaced, never mixed with this run's.
+    # files of the run before are replaced, never mixed with this run's. The proof they held
+    # is moved to its place under private/, and verifies from there.
+    earlier="$split/private/earlier"
+    verify_earlier() { # kind, then what `verify` is given besides
+        local dir="$earlier/$1"; shift
+        expect 0 "$PL" verify "$dir" --theorem Quick.eq_chain \
+            --challenge "$tmp/verifier/Challenge.lean" --vkey "$agg_vk" "$@"
+    }
     "$PL" aggregate "$split"
     [[ $(LC_ALL=C ls -A1 "$spub") == $'bundle.bin\ncommitted.bin\nproof.bin\nstatement.json' ]]
     expect 0 "${verify_split[@]}" --vkey "$vk" --vkey "$agg_vk"
     because "program id of the proof: $agg_vk"
+    [[ $(LC_ALL=C ls -A1 "$earlier") == plonk ]]
+    verify_earlier plonk "${trust[@]}"
     "$PL" aggregate "$split" --plonk --keys "$keys"
     [[ $(LC_ALL=C ls -A1 "$spub") == $'committed.bin\nproof.plonk\nstatement.json' ]]
     expect 0 "${verify_split[@]}" --vkey "$agg_vk" "${trust[@]}"
-    # What this tool did not write refuses `aggregate`, and stays.
+    # The default proof and the first wrap are both there, each in the place of its kind.
+    [[ $(LC_ALL=C ls -A1 "$earlier") == $'compress\nplonk' ]]
+    verify_earlier compress
+    verify_earlier plonk "${trust[@]}"
+    # What this tool did not write refuses `aggregate` before it changes anything: the file
+    # and the proof stay.
     touch "$spub/notes.txt"
     expect 1 "$PL" aggregate "$split" --plonk --keys "$keys"
     because 'holds files that are not a proof'
-    [[ $(LC_ALL=C ls -A1 "$spub") == notes.txt ]]
+    [[ $(LC_ALL=C ls -A1 "$spub") == $'committed.bin\nnotes.txt\nproof.plonk\nstatement.json' ]]
+    rm "$spub/notes.txt"
 fi
 
 # Another statement under the same theorem name: the verifier's own Challenge decides.

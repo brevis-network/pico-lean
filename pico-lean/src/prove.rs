@@ -320,7 +320,11 @@ fn warn_of_plonk_memory(wrap: Option<wrap::System>, mem_gib: u64) {
 /// prompt for a coding agent under `private/`, filled in for this command (`advice`).
 pub fn run(a: ProveArgs) -> Result<()> {
     let asked = advice::Asked::of(&a);
-    prove(a).map_err(|e| advice::with_prompt(e, asked.as_ref()))
+    // The proof this run moves out of `public/`, for the last line of a run that then fails.
+    let mut earlier = Vec::new();
+    prove(a, &mut earlier)
+        .map_err(|e| advice::with_prompt(e, asked.as_ref()))
+        .map_err(|e| advice::with_earlier(e, &earlier))
 }
 
 /// How far a new `prove` has come, for [`forget_the_earlier_run`].
@@ -340,15 +344,17 @@ enum Reached {
 ///    left for its user to act on, the prompt and the name of the declaration a check stopped
 ///    at (`advice::forget`). They are the last refused run's, and this run is the next, however
 ///    it ends: neither outlives the refusal it belongs to, as the guide says.
-/// 2. Once the project, its toolchain and the files the run was given are found, and before
+/// 2. Once the project, its toolchain and the files the run was given are found, everything
+///    is checked that this run can be refused for without a build ([`prove`]), and before
 ///    anything is built ([`Reached::TheProject`]): the split an earlier run stored, whatever
 ///    this run comes to
 ///    (`split::forget`). A stored split was checked for the project as it was then, and
 ///    `prove-leaf` and `aggregate`, which work on what is stored, are to find the split of
 ///    this run or none. Not earlier: a stored split can be most of an hour of counting, and a
-///    `prove` started in the wrong directory, or with a mistyped proof file, must not cost it.
-/// 3. A little later, where the output directories are made: the earlier run's public files
-///    (`Layout::create`).
+///    `prove` started in the wrong directory, with a mistyped proof file or with a wrap whose
+///    keys are not there, must not cost it.
+/// 3. At the same point: the earlier run's public files (`Layout::create`). A proof among
+///    them is not removed but moved, to `private/earlier/`.
 /// 4. Not at all: a finished proof that an earlier run made and could not release
 ///    (`private/release`, `kept`). It stays until this run would start proving, and is
 ///    released there if it is a proof of exactly what is asked then ([`release_kept`]). A run
@@ -381,10 +387,19 @@ fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
         "--split-cycles and --split-heap-mib are the budgets of a leaf, and this run makes no \
          leaves (--split never and --checker both make none)"
     );
+    ensure!(
+        a.split.is_none() || a.checker == Checker::Nanoda,
+        "--split is for the default checker: a proof made in several parts is checked by \
+         nanoda alone, and `--checker both` has no leaf or aggregator"
+    );
+    ensure!(
+        !(a.skip_precheck && a.split == Some(SplitMode::Always)),
+        "--split always needs the native check: leave out --skip-precheck"
+    );
     Ok(())
 }
 
-fn prove(mut a: ProveArgs) -> Result<()> {
+fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
     // What an earlier refused run left for its user to act on is not this run's, however this
     // run ends: removed before any refusal. Nothing of a stored split is touched.
     forget_the_earlier_run(&Layout::new(&a.out), Reached::ItsStart)?;
@@ -412,17 +427,41 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             .canonicalize()
             .with_context(|| format!("`{}`", given.display()))?;
     }
+    // Everything else this run can be refused for without a build comes before anything of
+    // an earlier run is moved or removed: what `public/` holds, the guest, the settings, and
+    // the keys and the backend of a wrap. A run refused here has changed nothing.
     let mut out = Layout::new(&a.out);
-    // The project is found: the split an earlier run stored goes, before anything is built.
-    forget_the_earlier_run(&out, Reached::TheProject)?;
-    out.create()?;
+    out.make()?;
+    out.require_own_public()?;
+    let elf = a
+        .checker
+        .load_elf(a.elf.as_deref())
+        .refused_as(Kind::Usage)?;
+    if a.elf.is_some() {
+        a.checker
+            .refuse_the_other_guest(&elf)
+            .refused_as(Kind::Usage)?;
+    }
+    let how = How::resolve(
+        a.gpu,
+        a.concurrency,
+        a.emulation_workers,
+        a.chunk_size_log2,
+        None,
+    )?;
+    let chunk_log2 = how.chunk_log2;
     let wrap = a
         .wrap
         .take()
         .map(|opts| opts.prepare(&out.public))
         .transpose()?;
+    // The project is found and the run is not refused for its options: the split an earlier
+    // run stored goes, before anything is built, and `public/` is taken over. A proof it holds
+    // is moved under `private/`, and a line says where.
+    forget_the_earlier_run(&out, Reached::TheProject)?;
+    *earlier = out.create()?;
     // Whatever is in public/ at the end is handed to the verifier, so it starts empty in every
-    // mode (the files of an earlier run were just removed).
+    // mode (the files of an earlier run were just moved or removed).
     out.require_empty_public()?;
 
     // The private export: the proof module's target and everything it uses.
@@ -595,29 +634,6 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         Ok(())
     })?;
 
-    let elf = a
-        .checker
-        .load_elf(a.elf.as_deref())
-        .refused_as(Kind::Usage)?;
-    if a.elf.is_some() {
-        a.checker
-            .refuse_the_other_guest(&elf)
-            .refused_as(Kind::Usage)?;
-    }
-    let how = How::resolve(
-        a.gpu,
-        a.concurrency,
-        a.emulation_workers,
-        a.chunk_size_log2,
-        None,
-    )?;
-    let chunk_log2 = how.chunk_log2;
-    if a.split.is_some() && a.checker != Checker::Nanoda {
-        return Err(Kind::Usage.of(anyhow::anyhow!(
-            "--split is for the default checker: a proof made in several parts is checked by \
-             nanoda alone, and `--checker both` has no leaf or aggregator"
-        )));
-    }
     // What a refusal by the native check is explained from.
     let refused = Refused {
         guest_export: &guest_export,
@@ -662,11 +678,6 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     ) = (None, None);
     let mut prebuilt_prover: Option<Result<Prover>> = None;
     if a.skip_precheck {
-        if a.split == Some(SplitMode::Always) {
-            return Err(Kind::Usage.of(anyhow::anyhow!(
-                "--split always needs the native check: leave out --skip-precheck"
-            )));
-        }
         eprintln!("warning: --skip-precheck: going to the guest without the native check");
         uncounted = "--skip-precheck leaves no estimate to decide from".into();
     } else if a.split == Some(SplitMode::Always) {
@@ -2010,17 +2021,46 @@ pub fn prove_leaves_cmd(
 ///
 /// `wrap`: the gnark wrap of the aggregator's proof, as `prove` takes it for the proof it makes.
 pub fn aggregate_cmd(a: StoredArgs, wrap: Option<wrap::Options>) -> Result<()> {
+    // The proof this run moves out of `public/`, for the last line of a run that then fails.
+    let mut earlier = Vec::new();
+    aggregate_stored(a, wrap, &mut earlier).map_err(|e| advice::with_earlier(e, &earlier))
+}
+
+/// What `aggregate` says of files in `public/` that are not a proof's.
+const AGGREGATE_WAY_OUT: &str = "move them out of it before `aggregate`";
+
+fn aggregate_stored(
+    a: StoredArgs,
+    wrap: Option<wrap::Options>,
+    earlier: &mut Vec<layout::Earlier>,
+) -> Result<()> {
     let (root_faults, unchecked) = split_faults(&a.faults)?;
     // What refuses the run from its flags and environment alone, such as a `cuda` build
     // without --gpu, comes first: such a run touches nothing.
     setup(a.gpu)?;
-    // Then `public/`, before the stored split is read, which can refuse this run.
-    start_on_public(&Layout::new(&a.out))?;
+    // So does everything else the run can be refused for before it proves: what `public/`
+    // holds, a stored split that is not there or not whole, the keys and the backend of a
+    // wrap, and a leaf without its proof. A directory without a stored split is not what
+    // `aggregate` is for, and is left as it is.
+    let found = Layout::new(&a.out);
+    if found.private("split").join(split::PLAN).is_file() {
+        found.make()?;
+        found.require_own_public_or(AGGREGATE_WAY_OUT)?;
+    }
     let (mut out, dir, checked, how) = a.load()?;
-    // The keys and the gnark backend, before anything is proved.
     let mut wrap = wrap
         .map(|options| options.prepare(&out.public))
         .transpose()?;
+    // An aggregator's proof that an earlier run kept is released without the leaf proofs.
+    if !kept::is_there(&out) {
+        splitprove::require_leaf_proofs(&checked, &dir)?;
+    }
+    // Then `public/`, as `prove` starts on it: a proof an earlier run left there is moved
+    // under `private/`, with a line, and a dry run's files are removed. So a run that fails
+    // from here on leaves no proof that looks like its own, and a finished one no mixture of
+    // two runs' files.
+    *earlier = out.create()?;
+    out.require_empty_public_or(AGGREGATE_WAY_OUT)?;
     how.announce(true);
     warn_of_plonk_memory(wrap.as_ref().map(wrap::Plan::system), how.mem_gib);
     let parts = checked.leaves.len();
@@ -2035,22 +2075,6 @@ pub fn aggregate_cmd(a: StoredArgs, wrap: Option<wrap::Options>) -> Result<()> {
     let settings = how.split(unchecked);
     let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term, wrap)?;
     finish_split(&mut out, proof, &checked.statement, parts, &again)
-}
-
-/// `aggregate` starts on `public/` as `prove` does, in a directory that holds a stored split.
-/// The files an earlier run of this tool wrote there are removed, whichever they are: the dry
-/// run's two, a proof of an earlier `aggregate` or of a `prove` that was stopped while it wrote.
-/// So a refused run leaves no proof that looks like its own, and a finished one no mixture of
-/// two runs' files. Anything else in `public/` refuses the run, since the whole directory is
-/// handed to the verifier.
-///
-/// A directory without a stored split is not what `aggregate` is for, and is left as it is.
-fn start_on_public(out: &Layout) -> Result<()> {
-    if !out.private("split").join(split::PLAN).is_file() {
-        return Ok(());
-    }
-    out.create()?;
-    out.require_empty_public_or("move them out of it before `aggregate`")
 }
 
 /// Print what the precheck predicts the guest will cost, before the long run.
@@ -3370,14 +3394,13 @@ mod tests {
         );
     }
 
-    /// `aggregate` starts on `public/` as `prove` does. A refused one leaves no file of an
-    /// earlier run there: they go before the stored split is read, the proof of either wrap
-    /// and the statement's two files with them, so that no later run can end with a mixture.
-    /// What this tool did not write refuses the run, and is left where it is. A directory that
-    /// holds no split is left as it is.
+    /// What refuses `aggregate` before it proves comes before anything of an earlier run is
+    /// moved or removed: its flags, a file in `public/` that this tool did not write, a
+    /// stored split that cannot be read. Such a run leaves `public/` as it found it, with the
+    /// proof an earlier run released there. A directory that holds no split is left as it is.
     #[test]
-    fn a_refused_aggregate_leaves_no_file_of_an_earlier_run() {
-        use crate::layout::{Layout, BUNDLE, COMMITTED, PROOF, PUBLIC_FILES};
+    fn a_refused_aggregate_changes_nothing_of_an_earlier_run() {
+        use crate::layout::{Layout, BUNDLE, COMMITTED, EARLIER, PROOF};
         let tmp = tempfile::tempdir().unwrap();
         let args = |out: &std::path::Path| super::StoredArgs {
             out: out.into(),
@@ -3387,10 +3410,11 @@ mod tests {
             chunk_size_log2: None,
             faults: vec![],
         };
+        let released = [BUNDLE, COMMITTED, PROOF, crate::layout::STATEMENT_JSON];
         let earlier = |name: &str| {
             let out = Layout::new(&tmp.path().join(name));
             out.create().unwrap();
-            for file in PUBLIC_FILES {
+            for file in released {
                 std::fs::write(out.public(file), b"of an earlier run").unwrap();
             }
             out
@@ -3403,18 +3427,19 @@ mod tests {
             names.sort();
             names
         };
-        // A stored split that cannot be read: refused, and the earlier run's files are gone,
-        // with the staging a killed wrap left.
+        // A stored split that cannot be read: refused, and the earlier run's proof is where
+        // it was. Nothing was moved.
         let out = earlier("split");
         std::fs::create_dir_all(out.private("split")).unwrap();
         std::fs::write(out.private("split").join(crate::split::PLAN), b"{}").unwrap();
-        let staging = out.private(&format!("{}killed", crate::layout::WRAP_STAGING));
-        std::fs::create_dir(&staging).unwrap();
-        super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
-        assert_eq!(files(&out), Vec::<String>::new());
-        assert!(!staging.exists());
+        let e = super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
+        assert_eq!(files(&out), released);
+        assert!(!out.private(EARLIER).exists());
+        assert!(crate::advice::lines(&e)
+            .iter()
+            .all(|line| !line.starts_with("earlier proof")));
         // A file this tool did not write: refused for it, before the stored split is read, and
-        // the file is left.
+        // the file and the proof are left.
         std::fs::write(out.public("notes.txt"), b"not a proof's").unwrap();
         let e = super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
         assert!(
@@ -3424,9 +3449,10 @@ mod tests {
             ),
             "{e:#}"
         );
-        assert_eq!(files(&out), ["notes.txt"]);
+        assert_eq!(files(&out).len(), released.len() + 1);
+        assert!(!out.private(EARLIER).exists());
         // Refused from its flags (here --gpu in a build without `cuda`, or its absence in one
-        // with it): before `public/` is looked at, which keeps the earlier run's files.
+        // with it): before `public/` is looked at.
         let out = earlier("flags");
         std::fs::create_dir_all(out.private("split")).unwrap();
         std::fs::write(out.private("split").join(crate::split::PLAN), b"{}").unwrap();
@@ -3436,13 +3462,12 @@ mod tests {
         };
         let e = super::aggregate_cmd(wrong_flag, None).unwrap_err();
         assert!(format!("{e:#}").contains("--gpu"), "{e:#}");
-        assert_eq!(files(&out).len(), PUBLIC_FILES.len());
+        assert_eq!(files(&out), released);
         // No stored split: refused, and nothing is touched.
         let out = earlier("unsplit");
         let e = super::aggregate_cmd(args(&tmp.path().join("unsplit")), None).unwrap_err();
         assert!(format!("{e:#}").contains("no checked split here"), "{e:#}");
-        assert!(out.public(PROOF).exists() && out.public(BUNDLE).exists());
-        assert!(out.public(COMMITTED).exists());
+        assert_eq!(files(&out), released);
     }
 
     #[test]

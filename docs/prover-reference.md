@@ -87,8 +87,31 @@ out/private/   exports, guest input, lake/precheck/prove logs          <- never 
 
 `statement.json` is informational; `verify` ignores it.
 
-`prove` starts on an empty `public/`: it removes what an earlier run left in `--out`, its public
-files and the split it stored, and does not start while anything else is in `public/`. It writes
+**A finished proof is never deleted.** `prove` starts on an empty `public/`, and it takes the
+directory over only once nothing refuses the run that can be seen without a build. In this
+order:
+
+1. It checks its options, the project and its toolchain, the files it was given, the guest,
+   and for a wrap the key directory, the SRS and the gnark backend. It also requires that
+   `public/` holds nothing but files an earlier run of this tool left there. A run that is
+   refused here has changed nothing in `public/`, and no stored split.
+2. It removes the split an earlier run stored in `--out`.
+3. It takes `public/` over. A proof that `public/` holds is moved, with the files beside it,
+   to a place of its kind under `private/`: `out/private/earlier/compress`,
+   `out/private/earlier/groth16` or `out/private/earlier/plonk`. One line says so (`earlier
+   proof: ...`). Files without a proof among them, as a dry run leaves, are removed.
+
+A dry run (`--execute-only`) and a wrap do the same, and so does `aggregate`. Each of the three
+places holds one proof and is replaced only when a later proof of the same kind is moved
+there, so the default proof, a Groth16 wrap and a PLONK wrap of one statement can all be had
+from one `--out`. A directory under `private/earlier/` holds exactly the public files of the
+run that made the proof, and nothing private: copy it to hand it over, and `verify` takes it
+where it is, as it takes `public/` (`pico-lean verify out/private/earlier/compress ...`).
+Nothing is put back: if the run that moved a proof ends with an error, `public/` stays empty,
+so that no old proof looks like the result of the failed run, and the error ends with where
+the earlier proof is.
+
+`prove` writes
 its own public files into a new directory and moves that into place as `public/` at the end.
 So nothing that is put into `public/` while it works is in the result, or stands in its way:
 building the Challenge runs its code on your machine, and that code could have written there.
@@ -97,8 +120,10 @@ names it. It then checks that `public/` holds exactly the files above, with the 
 and nothing else. The check is made once: it does not see what a program still running writes
 afterwards. If `prove` ends with an error, do not send the directory as it is. A proof made in
 several parts is written and checked the same way, by `prove` and by `aggregate`. `aggregate`
-starts on `public/` as `prove` does: it removes the files an earlier run of this tool left
-there, whichever they are, and does not run while anything else is in it.
+starts on `public/` as `prove` does. What it checks first is the stored split, the key
+directory and the backend of a wrap, and that every leaf has its proof file. Then it moves a
+proof that `public/` holds to its place under `private/earlier/` and removes a dry run's files.
+It does not run while anything else is in `public/`.
 
 **A finished proof is kept until it is released.** As soon as the proving is done, the proof is
 saved under `private/release/`, before it is checked and before anything is written for the

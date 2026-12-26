@@ -2699,6 +2699,32 @@ pub fn proved_leaves(checked: &Checked, dir: &Path, term: &Terminal) -> Result<u
     Ok(proved)
 }
 
+/// The refusal of the aggregator's proof while leaf `n` of `parts` has no proof in `path`.
+fn no_proof_yet(n: usize, parts: usize, path: &Path) -> String {
+    format!(
+        "leaf {n} of {parts} has no proof yet ({} is missing): prove it first, with `pico-lean \
+         prove-leaf <OUT> --leaf {n}{}`",
+        path.display(),
+        crate::prove::gpu_flag()
+    )
+}
+
+/// Every leaf of a checked split has a proof file under `dir` (`private/split/`): asked by
+/// `aggregate` before it changes anything in the output directory. What the files hold is
+/// looked at where the aggregator is proved ([`aggregate`]).
+pub fn require_leaf_proofs(checked: &Checked, dir: &Path) -> Result<()> {
+    let parts = checked.leaves.len();
+    for (i, done) in checked.leaves.iter().enumerate() {
+        let path = leaf::leaf_dir(dir, &done.units).join(ROOT);
+        if let Err(e) = std::fs::metadata(&path) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::bail!(no_proof_yet(i + 1, parts, &path));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Prove the aggregator of a checked split over the leaf proofs kept under `dir`
 /// (`private/split/`), read back from their files.
 ///
@@ -2722,14 +2748,9 @@ pub fn aggregate(
         let path = root_path(i);
         match std::fs::read(&path) {
             Ok(bytes) => roots.push(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
-                "leaf {} of {parts} has no proof yet ({} is missing): prove it first, with \
-                 `pico-lean prove-leaf <OUT> --leaf {}{}`",
-                i + 1,
-                path.display(),
-                i + 1,
-                crate::prove::gpu_flag()
-            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::bail!(no_proof_yet(i + 1, parts, &path))
+            }
             Err(e) => return Err(e).with_context(|| format!("`{}`", path.display())),
         }
     }
