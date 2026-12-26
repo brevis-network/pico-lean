@@ -839,12 +839,21 @@ follows them:
    that is in no package the manifest accounts for: not in the project, not in a `path`
    dependency, not in a checked checkout (`UnpinnedPackage`). A library is in a package's
    directory by the path Lake prints for it, so a build directory that is a link to another
-   disk is in its place. Which packages Lake loads is Lake's own word (`lake query
-   @:transDeps`, the packages the project depends on, by the names they are required under),
-   and not where a package builds, which its lakefile chooses: every package of that list
-   has its entry in the manifest, and a git dependency of the manifest that is not in it is
-   one that no lakefile requires as the workspace is configured, and is passed over, whether
-   or not a checkout of it is there. A `:` in what Lake joins into its list of library
+   disk is in its place. Which packages Lake loads is asked of Lake, by the names of the
+   manifest's entries (`lake query @<name>:deps` for each, with `@:deps` for the project): a
+   name that is no package of the workspace fails the query, and a name Lake has a package
+   for answers with the packages that one requires, by the names they are required under.
+   Lake looks a name up in the list of the packages it loaded; its own list of everything
+   the project depends on (`@:transDeps`) is not used, because it leaves out what a package
+   requires that was itself required by a package loaded after it, and fails where two
+   packages require each other. Every package Lake has, or that a loaded package requires,
+   has to have its entry in the manifest, and Lake's list has to have one library directory
+   for each of them and for the project. A git dependency of the manifest is held to its
+   repository if Lake has a package of its name, if a loaded package requires it, or if a
+   library directory of Lake's list begins with its checkout, as written or as resolved:
+   the first two do not go by where a package builds, which its lakefile chooses, and the
+   third does not go by a name. One for which none of the three holds is passed over,
+   whether or not a checkout of it is there. A `:` in what Lake joins into its list of library
    directories (the project's path, the directory of the packages, a package's name, the
    directory of a `path` dependency, a build or library directory a lakefile names) is
    refused: the list cannot be read then. A git dependency that Lake loads is its repository
@@ -884,9 +893,12 @@ reads as yes or no is to Lake not set, and to the tool too. When a build fails, 
 the error says, for the case that what failed is a package, that no prebuilt build was
 fetched and how to get one outside the tool, for the proof's build as for the Challenge's;
 it is left out where Lake's output names the file's own module, and nothing else, as what
-failed. Lake's artifact cache is another thing, which `LAKE_NO_CACHE` does not touch: Lake
-reads it for every package unless it is turned off, and the tool turns it off only in a run
-with `--from-source`.
+failed, and it is not printed in a run with `--from-source` or where the user has set
+`LAKE_NO_CACHE`. Lake's artifact cache is another thing, which `LAKE_NO_CACHE` does not touch:
+Lake reads it for a package unless it is turned off for that package, by the package's own
+lakefile first, then by `LAKE_ARTIFACT_CACHE`, then by the project's lakefile. The tool turns
+it off only in a run with `--from-source`, where it also gives Lake an empty cache directory
+because a package's own lakefile can turn the cache on for itself.
 
 What is taken on trust: the code a dependency runs when it is built; what Lake finds built
 and takes for up to date in a package that is not named with `--from-source` (a cache the

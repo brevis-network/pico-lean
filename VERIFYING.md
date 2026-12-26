@@ -330,11 +330,14 @@ put there by a dependency, is not read.
   (`.lake/package-overrides.json`), which replaces entries of the manifest, a package Lake
   loads that the manifest has no entry for, and any library directory Lake compiles the
   workspace against that is not in your project, not in a `path` dependency of the manifest
-  and not in the checkout of a git dependency of the manifest. Which git dependencies are
-  held to their repositories is what Lake itself says it loads, wherever a package builds: a
-  dependency whose lakefile puts its build directory outside its checkout is held to its
-  repository as any other. An entry of the manifest that Lake does not load, because no
-  lakefile requires it any more, is passed over.
+  and not in the checkout of a git dependency of the manifest. A git dependency of the
+  manifest is held to its repository if Lake has a package of its name in the workspace, if a
+  package Lake has loaded requires it, or if one of the library directories Lake compiles
+  against begins with its checkout: so also one whose lakefile puts its build directory
+  outside its checkout. Lake has one library directory for each package it loads; another
+  number than that of the packages found is refused. An entry of the manifest for which none
+  of the three holds, with or without a checkout, is passed over: Lake has loaded no package
+  of its name, and compiles against nothing in its checkout.
 - **A `:` in a path that Lake joins into its list of library directories**: in the path of
   your project, in the directory of the packages, in the name of a package or the directory
   of a `path` dependency, or in the build or library directory a package's lakefile names. A
@@ -361,12 +364,15 @@ put there by a dependency, is not read.
   compiles a package anew.
 - **What Lake still takes by itself** for a package that is not named with `--from-source`:
   an archive that the package's lakefile asks for by name (a library that needs the package's
-  release), and a module that Lake finds in its artifact cache. Lake reads that cache for
-  every package unless you turned it off (`LAKE_ARTIFACT_CACHE=false`, or
-  `enableArtifactCache = false` in a lakefile), and writes to it only where it is turned on.
-  The tool leaves the cache as you have it: `LAKE_NO_CACHE`, which the tool sets, is about
-  downloading prebuilt builds and does not turn this cache off. Only a run with
-  `--from-source` turns it off and gives Lake an empty one.
+  release), and a module that Lake finds in its artifact cache. Lake reads that cache for a
+  package unless it is turned off for that package, and what counts first is the package's
+  own lakefile (`enableArtifactCache`), then `LAKE_ARTIFACT_CACHE`, then your project's
+  lakefile; it writes to the cache only where it is turned on. So `LAKE_ARTIFACT_CACHE=false`
+  turns the cache off for every package but one whose own lakefile turns it on. The tool
+  leaves the cache as it is: `LAKE_NO_CACHE`, which the tool sets, is about downloading
+  prebuilt builds and does not turn this cache off. Only a run with `--from-source` turns it
+  off and also gives Lake an empty cache directory, for the package whose lakefile turns it
+  on.
 - **What a dependency links to**: a file that a dependency's repository tracks as a link to
   a place outside the repository is read from that place, which no commit pins.
 - **Your project's directory as you left it**: its build directory and the compiled lakefiles
@@ -392,10 +398,12 @@ tool (`lake exe cache get` where the project uses Mathlib's cache, or `lake clea
 and then the `lake build` command the error names: run by itself, Lake fetches a prebuilt
 build for a package without a build directory, if one is offered, which is the package's
 release or a build from Lean's package index), and run again. That build is then yours to
-trust, as the first two entries above say. The line follows every failed build but one in
-which, by Lake's own words, nothing failed but your file itself; it does not know the cause.
-`LAKE_NO_CACHE=false` in the environment turns this off; a variable that is there without
-one of the words Lake reads as yes or no counts as not set.
+trust, as the first two entries above say. The line follows a failed build unless, by Lake's
+own words, nothing failed but your file itself; it does not know the cause. It is not printed
+where the tool is not what keeps Lake from fetching: in a run with `--from-source`, and where
+you have set `LAKE_NO_CACHE` yourself, to `true` as to `false`. `LAKE_NO_CACHE=false` in the
+environment turns the tool's setting off; a variable that is there without one of the words
+Lake reads as yes or no counts as not set.
 
 **`--from-source <package>`** (repeatable; on `verify`, `statement`, `env-root` and `prove`)
 compiles a package from its sources in the run. It removes the package's build directory, has
