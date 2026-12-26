@@ -467,7 +467,7 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
-    let tc = Toolchain::locate(&project)?;
+    let mut tc = Toolchain::locate(&project)?;
     // The files this run was given are there: a mistyped path removes nothing of an earlier
     // run, with `--project` as without it.
     for given in a.file.iter().chain(&a.export).chain([&a.challenge]) {
@@ -529,6 +529,10 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
     // Whatever is in public/ at the end is handed to the verifier, so it starts empty in every
     // mode (the files of an earlier run were just moved or removed).
     out.require_empty_public()?;
+
+    // `--from-source`: what is compiled of the packages named goes, before anything is built.
+    tc.compile_from_source(&project, &a.env_args.from_source)
+        .refused_as(Kind::Usage)?;
 
     // The private export: the proof module's target and everything it uses.
     // Run `lake build` steps sequentially first so `.lake/build` has no writer contention, then

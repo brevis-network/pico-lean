@@ -661,7 +661,8 @@ fn run(cmd: Cmd) -> ExitCode {
             env_args,
         } => (|| {
             let project = lean::find_project(&challenge, project.as_deref())?;
-            let tc = lean::Toolchain::locate(&project)?;
+            let mut tc = lean::Toolchain::locate(&project)?;
+            tc.compile_from_source(&project, &env_args.from_source)?;
             let env = public::public_env(&project, &tc, &challenge, &env_args)?;
             if json {
                 println!(

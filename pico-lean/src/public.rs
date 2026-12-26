@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    advice::Kind,
+    advice::{Kind, RefusedAs},
     checker::Checker,
     lean::{self, Toolchain},
     stmt::{self, PublicStatement},
@@ -147,6 +147,11 @@ pub struct EnvArgs {
     /// must pass the same ones).
     #[arg(long = "public-module", value_name = "MODULE")]
     pub public_modules: Vec<String>,
+    /// Compile this package of the Lake workspace from its sources in this run, and use no
+    /// compiled file there is for it (repeatable): for a package whose compiled files you do
+    /// not take on trust. Its build directory is removed first.
+    #[arg(long = "from-source", value_name = "PACKAGE")]
+    pub from_source: Vec<String>,
 }
 
 /// What [`build_public`] built.
@@ -338,7 +343,9 @@ pub fn expectation(
     checker: Checker,
 ) -> Result<Expectation> {
     let project = lean::find_project(challenge, project)?;
-    let tc = Toolchain::locate(&project)?;
+    let mut tc = Toolchain::locate(&project)?;
+    tc.compile_from_source(&project, &env_args.from_source)
+        .refused_as(Kind::Usage)?;
     let scratch = scratch_dir()?;
     let log = challenge_log()?;
     let built = build_public(&project, &tc, challenge, env_args, &log)?;

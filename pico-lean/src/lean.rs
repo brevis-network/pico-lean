@@ -591,6 +591,9 @@ pub struct Toolchain {
     pub bin: PathBuf,
     /// `lean --version`, part of the public-environment cache key.
     pub version: String,
+    /// Where [`Toolchain::compile_from_source`] was asked for: the directory this run gives
+    /// Lake as its artifact cache, which is empty and this run's alone.
+    lake_cache: Option<tempfile::TempDir>,
 }
 
 impl Toolchain {
@@ -625,7 +628,11 @@ impl Toolchain {
             "`{}` reports `{version}`, expected {LEAN_TOOLCHAIN}",
             lean.display()
         );
-        Ok(Self { bin, version })
+        Ok(Self {
+            bin,
+            version,
+            lake_cache: None,
+        })
     }
 
     fn path_env(&self) -> Result<OsString> {
@@ -652,12 +659,60 @@ impl Toolchain {
     /// to the build directory, which is where the Challenge's and the proof file's own module
     /// have to be ([`built_as_its_module`]). `LAKE_RESTORE_ARTIFACTS` tells it so; a lakefile
     /// that sets `restoreAllArtifacts` itself is not overridden.
+    ///
+    /// After [`Toolchain::compile_from_source`], Lake is also kept from every way of getting
+    /// a compiled file without compiling it: it downloads no prebuilt archive of a package
+    /// (`LAKE_NO_CACHE`), and takes no module from its artifact cache, which is off
+    /// (`LAKE_ARTIFACT_CACHE`) and, for a package whose lakefile turns it on by itself,
+    /// empty (`LAKE_CACHE_DIR`).
     fn lake(&self, project: &Path) -> Result<Command> {
         let mut lake = Command::new(self.bin.join("lake"));
         lake.current_dir(project)
             .env("PATH", self.path_env()?)
             .env("LAKE_RESTORE_ARTIFACTS", "true");
+        if let Some(cache) = &self.lake_cache {
+            lake.env("LAKE_NO_CACHE", "true")
+                .env("LAKE_ARTIFACT_CACHE", "false")
+                .env("LAKE_CACHE_DIR", cache.path());
+        }
         Ok(lake)
+    }
+
+    /// Have Lake compile the packages `names` of the workspace from their sources in this
+    /// run: what is compiled of them is removed (`lake clean`, which removes a package's
+    /// build directory), and from here on Lake is run so that it compiles what a build needs
+    /// of them, and gets it from nowhere else ([`Toolchain::lake`]). The compiled files there
+    /// were for these packages, however they came to be there, are then not used.
+    pub fn compile_from_source(&mut self, project: &Path, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        if let Some(odd) = names.iter().find(|n| n.is_empty() || n.starts_with('-')) {
+            bail!("--from-source: `{odd}` is no name of a package");
+        }
+        self.lake_cache = Some(
+            tempfile::Builder::new()
+                .prefix("pico-lean-lake-")
+                .tempdir()?,
+        );
+        let res = self
+            .lake(project)?
+            .arg("clean")
+            .args(names)
+            .output()
+            .context("cannot run lake")?;
+        ensure!(
+            res.status.success(),
+            "--from-source: `lake clean {}` failed: {}",
+            names.join(" "),
+            String::from_utf8_lossy(&res.stderr).trim()
+        );
+        eprintln!(
+            "compiling from source: {} (what was compiled of {} is removed)",
+            names.join(", "),
+            if names.len() == 1 { "it" } else { "them" }
+        );
+        Ok(())
     }
 
     /// `lake build` of `file` and of the modules `more`, output into `log`; then the
@@ -2580,6 +2635,7 @@ mod tests {
         let tc = Toolchain {
             bin: dir.path().join("bin"),
             version: String::new(),
+            lake_cache: None,
         };
         assert!(tc.ships_module("Init"));
         assert!(tc.ships_module("Std"));
@@ -2590,6 +2646,53 @@ mod tests {
         assert!(!tc.ships_module("«Std»"));
         assert!(!tc.ships_module(""));
         assert!(!tc.ships_module("Std..HashMap"));
+    }
+
+    /// The variables `command` sets for its child, and those it removes.
+    fn env_of(command: &Command) -> BTreeMap<String, Option<String>> {
+        command
+            .get_envs()
+            .map(|(name, value)| {
+                let text = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+                (text(name), value.map(text))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn from_source_takes_package_names_and_has_lake_compile_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tc = Toolchain {
+            bin: dir.path().join("bin"),
+            version: String::new(),
+            lake_cache: None,
+        };
+        let only_from_source = ["LAKE_NO_CACHE", "LAKE_ARTIFACT_CACHE", "LAKE_CACHE_DIR"];
+        // No package named: nothing is run, and Lake is run as it always is.
+        tc.compile_from_source(dir.path(), &[]).unwrap();
+        let env = env_of(&tc.lake(dir.path()).unwrap());
+        assert_eq!(env["LAKE_RESTORE_ARTIFACTS"].as_deref(), Some("true"));
+        assert!(only_from_source.iter().all(|name| !env.contains_key(*name)));
+        // What is no name of a package is refused before Lake is run.
+        for odd in ["", "-x", "--no-build"] {
+            let names = ["library".to_string(), odd.to_string()];
+            let e = tc.compile_from_source(dir.path(), &names).unwrap_err();
+            assert!(e.to_string().starts_with("--from-source: `"), "{e}");
+            assert!(tc.lake_cache.is_none());
+        }
+        // Asked for: no download of a prebuilt package, and an artifact cache that is off
+        // and empty.
+        tc.lake_cache = Some(tempfile::tempdir().unwrap());
+        let cache = tc.lake_cache.as_ref().unwrap().path().to_path_buf();
+        let env = env_of(&tc.lake(dir.path()).unwrap());
+        assert_eq!(env["LAKE_RESTORE_ARTIFACTS"].as_deref(), Some("true"));
+        assert_eq!(env["LAKE_NO_CACHE"].as_deref(), Some("true"));
+        assert_eq!(env["LAKE_ARTIFACT_CACHE"].as_deref(), Some("false"));
+        assert_eq!(
+            env["LAKE_CACHE_DIR"].as_deref(),
+            Some(&*cache.to_string_lossy())
+        );
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
     }
 
     #[test]
