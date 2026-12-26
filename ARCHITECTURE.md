@@ -189,24 +189,29 @@ expected statement.
    kept. Then the gnark step of a wrap and the public files. A failure there leaves the proof
    kept, and the error says where it is and what releases it.
    `public/` was empty when the run began (`Layout::require_empty_public`): `prove` takes it
-   over from the earlier run (`Layout::create`) after the checks that need no build (the
-   options, the project, the files given, among them the proof file and the Challenge as
-   files of the project, a file in `public/` that this tool did not write, a `public` that
-   leads into `private/`, the guest, the cache directory, the settings, and the keys, the SRS
-   and the backend of a wrap: `Layout::require_own_public`, `wrap::Options::prepare`), and
-   before it removes a stored split. A run refused at those checks leaves `public/` as it
-   was, and where that holds a proof its last line says that the proof is an earlier run's
-   (`advice::with_public_as_it_was`). A proof
+   over from the earlier run (`Layout::take_public`) after these checks, which it makes before
+   it builds anything of the project: the options, the project, the files given, among them
+   the proof file and the Challenge as files of the project and a given `--elf` as a program
+   Pico loads, a file in `public/` that this tool did not write, a `public` that leads into
+   `private/`, the guest, the cache directory, the settings, and for a wrap the keys, the SRS,
+   a gnark backend that is found, and under Docker directories without a colon in their paths
+   (`Layout::require_own_public`, `wrap::Options::prepare`). The PLONK wrap runs its backend
+   there; the Groth16 wrap does not, so a backend that does not run, an image that is not
+   there or a Docker daemon that does not run fails its gnark step, after the proof is made
+   and kept. It removes a stored split only after that. A run refused at those checks leaves
+   `public/` as it was, and where that holds a proof its last line says that the proof is an
+   earlier run's (`advice::with_public_as_it_was`). A proof
    that `public/` holds is then moved, with the files beside it, to a directory of its own
    under `private/earlier/`, named for its kind and the time (`compress-<time>`,
    `groth16-<time>`, `plonk-<time>`): copied into a new directory there and flushed to disk,
    which is given that name, and only then removed from `public/`. One line says so, before
    the removal, and the error of a run that fails afterwards ends with it again
    (`advice::with_earlier`). No proof under `private/earlier/` is replaced or removed. Only a
-   whole proof is moved (`ProofKind::files`: every file of its kind there, none empty), with
-   the files of its kind; what else of this tool's `public/` holds, a dry run's files or what
-   is left of a set, is removed. Nothing is put back after a failure: `public/` stays empty, so no old
-   proof looks like the failed run's. The run's files are
+   whole proof is moved (`ProofKind::files`: the files `verify` reads for its kind, none
+   empty), with those files and its `statement.json` if that is there; what else of this
+   tool's `public/` holds, a dry run's files or what is left of a set, is removed. Nothing is
+   put back after a failure: until a run writes its own files, `public/` stays empty, so no
+   old proof looks like the failed run's. The run's files are
    written into a new directory under `private/` (`Layout::write_public`), which is moved into
    place as `public/` (`Layout::publish`); what stood there is moved under `private/` first,
    and named in a warning if it was not an empty directory. `public/` must then hold exactly
@@ -222,9 +227,9 @@ expected statement.
    its own under `private/earlier/`, removes a dry run's files and the staging of a killed wrap, and then
    requires `public/` to be empty. What refuses the command comes before that: its flags, such
    as `--gpu` in the wrong build, a file in `public/` that this tool did not write, a stored
-   split that is not there or cannot be read (`split::load`), the keys and the backend of a
-   wrap, and the leaf proofs: a leaf without its proof file, or with a file that is not the
-   proof the aggregator will claim (`splitprove::leaf_proofs`). The leaf proofs are not
+   split that is not there or cannot be read (`split::load`), what `wrap::Options::prepare`
+   checks of a wrap, and the leaf proofs: a leaf without its proof file, or with a file that
+   is not the proof the aggregator will claim (`splitprove::leaf_proofs`). The leaf proofs are not
    asked for where an earlier run kept an aggregator's proof of what is asked now
    (`prove::Kept::look`), which is released without them.
 
@@ -346,8 +351,8 @@ when that `prove` does. It still holds the lock of each leaf it proves.
 The locks are the operating system's: they go with the process, and the files stay.
 On a file system without locks a run warns and goes on. A leaf's proof is written whole or
 not at all, under a temporary name first. Every `prove` removes the split an earlier run
-stored, once it has found its project and its toolchain and has checked what it can be
-refused for without a build, and before it builds anything
+stored, once it has found its project and its toolchain, has made the checks that come
+before a build and has taken `public/` over, and before it builds anything
 (`prove::forget_the_earlier_run`, which says what a new `prove` removes and when): the split
 was checked for the project as it was then, and `prove-leaf` and `aggregate` are to find the
 split of the last `prove` or none. A `prove` that cannot find its project, or that is
@@ -650,7 +655,7 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | `public/statement.json` | all | informational JSON; never read by `verify` |
 | `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700; `prove-leaf` and `aggregate` set the mode again, and `private/split/` and each leaf's directory are made with it) |
 | `private/agent-prompt.txt` | all | after a refused `prove` whose kind has one: the prompt for a coding agent, filled in for the command; it names the declaration the check stopped at, where the tool knows it |
-| `private/earlier/compress-<time>/`, `groth16-<time>/`, `plonk-<time>/` | all | a finished proof that `public/` held when a later run took it over: the public files of its kind and nothing private, in a directory named for its kind and the time it was moved (UTC, as `20261226T101530Z`; `-2`, `-3` follow where the name was taken). `pico-lean` neither replaces nor removes one: they are the user's to clear. `private/earlier/new-*` is such a proof being copied; the next run removes one that a killed run left |
+| `private/earlier/compress-<time>/`, `groth16-<time>/`, `plonk-<time>/` | all | a finished proof that `public/` held when a later run took it over: the public files of its kind and nothing private, in a directory named for its kind and the time it was moved (UTC, as `20261226T101530Z`; `-2`, `-3` follow where the name was taken). `pico-lean` neither replaces nor removes one: they are the user's to clear. `private/earlier/new-` and sixteen hex digits is such a proof being copied; the next run removes one that a killed run left |
 | `private/release/` | all | a finished proof from the moment it is made until it is in `public/`: the COMPRESS proof, or gnark's input for a wrap, with the bundle and the committed bytes. Removed when the proof is released; what a failed release leaves is released or removed by the next run of the command |
 | `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with a copy of the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
 | `private/public-new-*`, `private/public-replaced-*` | all | the directory a run's public files are written into before it is moved into place as `public/`; and what stood in the place of `public/` at that moment, if it was not an empty directory. Both removed by the next run |

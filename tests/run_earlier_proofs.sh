@@ -121,6 +121,8 @@ case_ split-with-skip-precheck "rc=1 public:not-changed" "$Q" -- prove "${PROVE[
 case_ challenge-of-another-project "rc=1 public:not-changed" "$Q" -- prove MyProof.lean --theorem "$QT" \
   --challenge "$S/Challenge.lean" --out OUT
 case_ elf-is-no-guest "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --elf MyProof.lean
+# A program of the machine this runs on, not of the guest's: this binary itself.
+case_ elf-of-another-machine "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --elf "$PL"
 case_ export-is-no-export "rc=1 public:not-changed" "$Q" -- prove --export MyProof.lean --theorem "$QT" \
   --challenge Challenge.lean --out OUT
 # A cache directory that everyone can write is not used.
@@ -129,6 +131,15 @@ if [[ cache-not-trusted =~ $ONLY ]]; then
   mkdir -p "$W/open-cache"; chmod 777 "$W/open-cache"
   (cd "$Q" && PICO_LEAN_CACHE=$W/open-cache "$PL" prove "${PROVE[@]}" --out "$out") >"$W/cache-not-trusted/log" 2>&1
   row cache-not-trusted "rc=1 public:not-changed" "rc=$? $(observed "$out" "$W/cache-not-trusted/log")"
+fi
+# A Groth16 wrap through Docker whose key directory Docker could not mount, for the colon in
+# its path: refused at the start, and no container is started for it.
+if [[ docker-keys-with-a-colon =~ $ONLY ]]; then
+  out=$W/docker-keys-with-a-colon/out; released "$out" "$Q"; log=$W/docker-keys-with-a-colon/log
+  (cd "$Q" && env -u PICO_GNARK_BIN PICO_GNARK_IMAGE=pico-gnark "$PL" prove "${PROVE[@]}" --out "$out" \
+    --groth16 --keys "$W/keys:new" --setup) >"$log" 2>&1; rc=$?
+  why=$(grep -q 'Docker volume path contains a colon' "$log" && echo " colon")
+  row docker-keys-with-a-colon "rc=1 public:not-changed colon" "rc=$rc $(observed "$out" "$log")$why"
 fi
 if [[ foreign-file =~ $ONLY ]]; then
   out=$W/foreign-file/out; released "$out" "$Q"; echo mine >"$out/public/notes.txt"
@@ -178,6 +189,20 @@ if [[ two-proofs-then-a-refusal =~ $ONLY ]]; then
   [[ $(kept "$out" | grep -c .) == 2 && -z $(ls -A "$out/public") && $(grep -c '^earlier proof: ' "$log") == 2 ]] &&
     verifies "$(kept "$out" | head -1)" "$Q" "$QT" && verifies "$(kept "$out" | tail -1)" "$S" "$ST" && at=both-kept
   row two-proofs-then-a-refusal "rc=1 both-kept" "rc=$rc $at"
+fi
+
+# `statement.json` is for the reader, and `verify` does not read it: a proof whose
+# `statement.json` was taken away is a finished proof all the same. It is moved like one, with
+# the three files it has, and verifies from where it was moved.
+if [[ without-statement-json =~ $ONLY ]]; then
+  out=$W/without-statement-json/out; released "$out" "$Q"; log=$W/without-statement-json/log
+  rm "$out/public/statement.json"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$log" 2>&1; rc=$?
+  at=LOST; slot=$(kept "$out")
+  [[ $(kept "$out" | grep -c .) == 1 && $(grep -c '^earlier proof: ' "$log") == 1 &&
+    $(LC_ALL=C ls -A1 "$slot") == $'bundle.bin\ncommitted.bin\nproof.bin' ]] &&
+    verifies "$slot" "$Q" "$QT" && at=moved-and-verifies
+  row without-statement-json "rc=0 moved-and-verifies" "rc=$rc $at"
 fi
 
 # Files in `public/` that are no whole proof, here an empty `proof.bin` beside a dry run's

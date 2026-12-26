@@ -84,7 +84,7 @@ statement. No mode falls back to another.
 
 **Each wrap takes the place of what `public/` holds.** A wrap is a run of `prove`, or of
 `aggregate`, like any other: its three files become `public/`. A proof that is there when the
-run starts is not deleted. Once the keys and the backend are found, it is moved to a
+run starts is not deleted. Once the run's first checks have passed, it is moved to a
 directory of its own under `out/private/earlier/`, named for its kind and the time it is
 moved: `compress-20261226T101530Z` for the default proof, `groth16-...` or `plonk-...` for a
 wrap. One line says so and names the directory. So the default proof, a Groth16 wrap and a
@@ -99,7 +99,14 @@ pico-lean verify out/private/earlier/compress-20261226T101530Z --challenge Chall
 ```
 
 The default proof gives no zero-knowledge guarantee there either: send it only where you
-would send a default proof. A run that is refused for its keys, its SRS or its backend moves nothing.
+would send a default proof. A run that is refused at its start moves nothing: for its keys,
+its SRS, a gnark backend that is not found, or with `PICO_GNARK_IMAGE` a directory that Docker
+does not mount for the colon in its path. A Groth16 wrap runs its backend for the first time
+at the gnark step. A backend that is found but does not run, an image that is not there or a
+Docker daemon that does not run fails it there, after the earlier proof is moved and the new
+one is made, and the wrap's input is kept as described above. A PLONK wrap asks its backend
+at the start as well ([below](#optional-plonk-wrap)), and is refused there if the backend
+does not run.
 
 **Each wrap proves again.** `prove --groth16` and `prove --plonk` run the guest and prove it
 through Pico's wrap; they do not start from a default proof that `public/` holds.

@@ -57,12 +57,14 @@ pub enum ProofKind {
 impl ProofKind {
     pub const ALL: [ProofKind; 3] = [ProofKind::Compress, ProofKind::Groth16, ProofKind::Plonk];
 
-    /// The files a run leaves in `public/` with a proof of this kind: the whole set.
+    /// The files `verify` reads for a proof of this kind: where they are all there, and none
+    /// is empty, the proof is whole. `statement.json`, which a run writes beside them, is for
+    /// the reader: `verify` does not read it, and a proof is whole without it.
     pub fn files(self) -> &'static [&'static str] {
         match self {
-            Self::Compress => &[PROOF, BUNDLE, COMMITTED, STATEMENT_JSON],
-            Self::Groth16 => &[GROTH16_PROOF, COMMITTED, STATEMENT_JSON],
-            Self::Plonk => &[PLONK_PROOF, COMMITTED, STATEMENT_JSON],
+            Self::Compress => &[PROOF, BUNDLE, COMMITTED],
+            Self::Groth16 => &[GROTH16_PROOF, COMMITTED],
+            Self::Plonk => &[PLONK_PROOF, COMMITTED],
         }
     }
 
@@ -94,7 +96,8 @@ pub struct Earlier {
     pub kind: ProofKind,
     /// Where it is now: a directory of its own under `private/earlier/`.
     pub dir: PathBuf,
-    /// Its files, the whole set of its kind, as `public/` held them.
+    /// Its files, as `public/` held them: the ones `verify` reads for its kind, and
+    /// `statement.json` if it was there.
     pub files: Vec<&'static str>,
 }
 
@@ -134,19 +137,21 @@ struct Found {
 }
 
 impl Found {
-    /// The proofs among the files, each with its files ([`ProofKind::files`]): a proof is
-    /// there if every file of its kind is, and none of them is empty. A run leaves one proof.
+    /// The proofs among the files. A proof is there if every file `verify` reads for its kind
+    /// is ([`ProofKind::files`]), and none of them is empty: `verify` would take it. It is kept
+    /// with those files, and with `statement.json` if that is there. A run leaves one proof.
     /// Where somebody put the files of two there, each takes the files of its kind, the ones
     /// they share too.
     ///
-    /// Anything less is no finished proof: files of a set with one missing or empty, as a
-    /// copy that broke off leaves them, are stale like a dry run's.
+    /// Anything less is no finished proof: files of a set with one of them missing or empty,
+    /// as a copy that broke off leaves them, are stale like a dry run's.
     fn proofs(&self) -> Vec<(ProofKind, Vec<&'static str>)> {
         let there = |file: &&'static str| self.own.contains(file) && !self.empty.contains(file);
+        let beside = self.own.contains(&STATEMENT_JSON).then_some(STATEMENT_JSON);
         ProofKind::ALL
             .into_iter()
             .filter(|kind| kind.files().iter().all(there))
-            .map(|kind| (kind, kind.files().to_vec()))
+            .map(|kind| (kind, kind.files().iter().copied().chain(beside).collect()))
             .collect()
     }
 }
@@ -213,6 +218,17 @@ fn fresh_name(dir: &Path, prefix: &str) -> Result<PathBuf> {
     let mut random = [0u8; 8];
     getrandom::getrandom(&mut random).map_err(|e| anyhow::anyhow!("OS RNG: {e}"))?;
     Ok(dir.join(format!("{prefix}{}", hex::encode(random))))
+}
+
+/// Whether `name` is one [`fresh_name`] gives the directory a proof is copied into under
+/// `private/earlier/`: [`EARLIER_FILLING`] and sixteen hex digits, as `hex::encode` writes them.
+fn is_filling(name: &str) -> bool {
+    name.strip_prefix(EARLIER_FILLING).is_some_and(|random| {
+        random.len() == 16
+            && random
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Flush a file, or the entries of a directory, to disk. A file system that has no such
@@ -325,8 +341,8 @@ impl Layout {
     }
 
     /// Before a run changes anything: `public/` holds nothing but what a run of this tool left
-    /// there, which [`Self::create`] then moves or removes. Anything else refuses the run, since
-    /// everything in `public/` is handed to the verifier.
+    /// there, which [`Self::take_public`] then moves or removes. Anything else refuses the run,
+    /// since everything in `public/` is handed to the verifier.
     pub fn require_own_public(&self) -> Result<()> {
         self.require_own_public_or("prove into an empty --out")
     }
@@ -347,7 +363,7 @@ impl Layout {
 
     /// `public/` is not a way into this output's own `private/`. A link in the place of
     /// `public/` is used as the directory it leads to. One that leads under `private/` is
-    /// refused: a proof that [`Self::create`] keeps there and the files it then removes from
+    /// refused: a proof that [`Self::take_public`] keeps there and the files it then removes from
     /// `public/` can be the same files.
     fn require_public_apart(&self) -> Result<()> {
         let (Ok(public), Ok(private)) = (self.public.canonicalize(), self.private.canonicalize())
@@ -367,9 +383,9 @@ impl Layout {
         Ok(())
     }
 
-    /// The kinds of proof `public/` holds now, each with all its files. For the last line of a
-    /// run that is refused before it has changed anything there: such a proof is an earlier
-    /// run's.
+    /// The kinds of proof `public/` holds now, each whole ([`ProofKind::files`]). For the last
+    /// line of a run that is refused before it has changed anything there: such a proof is an
+    /// earlier run's.
     pub fn proofs_in_public(&self) -> Vec<ProofKind> {
         let found = self.found_in_public();
         found.map_or(Vec::new(), |found| {
@@ -377,26 +393,23 @@ impl Layout {
         })
     }
 
-    /// Start a run on the output directory: make both directories ([`Self::make`]) and take
-    /// `public/` over from the earlier run.
-    ///
-    /// A proof that `public/` holds is moved to a directory of its own under
-    /// `private/earlier/`, with its files, and a line says so: the run's own files will take
-    /// the place of `public/`, a failed run never leaves an old proof there looking current,
-    /// and the proof is not deleted for either. No proof under `private/earlier/` is replaced or
-    /// removed: every one that was moved there stays until its user removes it. Returns the
-    /// proofs that were moved: one, as a run leaves it, or none. What else of this tool's
-    /// `public/` holds is no finished proof, a dry run's files or what is left of a set, and
-    /// is removed.
-    ///
-    /// Removed too is what a killed run left behind under `private/`: a wrap's or speculative
-    /// profile's staging directory, a directory of public files, of a proof being saved or of a
-    /// proof being moved here that was never moved into place, and what an earlier run found in
-    /// the place of `public/`. A kept proof stays.
-    ///
-    /// Only this tool's own files are touched. What else `public/` holds is refused before, by
-    /// [`Self::require_own_public`], and after, by [`Self::require_empty_public`].
+    /// Start a run on the output directory, as a command does in two steps:
+    /// [`Self::clear_leftovers`], then [`Self::take_public`].
+    #[cfg(test)]
     pub fn create(&self) -> Result<Vec<Earlier>> {
+        self.clear_leftovers()?;
+        self.take_public()
+    }
+
+    /// The first step of a run on the output directory: make both directories
+    /// ([`Self::make`]) and remove what a killed run left behind under `private/`: a wrap's or
+    /// speculative profile's staging directory, a directory of public files, of a proof being
+    /// saved or of a proof being moved under `private/earlier/` that was never given its name,
+    /// and what an earlier run found in the place of `public/`. A kept proof stays.
+    ///
+    /// Nothing in `public/` is changed here: a run that fails in this step has left the proof
+    /// of an earlier run where it was.
+    pub fn clear_leftovers(&self) -> Result<()> {
         self.make()?;
         self.require_public_apart()?;
         for entry in std::fs::read_dir(&self.private)? {
@@ -415,18 +428,34 @@ impl Layout {
                 }
             }
         }
+        // Under `private/earlier/`, which is its user's: only a name of the form this tool
+        // gives an unfinished copy, and nothing else that begins like one.
         if let Ok(entries) = std::fs::read_dir(self.private(EARLIER)) {
             for entry in entries {
                 let entry = entry?;
-                let filling = entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(EARLIER_FILLING);
+                let filling = is_filling(&entry.file_name().to_string_lossy());
                 if filling && entry.file_type()?.is_dir() {
                     std::fs::remove_dir_all(entry.path())?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The second step: take `public/` over from the earlier run.
+    ///
+    /// A proof that `public/` holds is moved to a directory of its own under
+    /// `private/earlier/`, with its files, and a line says so: the run's own files will take
+    /// the place of `public/`, a failed run never leaves an old proof there looking current,
+    /// and the proof is not deleted for either. No proof under `private/earlier/` is replaced or
+    /// removed: every one that was moved there stays until its user removes it. Returns the
+    /// proofs that were moved: one, as a run leaves it, or none. What else of this tool's
+    /// `public/` holds is no finished proof, a dry run's files or what is left of a set, and
+    /// is removed.
+    ///
+    /// Only this tool's own files are touched. What else `public/` holds is refused before, by
+    /// [`Self::require_own_public`], and after, by [`Self::require_empty_public`].
+    pub fn take_public(&self) -> Result<Vec<Earlier>> {
         let found = self.found_in_public()?;
         // Every proof is in its directory, flushed to disk, before anything is removed from
         // `public/`, and the line that says where is printed before that too: a removal that
@@ -463,6 +492,8 @@ impl Layout {
         let filling = fresh_name(&earlier, EARLIER_FILLING)?;
         let fill = || -> Result<PathBuf> {
             crate::leaf::private_dir(&earlier)?;
+            // Its own entry too, where it was made a moment ago.
+            flush(&self.private)?;
             // With the mode `public/` is made with: the directory is handed over as that one is.
             std::fs::create_dir(&filling)?;
             for name in files {
@@ -509,7 +540,7 @@ impl Layout {
     }
 
     /// Require an empty `public/` at the start of a run, after the files of an earlier run were
-    /// moved or removed ([`Self::create`]): everything in it at the end is handed to the
+    /// moved or removed ([`Self::take_public`]): everything in it at the end is handed to the
     /// verifier.
     pub fn require_empty_public(&self) -> Result<()> {
         self.require_empty_public_or("prove into an empty --out")
@@ -735,10 +766,24 @@ mod tests {
         // A proof that a killed run was moving out of `public/`, beside one that was moved.
         std::fs::create_dir_all(l.private("earlier/new-0123456789abcdef")).unwrap();
         std::fs::create_dir(l.private("earlier/plonk-20261226T101530Z")).unwrap();
+        // And directories whose names only begin like that of an unfinished copy: `earlier/`
+        // is its user's, who may have named them.
+        let users = [
+            "new-theorem",
+            "new-0123456789ABCDEF",
+            "new-0123456789abcde",
+            "new-",
+        ];
+        for name in users {
+            std::fs::create_dir(l.private("earlier").join(name)).unwrap();
+        }
         assert!(l.create().unwrap().is_empty());
         assert!(stale.iter().all(|name| !l.public(name).exists()));
         assert!(!l.private("earlier/new-0123456789abcdef").exists());
         assert!(l.private("earlier/plonk-20261226T101530Z").is_dir());
+        assert!(users
+            .iter()
+            .all(|name| l.private("earlier").join(name).is_dir()));
         assert!(l.private("export.ndjson").exists());
         assert!(!l.private("wrap-AbCd12").exists() && l.private("wrap-notes.txt").exists());
         assert!(!l.private("release.tmp-4321").exists());
@@ -754,9 +799,11 @@ mod tests {
         }
     }
 
-    /// The files a run leaves in `public/` with a proof of `kind`.
+    /// The files a run leaves in `public/` with a proof of `kind`: the ones `verify` reads, and
+    /// `statement.json`.
     fn files_of(kind: ProofKind) -> Vec<&'static str> {
-        kind.files().to_vec()
+        let read = kind.files().iter().copied();
+        read.chain([STATEMENT_JSON]).collect()
     }
 
     /// Put a proof of `kind` into `public/`, as a run that released it left it: each file
@@ -948,9 +995,9 @@ mod tests {
         // The proof file alone, and empty.
         std::fs::write(l.public(PROOF), b"").unwrap();
         not_whole(&l);
-        // Every file but one, and every file with one of them empty, for each kind.
+        // Without one of the files `verify` reads, and with one of them empty, for each kind.
         for kind in ProofKind::ALL {
-            for file in files_of(kind) {
+            for file in kind.files() {
                 released(&l, kind, "second");
                 std::fs::remove_file(l.public(file)).unwrap();
                 not_whole(&l);
@@ -982,6 +1029,43 @@ mod tests {
         assert_eq!(names(&l.public), Vec::<String>::new());
         assert_eq!(names(&l.private(EARLIER)).len(), 3);
         kept_earlier(&first, ProofKind::Compress, "first");
+    }
+
+    // `statement.json` is for the reader, and `verify` does not read it: a proof whose
+    // `statement.json` was taken away, or emptied, is the finished proof it was. It is moved,
+    // with the files it has.
+    #[test]
+    fn a_proof_without_its_statement_json_is_whole_and_is_moved() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout::new(&d.path().join("out"));
+        for kind in ProofKind::ALL {
+            released(&l, kind, "first");
+            std::fs::remove_file(l.public(STATEMENT_JSON)).unwrap();
+            l.require_own_public().unwrap();
+            assert_eq!(l.proofs_in_public(), [kind]);
+            let earlier = moved(&l);
+            assert_eq!(earlier.files, kind.files());
+            let mut read = kind.files().to_vec();
+            read.sort();
+            assert_eq!(names(&earlier.dir), read);
+            for name in read {
+                assert_eq!(
+                    std::fs::read_to_string(earlier.dir.join(name)).unwrap(),
+                    format!("{name} first")
+                );
+            }
+            let line = earlier.moved(&l.public);
+            assert!(!line.contains(STATEMENT_JSON), "{line}");
+            assert_eq!(names(&l.public), Vec::<String>::new());
+            // Emptied: it goes along as it is.
+            released(&l, kind, "second");
+            std::fs::write(l.public(STATEMENT_JSON), b"").unwrap();
+            assert_eq!(l.proofs_in_public(), [kind]);
+            let earlier = moved(&l);
+            assert_eq!(earlier.files, files_of(kind));
+            assert_eq!(names(&l.public), Vec::<String>::new());
+        }
+        assert_eq!(names(&l.private(EARLIER)).len(), 6);
     }
 
     // What is not this tool's refuses the run before anything is changed: the proof beside it

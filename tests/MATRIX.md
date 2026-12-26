@@ -440,14 +440,15 @@ decides it. The two cases with Lake's artifact cache keep that cache in the scra
 ## The proof of an earlier run
 
 A `prove` or an `aggregate` on an output directory whose `public/` holds a finished proof does
-not delete it. The checks that need no build come first, and a run refused there changes
-nothing and says in its last line that the proof in `public/` is an earlier run's. A run that
-goes on takes `public/` over: the proof is moved, with its files, to a directory of its own
-under `private/earlier/` (`compress-<time>`, `groth16-<time>`, `plonk-<time>`), one line says
-so, and a run that then fails says it again after its error and leaves `public/` empty.
-No proof under `private/earlier/` is replaced or removed. A finished proof is a whole one,
-every file of its kind there and none empty: anything less is removed, as a dry run's files
-are.
+not delete it. A list of checks comes first, before anything of the project is built, and a
+run refused there changes nothing and says in its last line that the proof in `public/` is an
+earlier run's. A run that goes on takes `public/` over: the proof is moved, with its files, to
+a directory of its own under `private/earlier/` (`compress-<time>`, `groth16-<time>`,
+`plonk-<time>`), one line says so, and a run that then fails before it writes `public/` says
+it again after its error and leaves `public/` empty. No proof under `private/earlier/` is
+replaced or removed. A finished proof is one `verify` can read, the files it reads for the
+kind all there and none empty, with or without its `statement.json`: anything less is
+removed, as a dry run's files are.
 
 `run_earlier_proofs.sh` drives the CLI (any `PL` without `cuda`; no proof is made; about a
 minute). Each case starts from an output directory into whose `public/` the shipped proof of
@@ -464,8 +465,10 @@ COMPRESS proof of an earlier run, not of this command`.
 | split-with-skip-precheck | `prove --split always --skip-precheck`, which the flags rule out | the same |
 | challenge-of-another-project | `prove --challenge` with the Challenge of another project | the same |
 | elf-is-no-guest | `prove --elf` with a file that is no ELF | the same |
+| elf-of-another-machine | `prove --elf` with the `pico-lean` binary itself, a program of the host | the same |
 | export-is-no-export | `prove --export` with a file that is no Lean export | the same |
 | cache-not-trusted | `prove` with `PICO_LEAN_CACHE` set to a directory everyone can write | the same |
+| docker-keys-with-a-colon | `prove --groth16 --keys DIR --setup` with `PICO_GNARK_IMAGE` set and a colon in `DIR` | refused, not changed, "Docker volume path contains a colon"; no container is started |
 | foreign-file | `prove`, with a file of the user's beside the proof in `public/` | refused, not changed, "Nothing was changed": the proof and the file are in `public/` |
 | public-leads-into-private | the proof moved to a directory under `private/earlier/` by hand and `public` made a link to that directory, then a dry run | refused, "leads into"; the link is left, and the proof verifies where it leads |
 | other-theorem | `prove --theorem` with a name the Challenge does not have | refused after the export: `public/` is empty, the proof is in the one directory `private/earlier/compress-<time>` and verifies from there; the line `earlier proof: ...` when it is moved and again after the error |
@@ -473,6 +476,7 @@ COMPRESS proof of an earlier run, not of this command`.
 | dry-run | `prove --execute-only` | succeeds: `public/` holds the dry run's two files, the proof is in the one directory `private/earlier/compress-<time>` and verifies from there; one line |
 | dry-run-again | a second dry run | moves nothing and prints no such line; the proof is where the first put it |
 | two-proofs-then-a-refusal | three commands on one directory: the first proof is moved by a second run; the proof of that run (the shipped proof of `sum-list-reverse`, put into `public/`) is there when a third run fails for a mistyped `--theorem` | `public/` is empty and both proofs are under `private/earlier/`, each in its own directory: the first verifies from the older one, the second from the newer one against its own Challenge; nothing was replaced |
+| without-statement-json | the proof's `statement.json` removed from `public/`, then a dry run | the proof is moved all the same, with its three files, and verifies from its directory; one line |
 | not-a-whole-proof | an empty `proof.bin` put beside a dry run's files in `public/`, after the proof was moved, then a dry run | the files are removed, no line is printed, and the proof under `private/earlier/` is as it was and verifies |
 | aggregate-no-leaf-proof | `aggregate` over a stored split (from `prove --split always --execute-only`) none of whose leaves is proved | refused, "has no proof yet", not changed |
 | aggregate-without-keys | `aggregate --groth16 --keys` with a directory that is not there | refused, not changed |
@@ -482,8 +486,8 @@ The moves themselves are held by unit tests:
 
 | Test | What it holds |
 |---|---|
-| `layout::tests`: `a_finished_proof_is_moved_to_a_directory_of_its_own_and_not_deleted`, `every_proof_moved_out_of_public_is_kept`, `a_time_stands_in_a_name_as_its_date_and_time_of_day`, `the_files_of_a_dry_run_are_removed`, `a_set_that_is_not_whole_is_removed_and_the_earlier_proofs_stay`, `a_foreign_file_refuses_the_run_before_anything_is_changed`, `a_failed_run_leaves_public_empty_and_the_earlier_proof_in_its_place`, `a_proof_that_cannot_be_moved_stays_in_public`, `a_public_that_leads_into_private_is_refused` | a proof of each kind is moved to a directory of its own with its files, named for its kind and the time, and the three lie side by side; a second and a third proof of a kind each get their own directory, also within one second, their names sort in the order of the moves, and what is already there is neither replaced nor removed; a dry run's files are removed; a set with a file missing or an empty file, of any kind, is removed, nothing is moved for it and the proofs under `private/earlier/` are untouched; a file that is not this tool's, and a link under one of its names, refuse the run with nothing changed; the files of two whole proofs, which no run leaves, each go to their own directory with the files of their kind; after a run that moved a proof and failed, `public/` is empty, the proof is in its directory, the error's last line names it, and the next run leaves it there; a proof that cannot be copied stays in `public/`; a `public` that is a link into the output's own `private/` refuses the run, and what it leads to is left |
-| `prove::tests`: `a_refused_aggregate_changes_nothing_of_an_earlier_run`, `a_failed_run_says_where_the_earlier_proof_is`, `a_given_export_begins_as_a_lean_export_does` | `aggregate` refused for its flags, a file in `public/` that is not a proof's, a stored split that cannot be read, or no stored split: `public/` is as it was, nothing is moved, and the last line says that the proof there is an earlier run's; the last line of a failed run before and after it takes `public/` over, and none where the taking over itself fails; `--export` is refused unless it begins as a Lean export does |
+| `layout::tests`: `a_finished_proof_is_moved_to_a_directory_of_its_own_and_not_deleted`, `every_proof_moved_out_of_public_is_kept`, `a_time_stands_in_a_name_as_its_date_and_time_of_day`, `the_files_of_a_dry_run_are_removed`, `a_set_that_is_not_whole_is_removed_and_the_earlier_proofs_stay`, `a_proof_without_its_statement_json_is_whole_and_is_moved`, `a_foreign_file_refuses_the_run_before_anything_is_changed`, `a_failed_run_leaves_public_empty_and_the_earlier_proof_in_its_place`, `a_proof_that_cannot_be_moved_stays_in_public`, `a_public_that_leads_into_private_is_refused` | a proof of each kind is moved to a directory of its own with its files, named for its kind and the time, and the three lie side by side; a second and a third proof of a kind each get their own directory, also within one second, their names sort in the order of the moves, and what is already there is neither replaced nor removed; a dry run's files are removed; a set without one of the files `verify` reads for its kind, or with one of them empty, is removed, nothing is moved for it and the proofs under `private/earlier/` are untouched; a proof without its `statement.json`, or with an empty one, is moved with the files it has; a file that is not this tool's, and a link under one of its names, refuse the run with nothing changed; the files of two whole proofs, which no run leaves, each go to their own directory with the files of their kind; after a run that moved a proof and failed, `public/` is empty, the proof is in its directory, the error's last line names it, and the next run leaves it there; a proof that cannot be copied stays in `public/`; a `public` that is a link into the output's own `private/` refuses the run, and what it leads to is left |
+| `prove::tests`: `a_refused_aggregate_changes_nothing_of_an_earlier_run`, `a_failed_run_says_where_the_earlier_proof_is`, `a_given_export_begins_as_a_lean_export_does`, `a_given_elf_is_one_pico_loads` | `aggregate` refused for its flags, a file in `public/` that is not a proof's, a stored split that cannot be read, or no stored split: `public/` is as it was, nothing is moved, and the last line says that the proof there is an earlier run's; the last line of a failed run before and after it takes `public/` over: none where the move itself fails, and the line of an untouched `public/` where the run fails before the move; `--export` is refused unless it begins as a Lean export does; `--elf` is refused unless Pico loads it (a text file, an ELF of another machine, one that is no executable). In a build without the leaf or the aggregator program, `prove --split always` is refused for that from its flags and `aggregate` before it looks at the directory, with `public/` as it was (`a_split_refuses_elf_before_any_work` and the first of these, which hold in such a build as well) |
 
 A wrap that takes the place of a default proof, and the aggregator's proof made again over a
 released one, need a proof, and are held by the two slow tests. `run_groth16.sh` and

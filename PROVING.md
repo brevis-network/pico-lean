@@ -314,8 +314,11 @@ one is at fault, the message names a file under `out/private` that holds its nam
 After the error, `prove` says what to do next, in up to three lines: `what to do: …`, one
 sentence, where the error's own words do not say it already; `guide: …`, which names this
 section; and `prompt: …`, where it has written a prompt for a coding agent (below). Where
-`out/public` held a proof when the command started, a last line, `earlier proof: …`, says
-that the proof is still there and is the earlier run's, or where this run moved it.
+`out/public` held a finished proof when the run started, a last line, `earlier proof: …`,
+says that the proof is still there and is the earlier run's, or where this run moved it. Two
+errors have no such line: a command that is refused because another `pico-lean` works on the
+directory, and a move of that proof that fails, which says in its own words where the proof
+is.
 
 | What you see | Why | What to do |
 |---|---|---|

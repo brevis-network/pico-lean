@@ -335,17 +335,20 @@ enum Public {
     /// Nothing: the run is still at the checks that come before.
     #[default]
     AsItWas,
-    /// Taken over (`Layout::create`), with the proofs that were moved out of it.
+    /// Taken over (`Layout::take_public`), with the proofs that were moved out of it.
     TakenOver(Vec<layout::Earlier>),
 }
 
 impl Public {
-    /// Take `public/` over for this run.
+    /// Take `public/` over for this run, in the two steps of `Layout`.
     fn take_over(&mut self, out: &Layout) -> Result<()> {
-        // Not as it was from here on, even where the taking over fails: that error says itself
-        // what became of the proof.
+        // What a killed run left under `private/` goes first. A run that fails there has not
+        // touched `public/`: it is as it was, and the last line says so.
+        out.clear_leftovers()?;
+        // Not as it was from here on, even where the move fails: that error says itself what
+        // became of the proof.
         *self = Self::TakenOver(Vec::new());
-        *self = Self::TakenOver(out.create()?);
+        *self = Self::TakenOver(out.take_public()?);
         Ok(())
     }
 
@@ -378,7 +381,7 @@ enum Reached {
 ///    it ends: neither outlives the refusal it belongs to, as the guide says.
 /// 2. Once the project, its toolchain and the files the run was given are found and the
 ///    checks are done that need no build ([`prove`] lists them), and before anything is
-///    built: the earlier run's public files (`Layout::create`). A proof among them is not
+///    built: the earlier run's public files (`Layout::take_public`). A proof among them is not
 ///    removed but moved, to `private/earlier/`.
 /// 3. Right after ([`Reached::TheProject`]): the split an earlier run stored, whatever this
 ///    run comes to (`split::forget`). A stored split was checked for the project as it was
@@ -428,6 +431,14 @@ fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
         !(a.skip_precheck && a.split == Some(SplitMode::Always)),
         "--split always needs the native check: leave out --skip-precheck"
     );
+    // A proof in several parts is made with the leaf and the aggregator programs of this
+    // build. Where the flags ask for one, a build without them says so here, and not after
+    // the parts are checked. (`--split auto` asks only once the native check has run.)
+    if a.split == Some(SplitMode::Always) && !a.execute_only {
+        for program in [Program::Leaf, Program::Agg] {
+            program.embedded_elf()?;
+        }
+    }
     Ok(())
 }
 
@@ -438,9 +449,9 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
     setup(a.gpu)?;
     // From here on `a.split` is what decides, given or not.
     a.split = chosen_split(a.split, a.checker);
-    // Every `prove` that finds its project removes the split an earlier run stored here, with
-    // its leaf proofs (below). Asked before anything of a split is changed, in every mode: a
-    // run that plans no split would remove them as well.
+    // Every `prove` that is not refused in the checks below removes the split an earlier run
+    // stored here, with its leaf proofs. Asked before anything of a split is changed, in every
+    // mode: a run that plans no split would remove them as well.
     split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
     #[cfg(feature = "test-faults")]
     let no_expect = crate::witness::faults::no_expect(&a.faults);
@@ -459,11 +470,11 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
             .canonicalize()
             .with_context(|| format!("`{}`", given.display()))?;
     }
-    // What else this run is refused for before it builds anything comes before anything of
-    // an earlier run is moved or removed: what `public/` holds, the guest, the proof file and
-    // the Challenge as files of the project, an export as one of Lean's, the cache directory,
-    // the settings, and the keys and the backend of a wrap. A run refused here has changed
-    // nothing.
+    // These checks come before anything of the project is built, and before anything of an
+    // earlier run is moved or removed: what `public/` holds, the guest (a given `--elf` as a
+    // program Pico loads), the proof file and the Challenge as files of the project, an export
+    // as one of Lean's, the cache directory, the settings, and what a wrap's `prepare` checks
+    // of its keys and its backend. A run refused here has changed nothing.
     let mut out = Layout::new(&a.out);
     out.make()?;
     out.require_own_public()?;
@@ -475,9 +486,9 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
         a.checker
             .refuse_the_other_guest(&elf)
             .refused_as(Kind::Usage)?;
-        // The size of the guest's heap is read from its ELF where the proof is checked: asked
-        // here of a file that may be no guest at all.
-        heapsim::guest_heap_bytes(&elf)
+        // Held to what Pico loads, and to the heap that is read from it where the proof is
+        // checked: asked here of a file that may be no guest at all.
+        require_a_guest_elf(&elf)
             .with_context(|| format!("--elf `{}`", given.display()))
             .refused_as(Kind::Usage)?;
     }
@@ -2120,13 +2131,15 @@ const AGGREGATE_WAY_OUT: &str = "move them out of it before `aggregate`";
 
 fn aggregate_stored(a: StoredArgs, wrap: Option<wrap::Options>, public: &mut Public) -> Result<()> {
     let (root_faults, unchecked) = split_faults(&a.faults)?;
-    // What refuses the run from its flags and environment alone, such as a `cuda` build
-    // without --gpu, comes first: such a run touches nothing.
+    // What refuses the run from its flags, its environment and its build alone comes first,
+    // such as a `cuda` build without --gpu, or a build without the aggregator program: such a
+    // run touches nothing.
     setup(a.gpu)?;
+    Program::Agg.embedded_elf().refused_as(Kind::Usage)?;
     // So does what else the run is refused for before it proves: what `public/` holds, a
-    // stored split that is not there or not whole, the keys and the backend of a wrap, and
-    // the leaf proofs. A directory without a stored split is not what `aggregate` is for, and
-    // is left as it is.
+    // stored split that is not there or not whole, what a wrap's `prepare` checks of its keys
+    // and its backend, and the leaf proofs. A directory without a stored split is not what
+    // `aggregate` is for, and is left as it is.
     let found = Layout::new(&a.out);
     if found.private("split").join(split::PLAN).is_file() {
         found.make()?;
@@ -2568,6 +2581,18 @@ fn read_export(path: &Path) -> Result<Vec<u8>> {
     Ok(export)
 }
 
+/// `elf` is a program Pico loads, with a heap this tool can size: asked of the file `--elf`
+/// names before anything of an earlier run is changed. Pico's loader is the one the proving
+/// ends on (a statically linked RV64 executable, its segments and entry point in order), so
+/// an ELF of another machine is refused here and not after the proof is built.
+fn require_a_guest_elf(elf: &[u8]) -> Result<()> {
+    use pico_vm::compiler::riscv::compiler::{Compiler, SourceType};
+    Compiler::new(SourceType::RISCV, elf)
+        .map_err(|e| anyhow::anyhow!("the guest ELF could not be loaded: {e}"))?;
+    heapsim::guest_heap_bytes(elf)?;
+    Ok(())
+}
+
 /// `--export` names a file that begins as a Lean export does, with the meta line
 /// [`read_export`] requires: asked before anything of an earlier run is changed, of the first
 /// line alone. The file is read whole where it is used.
@@ -2989,6 +3014,63 @@ mod tests {
         let e = public.take_over(&out).unwrap_err();
         assert!(format!("{e:#}").contains("It is still in"), "{e:#}");
         assert!(!last(&public).starts_with("earlier proof"));
+        // A taking over that fails before the move, here because `private/` cannot be made:
+        // nothing in `public/` was touched, and the last line says whose the proof there is.
+        let blocked = Layout::new(&dir.path().join("blocked"));
+        std::fs::create_dir_all(&blocked.public).unwrap();
+        for file in ProofKind::Compress.files() {
+            std::fs::write(blocked.public(file), b"of an earlier run").unwrap();
+        }
+        std::fs::write(&blocked.private, b"in the way").unwrap();
+        let mut public = super::Public::default();
+        assert!(public.take_over(&blocked).is_err());
+        let e = public.said_with(anyhow::anyhow!("refused"), &blocked);
+        assert_eq!(
+            crate::advice::lines(&e).pop().unwrap(),
+            format!(
+                "earlier proof: `{}` was not changed: it holds the COMPRESS proof of an earlier \
+                 run, not of this command",
+                blocked.public.display()
+            )
+        );
+    }
+
+    // `--elf` is held to what Pico loads before anything of an earlier run is changed: a file
+    // that is no ELF, an ELF of another machine, and one that is no executable are refused.
+    #[test]
+    fn a_given_elf_is_one_pico_loads() {
+        let refused = |elf: &[u8]| format!("{:#}", super::require_a_guest_elf(elf).unwrap_err());
+        let e = refused(b"theorem t : True := trivial\n");
+        assert!(e.contains("the guest ELF could not be loaded"), "{e}");
+        // A header alone: 64-bit, little-endian, no segments, of the type and machine given.
+        let header = |e_type: u16, e_machine: u16| {
+            let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+            elf.extend([0u8; 8]);
+            elf.extend(e_type.to_le_bytes());
+            elf.extend(e_machine.to_le_bytes());
+            elf.extend(1u32.to_le_bytes());
+            elf.extend([0u8; 28]);
+            elf.extend(64u16.to_le_bytes());
+            elf.extend(56u16.to_le_bytes());
+            elf.extend(0u16.to_le_bytes());
+            elf.extend(64u16.to_le_bytes());
+            elf.extend([0u8; 4]);
+            assert_eq!(elf.len(), 64);
+            elf
+        };
+        let (executable, shared, x86_64, riscv) = (2, 3, 62, 243);
+        // The size of the heap can be read from each of them: that check alone let them pass.
+        for elf in [header(executable, x86_64), header(shared, riscv)] {
+            crate::heapsim::guest_heap_bytes(&elf).unwrap();
+            let e = refused(&elf);
+            assert!(e.contains("the guest ELF could not be loaded"), "{e}");
+        }
+        // The guests of this build are such programs.
+        for checker in crate::checker::Checker::ALL {
+            if let Ok(elf) = checker.load_elf(None) {
+                super::require_a_guest_elf(&elf).unwrap();
+            }
+        }
     }
 
     // A run that Pico refuses at its end for its global rows is not "the guest rejected the
@@ -3377,11 +3459,21 @@ mod tests {
             assert!(dry.starts_with("--elf names the single-run guest"), "{dry}");
         }
         // Without `--elf`, with a wrap or without: the run gets as far as looking for what does
-        // not exist.
+        // not exist. In a build without the leaf or the aggregator program it is refused for
+        // that, from the flags as well.
+        let programs = [crate::vkey::Program::Leaf, crate::vkey::Program::Agg]
+            .map(crate::vkey::Program::embedded_elf);
+        let absent = programs.iter().find_map(|program| program.as_ref().err());
         for groth16 in [false, true] {
             let e = refusal(args(None, groth16, false));
-            assert!(!e.contains("several parts") && !e.contains("wrap"), "{e}");
+            match absent {
+                None => assert!(!e.contains("several parts") && !e.contains("wrap"), "{e}"),
+                Some(absent) => assert!(e.starts_with(&format!("{absent:#}")), "{e}"),
+            }
         }
+        // A dry run proves nothing, and is not asked for them.
+        let dry = refusal(args(None, false, true));
+        assert!(!dry.contains("several parts"), "{dry}");
         assert!(!std::path::Path::new("nowhere").exists());
     }
 
@@ -3801,6 +3893,16 @@ mod tests {
             names.sort();
             names
         };
+        // A build without the aggregator program is refused for that, from its build alone,
+        // where another build is refused for what the directory holds.
+        let absent = crate::vkey::Program::Agg.embedded_elf().err();
+        let refused_for = |e: &anyhow::Error, reason: &str| {
+            let e = format!("{e:#}");
+            match &absent {
+                None => assert!(e.contains(reason), "{e}"),
+                Some(absent) => assert!(e.starts_with(&format!("{absent:#}")), "{e}"),
+            }
+        };
         // A stored split that cannot be read: refused, and the earlier run's proof is where
         // it was. Nothing was moved.
         let out = earlier("split");
@@ -3822,12 +3924,10 @@ mod tests {
         // the file and the proof are left.
         std::fs::write(out.public("notes.txt"), b"not a proof's").unwrap();
         let e = super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
-        assert!(
-            format!("{e:#}").contains(
-                "holds files that are not a proof's (\"notes.txt\"): move them out of it before \
-                 `aggregate`"
-            ),
-            "{e:#}"
+        refused_for(
+            &e,
+            "holds files that are not a proof's (\"notes.txt\"): move them out of it before \
+             `aggregate`",
         );
         assert_eq!(files(&out).len(), released.len() + 1);
         assert!(!out.private(EARLIER).exists());
@@ -3846,7 +3946,7 @@ mod tests {
         // No stored split: refused, and nothing is touched.
         let out = earlier("unsplit");
         let e = super::aggregate_cmd(args(&tmp.path().join("unsplit")), None).unwrap_err();
-        assert!(format!("{e:#}").contains("no checked split here"), "{e:#}");
+        refused_for(&e, "no checked split here");
         assert_eq!(files(&out), released);
     }
 

@@ -645,7 +645,7 @@ pub fn with_prompt(mut e: anyhow::Error, asked: Option<&Asked>) -> anyhow::Error
 }
 
 /// For the error of a run that had moved the proof of an earlier run out of `public/`
-/// (`Layout::create`): note where that proof is, for the last of the [`lines`]. After such a
+/// (`Layout::take_public`): note where that proof is, for the last of the [`lines`]. After such a
 /// run `public/` is empty, and the proof it held is not lost. The error comes back in every
 /// case, with the kind it has.
 pub fn with_earlier(e: anyhow::Error, earlier: &[Earlier]) -> anyhow::Error {
@@ -659,7 +659,7 @@ pub fn with_earlier(e: anyhow::Error, earlier: &[Earlier]) -> anyhow::Error {
     e
 }
 
-/// For the error of a run that ends before it takes `public/` over (`Layout::create`): if
+/// For the error of a run that ends before it takes `public/` over (`Layout::take_public`): if
 /// `public/` holds a proof, the last of the [`lines`] says that it is an earlier run's. The
 /// run changed nothing there, and the proof is not what the command asked for: after a refused
 /// wrap, for one, it is still the proof the wrap was to hide. The error comes back in every

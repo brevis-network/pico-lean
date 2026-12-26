@@ -87,7 +87,7 @@ fn dir(out: &Layout) -> PathBuf {
 
 /// The name, under `private/`, of the directory this process fills before it is moved into
 /// place as [`DIR`]. A run that is killed leaves it, and the next run removes it
-/// (`Layout::create`).
+/// (`Layout::clear_leftovers`).
 fn filling_name() -> String {
     format!("{}{}", crate::layout::KEPT_FILLING, std::process::id())
 }

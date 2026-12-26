@@ -108,7 +108,13 @@ impl Options {
             eprintln!("WARNING: --setup generates local test keys. A verifier must never trust a prover's setup.");
         }
         let runner = Runner::from_env()?;
+        // A directory Docker would refuse to mount after the proof is made is refused now, as
+        // plonk.rs does. An image that is not there, or a daemon that does not run, is met at
+        // the wrap.
         runner.require_mountable_work(public)?;
+        if let Runner::Docker(_) = runner {
+            volume(&keys, "/keys", !self.setup)?;
+        }
         Ok(Plan {
             runner,
             keys,
