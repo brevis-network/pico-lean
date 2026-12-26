@@ -184,7 +184,7 @@ difference can make verification fail.
 | The dependency revisions: `lean-toolchain`, the lakefile and `lake-manifest.json` | With the Challenge's imports they define the public environment, and everything in it is taken as true. Choose them yourself, or check every URL and revision in them: a manifest can point a library at a fork that holds a false theorem |
 | The `--public-module` list (usually empty) | Each module on it joins the public environment wholesale. You decide the list; add only modules you have locally and trust |
 | The guest program id (`--vkey`) | It names the program that checked the proof. Take it from a source you trust, never from the prover or from an ELF the prover sent |
-| The `pico-lean` commit | Both sides build from the same commit. A prover on another one may run another guest or another Pico revision; the proof is then rejected (exit 3 or 4) after all the proving is done |
+| The `pico-lean` commit | Both sides build from the same commit. A prover on another one may run another guest or another Pico revision; the proof is then rejected after all the proving is done: with exit 3 or 4, or with exit 5 on `checker_id` if you pinned the program id of the prover's version |
 
 Write the Challenge and its local modules yourself, or read them as you would a contract: a
 definition the statement uses can change what it says, and a theorem in a local module is accepted
@@ -284,7 +284,7 @@ guest proves in one run only: there is no aggregator id to give with it.
 | Guest program id | The README's Install section, at a commit of this repository you trust. `pico-lean vkey` prints the id of the default guest embedded in your build, the committed `guest/elf/pico-lean-guest.elf`. To check that this ELF is what the source compiles to, rebuild it on Linux x86_64 ([Do I need to install Pico?](docs/rebuilding-the-guests.md#do-i-need-to-install-pico)); a build on macOS gives another id |
 | Lean toolchain | `leanprover/lean4:v4.36.0` as elan downloads it from Lean's release server. `verify` requires the project's `lean-toolchain` to pin exactly this |
 | Library revisions | Your project's `lake-manifest.json`, and the compiled files Lake builds or downloads for those revisions (`lake exe cache get` for Mathlib). A downloaded cache is trusted as is. For the strictest check, build the dependencies from source and then pass `--refresh-env` (next section) |
-| `pico-lean` | Your own build of a commit you trust. `--locked` holds every crate to `Cargo.lock`; Pico is pinned by git revision in `pico-lean/Cargo.toml`. A proof from a build of another commit fails (exit 3 or 4) when the guest or the Pico revision differs |
+| `pico-lean` | Your own build of a commit you trust. `--locked` holds every crate to `Cargo.lock`; Pico is pinned by git revision in `pico-lean/Cargo.toml`. A proof from a build of another commit fails when the guest or the Pico revision differs: with exit 3 or 4 under the ids of your own build, and with exit 5 on `checker_id` under the id of the other build's guest |
 | Public-environment cache | Written by your own first run, under `$PICO_LEAN_CACHE`, else `$XDG_CACHE_HOME/pico-lean`, else `~/.cache/pico-lean`; later runs read the environment from it. Never copy it from anyone. `pico-lean` refuses a cache directory that another user owns or that everyone can write |
 
 What rests on each of them is in ARCHITECTURE.md's
@@ -334,7 +334,7 @@ statements (exit 5). Only exit 0 is an acceptance.
 | 2 | `error:`, then a usage line, or `[possible values: nanoda, both]` for `--checker` | A required argument is missing or unknown, or `--checker` has an unknown value | Fix the command line |
 | 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than any `--vkey` you gave; for Groth16 or PLONK, the proof verifies under the id of another program of this build (the other `--checker`'s guest, or the aggregator of a proof made in several parts) | Check the id you pinned. If it is right, the proof was made by another program: reject it |
 | 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16 or PLONK, also a proof that verifies under none of the ids you gave (the message names each id tried), unless it verifies under the id of another program of this build (exit 3) | Have the directory sent again; check that both sides built the same commit |
-| 5 | `REJECTED: the proof is valid but proves a different statement:` | A real proof of something else. The lines that follow name each field that differs | See below |
+| 5 | `REJECTED: the proof is valid but proves a different statement:`, or `REJECTED: the proof is valid, but it was checked by another version of the checker than this pico-lean's:` | A real proof of something else, or, with the second line, a proof of your statement that a guest of another `pico-lean` version checked. The lines that follow name each field that differs | See below |
 
 Fields named at exit 5:
 
@@ -348,4 +348,7 @@ Fields named at exit 5:
 - `axiom_whitelist_digest`: the prover gave the guest another list of admitted axioms than the
   three above. Reject it.
 - `checker_id`, `lean_export_format`, or `committed bytes` with `undecodable`: the guest behind
-  your `--vkey` and your `pico-lean` build are not of the same version.
+  your `--vkey` and your `pico-lean` build are not of the same version. Where `checker_id` is
+  the only field that differs, the first line says so, and the proof is of your theorem, your
+  statement and your public environment: verify it with the `pico-lean` version it was made
+  with.

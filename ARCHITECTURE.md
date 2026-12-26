@@ -564,7 +564,10 @@ on which con-ron overflows the guest's stack.
    Challenge, load **its own** public environment, and call `PublicStatement::expected`. The
    target name is the verifier's `--theorem`, never read from the proof.
 3. **Compare bytes** (`verify::judge`): `committed.bin` must equal `expected.encode()`. A
-   difference is exit 5, with a field-by-field diff for the message only.
+   difference is exit 5, with a field-by-field diff for the message only. A proof that
+   differs in `checker_id` alone is of the expected theorem, statement and environment: its
+   first line says that another version of the checker checked it, not that it proves another
+   statement.
 4. Print the theorem's type, pretty-printed from the verifier's own export (`pretty::target_type`),
    and `VERIFIED`.
 
