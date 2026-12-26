@@ -274,8 +274,9 @@ sizes.
 on with the two steps `prove` is made of (repeating `prove` on a directory that holds leaf
 proofs is refused, because it would remove them). A run that stopped before that has stored no
 plan: run `prove` again. A plan is the plan of the last `prove` on the directory: every `prove`
-removes the one an earlier run stored, as soon as it has found its project, and the two
-commands say which theorem and statement the plan they work on is for. An aggregator proof
+removes the one an earlier run stored, once it is past the checks it makes before it builds
+anything (its options, its files, the guest, the keys of a wrap), and the two commands say
+which theorem and statement the plan they work on is for. An aggregator proof
 that was made and could not be released is kept like the proof of one run (section 3), and
 `pico-lean aggregate out` releases it.
 
@@ -300,13 +301,18 @@ machine counts it again ([Proofs too large for one run](docs/large-proofs.md#pro
 
 ## 6. When `prove` stops
 
-Each of these ends `prove` with `error: …` and with no proof in `out/public`, and none is
-decided on an estimate. A refusal does not name a declaration on the terminal: where the tool knows which
+Each of these ends `prove` with `error: …` and with no proof of this run in `out/public`, and
+none is decided on an estimate. A run that is refused at its start, before it builds anything,
+leaves `out/public` as it found it, with the proof of an earlier run if one was there; a run
+that fails later has moved that proof to `out/private/earlier/` (section 3). A refusal does
+not name a declaration on the terminal: where the tool knows which
 one is at fault, the message names a file under `out/private` that holds its name.
 
 After the error, `prove` says what to do next, in up to three lines: `what to do: …`, one
 sentence, where the error's own words do not say it already; `guide: …`, which names this
-section; and `prompt: …`, where it has written a prompt for a coding agent (below).
+section; and `prompt: …`, where it has written a prompt for a coding agent (below). Where
+`out/public` held a proof when the command started, a last line, `earlier proof: …`, says
+that the proof is still there and is the earlier run's, or where this run moved it.
 
 | What you see | Why | What to do |
 |---|---|---|
@@ -336,7 +342,7 @@ machine or the output directory rather than the proof: a missing toolchain, file
 `out/public` that are not a proof's, a stored split that `prove-leaf` or `aggregate` cannot go
 on with, or none because a later `prove` removed it (section 5). Where there is something to do, the error's own words say it. An option
 that does not go with the run or with this build of `pico-lean` is refused in its own words,
-with no line after them.
+with no `what to do:` or `guide:` line after them.
 
 **Without changing your Lean code**: a declaration that is too large or that the checker
 rejects stops mattering once its module is public (`--public-module`, section 1), at that

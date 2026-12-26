@@ -336,8 +336,9 @@ if with SP23 stored; then
 fi
 
 # SP24: an `aggregate` that is refused for its stored split changes nothing of an earlier run:
-# what public/ holds stays, and nothing is moved under private/earlier/. A directory without a
-# stored split is left as it is.
+# what public/ holds stays, nothing is moved under private/earlier/, and the last line says
+# that the proof there is an earlier run's. A directory without a stored split is left as it
+# is, with the same line.
 if with SP24 stored; then
   D=$W/SP24; rm -rf "$D"; mkdir -p "$D"; cp -r "$W/SP2/out" "$D/out"
   echo earlier >"$D/out/public/proof.bin"; echo earlier >"$D/out/public/bundle.bin"
@@ -349,8 +350,10 @@ PY
   mkdir -p "$D/none/public"; echo earlier >"$D/none/public/proof.bin"
   "$PL" aggregate "$D/none" >"$D/stdout2" 2>"$D/stderr2"; r2=$?
   ok=0
+  said='^earlier proof: .* was not changed: it holds the COMPRESS proof of an earlier run, not of this command$'
   [[ $RC == 1 && $(LC_ALL=C ls -A1 "$D/out/public") == $'bundle.bin\ncommitted.bin\nproof.bin\nstatement.json' &&
-     ! -e $D/out/private/earlier && $r2 == 1 && -e $D/none/public/proof.bin ]] && ok=1
+     ! -e $D/out/private/earlier && $r2 == 1 && -e $D/none/public/proof.bin ]] &&
+    [[ $(tail -1 "$D/stderr") =~ $said && $(tail -1 "$D/stderr2") =~ $said ]] && ok=1
   record SP24 $ok "refused rc=$RC, earlier proof $([[ -e $D/out/public/proof.bin ]] && echo left || echo gone); no split rc=$r2"
 fi
 

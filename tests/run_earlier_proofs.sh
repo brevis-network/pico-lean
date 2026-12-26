@@ -14,10 +14,11 @@
 #   earlier       in `private/earlier/compress`, and `public/` is empty
 #   earlier+dry   the same, and `public/` holds the two files of a dry run
 #   LOST          in neither place, or `verify` does not accept it
-# and then what the command said of it: `:moved` for the line of the run that moved it,
-# `:moved+again` where a failed run named the place once more after its error, `:replaced`
-# where the line says that it took the place of a proof moved there before. Exit status 1 if
-# any row differs from its expectation or no row ran.
+# and then what the command said of it: `:not-changed` for the last line of a run that was
+# refused before it changed anything (the proof in `public/` is an earlier run's), `:moved` for
+# the line of the run that moved it, `:moved+again` where a failed run named the place once
+# more after its error, `:replaced` where the line says that it took the place of a proof
+# moved there before. Exit status 1 if any row differs from its expectation or no row ran.
 #
 # Environment:
 #   PL  pico-lean binary, built without `cuda`: no command here is given `--gpu`
@@ -81,6 +82,7 @@ observed() { # out log [project theorem]
   fi
   lines=$(grep -c '^earlier proof: ' "$log")
   if grep -q '^earlier proof: .*in place of the one an earlier run moved there' "$log"; then said=:replaced
+  elif [[ $lines == 1 ]] && tail -1 "$log" | grep -q '^earlier proof: .* was not changed: it holds the COMPRESS proof of an earlier run, not of this command$'; then said=:not-changed
   elif [[ $lines == 2 ]] && grep -q '^earlier proof: the COMPRESS proof that `public/` held when this run started is in ' "$log"; then said=:moved+again
   elif [[ $lines == 1 ]]; then said=:moved
   elif [[ $lines != 0 ]]; then said=:ERROR
@@ -91,7 +93,7 @@ row() { # name expected observed
   local verdict=ok
   if [[ $3 != "$2" ]]; then verdict=DIFFERS; fails=$((fails + 1)); KEEP=1; fi
   rows=$((rows + 1))
-  printf '%-26s %-7s expected=%-24s observed=%s\n' "$1" "$verdict" "$2" "$3"
+  printf '%-29s %-7s expected=%-24s observed=%s\n' "$1" "$verdict" "$2" "$3"
 }
 # case <name> <expected> <project> -- <pico-lean arguments, the output directory as OUT>
 case_() {
@@ -104,17 +106,44 @@ case_() {
   row "$name" "$want" "rc=$? $(observed "$out" "$W/$name/log")"
 }
 
-# Refused before anything is changed: nothing is moved, and the proof verifies where it was.
-case_ wrap-without-keys "rc=1 public" "$Q" -- prove "${PROVE[@]}" --out OUT --groth16 --keys "$W/no-such-keys"
-case_ plonk-without-srs "rc=1 public" "$Q" -- prove "${PROVE[@]}" --out OUT --plonk \
+# Refused before anything is changed: nothing is moved, the proof verifies where it was, and
+# the last line says that it is an earlier run's.
+case_ wrap-without-keys "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --groth16 --keys "$W/no-such-keys"
+case_ plonk-without-srs "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --plonk \
   --keys "$W/new-keys" --setup --srs "$W/no-such-srs"
-case_ no-such-file "rc=1 public" "$Q" -- prove Missing.lean --theorem "$QT" --challenge Challenge.lean --out OUT
-case_ split-with-skip-precheck "rc=1 public" "$Q" -- prove "${PROVE[@]}" --out OUT --split always --skip-precheck
+case_ no-such-file "rc=1 public:not-changed" "$Q" -- prove Missing.lean --theorem "$QT" --challenge Challenge.lean --out OUT
+case_ split-with-skip-precheck "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --split always --skip-precheck
+# The files the run is given are held to what they must be before anything is built: a
+# Challenge of another project, an `--elf` that is no guest, an `--export` that is no export.
+case_ challenge-of-another-project "rc=1 public:not-changed" "$Q" -- prove MyProof.lean --theorem "$QT" \
+  --challenge "$S/Challenge.lean" --out OUT
+case_ elf-is-no-guest "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --elf MyProof.lean
+case_ export-is-no-export "rc=1 public:not-changed" "$Q" -- prove --export MyProof.lean --theorem "$QT" \
+  --challenge Challenge.lean --out OUT
+# A cache directory that everyone can write is not used.
+if [[ cache-not-trusted =~ $ONLY ]]; then
+  out=$W/cache-not-trusted/out; released "$out" "$Q"
+  mkdir -p "$W/open-cache"; chmod 777 "$W/open-cache"
+  (cd "$Q" && PICO_LEAN_CACHE=$W/open-cache "$PL" prove "${PROVE[@]}" --out "$out") >"$W/cache-not-trusted/log" 2>&1
+  row cache-not-trusted "rc=1 public:not-changed" "rc=$? $(observed "$out" "$W/cache-not-trusted/log")"
+fi
 if [[ foreign-file =~ $ONLY ]]; then
   out=$W/foreign-file/out; released "$out" "$Q"; echo mine >"$out/public/notes.txt"
   (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out") >"$W/foreign-file/log" 2>&1; rc=$?
   kept=$([[ -e $out/public/notes.txt ]] && grep -q 'Nothing was changed' "$W/foreign-file/log" && echo " notes.txt-left")
-  row foreign-file "rc=1 public notes.txt-left" "rc=$rc $(observed "$out" "$W/foreign-file/log")$kept"
+  row foreign-file "rc=1 public:not-changed notes.txt-left" "rc=$rc $(observed "$out" "$W/foreign-file/log")$kept"
+fi
+# `public` as a link to the place of a proof that was moved: refused, and the proof is left
+# where the link leads.
+if [[ public-leads-into-private =~ $ONLY ]]; then
+  out=$W/public-leads-into-private/out; released "$out" "$Q"; log=$W/public-leads-into-private/log
+  mkdir -p "$out/private/earlier"; mv "$out/public" "$out/private/earlier/compress"
+  ln -s private/earlier/compress "$out/public"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$log" 2>&1; rc=$?
+  at=LOST
+  [[ -L $out/public ]] && grep -q 'leads into .*Nothing was changed' "$log" &&
+    verifies "$out/private/earlier/compress" "$Q" "$QT" && at=where-the-link-leads
+  row public-leads-into-private "rc=1 where-the-link-leads" "rc=$rc $at"
 fi
 
 # Refused, or done, after the run took `public/` over: the proof is in its place under
@@ -142,8 +171,9 @@ if [[ replaced =~ $ONLY ]]; then
   row replaced "rc=0 earlier+dry:replaced" "rc=$? $(observed "$out" "$W/replaced/log" "$S" "$ST")"
 fi
 
-# `aggregate` over a stored split: without the leaf proofs, and with a wrap whose keys are
-# not there, it is refused before it changes anything.
+# `aggregate` over a stored split: without the leaf proofs, with something under
+# `private/release` that is no kept proof, and with a wrap whose keys are not there, it is
+# refused before it changes anything.
 if [[ aggregate =~ $ONLY ]]; then
   out=$W/aggregate/out; rm -rf "$out"; mkdir -p "$W/aggregate"
   (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --split always --split-cycles 100000 \
@@ -152,11 +182,16 @@ if [[ aggregate =~ $ONLY ]]; then
     rm -f "$out"/public/*; cp "$Q"/proof/public/* "$out/public/"
     "$PL" aggregate "$out" >"$W/aggregate/log" 2>&1; rc=$?
     why=$(grep -q 'has no proof yet' "$W/aggregate/log" && echo " no-leaf-proof")
-    row aggregate-no-leaf-proof "rc=1 public no-leaf-proof" "rc=$rc $(observed "$out" "$W/aggregate/log")$why"
+    row aggregate-no-leaf-proof "rc=1 public:not-changed no-leaf-proof" "rc=$rc $(observed "$out" "$W/aggregate/log")$why"
     "$PL" aggregate "$out" --groth16 --keys "$W/no-such-keys" >"$W/aggregate/log2" 2>&1
-    row aggregate-without-keys "rc=1 public" "rc=$? $(observed "$out" "$W/aggregate/log2")"
+    row aggregate-without-keys "rc=1 public:not-changed" "rc=$? $(observed "$out" "$W/aggregate/log2")"
+    mkdir -p "$out/private/release"; echo "not a proof" >"$out/private/release/proof.bin"
+    "$PL" aggregate "$out" >"$W/aggregate/log3" 2>&1; rc=$?
+    why=$(grep -q 'has no proof yet' "$W/aggregate/log3" && [[ -e $out/private/release/proof.bin ]] && echo " no-leaf-proof kept-left")
+    row aggregate-nothing-kept-serves "rc=1 public:not-changed no-leaf-proof kept-left" \
+      "rc=$rc $(observed "$out" "$W/aggregate/log3")$why"
   else
-    row aggregate-no-leaf-proof "rc=1 public no-leaf-proof" "ERROR (no split was stored)"
+    row aggregate-no-leaf-proof "rc=1 public:not-changed no-leaf-proof" "ERROR (no split was stored)"
   fi
 fi
 

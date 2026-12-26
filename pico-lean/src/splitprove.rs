@@ -2712,47 +2712,28 @@ pub fn proved_leaves(checked: &Checked, dir: &Path, term: &Terminal) -> Result<u
     Ok(proved)
 }
 
-/// The refusal of the aggregator's proof while leaf `n` of `parts` has no proof in `path`.
-fn no_proof_yet(n: usize, parts: usize, path: &Path) -> String {
-    format!(
-        "leaf {n} of {parts} has no proof yet ({} is missing): prove it first, with `pico-lean \
-         prove-leaf <OUT> --leaf {n}{}`",
-        path.display(),
-        crate::prove::gpu_flag()
-    )
+/// The leaf proofs of a checked split as the aggregator is about to be given them
+/// ([`leaf_proofs`]), with what it will claim for them.
+pub struct LeafProofs {
+    request: Vec<u8>,
+    records: Vec<Vec<u8>>,
+    roots: Vec<Vec<u8>>,
+    stages: Stages,
 }
 
-/// Every leaf of a checked split has a proof file under `dir` (`private/split/`): asked by
-/// `aggregate` before it changes anything in the output directory. What the files hold is
-/// looked at where the aggregator is proved ([`aggregate`]).
-pub fn require_leaf_proofs(checked: &Checked, dir: &Path) -> Result<()> {
-    let parts = checked.leaves.len();
-    for (i, done) in checked.leaves.iter().enumerate() {
-        let path = leaf::leaf_dir(dir, &done.units).join(ROOT);
-        if let Err(e) = std::fs::metadata(&path) {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                anyhow::bail!(no_proof_yet(i + 1, parts, &path));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Prove the aggregator of a checked split over the leaf proofs kept under `dir`
-/// (`private/split/`), read back from their files.
+/// Read the leaf proofs of a checked split back from their files under `dir`
+/// (`private/split/`), and hold what the aggregator will claim against them: a missing, stale
+/// or foreign leaf proof is refused in seconds, by leaf and by file.
 ///
-/// Before anything is proved, what the aggregator will claim is held against those files: a
-/// missing, stale or foreign leaf proof is refused in seconds, by leaf and by file.
-///
-/// With `wrap` the proof is made to the bundle gnark wraps, and carries the wrap to its release.
-pub fn aggregate(
+/// Nothing is proved here, and nothing of the output directory is changed but a private log:
+/// `aggregate` asks before it takes `public/` over.
+pub fn leaf_proofs(
     checked: &Checked,
     dir: &Path,
     settings: &Settings,
     faults: &RootFaults,
     term: &Terminal,
-    wrap: Option<wrap::Plan>,
-) -> Result<AggregatorProof> {
+) -> Result<LeafProofs> {
     let parts = checked.leaves.len();
     let mut stages = Stages::new(dir, "aggregator");
     let root_path = |i: usize| leaf::leaf_dir(dir, &checked.leaves[i].units).join(ROOT);
@@ -2761,9 +2742,14 @@ pub fn aggregate(
         let path = root_path(i);
         match std::fs::read(&path) {
             Ok(bytes) => roots.push(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                anyhow::bail!(no_proof_yet(i + 1, parts, &path))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+                "leaf {} of {parts} has no proof yet ({} is missing): prove it first, with \
+                 `pico-lean prove-leaf <OUT> --leaf {}{}`",
+                i + 1,
+                path.display(),
+                i + 1,
+                crate::prove::gpu_flag()
+            ),
             Err(e) => return Err(e).with_context(|| format!("`{}`", path.display())),
         }
     }
@@ -2807,7 +2793,32 @@ pub fn aggregate(
             "aggregator: the {parts} leaf proof(s) are the ones it will claim"
         ));
     }
+    Ok(LeafProofs {
+        request,
+        records,
+        roots,
+        stages,
+    })
+}
 
+/// Prove the aggregator of a checked split over its leaf proofs, `given` as [`leaf_proofs`]
+/// read and checked them.
+///
+/// With `wrap` the proof is made to the bundle gnark wraps, and carries the wrap to its release.
+pub fn aggregate(
+    checked: &Checked,
+    dir: &Path,
+    settings: &Settings,
+    given: LeafProofs,
+    term: &Terminal,
+    wrap: Option<wrap::Plan>,
+) -> Result<AggregatorProof> {
+    let LeafProofs {
+        request,
+        records,
+        roots,
+        mut stages,
+    } = given;
     let log = dir.join(AGG_LOG);
     let proof = {
         let _quiet = safety::Redirect::to_file(&log)?;

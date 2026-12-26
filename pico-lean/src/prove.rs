@@ -321,11 +321,42 @@ fn warn_of_plonk_memory(wrap: Option<wrap::System>, mem_gib: u64) {
 /// prompt for a coding agent under `private/`, filled in for this command (`advice`).
 pub fn run(a: ProveArgs) -> Result<()> {
     let asked = advice::Asked::of(&a);
-    // The proof this run moves out of `public/`, for the last line of a run that then fails.
-    let mut earlier = Vec::new();
-    prove(a, &mut earlier)
+    let out = Layout::new(&a.out);
+    let mut public = Public::default();
+    prove(a, &mut public)
         .map_err(|e| advice::with_prompt(e, asked.as_ref()))
-        .map_err(|e| advice::with_earlier(e, &earlier))
+        .map_err(|e| public.said_with(e, &out))
+}
+
+/// What a run has done with the `public/` an earlier run left it: for the last line of a run
+/// that ends with an error.
+#[derive(Default)]
+enum Public {
+    /// Nothing: the run is still at the checks that come before.
+    #[default]
+    AsItWas,
+    /// Taken over (`Layout::create`), with the proofs that were moved out of it.
+    TakenOver(Vec<layout::Earlier>),
+}
+
+impl Public {
+    /// Take `public/` over for this run.
+    fn take_over(&mut self, out: &Layout) -> Result<()> {
+        // Not as it was from here on, even where the taking over fails: that error says itself
+        // what became of the proof.
+        *self = Self::TakenOver(Vec::new());
+        *self = Self::TakenOver(out.create()?);
+        Ok(())
+    }
+
+    /// The error of the run with its last line: where the proof is that the run moved out of
+    /// `public/`, or that the proof `public/` holds is an earlier run's and was not touched.
+    fn said_with(&self, e: anyhow::Error, out: &Layout) -> anyhow::Error {
+        match self {
+            Self::AsItWas => advice::with_public_as_it_was(e, out),
+            Self::TakenOver(moved) => advice::with_earlier(e, moved),
+        }
+    }
 }
 
 /// How far a new `prove` has come, for [`forget_the_earlier_run`].
@@ -345,17 +376,17 @@ enum Reached {
 ///    left for its user to act on, the prompt and the name of the declaration a check stopped
 ///    at (`advice::forget`). They are the last refused run's, and this run is the next, however
 ///    it ends: neither outlives the refusal it belongs to, as the guide says.
-/// 2. Once the project, its toolchain and the files the run was given are found, everything
-///    is checked that this run can be refused for without a build ([`prove`]), and before
-///    anything is built ([`Reached::TheProject`]): the split an earlier run stored, whatever
-///    this run comes to
-///    (`split::forget`). A stored split was checked for the project as it was then, and
-///    `prove-leaf` and `aggregate`, which work on what is stored, are to find the split of
-///    this run or none. Not earlier: a stored split can be most of an hour of counting, and a
-///    `prove` started in the wrong directory, with a mistyped proof file or with a wrap whose
-///    keys are not there, must not cost it.
-/// 3. At the same point: the earlier run's public files (`Layout::create`). A proof among
-///    them is not removed but moved, to `private/earlier/`.
+/// 2. Once the project, its toolchain and the files the run was given are found and the
+///    checks are done that need no build ([`prove`] lists them), and before anything is
+///    built: the earlier run's public files (`Layout::create`). A proof among them is not
+///    removed but moved, to `private/earlier/`.
+/// 3. Right after ([`Reached::TheProject`]): the split an earlier run stored, whatever this
+///    run comes to (`split::forget`). A stored split was checked for the project as it was
+///    then, and `prove-leaf` and `aggregate`, which work on what is stored, are to find the
+///    split of this run or none. Not earlier: a stored split can be most of an hour of
+///    counting, and a `prove` started in the wrong directory, with a mistyped proof file or
+///    Challenge, with a wrap whose keys are not there, or on a `public/` whose proof cannot be
+///    moved, must not cost it.
 /// 4. Not at all: a finished proof that an earlier run made and could not release
 ///    (`private/release`, `kept`). It stays until this run would start proving, and is
 ///    released there if it is a proof of exactly what is asked then ([`release_kept`]). A run
@@ -400,7 +431,7 @@ fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
     Ok(())
 }
 
-fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
+fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
     // What an earlier refused run left for its user to act on is not this run's, however this
     // run ends: removed before any refusal. Nothing of a stored split is touched.
     forget_the_earlier_run(&Layout::new(&a.out), Reached::ItsStart)?;
@@ -428,9 +459,11 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
             .canonicalize()
             .with_context(|| format!("`{}`", given.display()))?;
     }
-    // Everything else this run can be refused for without a build comes before anything of
-    // an earlier run is moved or removed: what `public/` holds, the guest, the settings, and
-    // the keys and the backend of a wrap. A run refused here has changed nothing.
+    // What else this run is refused for before it builds anything comes before anything of
+    // an earlier run is moved or removed: what `public/` holds, the guest, the proof file and
+    // the Challenge as files of the project, an export as one of Lean's, the cache directory,
+    // the settings, and the keys and the backend of a wrap. A run refused here has changed
+    // nothing.
     let mut out = Layout::new(&a.out);
     out.make()?;
     out.require_own_public()?;
@@ -438,11 +471,25 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
         .checker
         .load_elf(a.elf.as_deref())
         .refused_as(Kind::Usage)?;
-    if a.elf.is_some() {
+    if let Some(given) = &a.elf {
         a.checker
             .refuse_the_other_guest(&elf)
             .refused_as(Kind::Usage)?;
+        // The size of the guest's heap is read from its ELF where the proof is checked: asked
+        // here of a file that may be no guest at all.
+        heapsim::guest_heap_bytes(&elf)
+            .with_context(|| format!("--elf `{}`", given.display()))
+            .refused_as(Kind::Usage)?;
     }
+    if let Some(given) = &a.export {
+        require_an_export(given)?;
+    }
+    let proof_file = match (&a.export, &a.file) {
+        (None, Some(file)) => Some(lean::ProjectFile::new(&project, file)?),
+        _ => None,
+    };
+    lean::ProjectFile::new(&project, &a.challenge)?;
+    public::cache_dir()?;
     let how = How::resolve(
         a.gpu,
         a.concurrency,
@@ -456,11 +503,13 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
         .take()
         .map(|opts| opts.prepare(&out.public))
         .transpose()?;
-    // The project is found and the run is not refused for its options: the split an earlier
-    // run stored goes, before anything is built, and `public/` is taken over. A proof it holds
-    // is moved under `private/`, and a line says where.
+    // The project is found and the run is not refused for its options: `public/` is taken
+    // over, and a proof it holds is moved under `private/`, with a line that says where. Then
+    // the split an earlier run stored goes, before anything is built. In this order: a proof
+    // that cannot be moved, on a full disk, refuses the run, and costs the stored split
+    // nothing.
+    public.take_over(&out)?;
     forget_the_earlier_run(&out, Reached::TheProject)?;
-    *earlier = out.create()?;
     // Whatever is in public/ at the end is handed to the verifier, so it starts empty in every
     // mode (the files of an earlier run were just moved or removed).
     out.require_empty_public()?;
@@ -470,13 +519,12 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
     // run read-only `leanexport` subprocesses, public-environment loading, and Merkle tree
     // construction concurrently.
     let export_path = out.private("export.ndjson");
-    let proof_module = match (&a.export, &a.file) {
+    let proof_module = match (&a.export, proof_file) {
         (Some(given), _) => {
             std::fs::copy(given, &export_path).with_context(|| format!("`{}`", given.display()))?;
             None
         }
-        (None, Some(file)) => {
-            let proof = lean::ProjectFile::new(&project, file)?;
+        (None, Some(proof)) => {
             eprintln!(
                 "building and exporting `{}` from module {}",
                 a.theorem, proof.module
@@ -1184,8 +1232,8 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
             splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
             // The wrap, where one was asked for, is of the aggregator's proof: the leaves are
             // proved as they are without one.
-            let proof =
-                splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term, wrap)?;
+            let given = splitprove::leaf_proofs(&checked, &dir, &settings, &root_faults, &term)?;
+            let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, wrap)?;
             return finish_split(&mut out, proof, expected, parts, &again);
         }
         // `--execute-only`: every leaf's guest has run in the emulator where the leaf guest is
@@ -1684,33 +1732,73 @@ fn release_kept(
     wrap: &mut Option<wrap::Plan>,
     again: &Again,
 ) -> Result<Option<String>> {
-    let dir = out.private(kept::DIR);
-    let unusable = |out: &Layout, why: String| {
-        eprintln!(
-            "kept proof: what an earlier run kept in {} {why}; it is removed and the proof is \
-             made again",
-            dir.display()
-        );
-        kept::remove(out);
-    };
-    let finished = match kept::load(out) {
-        Ok(None) => return Ok(None),
-        Ok(Some(finished)) => finished,
-        Err(e) => {
-            unusable(
-                out,
-                format!("is not a proof as this pico-lean keeps one ({e:#})"),
-            );
-            return Ok(None);
-        }
-    };
     let system = wrap.as_ref().map(wrap::Plan::system);
-    if let Some(why) = not_what_is_asked(&finished, expected, proved, system)? {
-        unusable(out, why);
-        return Ok(None);
+    let kept = Kept::look(out, expected, proved, system)?;
+    kept.release(out, expected, proved, wrap, again)
+}
+
+/// What an earlier run kept under `private/release`, held to what is asked now.
+enum Kept {
+    Nothing,
+    /// A proof of exactly what is asked now ([`release_kept`]).
+    Serves(Box<kept::Finished>),
+    /// Something else, with what it is.
+    Unusable(String),
+}
+
+impl Kept {
+    /// Look at what is kept, and change nothing: `aggregate` asks before it takes `public/`
+    /// over whether it will need the leaf proofs.
+    fn look(
+        out: &Layout,
+        expected: &PublicStatement,
+        proved: Proved,
+        wrap: Option<wrap::System>,
+    ) -> Result<Self> {
+        let finished = match kept::load(out) {
+            Ok(None) => return Ok(Self::Nothing),
+            Ok(Some(finished)) => finished,
+            Err(e) => {
+                let why = format!("is not a proof as this pico-lean keeps one ({e:#})");
+                return Ok(Self::Unusable(why));
+            }
+        };
+        Ok(
+            match not_what_is_asked(&finished, expected, proved, wrap)? {
+                Some(why) => Self::Unusable(why),
+                None => Self::Serves(Box::new(finished)),
+            },
+        )
     }
-    eprintln!("{}", kept_line(&finished, &dir, system));
-    release(out, finished, wrap.take(), expected, proved, again).map(Some)
+
+    /// The second half of [`release_kept`], where the run would start proving: release the
+    /// proof that serves, or remove what does not.
+    fn release(
+        self,
+        out: &mut Layout,
+        expected: &PublicStatement,
+        proved: Proved,
+        wrap: &mut Option<wrap::Plan>,
+        again: &Again,
+    ) -> Result<Option<String>> {
+        let dir = out.private(kept::DIR);
+        let finished = match self {
+            Self::Nothing => return Ok(None),
+            Self::Unusable(why) => {
+                eprintln!(
+                    "kept proof: what an earlier run kept in {} {why}; it is removed and the \
+                     proof is made again",
+                    dir.display()
+                );
+                kept::remove(out);
+                return Ok(None);
+            }
+            Self::Serves(finished) => *finished,
+        };
+        let system = wrap.as_ref().map(wrap::Plan::system);
+        eprintln!("{}", kept_line(&finished, &dir, system));
+        release(out, finished, wrap.take(), expected, proved, again).map(Some)
+    }
 }
 
 /// The line of a run that releases a kept proof instead of proving. `wrap`: the wrap this run
@@ -2027,27 +2115,23 @@ pub fn prove_leaves_cmd(
 ///
 /// `wrap`: the gnark wrap of the aggregator's proof, as `prove` takes it for the proof it makes.
 pub fn aggregate_cmd(a: StoredArgs, wrap: Option<wrap::Options>) -> Result<()> {
-    // The proof this run moves out of `public/`, for the last line of a run that then fails.
-    let mut earlier = Vec::new();
-    aggregate_stored(a, wrap, &mut earlier).map_err(|e| advice::with_earlier(e, &earlier))
+    let out = Layout::new(&a.out);
+    let mut public = Public::default();
+    aggregate_stored(a, wrap, &mut public).map_err(|e| public.said_with(e, &out))
 }
 
 /// What `aggregate` says of files in `public/` that are not a proof's.
 const AGGREGATE_WAY_OUT: &str = "move them out of it before `aggregate`";
 
-fn aggregate_stored(
-    a: StoredArgs,
-    wrap: Option<wrap::Options>,
-    earlier: &mut Vec<layout::Earlier>,
-) -> Result<()> {
+fn aggregate_stored(a: StoredArgs, wrap: Option<wrap::Options>, public: &mut Public) -> Result<()> {
     let (root_faults, unchecked) = split_faults(&a.faults)?;
     // What refuses the run from its flags and environment alone, such as a `cuda` build
     // without --gpu, comes first: such a run touches nothing.
     setup(a.gpu)?;
-    // So does everything else the run can be refused for before it proves: what `public/`
-    // holds, a stored split that is not there or not whole, the keys and the backend of a
-    // wrap, and a leaf without its proof. A directory without a stored split is not what
-    // `aggregate` is for, and is left as it is.
+    // So does what else the run is refused for before it proves: what `public/` holds, a
+    // stored split that is not there or not whole, the keys and the backend of a wrap, and
+    // the leaf proofs. A directory without a stored split is not what `aggregate` is for, and
+    // is left as it is.
     let found = Layout::new(&a.out);
     if found.private("split").join(split::PLAN).is_file() {
         found.make()?;
@@ -2057,29 +2141,42 @@ fn aggregate_stored(
     let mut wrap = wrap
         .map(|options| options.prepare(&out.public))
         .transpose()?;
-    // An aggregator's proof that an earlier run kept is released without the leaf proofs.
-    if !kept::is_there(&out) {
-        splitprove::require_leaf_proofs(&checked, &dir)?;
-    }
+    // An aggregator's proof that an earlier run kept is released without the leaf proofs, if
+    // it is a proof of what is asked now: held to the statement of the stored split as this
+    // run holds its own, here, so that the run knows whether it needs the leaf proofs. Where
+    // it does, they are read, and held against what the aggregator will claim for them.
+    let (again, asked) = (Again::SameCommand, Proved::InSeveralParts);
+    let system = wrap.as_ref().map(wrap::Plan::system);
+    let kept = Kept::look(&out, &checked.statement, asked, system)?;
+    let term = safety::Terminal::stderr()?;
+    let settings = how.split(unchecked);
+    let given = match &kept {
+        Kept::Serves(_) => None,
+        Kept::Nothing | Kept::Unusable(_) => Some(splitprove::leaf_proofs(
+            &checked,
+            &dir,
+            &settings,
+            &root_faults,
+            &term,
+        )?),
+    };
     // Then `public/`, as `prove` starts on it: a proof an earlier run left there is moved
     // under `private/`, with a line, and a dry run's files are removed. So a run that fails
     // from here on leaves no proof that looks like its own, and a finished one no mixture of
     // two runs' files.
-    *earlier = out.create()?;
+    public.take_over(&out)?;
     out.require_empty_public_or(AGGREGATE_WAY_OUT)?;
     how.announce(true);
-    warn_of_plonk_memory(wrap.as_ref().map(wrap::Plan::system), how.mem_gib);
+    warn_of_plonk_memory(system, how.mem_gib);
     let parts = checked.leaves.len();
-    // Where the proving would start: an aggregator's proof that an earlier run kept, held to
-    // the statement of the stored split as this run holds its own.
-    let (again, asked) = (Again::SameCommand, Proved::InSeveralParts);
-    if let Some(vkey) = release_kept(&mut out, &checked.statement, asked, &mut wrap, &again)? {
+    // Where the proving would start: the kept proof is released, or what is kept and does
+    // not serve is removed.
+    if let Some(vkey) = kept.release(&mut out, &checked.statement, asked, &mut wrap, &again)? {
         split_lines(&out, &checked.statement, parts, &vkey);
         return Ok(());
     }
-    let term = safety::Terminal::stderr()?;
-    let settings = how.split(unchecked);
-    let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term, wrap)?;
+    let given = given.context("the leaf proofs were not read")?;
+    let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, wrap)?;
     finish_split(&mut out, proof, &checked.statement, parts, &again)
 }
 
@@ -2476,6 +2573,21 @@ fn read_export(path: &Path) -> Result<Vec<u8>> {
     Ok(export)
 }
 
+/// `--export` names a file that begins as a Lean export does, with the meta line
+/// [`read_export`] requires: asked before anything of an earlier run is changed, of the first
+/// line alone. The file is read whole where it is used.
+fn require_an_export(given: &Path) -> Result<()> {
+    use std::io::{BufRead, Read};
+    // The meta line is a few hundred bytes: a megabyte without a line's end is not one.
+    let mut first = Vec::new();
+    std::fs::File::open(given)
+        .and_then(|file| std::io::BufReader::new(file.take(1 << 20)).read_until(b'\n', &mut first))
+        .with_context(|| format!("--export `{}`", given.display()))?;
+    stmt::export_format_version(&first)
+        .with_context(|| format!("--export `{}` is not a Lean export", given.display()))?;
+    Ok(())
+}
+
 /// An error whose text can name private declarations or quote private source: the details go to
 /// `log` only, and the returned error carries just `what` and the path.
 fn private_error(what: &str, e: impl std::fmt::Display, log: &Path) -> anyhow::Error {
@@ -2772,6 +2884,79 @@ mod tests {
             );
             assert_eq!(advice::lines(&e)[0], read_the_log);
         }
+    }
+
+    // `--export` is held to the first line of a Lean export before anything of an earlier
+    // run is changed: a directory, an empty file and a file of another kind are refused.
+    #[test]
+    fn a_given_export_begins_as_a_lean_export_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let given = dir.path().join("export.ndjson");
+        let refused =
+            |given: &std::path::Path| format!("{:#}", super::require_an_export(given).unwrap_err());
+        let e = refused(dir.path());
+        assert!(e.starts_with("--export `"), "{e}");
+        let e = refused(&given);
+        assert!(e.starts_with("--export `"), "{e}");
+        for not_one in ["", "theorem t : True := trivial\n", "{\"meta\":{}}\n"] {
+            std::fs::write(&given, not_one).unwrap();
+            let e = refused(&given);
+            assert!(e.contains("is not a Lean export"), "{e}");
+        }
+        let meta = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"in\":1}\n";
+        std::fs::write(&given, meta).unwrap();
+        super::require_an_export(&given).unwrap();
+    }
+
+    // The last line of a run that ends with an error: before the run takes `public/` over it
+    // says that the proof there is an earlier run's, afterwards where that proof is. A
+    // taking over that fails says what became of the proof itself.
+    #[test]
+    fn a_failed_run_says_where_the_earlier_proof_is() {
+        use crate::layout::{Layout, COMMITTED, PROOF};
+        let dir = tempfile::tempdir().unwrap();
+        let out = Layout::new(&dir.path().join("out"));
+        out.make().unwrap();
+        for file in [PROOF, COMMITTED] {
+            std::fs::write(out.public(file), b"of an earlier run").unwrap();
+        }
+        let last = |public: &super::Public| {
+            let e = public.said_with(anyhow::anyhow!("refused"), &out);
+            crate::advice::lines(&e).pop().unwrap()
+        };
+        let mut public = super::Public::default();
+        assert_eq!(
+            last(&public),
+            format!(
+                "earlier proof: `{}` was not changed: it holds the COMPRESS proof of an earlier \
+                 run, not of this command",
+                out.public.display()
+            )
+        );
+        public.take_over(&out).unwrap();
+        assert!(!out.public(PROOF).exists());
+        assert_eq!(
+            last(&public),
+            format!(
+                "earlier proof: the COMPRESS proof that `public/` held when this run started is \
+                 in `{}`",
+                out.private("earlier/compress").display()
+            )
+        );
+        // The next run: nothing was there to move, and nothing is said of an earlier proof.
+        let mut public = super::Public::default();
+        assert!(!last(&public).starts_with("earlier proof"));
+        public.take_over(&out).unwrap();
+        assert!(!last(&public).starts_with("earlier proof"));
+        // A proof that cannot be moved: the error says that it is still in `public/`, and no
+        // line is added to it.
+        std::fs::write(out.public(PROOF), b"of a later run").unwrap();
+        std::fs::remove_dir_all(out.private("earlier")).unwrap();
+        std::fs::write(out.private("earlier"), b"in the way").unwrap();
+        let mut public = super::Public::default();
+        let e = public.take_over(&out).unwrap_err();
+        assert!(format!("{e:#}").contains("It is still in"), "{e:#}");
+        assert!(!last(&public).starts_with("earlier proof"));
     }
 
     // A run that Pico refuses at its end for its global rows is not "the guest rejected the
@@ -3590,9 +3775,15 @@ mod tests {
         let e = super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
         assert_eq!(files(&out), released);
         assert!(!out.private(EARLIER).exists());
-        assert!(crate::advice::lines(&e)
-            .iter()
-            .all(|line| !line.starts_with("earlier proof")));
+        // Its last line says whose proof that is.
+        assert_eq!(
+            crate::advice::lines(&e).pop().unwrap(),
+            format!(
+                "earlier proof: `{}` was not changed: it holds the COMPRESS proof of an earlier \
+                 run, not of this command",
+                out.public.display()
+            )
+        );
         // A file this tool did not write: refused for it, before the stored split is read, and
         // the file and the proof are left.
         std::fs::write(out.public("notes.txt"), b"not a proof's").unwrap();

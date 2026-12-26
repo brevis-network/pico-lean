@@ -1029,9 +1029,9 @@ pub fn refuse_over_leaf_proofs(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Remove `dir` with the split an earlier run stored in it. A `prove` does this once it has
-/// found its project, whatever it goes on to do: the stored split was checked for the project
-/// as it was then, and
+/// Remove `dir` with the split an earlier run stored in it. A `prove` does this once it is
+/// past the checks that need no build and has taken `public/` over, whatever it goes on to do:
+/// the stored split was checked for the project as it was then, and
 /// `prove-leaf` and `aggregate`, which work on what is stored, are to find the split of the
 /// last `prove` or none. Refused while a leaf there has its proof.
 pub fn forget(dir: &Path) -> anyhow::Result<()> {

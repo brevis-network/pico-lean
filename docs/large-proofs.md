@@ -34,11 +34,12 @@ stored leaf proof is held to what the aggregator will claim: a missing, stale or
 is refused in seconds, by leaf.
 
 Repeating `prove` on that directory does not go on with the run. Every `prove` that finds
-its project, and is not refused for its options, starts by taking over what an earlier run
-left in its `--out`: it removes the stored split with its leaf proofs, since a stored split
-was checked for the project as it was then, and it moves a proof that `public/` holds under
-`private/earlier/` ([Prover](prover-reference.md#prover)). So it is refused at its start, in
-every mode and before any of that is changed, while a leaf proof is there. `prove-leaf` goes
+its project, and is not refused for its options or its files, starts by taking over what an
+earlier run left in its `--out`: it moves a proof that `public/` holds under
+`private/earlier/` ([Prover](prover-reference.md#prover)), and it removes the stored split
+with its leaf proofs, since a stored split was checked for the project as it was then. So it
+is refused at its start, in every mode and before any of that is changed, while a leaf proof
+is there. `prove-leaf` goes
 on. To prove anew, give another `--out` or remove `out/private/split`.
 
 `prove-leaf` and `aggregate` therefore work on the split of the last `prove` on the directory,

@@ -301,7 +301,8 @@ pub struct Refusal {
     declaration: Option<String>,
     /// The prompt this run wrote, and the output directory it is under.
     prompt: Option<(PathBuf, PathBuf)>,
-    /// Where each proof is that this run moved out of `public/` before it failed.
+    /// What is said of the proof an earlier run left in `public/`: where it is, if this run
+    /// moved it before it failed, or that it is still there and is not this run's.
     earlier: Vec<String>,
 }
 
@@ -653,6 +654,34 @@ pub fn with_earlier(e: anyhow::Error, earlier: &[Earlier]) -> anyhow::Error {
     let mut e = Kind::Other.of(e);
     if let Some(refusal) = e.downcast_mut::<Refusal>() {
         refusal.earlier = earlier.iter().map(Earlier::after_an_error).collect();
+    }
+    e
+}
+
+/// For the error of a run that ends before it takes `public/` over (`Layout::create`): if
+/// `public/` holds a proof, the last of the [`lines`] says that it is an earlier run's. The
+/// run changed nothing there, and the proof is not what the command asked for: after a refused
+/// wrap, for one, it is still the proof the wrap was to hide. The error comes back in every
+/// case, with the kind it has.
+pub fn with_public_as_it_was(e: anyhow::Error, out: &Layout) -> anyhow::Error {
+    let kinds: Vec<&str> = out.proofs_in_public().iter().map(|k| k.name()).collect();
+    if kinds.is_empty() {
+        return e;
+    }
+    let mut e = Kind::Other.of(e);
+    if let Some(refusal) = e.downcast_mut::<Refusal>() {
+        refusal.earlier = vec![format!(
+            "`{}` was not changed: it holds the {} of {}, not of this command",
+            out.public.display(),
+            match kinds.len() {
+                1 => format!("{} proof", kinds[0]),
+                _ => format!("{} proofs", kinds.join(" and ")),
+            },
+            match kinds.len() {
+                1 => "an earlier run",
+                _ => "earlier runs",
+            }
+        )];
     }
     e
 }

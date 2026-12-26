@@ -225,11 +225,6 @@ pub(crate) fn keep_wrap_input(
     .unwrap()
 }
 
-/// Whether anything is kept in `out`: what [`load`] then reads, or refuses.
-pub fn is_there(out: &Layout) -> bool {
-    std::fs::symlink_metadata(dir(out)).is_ok()
-}
-
 /// The proof kept in `out`, as it was saved. `Ok(None)`: nothing is kept there. An error: what
 /// is there is not a complete save of this format; the message says what is wrong with it.
 ///

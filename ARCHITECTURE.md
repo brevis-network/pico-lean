@@ -189,13 +189,18 @@ expected statement.
    kept. Then the gnark step of a wrap and the public files. A failure there leaves the proof
    kept, and the error says where it is and what releases it.
    `public/` was empty when the run began (`Layout::require_empty_public`): `prove` takes it
-   over from the earlier run (`Layout::create`) once nothing refuses the run that can be seen
-   without a build, which is checked first (the options, the project, the files given, a file
-   in `public/` that this tool did not write, the guest, the settings, and the keys, the SRS
-   and the backend of a wrap: `Layout::require_own_public`, `wrap::Options::prepare`). A proof
+   over from the earlier run (`Layout::create`) after the checks that need no build (the
+   options, the project, the files given, among them the proof file and the Challenge as
+   files of the project, a file in `public/` that this tool did not write, a `public` that
+   leads into `private/`, the guest, the cache directory, the settings, and the keys, the SRS
+   and the backend of a wrap: `Layout::require_own_public`, `wrap::Options::prepare`), and
+   before it removes a stored split. A run refused at those checks leaves `public/` as it
+   was, and where that holds a proof its last line says that the proof is an earlier run's
+   (`advice::with_public_as_it_was`). A proof
    that `public/` holds is then moved, with the files beside it, to its kind's place under
-   `private/earlier/` (`compress`, `groth16`, `plonk`): copied into a new directory there,
-   which takes the place, and only then removed from `public/`. One line says so, and the
+   `private/earlier/` (`compress`, `groth16`, `plonk`): copied into a new directory there
+   and flushed to disk, which takes the place, and only then removed from `public/`. One
+   line says so, before the removal, and the
    error of a run that fails afterwards ends with it again (`advice::with_earlier`). A place
    is replaced only by a later proof of its kind. Files without a proof among them, a dry
    run's, are removed. Nothing is put back after a failure: `public/` stays empty, so no old
@@ -216,8 +221,10 @@ expected statement.
    requires `public/` to be empty. What refuses the command comes before that: its flags, such
    as `--gpu` in the wrong build, a file in `public/` that this tool did not write, a stored
    split that is not there or cannot be read (`split::load`), the keys and the backend of a
-   wrap, and a leaf without its proof file (`splitprove::require_leaf_proofs`; not asked
-   where an aggregator's proof is kept, which is released without the leaves).
+   wrap, and the leaf proofs: a leaf without its proof file, or with a file that is not the
+   proof the aggregator will claim (`splitprove::leaf_proofs`). The leaf proofs are not
+   asked for where an earlier run kept an aggregator's proof of what is asked now
+   (`prove::Kept::look`), which is released without them.
 
 **In several parts** (`split::run`). When one run of the guest does not fit (the precheck ends
 over the guest's heap, or the run's global rows are over the limit of one proof, by the

@@ -87,19 +87,24 @@ out/private/   exports, guest input, lake/precheck/prove logs          <- never 
 
 `statement.json` is informational; `verify` ignores it.
 
-**A finished proof is never deleted.** `prove` starts on an empty `public/`, and it takes the
-directory over only once nothing refuses the run that can be seen without a build. In this
-order:
+**A later run does not delete the proof in `public/`: it moves it.** `prove` starts on an
+empty `public/`, and it takes the directory over only after the checks that need no build. In
+this order:
 
-1. It checks its options, the project and its toolchain, the files it was given, the guest,
-   and for a wrap the key directory, the SRS and the gnark backend. It also requires that
-   `public/` holds nothing but files an earlier run of this tool left there. A run that is
-   refused here has changed nothing in `public/`, and no stored split.
-2. It removes the split an earlier run stored in `--out`.
-3. It takes `public/` over. A proof that `public/` holds is moved, with the files beside it,
+1. It checks its options, the project and its toolchain, and the files it was given: that the
+   proof file and the Challenge are files of the project, that a file given as `--elf` is a
+   64-bit ELF, and that one given as `--export` begins as a Lean export does. It checks the
+   guest, the cache directory, and for a wrap the key directory, the SRS and the gnark
+   backend. It also requires that `public/` holds nothing but files an earlier run of this
+   tool left there, and does not lead into `private/`. A run that is refused here has changed
+   nothing in `public/`, and no stored split. If `public/` holds a proof then, the last line
+   of the refusal says that it is an earlier run's, and not this command's (`earlier proof:
+   ... was not changed ...`).
+2. It takes `public/` over. A proof that `public/` holds is moved, with the files beside it,
    to a place of its kind under `private/`: `out/private/earlier/compress`,
    `out/private/earlier/groth16` or `out/private/earlier/plonk`. One line says so (`earlier
    proof: ...`). Files without a proof among them, as a dry run leaves, are removed.
+3. It removes the split an earlier run stored in `--out`.
 
 A dry run (`--execute-only`) and a wrap do the same, and so does `aggregate`. Each of the three
 places holds one proof and is replaced only when a later proof of the same kind is moved
@@ -121,7 +126,9 @@ and nothing else. The check is made once: it does not see what a program still r
 afterwards. If `prove` ends with an error, do not send the directory as it is. A proof made in
 several parts is written and checked the same way, by `prove` and by `aggregate`. `aggregate`
 starts on `public/` as `prove` does. What it checks first is the stored split, the key
-directory and the backend of a wrap, and that every leaf has its proof file. Then it moves a
+directory and the backend of a wrap, and the leaf proofs: that every leaf has one, and that
+each is the proof the aggregator will claim. It does not ask for the leaf proofs where an
+earlier run kept an aggregator's proof of the same statement (below). Then it moves a
 proof that `public/` holds to its place under `private/earlier/` and removes a dry run's files.
 It does not run while anything else is in `public/`.
 
