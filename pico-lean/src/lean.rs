@@ -3198,6 +3198,22 @@ mod tests {
             .collect()
     }
 
+    /// Write the program `text` to `path`, for a test that runs it, by a child process. A
+    /// file this process wrote itself is still open for writing in a child that another test
+    /// started meanwhile, until that child runs its own program, and a file that is open for
+    /// writing cannot be run.
+    fn write_program(path: &Path, text: &str) {
+        use std::io::Write;
+        let mut sh = Command::new("sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success());
+    }
+
     #[test]
     fn from_source_takes_package_names_and_has_lake_compile_locally() {
         let dir = tempfile::tempdir().unwrap();
@@ -3233,15 +3249,13 @@ mod tests {
         // empty, and first on `PATH` a `tar` that unpacks nothing. Here the `tar` is a link
         // to a program that does what this one does under that name.
         let stand_in = dir.path().join("stand-in");
-        std::fs::write(
+        write_program(
             &stand_in,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"in $PWD: tar $*\" >> \"${RECORD_OF_TAR}\"\nexit 1\n"
             ),
-        )
-        .unwrap();
+        );
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
         tc.from_source = Some(FromSource::with_tar(&stand_in).unwrap());
         let given = tc.from_source.as_ref().unwrap();
         let env = env_of(&tc.lake(dir.path()).unwrap());
