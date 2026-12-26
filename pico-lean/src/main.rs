@@ -404,7 +404,9 @@ impl HowToProve {
 /// proof made in several parts. One set of flags for both.
 #[derive(clap::Args, Debug)]
 struct WrapFlags {
-    /// Prove through Pico wrap and run gnark (PICO_GNARK_BIN or PICO_GNARK_IMAGE).
+    /// Prove through Pico wrap and run gnark, to a Groth16 proof. The gnark backend is
+    /// `pico-gnark` from PATH or, without one, built on first use (needs Go 1.24 or later);
+    /// PICO_GNARK_BIN or PICO_GNARK_IMAGE names another.
     #[arg(long, group = "wrap", requires = "keys")]
     groth16: bool,
     /// The same with PLONK in place of Groth16, under keys computed from a public SRS.
