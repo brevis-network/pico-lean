@@ -298,44 +298,72 @@ guest proves in one run only: there is no aggregator id to give with it.
 
 ### What the statement is computed from
 
-The statement digest and the root of the public environment are a function of three things:
-your own files (the Challenge, the modules of your project it imports, the lakefile and the
-manifest), the sources of the dependencies at the commits `lake-manifest.json` pins, and the
-Lean toolchain. A dependency enters them through its sources, and through the code it runs
-when Lake builds it (its lakefile, and the code of its files that runs when they are
-compiled). Nothing else in the workspace does:
+`verify`, `statement`, `env-root` and `prove` compute the statement digest and the root of the
+public environment from three things: your own files (the Challenge, the modules of your
+project it imports, the lakefile and the manifest), the sources of the dependencies at the
+commits `lake-manifest.json` pins, and the Lean toolchain. This is what the tool reads, what
+it refuses, and what it takes on trust.
 
-- **Only the compiled files Lake names are read.** After building your Challenge, `verify` asks
-  Lake which compiled file it used for each module the Challenge imports, directly or not, and
-  for each `--public-module`. The exports read those files and the toolchain's own library, and
-  no other: a compiled file that is merely in a build directory under a module's name, left
-  there by an earlier build or put there by a dependency, is not read. A module that is
-  imported and that no package of the workspace declares is refused.
-- **A dependency whose repository carries compiled files is refused**: a git dependency that
-  tracks a file under `.lake`, or an `.olean` file. Lake would use such files in place of
-  what the dependency's sources compile to.
-- **A git dependency with local changes is refused**: a tracked file edited, added or removed
-  in its checkout under `.lake/packages`, a file there that its repository neither tracks nor
-  ignores, or another commit than the pinned one. Restore the checkout, or commit the change,
-  push it and pin the new revision. What Lake writes into a package's `.lake` directory is no
-  change. A `path` dependency is a directory of yours and is taken as it is.
+**What is read.** After building your Challenge, the tool asks Lake which compiled file it
+used for each module the Challenge imports, directly or not, and for each `--public-module`.
+The exports read those files and the toolchain's own library, and no other: a compiled file
+that is merely in a build directory under a module's name, left there by an earlier build or
+put there by a dependency, is not read.
+
+**What is refused.**
+
+- **A module that no package declares.** A module that is imported and that Lake names no
+  file for is refused.
+- **A dependency whose repository carries compiled files**: a git dependency that tracks a
+  file under `.lake`, an `.olean` file or a `.ltar` file (Lake's archive of a module's
+  compiled files). Lake would use such files in place of what the dependency's sources compile
+  to. The same holds for the repository your project itself is in, for the files under the
+  project's directory.
+- **A git dependency with local changes**: a tracked file edited, added or removed in its
+  checkout under `.lake/packages`, a file there that git neither tracks nor ignores, a file
+  marked in git's index as one not to compare, or another commit than the pinned one. Restore
+  the checkout, or commit the change, push it and pin the new revision. What Lake writes into
+  a package's `.lake` directory, where git does not track it, is no change, and neither is a
+  `.DS_Store`. A file that the dependency's `.gitignore`, or your own git settings, have git
+  ignore is not seen.
+- **A package that the manifest does not account for**: Lake's file of overrides
+  (`.lake/package-overrides.json`), which replaces entries of the manifest, and any library
+  directory Lake compiles the workspace against that is not in your project, not in a `path`
+  dependency of the manifest and not in the checkout of a git dependency of the manifest.
 - **A file or directory named like a part of Lean's own library** (`Init`, `Std`, `Lean`, …) in
-  a library directory of the workspace is refused, and so is a module of a package under such
-  a name: Lean would read the toolchain's modules from there.
+  a library directory of the workspace, and a module of a package under such a name: Lean
+  would read the toolchain's modules from there. After this refusal, remove the entry **and**
+  what was compiled while it was there (`lake clean`, then build again): Lake does not compile
+  those modules again by itself, and the tool cannot tell later that they were compiled
+  against the entry.
 
-What Lake compiles on your machine from the pinned sources is what those sources say. Compiled
-files that reach a dependency's build directory any other way are used as they are, and nothing
-compares them with the sources: the files `lake exe cache get` downloads for Mathlib, a prebuilt
-archive that Lake fetches by itself for a package that asks for one (`preferReleaseBuild` in
-its lakefile) or that Lean's package index serves a build of, a module that Lake finds in its
-artifact cache, and a build directory that came with a copy of a project. You trust whoever
-made them.
+**What is trusted.**
+
+- **The code a dependency runs when it is built**: its lakefile, and the code of its files
+  that runs when they are compiled. It can do anything on your machine.
+- **Compiled files that you fetched**: what `lake exe cache get` downloads for Mathlib. Nothing
+  compares them with the sources.
+- **Compiled files that Lake fetches by itself**, unless the package is named with
+  `--from-source`: a prebuilt archive for a package that asks for one (`preferReleaseBuild`,
+  or a library that needs the package's release) or that Lean's package index serves a build
+  of, and a module that Lake finds in its artifact cache. Lake fetches and unpacks such an
+  archive during the tool's own `lake build`, and prints nothing about it.
+- **Your project's directory as you left it**: its build directory, the compiled lakefiles
+  Lake keeps under `.lake/config`, and the directory of a `path` dependency (which, with
+  `copy = true` in the manifest, is the copy under `.lake/packages` that Lake made when the
+  manifest was last updated). In a project directory that you received from someone else,
+  delete `.lake` before the first run.
+- **The toolchain as installed.**
 
 **`--from-source <package>`** (repeatable; on `verify`, `statement`, `env-root` and `prove`)
-uses none of them for that package. It removes the package's build directory and has Lake
-compile, from the package's sources and in this run, the modules your Challenge needs of it,
-with every download of prebuilt files and Lake's artifact cache switched off for the run.
-Give it for every package whose compiled files you would not accept from its author, and
+compiles a package from its sources in the run. It removes the package's build directory, has
+Lake read the lakefiles of the workspace from their sources again, and runs Lake so that it
+fetches no prebuilt archive of a package by itself and takes nothing from its artifact cache.
+A package can also ask for its prebuilt archive by name in its lakefile, which no setting of
+Lake's switches off: a run with `--from-source` unpacks no archive, so that build stops and
+the run is refused (``--from-source: Lake was about to unpack a prebuilt archive …``). For the
+same reason a package whose own build runs `tar` cannot be built in such a run. Give the
+option for every package whose compiled files you would not accept from its author, and
 first of all for a development of the prover's that your Challenge imports:
 
 ```sh
@@ -344,10 +372,12 @@ pico-lean verify path/to/received/public --challenge Challenge.lean \
 ```
 
 The name is the one the package's lakefile gives it, which is its `name` in
-`lake-manifest.json`; your own project's name is accepted too, for a project directory that
-you did not build yourself. It costs the compilation of those modules, once: the next run
+`lake-manifest.json` (without the `«»` the manifest puts around a name with a hyphen). It
+costs the compilation of the modules your Challenge needs of the package, once: the next run
 finds them built. It leaves the other packages as they are, so Mathlib's downloaded files stay
 unless you name `mathlib` as well, which compiles the part of Mathlib the Challenge imports.
+Your own project's name is accepted too and compiles the project's modules again; it does not
+make a project directory that someone else built safe to use, for which `.lake` has to go.
 
 ## Where each trusted value comes from
 
@@ -376,8 +406,11 @@ pico-lean env-root --refresh-env Challenge.lean
 
 The root is computed once and then read from the cache (step 3 of
 [Prover](docs/prover-reference.md#prover)). The cache's key covers the content of every compiled
-file the export reads, so a file that has changed, by a rebuild, by `lake exe cache get` or by
-`--from-source`, is never given the environment that was exported from what it was before.
+file the export of the environment reads, so a file that has changed, by a rebuild, by
+`lake exe cache get` or by `--from-source`, is never given the environment that was exported
+from what it was before. Your Challenge's own file is not among them, unless a
+`--public-module` is it or imports it: an edit of the Challenge, and another Challenge with
+the same imports, are served from the cache.
 `--refresh-env`, on `env-root` and on `verify` alike, exports again whatever the cache holds and
 replaces the stored entry: pass it to compute a root in this run and not read it back, as when
 you compare roots, and when a message says that the cache file is corrupt.
