@@ -32,6 +32,14 @@ use crate::{
     },
 };
 
+/// Callback invoked once before emulator row counting begins on accepted leaves (passing the
+/// current planned leaf count).
+pub type OnCountingStart<'a> = &'a (dyn Fn(usize) -> anyhow::Result<()> + Sync);
+
+/// Callback invoked immediately as each accepted leaf finishes emulator row counting within the
+/// proof's global-row limit.
+pub type OnReadyLeaf<'a> = &'a (dyn Fn(&Range<usize>, &Counted) -> anyhow::Result<()> + Sync);
+
 /// What a split check works on.
 pub struct Job<'a> {
     /// The unsplit guest export, as NDJSON.
@@ -49,6 +57,13 @@ pub struct Job<'a> {
     /// global row count of its run. Without it no leaf guest is run, and a leaf's global rows
     /// stay an estimate.
     pub counter: Option<&'a dyn Counter>,
+    /// Optional hook called once before Stage B (`counter.count`) begins on accepted leaves,
+    /// after Stage A native checks have passed.
+    pub on_counting_start: Option<OnCountingStart<'a>>,
+    /// Optional hook called immediately as each leaf finishes `counter.count` with
+    /// `counted.rows <= budgets.row_limit`, allowing GPU leaf proving to overlap with the
+    /// remaining CPU leaf emulations.
+    pub on_ready_leaf: Option<OnReadyLeaf<'a>>,
 }
 
 /// What the leaf precheck measured of one leaf, with the cycles and rows that follow from it.
@@ -236,13 +251,23 @@ impl SliceLimiter {
     }
 }
 
-fn run_one(
+/// Native Stage A result of one leaf. The sliced `LeafInput` buffer is persisted to the leaf's
+/// directory by `runner.run` and dropped immediately when `run_native_one` returns so Stage B
+/// holds no duplicate per-leaf export or witness buffers in host RAM.
+struct NativeRan {
+    outcome: Outcome,
+    export_bytes: u64,
+    at: Option<String>,
+    whole_reach: bool,
+}
+
+fn run_native_one(
     job: &Job<'_>,
     slicer: &stmt::pubenv::LeafSlicer<'_>,
     slice_limiter: &SliceLimiter,
     runner: &dyn Runner,
     units: &Range<usize>,
-) -> Result<Ran, Failure> {
+) -> Result<NativeRan, Failure> {
     let build = |wanted: Option<&HashSet<Vec<u8>>>| {
         slice_limiter
             .run(|| LeafInput::build_from_slicer(slicer, job.request, units.clone(), wanted))
@@ -274,27 +299,12 @@ fn run_one(
         _ => None,
     };
     let at = at.and_then(|index| input.name_at(index));
-    // The guest itself on the input its native check accepted. It must commit the record that
-    // check returned: the same checker on the same bytes.
-    let counted = match (&outcome, job.counter) {
-        (Outcome::Accepted { checked, .. }, Some(counter)) => {
-            let count = counter.count(units, &input, &checked.record.encode());
-            Some(count.map_err(|e| {
-                Failure::with(
-                    "a leaf's guest, run in the emulator on the input its native check \
-                     accepted, did not end as that check did",
-                    format!("the leaf of units {}..{}: {e:#}", units.start, units.end),
-                )
-            })?)
-        }
-        _ => None,
-    };
-    Ok(Ran {
+    let export_bytes = input.export.len() as u64;
+    Ok(NativeRan {
         outcome,
-        export_bytes: input.export.len() as u64,
+        export_bytes,
         at,
         whole_reach,
-        counted,
     })
 }
 
@@ -308,11 +318,16 @@ pub const MOST_SLICES_AT_ONCE: usize = 8;
 pub const MOST_LEAVES_AT_ONCE: usize = 32;
 
 /// Run the leaves at `pending`, `job.jobs` at a time and never more than
-/// [`MOST_LEAVES_AT_ONCE`]; results in the order of `pending`. When running in parallel, leaves
-/// with higher predicted cycle counts are dispatched first (LPT) to avoid heavy-leaf tail stalls.
-/// Once a leaf has ended the run (an error, a refusal or a crash), no further leaf is started: a
-/// leaf's check and its emulation can take minutes each, and the run fails either way. A leaf
-/// that was not started has no result.
+/// [`MOST_LEAVES_AT_ONCE`]; results in the order of `pending`.
+///
+/// Executed in two stages per round:
+/// 1. **Stage A (native check)**: slices and runs `runner.run` across `pending` first. Because
+///    native leaf checks complete in seconds, any refusal or crash ends the run immediately before
+///    spending minutes in the emulator or warming GPU leaf workers.
+/// 2. **Stage B (emulator row counting)**: runs `counter.count` in post-slice LPT order across
+///    accepted leaves, invoking `job.on_ready_leaf` immediately as each settled leaf
+///    (`counted.rows <= budgets.row_limit`) finishes so GPU proving can overlap with the remaining
+///    CPU leaf counts.
 fn run_pending(
     job: &Job<'_>,
     slicer: &stmt::pubenv::LeafSlicer<'_>,
@@ -338,7 +353,7 @@ fn run_pending(
     let slice_limiter = SliceLimiter::new(MOST_SLICES_AT_ONCE);
     let next = AtomicUsize::new(0);
     let over = AtomicBool::new(false);
-    let results: Vec<Mutex<Option<Result<Ran, Failure>>>> =
+    let stage_a: Vec<Mutex<Option<Result<NativeRan, Failure>>>> =
         pending.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..at_once {
@@ -349,7 +364,7 @@ fn run_pending(
                 let step = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&k) = dispatch.get(step) else { break };
                 let slot = pending[k];
-                let ran = run_one(job, slicer, &slice_limiter, runner, &slots[slot].units);
+                let ran = run_native_one(job, slicer, &slice_limiter, runner, &slots[slot].units);
                 let ends_the_run = match &ran {
                     Ok(ran) => matches!(
                         ran.outcome,
@@ -360,13 +375,168 @@ fn run_pending(
                 if ends_the_run {
                     over.store(true, Ordering::Relaxed);
                 }
-                *results[k].lock().unwrap() = Some(ran);
+                *stage_a[k].lock().unwrap() = Some(ran);
             });
         }
     });
-    results
+
+    let native_results: Vec<Option<Result<NativeRan, Failure>>> = stage_a
         .into_iter()
         .map(|r| r.into_inner().unwrap())
+        .collect();
+
+    let into_uncounted = |items: Vec<Option<Result<NativeRan, Failure>>>| {
+        items
+            .into_iter()
+            .map(|opt| {
+                opt.map(|res| {
+                    res.map(|n| Ran {
+                        outcome: n.outcome,
+                        export_bytes: n.export_bytes,
+                        at: n.at,
+                        whole_reach: n.whole_reach,
+                        counted: None,
+                    })
+                })
+            })
+            .collect()
+    };
+
+    let Some(counter) = job.counter else {
+        return into_uncounted(native_results);
+    };
+    if over.load(Ordering::Relaxed) {
+        return into_uncounted(native_results);
+    }
+
+    // Collect accepted leaves for Stage B, ordered by post-slice measured cycles (LPT) when
+    // parallelized so the heaviest leaf emulations start first.
+    let mut to_count: Vec<(usize, u64)> = native_results
+        .iter()
+        .enumerate()
+        .filter_map(|(k, opt)| match opt.as_ref()?.as_ref().ok()? {
+            NativeRan {
+                outcome: Outcome::Accepted { measured, .. },
+                export_bytes,
+                ..
+            } => {
+                let cycles = measured.map_or(slots[pending[k]].estimate.cycles, |m| {
+                    let (bytes, requests) = m.checks();
+                    job.model
+                        .cycles_with_steps(*export_bytes, bytes, requests, m.eval_steps)
+                });
+                Some((k, cycles))
+            }
+            _ => None,
+        })
+        .collect();
+    if to_count.is_empty() {
+        return into_uncounted(native_results);
+    }
+    if at_once > 1 && to_count.len() > 1 {
+        to_count.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+    if let Some(on_start) = job.on_counting_start {
+        if let Err(e) = on_start(slots.len()) {
+            let first = to_count[0].0;
+            let mut out = into_uncounted(native_results);
+            out[first] = Some(Err(Failure::from(e)));
+            return out;
+        }
+    }
+
+    let count_records: Vec<Option<Vec<u8>>> = native_results
+        .iter()
+        .map(|opt| match opt.as_ref()?.as_ref().ok()? {
+            NativeRan {
+                outcome: Outcome::Accepted { checked, .. },
+                ..
+            } => Some(checked.record.encode().to_vec()),
+            _ => None,
+        })
+        .collect();
+
+    let count_results: Vec<Mutex<Option<Result<Counted, Failure>>>> =
+        pending.iter().map(|_| Mutex::new(None)).collect();
+    let next_count = AtomicUsize::new(0);
+    let count_workers = at_once.min(to_count.len());
+    std::thread::scope(|scope| {
+        for _ in 0..count_workers {
+            scope.spawn(|| loop {
+                if over.load(Ordering::Relaxed) {
+                    break;
+                }
+                let step = next_count.fetch_add(1, Ordering::Relaxed);
+                let Some(&(k, _)) = to_count.get(step) else {
+                    break;
+                };
+                let Some(record_bytes) = count_records[k].as_deref() else {
+                    continue;
+                };
+                let units = &slots[pending[k]].units;
+                let count_res = counter.count(units, record_bytes);
+                let outcome = match count_res {
+                    Ok(counted) => {
+                        if counted.rows <= job.budgets.row_limit {
+                            if let Some(on_ready) = job.on_ready_leaf {
+                                if let Err(e) = on_ready(units, &counted) {
+                                    over.store(true, Ordering::Relaxed);
+                                    *count_results[k].lock().unwrap() = Some(Err(Failure::from(e)));
+                                    continue;
+                                }
+                            }
+                        } else if cutter::halve(job.table, job.model, units).is_none() {
+                            // A single-unit leaf over `row_limit` cannot be cut further: stop
+                            // starting new emulations while keeping `Ok(counted)` so the round
+                            // loop reports the exact single-declaration refusal.
+                            over.store(true, Ordering::Relaxed);
+                        }
+                        Ok(counted)
+                    }
+                    Err(e) => {
+                        over.store(true, Ordering::Relaxed);
+                        Err(Failure::with(
+                            "a leaf's guest, run in the emulator on the input its native check \
+                             accepted, did not end as that check did",
+                            format!("the leaf of units {}..{}: {e:#}", units.start, units.end),
+                        ))
+                    }
+                };
+                *count_results[k].lock().unwrap() = Some(outcome);
+            });
+        }
+    });
+
+    native_results
+        .into_iter()
+        .zip(count_results)
+        .map(|(nat_opt, cnt_mutex)| {
+            let cnt_opt = cnt_mutex.into_inner().unwrap();
+            let nat_res = nat_opt?;
+            match nat_res {
+                Err(f) => Some(Err(f)),
+                Ok(n) => match (&n.outcome, cnt_opt) {
+                    (Outcome::Accepted { .. }, Some(Ok(counted))) => Some(Ok(Ran {
+                        outcome: n.outcome,
+                        export_bytes: n.export_bytes,
+                        at: n.at,
+                        whole_reach: n.whole_reach,
+                        counted: Some(counted),
+                    })),
+                    (Outcome::Accepted { .. }, Some(Err(f))) => Some(Err(f)),
+                    // Accepted in Stage A, but Stage B stopped early because another leaf ended
+                    // the run: leave unstarted (`None`), matching single-stage `run_pending`.
+                    (Outcome::Accepted { .. }, None) => None,
+                    _ => Some(Ok(Ran {
+                        outcome: n.outcome,
+                        export_bytes: n.export_bytes,
+                        at: n.at,
+                        whole_reach: n.whole_reach,
+                        counted: None,
+                    })),
+                },
+            }
+        })
         .collect()
 }
 
@@ -809,10 +979,17 @@ pub struct RunArgs<'a> {
     /// Runs every leaf's guest in the emulator once its native check has passed (see
     /// [`Job::counter`]).
     pub counter: Option<&'a dyn Counter>,
+    /// Optional hook called once before Stage B (`counter.count`) begins on accepted leaves.
+    pub on_counting_start: Option<OnCountingStart<'a>>,
+    /// Optional hook called immediately as each settled leaf (`counted.rows <= row_limit`)
+    /// finishes `counter.count`.
+    pub on_ready_leaf: Option<OnReadyLeaf<'a>>,
     /// Testing: start a new leaf at each of these positions, whatever the budgets say.
     pub cuts: Option<Vec<usize>>,
     /// Testing: flip a byte of the witness of the leaf that starts at this position.
     pub corrupt_leaf: Option<usize>,
+    /// Testing: override `rows::LIMIT` for per-leaf global-row planning and refusal.
+    pub row_limit: Option<u64>,
 }
 
 /// A native stack depth worth a warning: the guest's stack is 8 MiB, and its frames are not the
@@ -1111,7 +1288,7 @@ fn run_profiled_with<'a>(
             |mib| mib << 20,
         ),
         heap_alone: a.guest_heap,
-        row_limit: rows::LIMIT,
+        row_limit: a.row_limit.unwrap_or(rows::LIMIT),
         row_margin_percent: cutter::ROW_MARGIN_PERCENT,
         chunk_log2: a.chunk_log2,
     };
@@ -1158,6 +1335,8 @@ fn run_profiled_with<'a>(
         keys: &built.keys,
         jobs: a.jobs,
         counter: a.counter,
+        on_counting_start: a.on_counting_start,
+        on_ready_leaf: a.on_ready_leaf,
     };
     let checked = match &existing_slicer {
         Some(slicer) => check_with_slicer(&job, slicer, leaves, runner),

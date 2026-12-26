@@ -1289,6 +1289,990 @@ fn card_worker(
     cmd
 }
 
+/// Temporary staged proof file written by `__prove-leaf-stream` while `split::run` is still
+/// counting remaining leaves. Promoted atomically to [`ROOT`] (`root.v3`) ONLY after `plan.json`
+/// is written on disk so `root.v3 => plan.json exists` always holds, even across `SIGKILL` or
+/// pre-plan refusals.
+pub const STREAM_PART_ROOT: &str = "root.v3.part";
+
+/// Test-only streaming fault injection (`test-faults` builds only):
+/// - `fail-group-0`: worker 0 fails on its first leaf while sibling worker(s) keep proving;
+/// - `fail-second-leaf`: worker proves its first leaf normally, then fails on its second leaf;
+/// - `fail-all`: every streaming worker fails on its first leaf;
+/// - `die-idle-0`: worker 0 exits non-zero right after `READY` before reading any leaf;
+/// - `crash-on-eof`: workers prove all leaves normally, then exit non-zero after stdin `EOF`;
+/// - `write-part-only`: writes placeholder `.part` bytes without running STARK proving (for fast
+///   pre-plan refusal `.part`-cleanup CLI tests).
+#[cfg(feature = "test-faults")]
+pub const STREAM_TEST_VAR: &str = "PICO_LEAN_TEST_STREAM";
+
+#[cfg(feature = "test-faults")]
+fn stream_test_mode() -> Option<String> {
+    std::env::var(STREAM_TEST_VAR)
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+#[cfg(not(feature = "test-faults"))]
+fn stream_test_mode() -> Option<String> {
+    None
+}
+
+/// Build a persistent streaming GPU worker (`__prove-leaf-stream`) bound to `card`.
+fn stream_card_worker(
+    exe: &Path,
+    out: &Path,
+    card: &str,
+    worker_index: usize,
+    settings: &Settings,
+    threads: usize,
+    holds_out_alone: bool,
+) -> std::process::Command {
+    let mut cmd = crate::precheck::child_of_this_process(exe);
+    cmd.arg("__prove-leaf-stream")
+        .arg(out)
+        .arg("--worker-index")
+        .arg(worker_index.to_string());
+    if cfg!(feature = "cuda") {
+        cmd.arg("--gpu");
+    }
+    cmd.arg("--chunk-size-log2")
+        .arg(settings.chunk_log2.to_string());
+    if let Some(n) = settings.concurrency {
+        cmd.arg("--concurrency").arg(n.to_string());
+    }
+    cmd.arg("--threads").arg(threads.to_string());
+    if let Some(ew) = settings.emulation_workers {
+        cmd.arg("--emulation-workers").arg(ew.to_string());
+    }
+    cmd.env("CUDA_VISIBLE_DEVICES", card)
+        .env(LEAF_WORKER_ENV, "1");
+    if holds_out_alone {
+        cmd.env(crate::exclusive::HELD_FOR_WORKERS_VAR, "1");
+    } else {
+        cmd.env_remove(crate::exclusive::HELD_FOR_WORKERS_VAR);
+    }
+    cmd
+}
+
+const STREAM_READY_MARK: &str = "pico-lean leaf-stream ready: ";
+const STREAM_STARTED_MARK: &str = "pico-lean leaf-stream start: ";
+const STREAM_DONE_MARK: &str = "pico-lean leaf-stream done: ";
+
+fn write_protocol_line(proto_out: &mut std::fs::File, line: &str) -> Result<()> {
+    use std::io::Write;
+    let msg = format!("{line}\n");
+    proto_out.write_all(msg.as_bytes())?;
+    proto_out.flush()?;
+    Ok(())
+}
+
+fn dup_stdout() -> Result<std::fs::File> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    std::io::stdout().flush().ok();
+    // SAFETY: plain fd duplication; failure is checked.
+    let dup = unsafe { libc::dup(1) };
+    if dup < 0 {
+        anyhow::bail!(
+            "cannot duplicate stdout: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(dup) })
+}
+
+/// Prove one leaf directory whose lock the caller holds and write its root envelope to `out_path`
+/// (`root.v3` in `prove_leaves`, or `root.v3.part` in `prove_leaf_stream_child`).
+#[allow(clippy::too_many_arguments)]
+fn prove_locked_leaf_to_path(
+    prover: &mut Option<LeafProver>,
+    settings: &Settings,
+    term: &Terminal,
+    stages: &mut Stages,
+    leaf_dir: &Path,
+    record: &[u8],
+    input: &[Vec<u8>; 4],
+    out_path: &Path,
+    label: &str,
+    stage_name: String,
+    kept_note: &str,
+) -> Result<()> {
+    leaf_prover(prover, settings, term, stages)?;
+    let log = leaf_dir.join(LEAF_LOG);
+    stages.begin(stage_name);
+    let proof = {
+        let _quiet = safety::Redirect::to_file(&log)?;
+        caught(|| {
+            prove_leaf(
+                prover.as_mut().expect("set above"),
+                [&input[0], &input[1], &input[2], &input[3]],
+            )
+        })
+    }
+    .with_context(|| {
+        format!(
+            "{label} (guest output in {}, private){kept_note}",
+            log.display()
+        )
+    })
+    .map_err(|e| crate::advice::Kind::GuestOrProver.naming(e, &log))?;
+    let seconds = stages.end();
+    ensure!(
+        proof.committed == record,
+        "{label} committed another record than its native check returned"
+    );
+    crate::exclusive::write_whole(out_path, &proof.root_envelope)?;
+    term.line(&format!(
+        "{label}: proved in {seconds:.0} s{}; kept in {}",
+        proof
+            .chunk_proofs
+            .map_or(String::new(), |c| format!(", {c} chunk proof(s)")),
+        out_path.display()
+    ));
+    Ok(())
+}
+
+/// Child entry point for `pico-lean __prove-leaf-stream <OUT>`: initializes one `LeafProver` on
+/// its assigned `CUDA_VISIBLE_DEVICES` (hiding the keygen cold start behind CPU leaf row
+/// counting), proves leaf directories read line-by-line from `stdin` into temporary
+/// [`STREAM_PART_ROOT`] files, and exits cleanly on `EOF` so all GPU `RESIDENT` memory is returned
+/// to the OS before the aggregator runs.
+pub fn prove_leaf_stream_child(dir: &Path, settings: &Settings, worker_index: usize) -> Result<()> {
+    use std::io::BufRead;
+
+    ensure!(
+        is_card_worker(),
+        "`__prove-leaf-stream` is an internal card worker command"
+    );
+    ensure!(dir.is_dir(), "`{}`: no split directory here", dir.display());
+
+    let test_mode = stream_test_mode();
+    let skip_prover_init = test_mode.as_deref().is_some_and(|m| {
+        matches!(m, "fail-all" | "die-idle-0" | "write-part-only")
+            || (m == "fail-group-0" && worker_index == 0)
+    });
+
+    let mut proto_out = dup_stdout()?;
+    let term = Terminal::stderr()?;
+    let mut stages = Stages::new(dir, "leaf-stream");
+    let mut prover: Option<LeafProver> = None;
+    let init_log = dir.join(format!("stream-worker-{worker_index}.log"));
+    let tier = if skip_prover_init {
+        pico_vm::emulator::riscv::record::gpu_memory_tier_from_env()
+            .unwrap_or(GpuMemoryTier::Tier32GB)
+    } else {
+        let _quiet = safety::Redirect::to_file(&init_log)?;
+        let tier = proving_tier(&mut prover, settings, &term, &mut stages)?;
+        leaf_prover(&mut prover, settings, &term, &mut stages)?;
+        tier
+    };
+    let bundle = if test_mode.as_deref() == Some("write-part-only") {
+        Vec::new()
+    } else {
+        leaf_bundle()?
+    };
+    write_protocol_line(
+        &mut proto_out,
+        &format!("{STREAM_READY_MARK}{}", leaf::tier_gb(tier)),
+    )?;
+    if test_mode.as_deref() == Some("die-idle-0") && worker_index == 0 {
+        anyhow::bail!("simulated idle GPU worker crash on worker 0");
+    }
+
+    let stdin = std::io::stdin();
+    let mut leaves_seen = 0usize;
+    for line in stdin.lock().lines() {
+        let line = line.context("cannot read leaf stream request")?;
+        let leaf_name = line.trim();
+        if leaf_name.is_empty() {
+            continue;
+        }
+        ensure!(
+            leaf_name.starts_with("leaf-")
+                && !leaf_name.contains('/')
+                && !leaf_name.contains('\\')
+                && !leaf_name.contains(".."),
+            "invalid streaming leaf directory `{leaf_name}`"
+        );
+        write_protocol_line(&mut proto_out, &format!("{STREAM_STARTED_MARK}{leaf_name}"))?;
+        leaves_seen += 1;
+        if test_mode.as_deref() == Some("fail-all")
+            || (test_mode.as_deref() == Some("fail-group-0") && worker_index == 0)
+            || (test_mode.as_deref() == Some("fail-second-leaf") && leaves_seen >= 2)
+        {
+            anyhow::bail!("simulated GPU worker failure on worker {worker_index} ({leaf_name})");
+        }
+        let leaf_dir = dir.join(leaf_name);
+        let final_path = leaf_dir.join(ROOT);
+        let part_path = leaf_dir.join(STREAM_PART_ROOT);
+        let Some(_proving) = crate::exclusive::leaf_lock(&leaf_dir)? else {
+            term.line(&format!(
+                "{leaf_name}: another pico-lean is proving it (it holds {}); skipped",
+                leaf_dir.join(crate::exclusive::LEAF_LOCK).display()
+            ));
+            write_protocol_line(&mut proto_out, &format!("{STREAM_DONE_MARK}{leaf_name}"))?;
+            continue;
+        };
+        let record = std::fs::read(leaf_dir.join(leaf::RECORD))
+            .with_context(|| format!("the record of {leaf_name}"))?;
+        if test_mode.as_deref() == Some("write-part-only") {
+            crate::exclusive::write_whole(&part_path, b"staged-part-placeholder")?;
+            term.line(&format!("{leaf_name}: staged in {}", part_path.display()));
+            write_protocol_line(&mut proto_out, &format!("{STREAM_DONE_MARK}{leaf_name}"))?;
+            continue;
+        }
+        if matches!(stored_root(&final_path, &bundle, &record), Ok(Some(_)))
+            || matches!(stored_root(&part_path, &bundle, &record), Ok(Some(_)))
+        {
+            term.line(&format!(
+                "{leaf_name}: its proof is already present and verifies; not proved again"
+            ));
+            write_protocol_line(&mut proto_out, &format!("{STREAM_DONE_MARK}{leaf_name}"))?;
+            continue;
+        }
+        let input =
+            leaf::read_input(&leaf_dir).with_context(|| format!("the input of {leaf_name}"))?;
+        let counted =
+            match leaf::count_before_proving(&leaf_dir, settings.chunk_log2, rows::LIMIT, tier) {
+                Ok(c) => c,
+                Err(e) => {
+                    if e.downcast_ref::<leaf::TierMismatch>().is_some() {
+                        return Err(e).with_context(|| {
+                            format!(
+                            "{leaf_name} cannot be proved on these cards: set PICO_GPU_MEM={}gb \
+                                 so leaves are counted for this card tier",
+                            leaf::tier_gb(tier)
+                        )
+                        });
+                    }
+                    return Err(e).with_context(|| format!("{leaf_name} is not proved"));
+                }
+            };
+        term.line(&format!(
+            "{leaf_name}: proving, {} cycles in {} chunk(s), global rows {} of the limit of one \
+             proof",
+            crate::prove::millions(counted.cycles),
+            counted.chunks,
+            rows::percent(counted.rows, rows::LIMIT)
+        ));
+        prove_locked_leaf_to_path(
+            &mut prover,
+            settings,
+            &term,
+            &mut stages,
+            &leaf_dir,
+            &record,
+            &input,
+            &part_path,
+            leaf_name,
+            leaf_name.to_string(),
+            "",
+        )?;
+        write_protocol_line(&mut proto_out, &format!("{STREAM_DONE_MARK}{leaf_name}"))?;
+    }
+    if test_mode.as_deref() == Some("crash-on-eof") {
+        anyhow::bail!("simulated post-EOF teardown crash");
+    }
+    Ok(())
+}
+
+/// Whether `PICO_LEAN_PRETEND_CARDS` is active (`test-faults` builds only).
+pub fn using_pretend_cards() -> bool {
+    pretended_cards().is_some()
+}
+
+/// Number of `<= MAX_CARDS_PER_WORKER` GPU worker groups available for overlapping GPU leaf
+/// proving with CPU leaf row counting (`0` when not proving on cards).
+pub fn streaming_card_groups(gpu: bool, max_threads: usize) -> usize {
+    if (!gpu && pretended_cards().is_none()) || is_card_worker() {
+        return 0;
+    }
+    let cards = cards_to_spread_over();
+    if cards.is_empty() {
+        return 0;
+    }
+    cards
+        .len()
+        .div_ceil(MAX_CARDS_PER_WORKER)
+        .min(max_threads.max(1))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct QueuedLeaf {
+    cycles: u64,
+    seq: u64,
+    leaf_name: String,
+    part_path: PathBuf,
+    final_path: PathBuf,
+}
+
+impl Ord for QueuedLeaf {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cycles
+            .cmp(&other.cycles)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for QueuedLeaf {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Default)]
+struct StreamState {
+    queue: std::collections::BinaryHeap<QueuedLeaf>,
+    next_seq: u64,
+    closed: bool,
+    aborted: bool,
+    plan_committed: bool,
+    alive_workers: usize,
+    ready_parts: Vec<(String, PathBuf, PathBuf)>,
+    committed_records: std::collections::HashMap<String, Vec<u8>>,
+    bundle: Vec<u8>,
+    first_error: Option<anyhow::Error>,
+}
+
+fn promote_verified_part(
+    part_path: &Path,
+    final_path: &Path,
+    bundle: &[u8],
+    expected_record: &[u8],
+) -> Result<bool> {
+    if matches!(
+        stored_root(final_path, bundle, expected_record),
+        Ok(Some(_))
+    ) {
+        let _ = std::fs::remove_file(part_path);
+        return Ok(true);
+    }
+    match stored_root(part_path, bundle, expected_record) {
+        Ok(Some(_)) => {
+            std::fs::rename(part_path, final_path).with_context(|| {
+                format!(
+                    "cannot promote `{}` to `{}`",
+                    part_path.display(),
+                    final_path.display()
+                )
+            })?;
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
+        Err(why) => {
+            let _ = std::fs::remove_file(part_path);
+            anyhow::bail!(
+                "staged proof `{}` failed verification before promotion: {why}",
+                part_path.display()
+            )
+        }
+    }
+}
+
+fn clean_stream_part_files(split_dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(split_dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("leaf-") {
+                let _ = std::fs::remove_file(entry.path().join(STREAM_PART_ROOT));
+            }
+        }
+    }
+}
+
+type SharedChild = std::sync::Arc<std::sync::Mutex<std::process::Child>>;
+
+/// Supervisor for persistent `__prove-leaf-stream` GPU card-group workers that prove counted
+/// leaves into temporary [`STREAM_PART_ROOT`] files in dynamic LPT order while remaining leaves
+/// are still being counted on CPU, promoting completed proofs to [`ROOT`] (`root.v3`) only once
+/// `plan.json` has been written.
+pub struct StreamingLeafProver {
+    out_root: PathBuf,
+    split_dir: PathBuf,
+    settings: Settings,
+    gpu_threads_total: usize,
+    holds_out_alone: bool,
+    shared: std::sync::Arc<(std::sync::Mutex<StreamState>, std::sync::Condvar)>,
+    children: std::sync::Arc<std::sync::Mutex<Vec<SharedChild>>>,
+    drivers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    started: std::sync::Mutex<bool>,
+    finished: bool,
+}
+
+impl StreamingLeafProver {
+    pub fn new(
+        out_root: PathBuf,
+        split_dir: PathBuf,
+        settings: Settings,
+        gpu_threads_total: usize,
+    ) -> Option<Self> {
+        if settings.unchecked.own || is_card_worker() || cards_to_spread_over().is_empty() {
+            return None;
+        }
+        Some(Self {
+            out_root,
+            split_dir,
+            settings,
+            gpu_threads_total: gpu_threads_total.max(1),
+            holds_out_alone: crate::exclusive::holds_out_alone(),
+            shared: std::sync::Arc::new((
+                std::sync::Mutex::new(StreamState::default()),
+                std::sync::Condvar::new(),
+            )),
+            children: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            drivers: std::sync::Mutex::new(Vec::new()),
+            started: std::sync::Mutex::new(false),
+            finished: false,
+        })
+    }
+
+    /// Spawn persistent `__prove-leaf-stream` GPU workers once Stage A native leaf checks pass,
+    /// hiding `LeafProver` keygen behind Stage B CPU leaf row counting.
+    ///
+    /// Never fails `split::run`: if spawning a worker fails, the unmasked error is recorded on
+    /// `self` so CPU counting still finishes `plan.json` before `commit_plan_and_finish` reports
+    /// the error.
+    pub fn warm(&self, planned_leaves: usize) -> Result<()> {
+        let mut started = self.started.lock().unwrap();
+        if *started {
+            return Ok(());
+        }
+        *started = true;
+        let cards = cards_to_spread_over();
+        let max_workers = planned_leaves.min(self.gpu_threads_total).max(1);
+        let card_groups = group_gpu_cards(&cards, MAX_CARDS_PER_WORKER, max_workers);
+        if card_groups.is_empty() {
+            return Ok(());
+        }
+        let active_cards: usize = card_groups.iter().map(Vec::len).sum::<usize>().max(1);
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => {
+                self.shared.0.lock().unwrap().first_error = Some(e.into());
+                return Ok(());
+            }
+        };
+        if let Ok(term) = Terminal::stderr() {
+            term.line(&format!(
+                "warming {} GPU leaf worker(s) ({} GPU(s) total) in parallel with leaf row \
+                 counting",
+                card_groups.len(),
+                active_cards
+            ));
+        }
+
+        let mut drivers = self.drivers.lock().unwrap();
+        for (worker_index, group) in card_groups.into_iter().enumerate() {
+            let card = group.join(",");
+            let threads_for_worker = (self.gpu_threads_total * group.len() / active_cards).max(1);
+            let mut cmd = stream_card_worker(
+                &exe,
+                &self.out_root,
+                &card,
+                worker_index,
+                &self.settings,
+                threads_for_worker,
+                self.holds_out_alone,
+            );
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = match cmd
+                .spawn()
+                .with_context(|| format!("cannot spawn streaming GPU worker on device `{card}`"))
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    let mut st = self.shared.0.lock().unwrap();
+                    if st.first_error.is_none() {
+                        st.first_error = Some(e);
+                    }
+                    continue;
+                }
+            };
+            self.shared.0.lock().unwrap().alive_workers += 1;
+
+            let mut child_stdin = child.stdin.take().expect("piped stdin");
+            let child_stdout = child.stdout.take().expect("piped stdout");
+            let child_stderr = child.stderr.take().expect("piped stderr");
+            let child_arc = std::sync::Arc::new(std::sync::Mutex::new(child));
+            self.children
+                .lock()
+                .unwrap()
+                .push(std::sync::Arc::clone(&child_arc));
+
+            let said = std::sync::Arc::new(std::sync::Mutex::new(WorkerSaid::default()));
+            let said_stderr = std::sync::Arc::clone(&said);
+            let card_stderr = card.clone();
+            let term_stderr = Terminal::stderr().ok();
+            let stderr_handle = std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let mut reader = BufReader::new(child_stderr);
+                let mut bytes = Vec::new();
+                loop {
+                    bytes.clear();
+                    match reader.read_until(b'\n', &mut bytes) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&bytes);
+                            let line = line.trim_end_matches(['\r', '\n']);
+                            said_stderr.lock().unwrap().line(line);
+                            if let Some(term) = &term_stderr {
+                                term.line(&format!("[gpu {card_stderr}] {line}"));
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut stderr_handle = Some(stderr_handle);
+            let shared = std::sync::Arc::clone(&self.shared);
+            let driver = std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+
+                // Record this worker's failure WITHOUT killing healthy sibling worker groups or
+                // aborting CPU counting: siblings continue draining `queue` while `split::run`
+                // finishes `plan.json`.
+                let record_worker_exit = |err: Option<anyhow::Error>,
+                                          shared: &(
+                    std::sync::Mutex<StreamState>,
+                    std::sync::Condvar,
+                )| {
+                    let (lock, cvar) = shared;
+                    let mut st = lock.lock().unwrap();
+                    st.alive_workers = st.alive_workers.saturating_sub(1);
+                    if let Some(err) = err {
+                        if !st.aborted && st.first_error.is_none() {
+                            st.first_error = Some(err);
+                        }
+                    }
+                    if st.alive_workers == 0 {
+                        st.queue.clear();
+                    }
+                    cvar.notify_all();
+                };
+
+                let finish_child_error = |stderr_opt: &mut Option<std::thread::JoinHandle<()>>,
+                                          context_leaf: Option<&str>|
+                 -> anyhow::Error {
+                    if let Some(h) = stderr_opt.take() {
+                        let _ = h.join();
+                    }
+                    let status_res = child_arc.lock().unwrap().wait();
+                    let why = std::mem::take(&mut *said.lock().unwrap()).why();
+                    match status_res {
+                        Ok(status) => {
+                            if let Err(parent_gone) = crate::precheck::did_not_run(
+                                status,
+                                &format!("the streaming leaf worker on device `{card}`"),
+                                "It stopped when its parent disappeared",
+                            ) {
+                                return parent_gone;
+                            }
+                            let leaf_note =
+                                context_leaf.map_or(String::new(), |name| format!(" ({name})"));
+                            card_memory(anyhow!(
+                                "GPU worker on device `{card}`{leaf_note} failed ({status}){}",
+                                why.map_or(String::new(), |w| format!(": {w}"))
+                            ))
+                        }
+                        Err(e) => anyhow!(e).context(format!(
+                            "cannot wait for streaming GPU worker on device `{card}`"
+                        )),
+                    }
+                };
+
+                let mut reader = BufReader::new(child_stdout);
+                let mut line = String::new();
+                let mut ready = false;
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if line.trim_start().starts_with(STREAM_READY_MARK) {
+                                ready = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !ready {
+                    drop(child_stdin);
+                    let aborted = shared.0.lock().unwrap().aborted;
+                    let err = if aborted {
+                        if let Some(h) = stderr_handle.take() {
+                            let _ = h.join();
+                        }
+                        let _ = child_arc.lock().unwrap().wait();
+                        None
+                    } else {
+                        Some(finish_child_error(&mut stderr_handle, None))
+                    };
+                    record_worker_exit(err, &shared);
+                    return;
+                }
+
+                let mut failed_leaf: Option<Option<String>> = None;
+                loop {
+                    let next_item = {
+                        let (lock, cvar) = &*shared;
+                        let mut st = lock.lock().unwrap();
+                        loop {
+                            if st.aborted {
+                                break None;
+                            }
+                            if let Some(item) = st.queue.pop() {
+                                break Some(item);
+                            }
+                            if st.closed {
+                                break None;
+                            }
+                            st = cvar.wait(st).unwrap();
+                        }
+                    };
+                    let Some(item) = next_item else {
+                        break;
+                    };
+
+                    // Re-queue `item` without blaming `item.leaf_name` whenever this worker died
+                    // while idle (detected either before writing to `child_stdin` or when stdout
+                    // closes before `STREAM_STARTED_MARK` acknowledges `item.leaf_name`).
+                    let requeue_idle_item = |item: QueuedLeaf| {
+                        let (lock, cvar) = &*shared;
+                        let mut st = lock.lock().unwrap();
+                        if !st.aborted && st.alive_workers > 1 {
+                            st.queue.push(item);
+                            cvar.notify_one();
+                        }
+                    };
+
+                    let died_idle = match child_arc.lock().unwrap().try_wait() {
+                        Ok(Some(_)) | Err(_) => true,
+                        Ok(None) => false,
+                    };
+                    if died_idle {
+                        requeue_idle_item(item);
+                        failed_leaf = Some(None);
+                        break;
+                    }
+
+                    let req = format!("{}\n", item.leaf_name);
+                    if child_stdin.write_all(req.as_bytes()).is_err()
+                        || child_stdin.flush().is_err()
+                    {
+                        requeue_idle_item(item);
+                        failed_leaf = Some(None);
+                        break;
+                    }
+                    let expected_start = format!("{STREAM_STARTED_MARK}{}", item.leaf_name);
+                    let expected_done = format!("{STREAM_DONE_MARK}{}", item.leaf_name);
+                    let mut got_started = false;
+                    let mut got_done = false;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if trimmed == expected_start {
+                                    got_started = true;
+                                } else if trimmed == expected_done {
+                                    got_started = true;
+                                    got_done = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !got_started {
+                        requeue_idle_item(item);
+                        failed_leaf = Some(None);
+                        break;
+                    }
+                    if !got_done {
+                        let _ = std::fs::remove_file(&item.part_path);
+                        failed_leaf = Some(Some(item.leaf_name));
+                        break;
+                    }
+
+                    // Leaf `.part` finished: if `plan.json` is already committed on disk, verify
+                    // and atomically promote `.part -> root.v3` immediately so post-plan progress
+                    // survives `SIGINT` or later errors; otherwise stage it in `ready_parts`.
+                    let promote_err = {
+                        let mut st = shared.0.lock().unwrap();
+                        if st.aborted {
+                            let _ = std::fs::remove_file(&item.part_path);
+                            None
+                        } else if st.plan_committed {
+                            match st.committed_records.get(&item.leaf_name) {
+                                Some(expected_rec) => promote_verified_part(
+                                    &item.part_path,
+                                    &item.final_path,
+                                    &st.bundle,
+                                    expected_rec,
+                                )
+                                .err(),
+                                None => {
+                                    let _ = std::fs::remove_file(&item.part_path);
+                                    None
+                                }
+                            }
+                        } else {
+                            st.ready_parts
+                                .push((item.leaf_name, item.part_path, item.final_path));
+                            shared.1.notify_all();
+                            None
+                        }
+                    };
+                    if let Some(err) = promote_err {
+                        record_worker_exit(Some(err), &shared);
+                        drop(child_stdin);
+                        if let Some(h) = stderr_handle.take() {
+                            let _ = h.join();
+                        }
+                        let _ = child_arc.lock().unwrap().wait();
+                        return;
+                    }
+                }
+
+                drop(child_stdin);
+                if let Some(leaf_ctx) = failed_leaf {
+                    let aborted = shared.0.lock().unwrap().aborted;
+                    let err = if aborted {
+                        if let Some(h) = stderr_handle.take() {
+                            let _ = h.join();
+                        }
+                        let _ = child_arc.lock().unwrap().wait();
+                        None
+                    } else {
+                        Some(finish_child_error(&mut stderr_handle, leaf_ctx.as_deref()))
+                    };
+                    record_worker_exit(err, &shared);
+                    return;
+                }
+
+                if let Some(h) = stderr_handle.take() {
+                    let _ = h.join();
+                }
+                let exit_err = match child_arc.lock().unwrap().wait() {
+                    Ok(status) if status.success() => None,
+                    Ok(status) => {
+                        let aborted = shared.0.lock().unwrap().aborted;
+                        if aborted {
+                            None
+                        } else {
+                            let why = std::mem::take(&mut *said.lock().unwrap()).why();
+                            Some(
+                                match crate::precheck::did_not_run(
+                                    status,
+                                    &format!("the streaming leaf worker on device `{card}`"),
+                                    "It stopped when its parent disappeared",
+                                ) {
+                                    Err(parent_gone) => parent_gone,
+                                    Ok(()) => card_memory(anyhow!(
+                                        "GPU worker on device `{card}` failed ({status}){}",
+                                        why.map_or(String::new(), |w| format!(": {w}"))
+                                    )),
+                                },
+                            )
+                        }
+                    }
+                    Err(e) => {
+                        let aborted = shared.0.lock().unwrap().aborted;
+                        if aborted {
+                            None
+                        } else {
+                            Some(anyhow!(e).context(format!(
+                                "cannot wait for streaming GPU worker on device `{card}`"
+                            )))
+                        }
+                    }
+                };
+                record_worker_exit(exit_err, &shared);
+            });
+            drivers.push(driver);
+        }
+        Ok(())
+    }
+
+    /// Enqueue a counted leaf (`counted.rows <= row_limit`) in dynamic LPT order.
+    ///
+    /// If all streaming GPU workers have already failed, this is a no-op (`Ok(())`) so CPU leaf
+    /// counting finishes uninterrupted and commits `plan.json` before the GPU error is reported.
+    pub fn submit(&self, units: &std::ops::Range<usize>, counted: &leaf::Counted) -> Result<()> {
+        let leaf_dir = leaf::leaf_dir(&self.split_dir, units);
+        let leaf_name = leaf_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid leaf directory name")?
+            .to_string();
+        let part_path = leaf_dir.join(STREAM_PART_ROOT);
+        let final_path = leaf_dir.join(ROOT);
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        if st.aborted || st.alive_workers == 0 {
+            return Ok(());
+        }
+        let seq = st.next_seq;
+        st.next_seq += 1;
+        let wait_name = if stream_test_mode().as_deref() == Some("write-part-only") {
+            Some(leaf_name.clone())
+        } else {
+            None
+        };
+        st.queue.push(QueuedLeaf {
+            cycles: counted.cycles,
+            seq,
+            leaf_name,
+            part_path,
+            final_path,
+        });
+        cvar.notify_one();
+        if let Some(wait_name) = wait_name {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !st.aborted
+                && st.alive_workers > 0
+                && !st.ready_parts.iter().any(|(n, _, _)| n == &wait_name)
+            {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, _) = cvar.wait_timeout(st, deadline - now).unwrap();
+                st = next;
+            }
+        }
+        Ok(())
+    }
+
+    /// Called ONLY after `split::run` has written `plan.json`, `agg-request.bin`, and
+    /// `statement.bin` on disk:
+    /// 1. Atomically promotes every already-verified `.part` file to `root.v3` and enables
+    ///    immediate promotion for remaining in-flight/queued leaves;
+    /// 2. Waits for all healthy GPU workers to drain the queue and exit on `EOF` (returning 100%
+    ///    of GPU `RESIDENT` memory to the OS before `Aggregator` runs);
+    /// 3. Removes any leftover `.part` files;
+    /// 4. Returns `Ok(())` if every leaf in `checked.leaves` now has a valid `root.v3` (even if a
+    ///    worker had a post-EOF teardown error), or else returns the recorded GPU worker error
+    ///    with all promoted `root.v3` proofs preserved alongside `plan.json` for `prove-leaf`.
+    pub fn commit_plan_and_finish(&mut self, checked: &Checked) -> Result<()> {
+        self.finished = true;
+        let bundle = leaf_bundle()?;
+        let mut committed_records = std::collections::HashMap::with_capacity(checked.leaves.len());
+        for done in &checked.leaves {
+            let leaf_dir = leaf::leaf_dir(&self.split_dir, &done.units);
+            if let Some(name) = leaf_dir.file_name().and_then(|s| s.to_str()) {
+                committed_records.insert(name.to_string(), done.checked.record.encode().to_vec());
+            }
+        }
+
+        let staged_before_plan = {
+            let (lock, cvar) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.bundle = bundle.clone();
+            st.committed_records = committed_records;
+            st.plan_committed = true;
+            st.closed = true;
+            cvar.notify_all();
+            std::mem::take(&mut st.ready_parts)
+        };
+
+        let mut promotion_error: Option<anyhow::Error> = None;
+        for (leaf_name, part_path, final_path) in staged_before_plan {
+            let expected = {
+                let st = self.shared.0.lock().unwrap();
+                st.committed_records.get(&leaf_name).cloned()
+            };
+            match expected {
+                Some(expected_rec) => {
+                    if let Err(e) =
+                        promote_verified_part(&part_path, &final_path, &bundle, &expected_rec)
+                    {
+                        if promotion_error.is_none() {
+                            promotion_error = Some(e);
+                        }
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_file(&part_path);
+                }
+            }
+        }
+
+        let handles: Vec<_> = std::mem::take(&mut *self.drivers.lock().unwrap());
+        for handle in handles {
+            let _ = handle.join();
+        }
+        clean_stream_part_files(&self.split_dir);
+
+        if let Some(err) = promotion_error {
+            return Err(err);
+        }
+
+        let worker_err = self.shared.0.lock().unwrap().first_error.take();
+        if let Some(err) = worker_err {
+            let files = checked.leaves.iter().map(|done| {
+                (
+                    leaf::leaf_dir(&self.split_dir, &done.units).join(ROOT),
+                    done.checked.record.encode().to_vec(),
+                )
+            });
+            let (kept, _) = count_stored(&bundle, files);
+            // If every leaf proof is already verified and promoted on disk (e.g. a worker crashed
+            // during post-EOF cleanup after completing its last leaf), succeed without losing work.
+            if kept == checked.leaves.len() {
+                return Ok(());
+            }
+            if kept > 0 {
+                if let Ok(term) = Terminal::stderr() {
+                    term.line(&format!(
+                        "{kept} of {} leaf proof(s) finished before the stop and are kept in {}; \
+                         `pico-lean prove-leaf {}{}` continues with the remaining leaf(s)",
+                        checked.leaves.len(),
+                        self.split_dir.display(),
+                        self.out_root.display(),
+                        crate::prove::gpu_flag()
+                    ));
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Stop all streaming GPU workers immediately when `split::run` fails before writing
+    /// `plan.json`, and remove only temporary [`STREAM_PART_ROOT`] files (never touching any
+    /// committed `root.v3`).
+    pub fn abort_before_plan(&mut self) {
+        self.finished = true;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.aborted = true;
+            st.closed = true;
+            st.queue.clear();
+            cvar.notify_all();
+        }
+        for child in self.children.lock().unwrap().iter() {
+            let _ = child.lock().unwrap().kill();
+        }
+        let handles: Vec<_> = std::mem::take(&mut *self.drivers.lock().unwrap());
+        for handle in handles {
+            let _ = handle.join();
+        }
+        clean_stream_part_files(&self.split_dir);
+    }
+}
+
+impl Drop for StreamingLeafProver {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.abort_before_plan();
+        }
+    }
+}
+
 /// What a card's worker wrote to stderr, read for why it failed: the last thing it wrote that
 /// names a cause. That is its last `error:` line, or the line of a panic with the line after
 /// it, which is the panic's message; a worker that wrote neither is taken at its last line.
@@ -1647,39 +2631,19 @@ pub fn prove_leaves(
                 });
             }
         }
-        leaf_prover(&mut prover, settings, term, &mut stages)?;
-        let log = leaf_dir.join(LEAF_LOG);
-        stages.begin(format!("leaf {n}"));
-        let proof = {
-            let _quiet = safety::Redirect::to_file(&log)?;
-            caught(|| {
-                prove_leaf(
-                    prover.as_mut().expect("set above"),
-                    [&input[0], &input[1], &input[2], &input[3]],
-                )
-            })
-        }
-        .with_context(|| {
-            format!(
-                "leaf {n} of {parts} (guest output in {}, private). The leaves proved so far \
-                 are kept",
-                log.display()
-            )
-        })
-        .map_err(|e| crate::advice::Kind::GuestOrProver.naming(e, &log))?;
-        let seconds = stages.end();
-        ensure!(
-            proof.committed == record,
-            "leaf {n} committed another record than its native check returned"
-        );
-        crate::exclusive::write_whole(&path, &proof.root_envelope)?;
-        term.line(&format!(
-            "leaf {n} of {parts}: proved in {seconds:.0} s{}; kept in {}",
-            proof
-                .chunk_proofs
-                .map_or(String::new(), |c| format!(", {c} chunk proof(s)")),
-            path.display()
-        ));
+        prove_locked_leaf_to_path(
+            &mut prover,
+            settings,
+            term,
+            &mut stages,
+            &leaf_dir,
+            &record,
+            &input,
+            &path,
+            &format!("leaf {n} of {parts}"),
+            format!("leaf {n}"),
+            ". The leaves proved so far are kept",
+        )?;
     }
     Ok(())
 }
@@ -2512,5 +3476,76 @@ mod tests {
         let at = args.iter().position(|a| a == "--concurrency").unwrap();
         let rest = [&args[..at], &args[at + 2..]].concat();
         assert_eq!(started(unset, false).0, rest);
+
+        // Streaming GPU worker (`__prove-leaf-stream`) carries the same parent id, lock word and
+        // device isolation, plus its bounded worker index.
+        let stream = stream_card_worker(
+            Path::new("pico-lean"),
+            Path::new("out"),
+            "0,1,2,3",
+            1,
+            &settings,
+            6,
+            true,
+        );
+        let stream_args: Vec<String> = stream
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let mut expected_stream = vec!["__prove-leaf-stream", "out", "--worker-index", "1"];
+        if cfg!(feature = "cuda") {
+            expected_stream.push("--gpu");
+        }
+        expected_stream.extend([
+            "--chunk-size-log2",
+            "22",
+            "--concurrency",
+            "2",
+            "--threads",
+            "6",
+            "--emulation-workers",
+            "3",
+        ]);
+        assert_eq!(stream_args, expected_stream);
+        let mut stream_envs: Vec<(String, Option<String>)> = stream
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        stream_envs.sort();
+        assert_eq!(stream_envs, child(one.clone()));
+    }
+
+    #[test]
+    fn queued_leaves_pop_in_dynamic_lpt_order_with_fifo_tie_break() {
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.push(QueuedLeaf {
+            cycles: 100,
+            seq: 0,
+            leaf_name: "leaf-000000-000001".into(),
+            part_path: PathBuf::from("a.part"),
+            final_path: PathBuf::from("a"),
+        });
+        heap.push(QueuedLeaf {
+            cycles: 500,
+            seq: 1,
+            leaf_name: "leaf-000001-000002".into(),
+            part_path: PathBuf::from("b.part"),
+            final_path: PathBuf::from("b"),
+        });
+        heap.push(QueuedLeaf {
+            cycles: 500,
+            seq: 2,
+            leaf_name: "leaf-000002-000003".into(),
+            part_path: PathBuf::from("c.part"),
+            final_path: PathBuf::from("c"),
+        });
+        assert_eq!(heap.pop().unwrap().leaf_name, "leaf-000001-000002");
+        assert_eq!(heap.pop().unwrap().leaf_name, "leaf-000002-000003");
+        assert_eq!(heap.pop().unwrap().leaf_name, "leaf-000000-000001");
     }
 }

@@ -58,6 +58,8 @@ pub struct ProveArgs {
     /// The budgets of one leaf: predicted cycles, and guest heap in MiB.
     pub split_cycles: Option<std::num::NonZeroU64>,
     pub split_heap_mib: Option<std::num::NonZeroU64>,
+    /// Disable overlapping GPU leaf proving with CPU leaf row counting during `prove --split`.
+    pub no_overlap: bool,
     pub faults: Vec<String>,
     /// Chunk/recursion proofs in flight at once (memory knob); `None` = Pico's default.
     pub concurrency: Option<std::num::NonZeroUsize>,
@@ -968,23 +970,62 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         // `witness.bin`) and are never read in-memory again on the split path.
         drop(elements);
         #[cfg(feature = "test-faults")]
-        let (cuts, corrupt_leaf, by_lookups) = (
+        let (cuts, corrupt_leaf, row_limit, by_lookups) = (
             crate::witness::faults::split_at(&a.faults)?,
             crate::witness::faults::leaf_witness_flip(&a.faults)?,
+            crate::witness::faults::leaf_row_limit(&a.faults)?,
             !a.faults.iter().any(|f| f == "split-whole-reach:"),
         );
         #[cfg(not(feature = "test-faults"))]
-        let (cuts, corrupt_leaf, by_lookups) = (None, None, true);
-        let split_plan =
-            rows::plan_emulations(total_threads, how.mem_gib, split::MOST_LEAVES_AT_ONCE);
-        let jobs = (split_plan.at_once.get().saturating_mul(2))
-            .max(total_threads.min(split::MOST_SLICES_AT_ONCE))
-            .min(total_threads.max(1))
-            .min(split::MOST_LEAVES_AT_ONCE);
+        let (cuts, corrupt_leaf, row_limit, by_lookups) = (None, None, None, true);
+        let split_proving_faults = if !a.execute_only {
+            Some(split_faults(&a.faults)?)
+        } else {
+            None
+        };
         // Every leaf's guest is run in the emulator, which counts its global rows exactly: in a
         // dry run to show them, and before the leaves are proved so that none is proved over
         // the limit of one proof. The leaf guest is the embedded one.
         let leaf_elf = crate::vkey::Program::Leaf.embedded_elf().ok();
+        let split_dir = out.private("split");
+        let can_stream_gpu_leaves = match &split_proving_faults {
+            Some((_, unchecked)) => {
+                !a.no_overlap
+                    && !unchecked.own
+                    && leaf_elf.is_some()
+                    && !out.private(kept::DIR).exists()
+            }
+            None => false,
+        };
+        let raw_gpu_groups = if can_stream_gpu_leaves {
+            splitprove::streaming_card_groups(a.gpu, total_threads)
+        } else {
+            0
+        };
+        let overlap = plan_overlap_resources(
+            total_threads,
+            how.mem_gib,
+            raw_gpu_groups,
+            a.no_overlap,
+            splitprove::using_pretend_cards(),
+        );
+        if raw_gpu_groups > 0 && overlap.gpu_groups == 0 && !a.no_overlap {
+            eprintln!(
+                "note: host has {total_threads} thread(s) and {} GiB RAM, below the threshold \
+                 to overlap GPU leaf proving with CPU row counting without contention; counting \
+                 leaves first, then proving on GPU",
+                how.mem_gib
+            );
+        }
+        let split_plan = rows::plan_emulations(
+            overlap.counting_threads,
+            overlap.counting_mem_gib,
+            split::MOST_LEAVES_AT_ONCE,
+        );
+        let jobs = (split_plan.at_once.get().saturating_mul(2))
+            .max(overlap.counting_threads.min(split::MOST_SLICES_AT_ONCE))
+            .min(overlap.counting_threads.max(1))
+            .min(split::MOST_LEAVES_AT_ONCE);
         let emulated = match leaf_elf {
             Some(_) => {
                 let (at_once, workers, counters) =
@@ -1005,7 +1046,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                 Some(
                     crate::leaf::Emulated::new(
                         std::env::current_exe()?,
-                        out.private("split"),
+                        split_dir.clone(),
                         chunk_log2,
                         counters,
                         at_once,
@@ -1022,9 +1063,30 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                 None
             }
         };
-        let checked = split::run(
+        let mut streaming_leaves = if overlap.gpu_groups > 0 {
+            let (_, unchecked) = split_proving_faults
+                .as_ref()
+                .expect("set when gpu_groups > 0");
+            splitprove::StreamingLeafProver::new(
+                a.out.clone(),
+                split_dir.clone(),
+                how.split(*unchecked),
+                overlap.gpu_threads_total,
+            )
+        } else {
+            None
+        };
+        let on_counting_start = streaming_leaves
+            .as_ref()
+            .map(|s| move |planned: usize| s.warm(planned));
+        let on_ready_leaf = streaming_leaves.as_ref().map(|s| {
+            move |units: &std::ops::Range<usize>, counted: &crate::leaf::Counted| {
+                s.submit(units, counted)
+            }
+        });
+        let split_res = split::run(
             &split::RunArgs {
-                dir: &out.private("split"),
+                dir: &split_dir,
                 export_bin: &guest_bin_path,
                 request_bin: &request_path,
                 witness_bin: &witness_path,
@@ -1044,13 +1106,31 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                 jobs,
                 by_lookups,
                 counter: emulated.as_ref().map(|e| e as &dyn crate::leaf::Counter),
+                on_counting_start: on_counting_start
+                    .as_ref()
+                    .map(|f| f as split::OnCountingStart<'_>),
+                on_ready_leaf: on_ready_leaf.as_ref().map(|f| f as split::OnReadyLeaf<'_>),
                 cuts,
                 corrupt_leaf,
+                row_limit,
             },
             spec_split.0.take(),
             spec_split.1.take(),
-        )
-        .map_err(|e| explain_refusal(e, &refused, true))?;
+        );
+        // Check `split::run` BEFORE taking any streaming GPU error: if `split::run` itself failed
+        // (`plan.json` was not written), discard temporary `.part` files and explain the refusal.
+        // If `split::run` succeeded (`plan.json` IS on disk), `commit_plan_and_finish` below
+        // promotes every verified `.part` proof to `root.v3` before surfacing any GPU worker error
+        // so `pico-lean prove-leaf <OUT> --gpu` can resume without re-counting or re-proving.
+        let checked = match split_res {
+            Ok(checked) => checked,
+            Err(e) => {
+                if let Some(mut s) = streaming_leaves.take() {
+                    s.abort_before_plan();
+                }
+                return Err(explain_refusal(e, &refused, true));
+            }
+        };
         // Release split-planning structures (`guest_export`, `PublicEnvTree`, `LeafSlicer` arenas)
         // and trim trailing glibc heap pages before leaf/aggregator proving and optional gnark wrap.
         drop(emulated);
@@ -1062,8 +1142,9 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         if !a.execute_only {
             // The proofs of a split: every leaf from the input its native check was given,
             // then the aggregator over the leaves' roots, read back from their files.
-            let (root_faults, unchecked) = split_faults(&a.faults)?;
-            let dir = out.private("split");
+            let (root_faults, unchecked) =
+                split_proving_faults.expect("resolved when !a.execute_only");
+            let dir = split_dir;
             how.announce(true);
             let system = wrap.as_ref().map(wrap::Plan::system);
             warn_of_plonk_memory(system, how.mem_gib);
@@ -1075,10 +1156,16 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             let of_the_split = expected.clone().with_split_checker();
             let asked = Proved::InSeveralParts;
             if let Some(vkey) = release_kept(&mut out, &of_the_split, asked, &mut wrap, &again)? {
+                if let Some(mut s) = streaming_leaves.take() {
+                    s.abort_before_plan();
+                }
                 split_lines(&out, &of_the_split, parts, &vkey);
                 return Ok(());
             }
             eprintln!("{}", proving_plan(parts, &dir, &a.out, system, a.gpu));
+            if let Some(mut s) = streaming_leaves.take() {
+                s.commit_plan_and_finish(&checked)?;
+            }
             let term = safety::Terminal::stderr()?;
             let settings = how.split(unchecked);
             splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
@@ -1768,6 +1855,71 @@ fn stored_for(statement: &PublicStatement) -> String {
     )
 }
 
+/// Host RAM reserved per active `<= 4`-GPU streaming leaf-prover worker process, in GiB
+/// (calibrated to the measured `47.7 GiB` kernel `VmHWM` of `__prove-leaf-stream` proving Mathlib
+/// leaves with Pico's resident proving keys and pinned CUDA event pools).
+const GPU_WORKER_GROUP_GIB: u64 = 48;
+/// Minimum host RAM headroom beyond `gpu_groups * GPU_WORKER_GROUP_GIB` required before
+/// overlapping GPU leaf proving with CPU row counting: room for at least two 4-worker emulations
+/// (`2 * 11 GiB = 22 GiB`) plus OS / parent buffers (`10 GiB` = `32 GiB`). Below this threshold
+/// (`< 80 GiB` for 1 GPU group, `< 128 GiB` for 2 GPU groups), `prove` falls back to sequential
+/// `count -> prove_leaves` so low-RAM hosts never stack prover and emulator memory peaks.
+const MIN_OVERLAP_COUNTING_HEADROOM_GIB: u64 = 2 * rows::emulation_gib(4) + 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OverlapBudget {
+    gpu_groups: usize,
+    gpu_threads_total: usize,
+    counting_threads: usize,
+    counting_mem_gib: u64,
+}
+
+fn plan_overlap_resources(
+    total_threads: usize,
+    mem_gib: u64,
+    raw_gpu_groups: usize,
+    no_overlap: bool,
+    pretend_cards: bool,
+) -> OverlapBudget {
+    let total_threads = total_threads.max(1);
+    if no_overlap || raw_gpu_groups == 0 {
+        return OverlapBudget {
+            gpu_groups: 0,
+            gpu_threads_total: 0,
+            counting_threads: total_threads,
+            counting_mem_gib: mem_gib,
+        };
+    }
+    let min_threads = 10 + 6 * raw_gpu_groups;
+    let reserved_gib = (raw_gpu_groups as u64) * GPU_WORKER_GROUP_GIB;
+    let min_mem_gib = reserved_gib + MIN_OVERLAP_COUNTING_HEADROOM_GIB;
+    if !pretend_cards && (total_threads < min_threads || (mem_gib > 0 && mem_gib < min_mem_gib)) {
+        return OverlapBudget {
+            gpu_groups: 0,
+            gpu_threads_total: 0,
+            counting_threads: total_threads,
+            counting_mem_gib: mem_gib,
+        };
+    }
+    let per_group = (total_threads / (2 * raw_gpu_groups).max(3)).clamp(2, 24);
+    let gpu_threads_total =
+        (per_group * raw_gpu_groups).min(total_threads.saturating_sub(2).max(1));
+    let counting_threads = total_threads.saturating_sub(gpu_threads_total).max(2);
+    let counting_mem_gib = if mem_gib == 0 {
+        0
+    } else if mem_gib > reserved_gib + rows::BASE_EMULATION_GIB {
+        mem_gib - reserved_gib
+    } else {
+        rows::BASE_EMULATION_GIB
+    };
+    OverlapBudget {
+        gpu_groups: raw_gpu_groups,
+        gpu_threads_total,
+        counting_threads,
+        counting_mem_gib,
+    }
+}
+
 /// The chunk size a stored split was planned at, from its plan. `None` where the plan does not
 /// say, or names a size this pico-lean does not prove at.
 fn planned_chunk_log2(dir: &Path) -> Option<u8> {
@@ -1776,6 +1928,25 @@ fn planned_chunk_log2(dir: &Path) -> Option<u8> {
     u8::try_from(plan["chunk_log2"].as_u64()?)
         .ok()
         .filter(|log2| (22..=23).contains(log2))
+}
+
+/// `pico-lean __prove-leaf-stream`: persistent streaming card worker spawned during `prove --split`
+/// to prove counted leaves into temporary `.part` files while CPU leaf counting is still running.
+pub fn prove_leaf_stream_cmd(a: StoredArgs, worker_index: usize) -> Result<()> {
+    setup(a.gpu)?;
+    let (_, unchecked) = split_faults(&a.faults)?;
+    let out = Layout::new(&a.out);
+    let dir = out.private("split");
+    close_private(&out.private)?;
+    let how = How::resolve(
+        a.gpu,
+        a.concurrency,
+        a.emulation_workers,
+        a.chunk_size_log2,
+        planned_chunk_log2(&dir),
+    )?;
+    let settings = how.split(unchecked);
+    splitprove::prove_leaf_stream_child(&dir, &settings, worker_index)
 }
 
 /// `pico-lean prove-leaf`: prove leaves of a checked split from their stored inputs, each to
@@ -2726,6 +2897,7 @@ mod tests {
             split,
             split_cycles: cycles.and_then(std::num::NonZeroU64::new),
             split_heap_mib: heap_mib.and_then(std::num::NonZeroU64::new),
+            no_overlap: false,
             faults: vec![],
             concurrency: None,
             threads: None,
@@ -2786,6 +2958,7 @@ mod tests {
             split: Some(super::SplitMode::Always),
             split_cycles: None,
             split_heap_mib: None,
+            no_overlap: false,
             faults: vec![],
             concurrency: None,
             threads: None,
@@ -3550,6 +3723,7 @@ mod tests {
             split,
             split_cycles: None,
             split_heap_mib: None,
+            no_overlap: false,
             faults: vec![],
             concurrency: None,
             threads: None,
@@ -3622,6 +3796,7 @@ mod tests {
             split: Some(super::SplitMode::Never),
             split_cycles: std::num::NonZeroU64::new(1_000_000),
             split_heap_mib: None,
+            no_overlap: false,
             faults: vec![],
             concurrency: None,
             threads: None,
@@ -3684,5 +3859,40 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    #[test]
+    fn overlap_resource_planner_falls_back_on_small_hosts_and_honors_no_overlap() {
+        // 16-thread / 64 GiB researcher machine falls back to sequential count -> prove_leaves
+        // so counting runs at full concurrency without stacking GPU prover + emulator RAM.
+        let small = super::plan_overlap_resources(16, 64, 1, false, false);
+        assert_eq!(small.gpu_groups, 0);
+        assert_eq!(small.counting_threads, 16);
+        assert_eq!(small.counting_mem_gib, 64);
+
+        // 8-thread / 128 GiB machine also falls back when CPU threads are below threshold.
+        let few_threads = super::plan_overlap_resources(8, 128, 1, false, false);
+        assert_eq!(few_threads.gpu_groups, 0);
+
+        // 32-thread / 128 GiB single-group host overlaps cleanly (10 GPU threads, 22 counting
+        // threads, 80 GiB counting RAM -> 4 concurrent 4-worker emulations).
+        let mid = super::plan_overlap_resources(32, 128, 1, false, false);
+        assert_eq!(mid.gpu_groups, 1);
+        assert_eq!(mid.gpu_threads_total, 10);
+        assert_eq!(mid.counting_threads, 22);
+        assert_eq!(mid.counting_mem_gib, 80);
+
+        // 124-thread / 920 GiB 8-GPU host (2x4 card groups) reserves 24 threads per group and
+        // leaves 76 threads (15 concurrent 4-worker emulations) for Stage B counting.
+        let large = super::plan_overlap_resources(124, 920, 2, false, false);
+        assert_eq!(large.gpu_groups, 2);
+        assert_eq!(large.gpu_threads_total, 48);
+        assert_eq!(large.counting_threads, 76);
+        assert_eq!(large.counting_mem_gib, 824);
+
+        // `--no-overlap` explicitly disables overlap even on a large server or under pretend cards.
+        let disabled = super::plan_overlap_resources(124, 920, 2, true, true);
+        assert_eq!(disabled.gpu_groups, 0);
+        assert_eq!(disabled.counting_threads, 124);
     }
 }

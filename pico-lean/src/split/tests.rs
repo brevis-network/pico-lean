@@ -192,6 +192,8 @@ impl Case {
             keys: &self.built.keys,
             jobs: 4,
             counter: None,
+            on_counting_start: None,
+            on_ready_leaf: None,
         }
     }
 
@@ -1088,8 +1090,11 @@ fn a_split_run_holds_the_statement_to_the_challenges_twice() {
             jobs: 2,
             by_lookups: true,
             counter: None,
+            on_counting_start: None,
+            on_ready_leaf: None,
             cuts: Some(vec![case.units() / 2]),
             corrupt_leaf: None,
+            row_limit: None,
         };
         let stored = |file: &str| dir.join(file).is_file();
         let result = run_profiled(&args, profile, runner);
@@ -1391,12 +1396,7 @@ fn a_leaf_measured_over_the_row_limit_is_cut_again() {
 struct Counts(Mutex<Vec<(Range<usize>, Vec<u8>)>>);
 
 impl Counter for Counts {
-    fn count(
-        &self,
-        units: &Range<usize>,
-        _input: &LeafInput,
-        record: &[u8],
-    ) -> anyhow::Result<Counted> {
+    fn count(&self, units: &Range<usize>, record: &[u8]) -> anyhow::Result<Counted> {
         self.0
             .lock()
             .unwrap()
@@ -1499,7 +1499,7 @@ fn the_emulators_count_decides_a_cut_and_a_refusal() {
 struct Disagrees;
 
 impl Counter for Disagrees {
-    fn count(&self, _: &Range<usize>, _: &LeafInput, _: &[u8]) -> anyhow::Result<Counted> {
+    fn count(&self, _: &Range<usize>, _: &[u8]) -> anyhow::Result<Counted> {
         anyhow::bail!("the leaf guest committed other bytes than the record of the native check")
     }
 }
@@ -1736,6 +1736,8 @@ fn plan_of_a_profiled_input() {
         keys: &built.keys,
         jobs: 1,
         counter: None,
+        on_counting_start: None,
+        on_ready_leaf: None,
     };
     let children = |name: &str| crate::leaf::Children {
         exe: PathBuf::from(var("PICO_LEAN_BIN").expect("PICO_LEAN_BIN")),
@@ -2033,4 +2035,71 @@ fn prepared_split_matches_standalone_table_and_lpt_dispatches_heaviest_first() {
     assert_eq!(checked.leaves[0].units, 0..1);
     assert_eq!(checked.leaves[1].units, 1..case.units());
     assert_eq!(checked.statement.encode(), case.split_statement().unwrap());
+}
+
+#[test]
+fn stage_a_refusal_skips_emulation_and_ready_hook_fires_only_for_settled_leaves() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut case = Case::new(&tracked("split", "Chain"), &["Priv"], "Priv.target");
+    let n = case.units();
+    assert!(n >= 4);
+
+    // 1. Native refusal in Stage A must never start Stage B (`on_counting_start` / `counter`).
+    struct RefuseLast(usize);
+    impl Runner for RefuseLast {
+        fn run(&self, units: &Range<usize>, input: &LeafInput) -> anyhow::Result<Outcome> {
+            if units.end == self.0 {
+                Ok(Outcome::Refused {
+                    at: None,
+                    why: "bad last leaf".into(),
+                })
+            } else {
+                InProcess.run(units, input)
+            }
+        }
+    }
+    let starts = AtomicUsize::new(0);
+    let ready: Mutex<Vec<Range<usize>>> = Mutex::new(Vec::new());
+    let counts = Counts(Mutex::new(Vec::new()));
+    let on_start = |_: usize| {
+        starts.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    };
+    let on_ready = |units: &Range<usize>, _: &Counted| {
+        ready.lock().unwrap().push(units.clone());
+        Ok(())
+    };
+    let leaves = cutter::leaves_at(&case.built.table, &case.built.model, &case.budgets, &[2]);
+    let job = Job {
+        jobs: 2,
+        counter: Some(&counts),
+        on_counting_start: Some(&on_start),
+        on_ready_leaf: Some(&on_ready),
+        ..case.job()
+    };
+    assert!(check(&job, leaves, &RefuseLast(n)).is_err());
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    assert!(counts.0.lock().unwrap().is_empty());
+    assert!(ready.lock().unwrap().is_empty());
+
+    // 2. When a leaf exceeds `row_limit` (`1_000` rows per unit vs `row_limit = 2_000`), it is
+    // cut in two without firing `on_ready_leaf`; only settled leaves (`<= 2_000`) fire
+    // `on_ready_leaf`.
+    case.budgets.row_limit = 2_000;
+    let leaves = cutter::leaves_at(&case.built.table, &case.built.model, &case.budgets, &[]);
+    let job = Job {
+        jobs: 2,
+        counter: Some(&counts),
+        on_counting_start: Some(&on_start),
+        on_ready_leaf: Some(&on_ready),
+        ..case.job()
+    };
+    let checked = check(&job, leaves, &InProcess).unwrap();
+    assert!(starts.load(Ordering::Relaxed) >= 2);
+    let mut streamed = ready.into_inner().unwrap();
+    streamed.sort_by_key(|r| (r.start, r.end));
+    let expected_units: Vec<Range<usize>> =
+        checked.leaves.iter().map(|l| l.units.clone()).collect();
+    assert_eq!(streamed, expected_units);
 }
