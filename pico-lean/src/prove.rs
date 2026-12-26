@@ -1933,7 +1933,7 @@ fn plan_overlap_resources(
 
 /// The chunk size a stored split was planned at, from its plan. `None` where the plan does not
 /// say, or names a size this pico-lean does not prove at.
-fn planned_chunk_log2(dir: &Path) -> Option<u8> {
+pub(crate) fn planned_chunk_log2(dir: &Path) -> Option<u8> {
     let plan = std::fs::read(dir.join(split::PLAN)).ok()?;
     let plan: serde_json::Value = serde_json::from_slice(&plan).ok()?;
     u8::try_from(plan["chunk_log2"].as_u64()?)

@@ -887,9 +887,15 @@ impl NoCount {
     /// What to do about it, after "leaf N is not proved". `--uncounted` is named only where
     /// it does something, and a count over the limit has no way on but another plan, which
     /// the refusal itself says.
-    fn advice(self, n: usize) -> String {
+    ///
+    /// `chunk_log2`: the chunk size this run proves at, where it is not the one the split was
+    /// planned at. A count holds for one chunk size, and a command without the option counts
+    /// at the plan's: the command named here carries it, so that its count is the one this
+    /// run asks for.
+    fn advice(self, n: usize, chunk_log2: Option<u8>) -> String {
         let command = format!(
-            "`pico-lean prove-leaf <OUT> --leaf {n} --execute-only{}`",
+            "`pico-lean prove-leaf <OUT> --leaf {n} --execute-only{}{}`",
+            chunk_log2.map_or(String::new(), |log2| format!(" --chunk-size-log2 {log2}")),
             crate::prove::gpu_flag()
         );
         match self {
@@ -2626,8 +2632,15 @@ pub fn prove_leaves(
                 } else {
                     NoCount::Stale
                 };
+                // The size of this run, where a command without the option would take
+                // another: the plan's.
+                let planned = crate::prove::planned_chunk_log2(dir);
+                let chunk_log2 = Some(settings.chunk_log2).filter(|log2| planned != Some(*log2));
                 return Err(e).with_context(|| {
-                    format!("leaf {n} of {parts} is not proved{}", why.advice(n))
+                    format!(
+                        "leaf {n} of {parts} is not proved{}",
+                        why.advice(n, chunk_log2)
+                    )
                 });
             }
         }
@@ -3092,21 +3105,48 @@ mod tests {
 
     #[test]
     fn uncounted_is_offered_only_to_a_leaf_without_a_count() {
-        let missing = NoCount::Missing.advice(3);
+        let missing = NoCount::Missing.advice(3, None);
         assert!(missing.contains("--leaf 3 --execute-only"), "{missing}");
         assert!(missing.contains("--uncounted"), "{missing}");
         // A count on another input or at another chunk size: counting again helps, and
         // `--uncounted` would not be taken.
-        let stale = NoCount::Stale.advice(3);
+        let stale = NoCount::Stale.advice(3, None);
         assert!(stale.contains("--leaf 3 --execute-only"), "{stale}");
         assert!(!stale.contains("--uncounted"), "{stale}");
         // Over the limit: neither helps.
-        assert_eq!(NoCount::OverLimit.advice(3), "");
+        assert_eq!(NoCount::OverLimit.advice(3, None), "");
         // Counted for other cards: counted again for these, and never proved uncounted.
-        let tier = NoCount::OtherTier(GpuMemoryTier::Tier24GB).advice(3);
+        let tier = NoCount::OtherTier(GpuMemoryTier::Tier24GB).advice(3, None);
         assert!(tier.contains("--leaf 3 --execute-only"), "{tier}");
         assert!(tier.contains("PICO_GPU_MEM=24gb"), "{tier}");
         assert!(!tier.contains("--uncounted"), "{tier}");
+    }
+
+    // A count holds for one chunk size. Where the run proves at another size than the plan's,
+    // the command that counts again has to be given that size too: without the option it
+    // counts at the plan's, and the leaf is refused as before.
+    #[test]
+    fn the_command_that_counts_again_counts_at_the_chunk_size_of_this_run() {
+        for why in [
+            NoCount::Missing,
+            NoCount::Stale,
+            NoCount::OtherTier(GpuMemoryTier::Tier24GB),
+        ] {
+            let at_the_plans = why.advice(3, None);
+            assert!(
+                !at_the_plans.contains("--chunk-size-log2"),
+                "{at_the_plans}"
+            );
+            let at_another = why.advice(3, Some(22));
+            assert!(
+                at_another.contains(&format!(
+                    "`pico-lean prove-leaf <OUT> --leaf 3 --execute-only --chunk-size-log2 22{}`",
+                    crate::prove::gpu_flag()
+                )),
+                "{at_another}"
+            );
+        }
+        assert_eq!(NoCount::OverLimit.advice(3, Some(22)), "");
     }
 
     #[test]
