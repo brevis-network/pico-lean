@@ -829,8 +829,9 @@ follows them:
    A module that Lake compiled while such an entry was there and finds built now is not
    compiled again: Lake's record of a module does not cover the toolchain's modules it
    imports. The refusal therefore says to remove the entry together with what was compiled
-   beside it, from the build directories and, where it is on, from Lake's artifact cache;
-   nothing can tell later that it was. The exporter's toolchain library is the
+   beside it, from the build directories and, where it is or was on for the workspace, from
+   Lake's artifact cache, which `lake cache clean` empties as a whole; nothing can tell
+   later that it was. The exporter's toolchain library is the
    pinned toolchain's whatever `LEAN_SYSROOT` says.
 3. **Every package is the one the manifest pins** (`lean::check_dependencies`, after each
    build). Lake's file of overrides (`.lake/package-overrides.json`), which replaces
@@ -838,10 +839,16 @@ follows them:
    that is in no package the manifest accounts for: not in the project, not in a `path`
    dependency, not in a checked checkout (`UnpinnedPackage`). A library is in a package's
    directory by the path Lake prints for it, so a build directory that is a link to another
-   disk is in its place. The library directories also say which packages Lake loads: a git
-   dependency of the manifest with none in its checkout is one that no lakefile requires as
-   the workspace is configured, and is passed over, whether or not a checkout of it is
-   there. A git dependency that Lake loads is its repository at the pinned commit: its checkout is
+   disk is in its place. Which packages Lake loads is Lake's own word (`lake query
+   @:transDeps`, the packages the project depends on, by the names they are required under),
+   and not where a package builds, which its lakefile chooses: every package of that list
+   has its entry in the manifest, and a git dependency of the manifest that is not in it is
+   one that no lakefile requires as the workspace is configured, and is passed over, whether
+   or not a checkout of it is there. A `:` in what Lake joins into its list of library
+   directories (the project's path, the directory of the packages, a package's name, the
+   directory of a `path` dependency, a build or library directory a lakefile names) is
+   refused: the list cannot be read then. A git dependency that Lake loads is its repository
+   at the pinned commit: its checkout is
    at the manifest's commit, has no local change (`git status`, with untracked files listed
    whatever the user's settings; what git does not track under a package's `.lake`, and a
    `.DS_Store`, aside), has no file that git's index marks as one not to compare, and its
@@ -872,9 +879,14 @@ variable (`Toolchain::lake`). Left to itself Lake downloads a prebuilt build, wi
 for a package that is not built yet and that asks for its release or that Lean's package
 index serves one of; such files stand for the package's sources as tracked compiled files
 would. A package that is not built yet is therefore compiled from its sources, and what is
-built already is used as it is. When a build fails, one line says that no prebuilt build
-was fetched and how to get one outside the tool, for the proof's build as for the
-Challenge's.
+built already is used as it is. A variable that is there without one of the words Lake
+reads as yes or no is to Lake not set, and to the tool too. When a build fails, a line after
+the error says, for the case that what failed is a package, that no prebuilt build was
+fetched and how to get one outside the tool, for the proof's build as for the Challenge's;
+it is left out where Lake's output names the file's own module, and nothing else, as what
+failed. Lake's artifact cache is another thing, which `LAKE_NO_CACHE` does not touch: Lake
+reads it for every package unless it is turned off, and the tool turns it off only in a run
+with `--from-source`.
 
 What is taken on trust: the code a dependency runs when it is built; what Lake finds built
 and takes for up to date in a package that is not named with `--from-source` (a cache the
@@ -883,8 +895,9 @@ name, a module from Lake's artifact cache), since Lake compares a record of the
 inputs and never the compiled file with its source; the project's own directory as the user
 left it, with its build directory, Lake's compiled lakefiles under `.lake/config` and the
 directories of its `path` dependencies (the copy Lake made of one, where the manifest says
-`copy`), whose repositories are not looked at; and the toolchain as installed, with which
-Lake compiles whatever the environment says of another Lean.
+`copy`), whose repositories are not looked at; a file outside a dependency's repository that
+the repository tracks a link to; and the toolchain as installed, with which Lake compiles
+whatever the environment says of another Lean.
 
 ## The public-environment root
 

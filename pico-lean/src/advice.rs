@@ -145,10 +145,11 @@ impl Kind {
                 "remove what is named above, and with it what Lake compiled while it was \
                  there, which Lake would not compile again by itself: `lake clean` removes \
                  the build directory of every package of the workspace (fetch a downloaded \
-                 cache again after it), and where Lake's artifact cache is on, `lake cache \
-                 clean` removes what Lake keeps of those builds there; if a package of the \
-                 workspace builds what is named, give that package's modules another root \
-                 name"
+                 cache again after it); where Lake's artifact cache is, or was, on for the \
+                 workspace, those builds are in it as well, and `lake cache clean` removes \
+                 them: it empties Lake's whole cache on this machine, which other projects \
+                 share and fill again as they are built; if a package of the workspace \
+                 builds what is named, give that package's modules another root name"
             }
             Kind::CompiledInRepository => {
                 "for a dependency, require a revision of it whose repository tracks no file \
