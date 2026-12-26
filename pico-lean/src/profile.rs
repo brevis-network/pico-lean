@@ -52,6 +52,8 @@ pub struct Row {
     pub bump_after: u64,
     /// The deepest native stack during its check, in bytes.
     pub stack: u64,
+    /// Host-recorded `TypeChecker::eval` steps during its check (`0` when unrecorded).
+    pub eval_steps: u64,
 }
 
 /// One profile run.
@@ -88,19 +90,36 @@ impl Profile {
         writeln!(out, "loaded {}", phase(&self.loaded)).unwrap();
         writeln!(out, "ready {}", phase(&self.ready)).unwrap();
         for r in &self.rows {
-            writeln!(
-                out,
-                "row {} {} {} {} {} {} {} {}",
-                r.index,
-                r.bytes,
-                r.requests,
-                r.live_before,
-                r.live_peak,
-                r.bump_before,
-                r.bump_after,
-                r.stack
-            )
-            .unwrap();
+            if r.eval_steps == 0 {
+                writeln!(
+                    out,
+                    "row {} {} {} {} {} {} {} {}",
+                    r.index,
+                    r.bytes,
+                    r.requests,
+                    r.live_before,
+                    r.live_peak,
+                    r.bump_before,
+                    r.bump_after,
+                    r.stack
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "row {} {} {} {} {} {} {} {} {}",
+                    r.index,
+                    r.bytes,
+                    r.requests,
+                    r.live_before,
+                    r.live_peak,
+                    r.bump_before,
+                    r.bump_after,
+                    r.stack,
+                    r.eval_steps
+                )
+                .unwrap();
+            }
         }
         out
     }
@@ -159,7 +178,10 @@ impl Profile {
                 }
                 "row" => {
                     let n = numbers()?;
-                    ensure!(n.len() == 8, "a row has eight numbers");
+                    ensure!(
+                        n.len() == 8 || n.len() == 9,
+                        "a row has eight or nine numbers"
+                    );
                     p.rows.push(Row {
                         index: n[0],
                         bytes: n[1],
@@ -169,6 +191,7 @@ impl Profile {
                         bump_before: n[5],
                         bump_after: n[6],
                         stack: n[7],
+                        eval_steps: n.get(8).copied().unwrap_or(0),
                     });
                 }
                 other => bail!("unknown line `{other}`"),
@@ -416,13 +439,15 @@ pub fn profile_in_process(
                     CheckEvent::Ready => ready = now,
                     CheckEvent::Before(_) => {
                         // What was looked up before this check is not this check's.
-                        Lookups::take(|_| {});
+                        Lookups::take_with_steps(|_, _| {});
                         before = now;
                         heapsim::enter_check();
                     }
                     CheckEvent::After(index) => {
                         heapsim::leave_check();
-                        Lookups::take(|found| {
+                        let mut eval_steps = 0u64;
+                        Lookups::take_with_steps(|found, steps| {
+                            eval_steps = steps;
                             let record = write_lookups(&lookups_file, index as u32, found);
                             if written.is_ok() {
                                 written = record;
@@ -438,6 +463,7 @@ pub fn profile_in_process(
                             bump_before: before.bump,
                             bump_after: now.bump,
                             stack: now.stack,
+                            eval_steps,
                         })
                     }
                 }
@@ -504,6 +530,7 @@ mod tests {
                     bump_before: 40,
                     bump_after: 90,
                     stack: 4096,
+                    eval_steps: 0,
                 },
                 Row {
                     index: 7,

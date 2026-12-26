@@ -21,12 +21,17 @@ pub const ROW_MARGIN_PERCENT: u64 = 5;
 /// The default budget of guest heap per leaf, as a share of the leaf guest's heap: the allocator
 /// model is an estimate.
 pub const DEFAULT_LEAF_HEAP_PERCENT: u64 = 85;
-/// Guest cycles estimated from the binary export size and the allocator requests after loading.
-/// The coefficients were recalibrated after the checker began reusing its workspace across
-/// declarations. Reduction-heavy `Eval` and loading-heavy `Str` cover different ends of the fit.
-pub const CYCLES_PER_CHECK_BYTE: f64 = 40.0;
+/// Guest cycles estimated from the binary export size, allocator bytes/requests, and host-recorded
+/// `TypeChecker::eval` steps after loading. Fitted jointly across the 13 single-run calibration
+/// fixtures and 25 Mathlib split leaves (`elliptic-logarithm-search`).
+pub const CYCLES_PER_CHECK_BYTE: f64 = 27.0;
 pub const CYCLES_PER_CHECK_REQUEST: f64 = 0.0;
-pub const CYCLES_PER_EXPORT_BYTE: f64 = 640.0;
+pub const CYCLES_PER_EVAL_STEP: f64 = 620.0;
+pub const CYCLES_PER_EXPORT_BYTE: f64 = 580.0;
+/// Pre-`eval_steps` byte/export coefficients retained for runs where host `TypeChecker::eval`
+/// steps are not recorded (`--checker both`, or an older 8-column `profile.txt`).
+pub const LEGACY_CYCLES_PER_CHECK_BYTE: f64 = 40.0;
+pub const LEGACY_CYCLES_PER_EXPORT_BYTE: f64 = 640.0;
 /// Guest heap a check takes for every byte it holds live at its peak: block sizes are rounded
 /// up and freed blocks of other sizes are not reused.
 pub const CHECK_HEAP_FACTOR: f64 = 1.10;
@@ -36,7 +41,7 @@ pub const LOAD_HEAP_PER_EXPORT_BYTE: f64 = 15.0;
 pub const LOAD_HEAP_PER_DECLARATION: f64 = 8_500.0;
 /// Rounded range of actual cycles relative to the estimate, over the current calibration runs.
 /// Earlier runs on very large numerals fell farther below their estimates.
-pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-55, 50);
+pub const PREDICTION_SPREAD_PERCENT: (i64, i64) = (-55, 35);
 /// The aggregator's run, measured on the aggregator guest: a fixed part, per leaf (one claim,
 /// which the SDK folds into the chain digest in software), and per entry of the lists it walks
 /// (at keys of about 35 bytes; longer keys cost up to twice that).
@@ -71,6 +76,7 @@ pub struct Unit {
     /// live before it, and its deepest native stack.
     pub check_bytes: u64,
     pub check_requests: u64,
+    pub check_steps: u64,
     pub check_live: u64,
     pub stack: u64,
     /// The units its checks looked up in the environment in the profile run, the unit itself
@@ -207,6 +213,7 @@ pub struct Table {
 pub struct CostModel {
     pub cycles_per_check_byte: f64,
     pub cycles_per_check_request: f64,
+    pub cycles_per_eval_step: f64,
     pub cycles_per_export_byte: f64,
     pub load_heap_per_export_byte: f64,
     pub load_heap_per_declaration: f64,
@@ -219,6 +226,7 @@ impl Default for CostModel {
         CostModel {
             cycles_per_check_byte: CYCLES_PER_CHECK_BYTE,
             cycles_per_check_request: CYCLES_PER_CHECK_REQUEST,
+            cycles_per_eval_step: CYCLES_PER_EVAL_STEP,
             cycles_per_export_byte: CYCLES_PER_EXPORT_BYTE,
             load_heap_per_export_byte: LOAD_HEAP_PER_EXPORT_BYTE,
             load_heap_per_declaration: LOAD_HEAP_PER_DECLARATION,
@@ -229,6 +237,21 @@ impl Default for CostModel {
 }
 
 impl CostModel {
+    /// Cycle model for runs that do not record host `TypeChecker::eval` steps (`--checker both`,
+    /// or an older 8-column `profile.txt`), preserving the pre-`eval_steps` byte/export fit.
+    pub const fn without_eval_steps() -> Self {
+        CostModel {
+            cycles_per_check_byte: LEGACY_CYCLES_PER_CHECK_BYTE,
+            cycles_per_check_request: CYCLES_PER_CHECK_REQUEST,
+            cycles_per_eval_step: 0.0,
+            cycles_per_export_byte: LEGACY_CYCLES_PER_EXPORT_BYTE,
+            load_heap_per_export_byte: LOAD_HEAP_PER_EXPORT_BYTE,
+            load_heap_per_declaration: LOAD_HEAP_PER_DECLARATION,
+            check_heap_factor: CHECK_HEAP_FACTOR,
+            rows: rows::NANODA_GUEST,
+        }
+    }
+
     /// Predicted guest cycles before the first check of a run that loads a binary export of
     /// `export_bytes`.
     pub fn loading(&self, export_bytes: u64) -> u64 {
@@ -236,15 +259,36 @@ impl CostModel {
     }
 
     /// Predicted guest cycles of checks that request `bytes` of the allocator in `requests`
-    /// requests.
+    /// requests (with `0` recorded `eval_steps`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn checking(&self, bytes: u64, requests: u64) -> u64 {
+        self.checking_with_steps(bytes, requests, 0)
+    }
+
+    /// Predicted guest cycles of checks from allocator `(bytes, requests)` and host-recorded
+    /// `TypeChecker::eval` steps (`eval_steps`).
+    pub fn checking_with_steps(&self, bytes: u64, requests: u64, eval_steps: u64) -> u64 {
         (bytes as f64 * self.cycles_per_check_byte
-            + requests as f64 * self.cycles_per_check_request) as u64
+            + requests as f64 * self.cycles_per_check_request
+            + eval_steps as f64 * self.cycles_per_eval_step) as u64
     }
 
     /// Predicted guest cycles of a whole run: loading, then the checks.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cycles(&self, export_bytes: u64, check_bytes: u64, check_requests: u64) -> u64 {
-        self.loading(export_bytes) + self.checking(check_bytes, check_requests)
+        self.cycles_with_steps(export_bytes, check_bytes, check_requests, 0)
+    }
+
+    /// Predicted guest cycles of a whole run including host-recorded `eval_steps`.
+    pub fn cycles_with_steps(
+        &self,
+        export_bytes: u64,
+        check_bytes: u64,
+        check_requests: u64,
+        eval_steps: u64,
+    ) -> u64 {
+        self.loading(export_bytes)
+            + self.checking_with_steps(check_bytes, check_requests, eval_steps)
     }
 }
 
@@ -340,6 +384,7 @@ struct Load {
     public: u64,
     check_bytes: u64,
     check_requests: u64,
+    check_steps: u64,
     check_live: u64,
     stack: u64,
 }
@@ -383,7 +428,8 @@ impl Load {
         let export_bytes = (self.export_bytes(&t.terms) * t.byte_scale).ceil() as u64;
         let declarations = self.established + self.assumed + self.public;
         let loading = m.loading(export_bytes);
-        let cycles = loading + m.checking(self.check_bytes, self.check_requests);
+        let cycles = loading
+            + m.checking_with_steps(self.check_bytes, self.check_requests, self.check_steps);
         let heap = (export_bytes as f64 * m.load_heap_per_export_byte
             + declarations as f64 * m.load_heap_per_declaration
             + self.check_live as f64 * m.check_heap_factor) as u64;
@@ -521,6 +567,7 @@ impl<'t> Walk<'t> {
         load.established += u64::from(u.declarations);
         load.check_bytes += u.check_bytes;
         load.check_requests += u.check_requests;
+        load.check_steps += u.check_steps;
         load.check_live = load.check_live.max(u.check_live);
         load.stack = load.stack.max(u.stack);
     }
@@ -617,7 +664,7 @@ pub fn halve(t: &Table, m: &CostModel, leaf: &Range<usize>) -> Option<usize> {
     }
     let work = |p: usize| {
         let u = &t.units[t.private[p] as usize];
-        m.checking(u.check_bytes, u.check_requests)
+        m.checking_with_steps(u.check_bytes, u.check_requests, u.check_steps)
     };
     let total: u64 = leaf.clone().map(work).sum();
     let mut before = 0;
@@ -773,6 +820,7 @@ pub(crate) mod tests {
                 proof_deps: vec![],
                 check_bytes,
                 check_requests: 0,
+                check_steps: 0,
                 check_live,
                 stack: 0,
                 lookups: vec![],
@@ -791,6 +839,7 @@ pub(crate) mod tests {
         CostModel {
             cycles_per_check_byte: 1.0,
             cycles_per_check_request: 0.0,
+            cycles_per_eval_step: 0.0,
             cycles_per_export_byte: 1.0,
             load_heap_per_export_byte: 1.0,
             load_heap_per_declaration: 0.0,
@@ -925,8 +974,12 @@ pub(crate) mod tests {
         assert_eq!(m.checking(1_000, 0), per(CYCLES_PER_CHECK_BYTE, 1_000));
         assert_eq!(m.checking(0, 1_000), per(CYCLES_PER_CHECK_REQUEST, 1_000));
         assert_eq!(
-            m.cycles(1_000, 2_000, 3_000),
-            m.loading(1_000) + m.checking(2_000, 3_000)
+            m.checking_with_steps(0, 0, 1_000),
+            per(CYCLES_PER_EVAL_STEP, 1_000)
+        );
+        assert_eq!(
+            m.cycles_with_steps(1_000, 2_000, 3_000, 4_000),
+            m.loading(1_000) + m.checking_with_steps(2_000, 3_000, 4_000)
         );
         // A leaf: what its export costs to load, and its units' checks by bytes and requests.
         let mut t = table(&[(true, 1000, 0, 90, &[]), (true, 3000, 0, 90, &[])]);
@@ -949,21 +1002,31 @@ pub(crate) mod tests {
     }
 
     /// Current default-guest runs in the emulator at 2^23: binary export bytes, allocator bytes
-    /// and requests after loading, and actual cycles.
-    const MEASURED: [(u64, u64, u64, u64); 13] = [
-        (901, 12_975, 105, 843_893),             // quick
-        (66_034, 1_799_844, 1_184, 81_637_227),  // sum-list-reverse
-        (1_368, 705_008, 1_468, 42_161_379),     // Eval
-        (28_950, 5_552, 49, 15_558_472),         // Str
-        (3_163, 186_388, 1_652, 5_036_762),      // Chain
-        (1_241, 19_736, 224, 990_914),           // Unfold
-        (1_247, 19_736, 224, 990_933),           // UnfoldDef
-        (17_161, 10_101, 71, 10_631_338),        // nat_gcd
-        (2_009, 26_565, 268, 1_863_069),         // proj_family
-        (9_031, 9_450_067, 346, 254_376_893),    // long_list
-        (5_296, 14_691_743, 285, 274_392_867),   // deep_term
-        (4_279, 38_187, 278, 3_575_743),         // private_structure
-        (69_375, 2_029_660, 1_112, 113_860_894), // wf_private
+    /// and requests after loading, host-recorded `TypeChecker::eval` steps, and actual cycles.
+    const MEASURED: [(u64, u64, u64, u64, u64); 13] = [
+        (901, 12_975, 105, 405, 843_893),                // quick
+        (66_034, 1_799_844, 1_184, 29_003, 81_637_227),  // sum-list-reverse
+        (1_368, 705_008, 1_468, 36_636, 42_161_379),     // Eval
+        (28_950, 5_552, 49, 353, 15_558_472),            // Str
+        (3_163, 186_388, 1_652, 6_159, 5_036_762),       // Chain
+        (1_241, 19_736, 224, 631, 990_914),              // Unfold
+        (1_247, 19_736, 224, 631, 990_933),              // UnfoldDef
+        (17_161, 10_101, 71, 292, 10_631_338),           // nat_gcd
+        (2_009, 26_565, 268, 1_096, 1_863_069),          // proj_family
+        (9_031, 9_450_067, 346, 87_215, 254_376_893),    // long_list
+        (5_296, 14_691_743, 285, 103_168, 274_392_867),  // deep_term
+        (4_279, 38_187, 278, 1_507, 3_575_743),          // private_structure
+        (69_375, 2_029_660, 1_112, 52_197, 113_860_894), // wf_private
+    ];
+    /// Representative leaves from the 25-leaf Mathlib split benchmark (`elliptic-logarithm-search`),
+    /// covering both reduction-heavy leaves and allocation-heavy leaves.
+    const MATHLIB_LEAVES: [(u64, u64, u64, u64, u64); 6] = [
+        (1_573_421, 134_421_120, 93_646, 3_902_845, 6_216_642_740), // leaf 1
+        (1_734_597, 137_979_616, 106_371, 6_408_465, 11_151_797_940), // leaf 2 (heaviest)
+        (1_001_068, 142_773_584, 48_452, 2_348_066, 5_235_044_476), // leaf 5
+        (2_345_118, 127_248_696, 122_273, 6_040_121, 9_654_103_906), // leaf 14
+        (2_154_599, 129_699_400, 80_351, 6_497_782, 10_749_161_775), // leaf 20
+        (1_289_100, 23_984_688, 17_488, 832_166, 1_730_320_834),    // leaf 25 (tail)
     ];
     /// Historical runs of Lean's natural-number arithmetic on large literals.
     const LARGE_NUMERALS: [(u64, u64, u64, u64); 7] = [
@@ -979,21 +1042,25 @@ pub(crate) mod tests {
     #[test]
     fn the_fitted_model_predicts_measured_guest_runs() {
         let m = CostModel::default();
-        let over = |(export, bytes, requests, cycles): (u64, u64, u64, u64)| {
-            (cycles as f64 / m.cycles(export, bytes, requests) as f64 - 1.0) * 100.0
+        let over = |(export, bytes, requests, steps, cycles): (u64, u64, u64, u64, u64)| {
+            (cycles as f64 / m.cycles_with_steps(export, bytes, requests, steps) as f64 - 1.0)
+                * 100.0
         };
-        for run in MEASURED {
+        for run in MEASURED.into_iter().chain(MATHLIB_LEAVES) {
             let percent = over(run);
             assert!(
                 PREDICTION_SPREAD_PERCENT.0 as f64 <= percent
                     && percent <= PREDICTION_SPREAD_PERCENT.1 as f64,
                 "{} cycles: {percent:.1}% over the prediction",
-                run.3
+                run.4
             );
         }
         // Large numerals, the model's known gap: no more cycles than the others, and as little
         // as a small part of the prediction.
-        let gap: Vec<f64> = LARGE_NUMERALS.iter().map(|&run| over(run)).collect();
+        let gap: Vec<f64> = LARGE_NUMERALS
+            .iter()
+            .map(|&(e, b, r, c)| over((e, b, r, 0, c)))
+            .collect();
         assert!(
             gap.iter().all(|&p| p <= PREDICTION_SPREAD_PERCENT.1 as f64),
             "{gap:?}"
