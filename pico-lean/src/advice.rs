@@ -84,6 +84,9 @@ kinds! {
     OneDeclarationLeaf,
     /// One run does not hold the proof, where one run was asked for.
     OneRunOnly,
+    /// One run did not hold the proof it was chosen for: Pico's bound on the global rows of
+    /// one proof was met while the run was proved.
+    RowsOverOneRun,
     /// The native check ran longer than its limit.
     Timeout,
     /// The directory holds leaf proofs of an earlier run.
@@ -167,6 +170,12 @@ impl Kind {
                  and its axioms as they are, so that it is cheaper to check or is several \
                  lemmas; or name its module with --public-module if it may be public"
             }
+            Kind::RowsOverOneRun => {
+                "prove it in several parts: run the same command with `--split always`, in \
+                 place of `--split never` where it has that"
+            }
+            // Where the run left nothing in its log, the refusal's own words are the answer.
+            Kind::GuestOrProver if !named => return None,
             Kind::GuestOrProver => "read the log named above for the reason",
             Kind::CardMemory => {
                 "prove on a card with more free memory, or with `--concurrency 1` where a higher \
@@ -216,6 +225,9 @@ impl Kind {
             }
             Kind::OneDeclarationLeaf => "| `one private declaration alone needs more than",
             Kind::OneRunOnly => "`one run does not hold this proof: …`",
+            Kind::RowsOverOneRun => {
+                "| `one run does not hold this proof: the run's chunks hold too many"
+            }
             Kind::Timeout => "| `native precheck timed out after 1800 s and was stopped` |",
             Kind::LeafProofsKept => "holds the proof of … leaf(s) from an earlier run `` |",
             Kind::Locked => "| `another pico-lean is working on this output directory` |",
@@ -981,8 +993,9 @@ mod tests {
     }
 
     /// The advice on one declaration over the whole heap points at the declaration only where
-    /// a file names it; without one it says that this run could not name it. No other kind's
-    /// advice depends on the file.
+    /// a file names it; without one it says that this run could not name it. The advice after a
+    /// failed run of the guest sends its reader to a log only where one is named. No other
+    /// kind's advice depends on the file.
     #[test]
     fn a_declaration_no_file_names_is_not_pointed_at() {
         let log = Path::new("out/private/refused-declaration.log");
@@ -999,8 +1012,10 @@ mod tests {
             "{what}"
         );
         assert!(!what.contains("that declaration"), "{what}");
+        assert!(Kind::GuestOrProver.what_to_do(true).is_some());
+        assert_eq!(Kind::GuestOrProver.what_to_do(false), None);
         for &kind in Kind::ALL {
-            if kind != Kind::OneDeclarationHeap {
+            if ![Kind::OneDeclarationHeap, Kind::GuestOrProver].contains(&kind) {
                 assert_eq!(kind.what_to_do(true), kind.what_to_do(false), "{kind:?}");
             }
         }

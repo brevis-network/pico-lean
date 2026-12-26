@@ -113,8 +113,9 @@ enum Cmd {
         #[arg(long)]
         ignore_heap_estimate: bool,
         /// Check, and prove, in several parts, to one proof: `auto` when one run would not fit
-        /// (the default), `never` (one run or nothing), or `always` (testing). With --execute-only the parts
-        /// are checked natively and stored, for `prove-leaf` and `aggregate`.
+        /// (the default), `never` (one run or nothing), or `always` (several parts whatever the
+        /// estimate says: for a proof that one run turned out not to hold). With --execute-only
+        /// the parts are checked natively and stored, for `prove-leaf` and `aggregate`.
         #[arg(long, value_enum, value_name = "WHEN", conflicts_with = "checker")]
         split: Option<prove::SplitMode>,
         /// A cap on the predicted guest cycles of one part [default: none: a part is filled

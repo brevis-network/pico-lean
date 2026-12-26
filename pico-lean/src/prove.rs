@@ -30,7 +30,8 @@ pub enum SplitMode {
     Auto,
     /// Always one run.
     Never,
-    /// Always several parts (testing).
+    /// Always several parts, whatever the estimate says: for a proof that one run turned out
+    /// not to hold, and to see a split on a small proof.
     Always,
 }
 
@@ -1236,6 +1237,10 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
     how.announce(!a.execute_only);
     warn_of_plonk_memory(wrap.as_ref().map(wrap::Plan::system), how.mem_gib);
     let log = out.private("prove.log");
+    let asked_as = Asked {
+        checker: a.checker,
+        skipped_precheck: a.skip_precheck,
+    };
 
     if a.execute_only {
         let (cycles, chunks, committed_bytes) = match &counted {
@@ -1254,7 +1259,7 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
                     let _quiet = safety::Redirect::to_file(&log)?;
                     builder.execute_chunked(stdin)
                 };
-                let execution = execution.map_err(|e| guest_failed(e.into(), &log))?;
+                let execution = execution.map_err(|e| guest_failed(e.into(), &log, asked_as))?;
                 (
                     execution.cycles.to_string(),
                     execution.chunks.to_string(),
@@ -1386,7 +1391,7 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
             let _quiet = safety::Redirect::to_file(&log)?;
             caught(|| prover.prove_evm(stdin))
         }
-        .map_err(|e| guest_failed(e, &log))?;
+        .map_err(|e| guest_failed(e, &log, asked_as))?;
         drop(prover);
         safety::trim_host_heap();
         chunks(bundle.proof());
@@ -1397,7 +1402,7 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
             let _quiet = safety::Redirect::to_file(&log)?;
             caught(|| prover.prove_to(stdin, Phase::Compress))
         }
-        .map_err(|e| guest_failed(e, &log))?;
+        .map_err(|e| guest_failed(e, &log, asked_as))?;
         drop(prover);
         safety::trim_host_heap();
         chunks(&proof);
@@ -2523,21 +2528,60 @@ fn build_error(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn guest_failed(e: anyhow::Error, log: &Path) -> anyhow::Error {
-    if let Some(pico_prover::ProveError::InvalidElf(_)) = e.downcast_ref() {
-        return build_error(e);
+/// How a run of the guest was asked for, as far as the error of one that failed depends on it.
+#[derive(Clone, Copy)]
+struct Asked {
+    checker: Checker,
+    /// `--skip-precheck`: the native check, whose log has the reason of a refusal, did not run.
+    skipped_precheck: bool,
+}
+
+/// The error of a run of the guest, or of its proof, that failed. `log` is where the guest and
+/// Pico wrote while it ran: the error names it only if something is in it.
+fn guest_failed(e: anyhow::Error, log: &Path, asked: Asked) -> anyhow::Error {
+    match e.downcast_ref() {
+        Some(pico_prover::ProveError::InvalidElf(_)) => return build_error(e),
+        // Pico's bound on the global rows of one proof, met while the run was proved: one run
+        // was chosen on an estimate, or was all that was asked for. Nothing in the log adds
+        // to it, and the way out is the proof in several parts.
+        Some(pico_prover::ProveError::TooManyGlobalRows { .. }) => {
+            let said = format!("one run does not hold this proof: {e}");
+            return match asked.checker {
+                Checker::Nanoda => {
+                    Kind::RowsOverOneRun.of(anyhow::anyhow!("{said}. Nothing was proved"))
+                }
+                Checker::Both => Kind::OneRunOnly.of(anyhow::anyhow!(
+                    "{said}. `--checker both` proves in one run only: there is no leaf program \
+                     for the second checker. Without `--checker both`, `--split always` proves \
+                     it in several parts with the default checker. Nothing was proved"
+                )),
+            };
+        }
+        _ => {}
     }
     let kind = match advice::kind_of(&e) {
         Kind::Other => Kind::GuestOrProver,
         known => known,
     };
-    kind.naming(
-        anyhow::anyhow!(
-            "the guest rejected the input or proving failed: {e} (guest output in {}, private)",
-            log.display()
-        ),
-        log,
-    )
+    let said = format!("the guest rejected the input or proving failed: {e}");
+    if std::fs::metadata(log).is_ok_and(|log| log.len() > 0) {
+        return kind.naming(
+            anyhow::anyhow!("{said} (guest output in {}, private)", log.display()),
+            log,
+        );
+    }
+    // A run can end without a word in its log: the reader is not sent to an empty file.
+    let way_on = match asked.skipped_precheck {
+        true => {
+            ". The native check, which --skip-precheck left out, stops at what the guest \
+             refuses and says why: run the command without --skip-precheck"
+        }
+        false => "",
+    };
+    kind.of(anyhow::anyhow!(
+        "{said} (the guest and Pico wrote nothing: {} is empty){way_on}",
+        log.display()
+    ))
 }
 
 fn check_gpu(gpu: bool) -> Result<()> {
@@ -2625,8 +2669,15 @@ mod tests {
     #[test]
     fn a_panic_of_the_prover_is_an_error_that_names_its_cause() {
         use super::*;
-        let log = Path::new("out/private/prove.log");
-        let failed = |work: fn() -> Result<()>| guest_failed(caught(work).unwrap_err(), log);
+        // The log of a run that wrote into it.
+        let dir = tempfile::tempdir().unwrap();
+        let log = &dir.path().join("prove.log");
+        std::fs::write(log, "what the guest wrote\n").unwrap();
+        let asked = Asked {
+            checker: Checker::Nanoda,
+            skipped_precheck: false,
+        };
+        let failed = |work: fn() -> Result<()>| guest_failed(caught(work).unwrap_err(), log, asked);
         let status = "Cuda(CudaError { name: \"cudaErrorMemoryAllocation\" })";
         let e = failed(|| {
             let allocated: std::result::Result<(), _> =
@@ -2638,8 +2689,9 @@ mod tests {
             e.to_string(),
             format!(
                 "the guest rejected the input or proving failed: a card ran out of memory: Pico's \
-                 prover panicked: device allocation failed: {status} (guest output in \
-                 out/private/prove.log, private)"
+                 prover panicked: device allocation failed: {status} (guest output in {}, \
+                 private)",
+                log.display()
             )
         );
         // An assertion: what it compared stays in the log.
@@ -2663,6 +2715,108 @@ mod tests {
         let elf = || Err::<(), _>(pico_prover::ProveError::InvalidElf("no header".into()));
         let e = build_error(caught(elf).unwrap_err()).to_string();
         assert_eq!(e, "the guest ELF could not be loaded: no header");
+    }
+
+    // The lines after the error of a failed run send the reader to its log only if the run
+    // wrote into it. With `--skip-precheck` an empty log has a way on: the native check that
+    // was left out.
+    #[test]
+    fn a_failed_run_names_its_log_only_if_the_log_holds_something() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let log = &dir.path().join("prove.log");
+        let failed = |skipped_precheck| {
+            let asked = Asked {
+                checker: Checker::Nanoda,
+                skipped_precheck,
+            };
+            guest_failed(anyhow::anyhow!("the guest panicked"), log, asked)
+        };
+        let read_the_log = "what to do: read the log named above for the reason";
+        // No log at all, and one that is empty.
+        for write in [false, true] {
+            if write {
+                std::fs::write(log, "").unwrap();
+            }
+            let e = failed(false);
+            assert_eq!(advice::kind_of(&e), Kind::GuestOrProver);
+            let said = e.to_string();
+            assert!(
+                said.ends_with(&format!(
+                    "the guest panicked (the guest and Pico wrote nothing: {} is empty)",
+                    log.display()
+                )),
+                "{said}"
+            );
+            assert!(!said.contains("--skip-precheck"), "{said}");
+            assert!(!advice::lines(&e).iter().any(|line| line == read_the_log));
+            let said = failed(true).to_string();
+            assert!(
+                said.contains("is empty). The native check, which --skip-precheck left out,")
+                    && said.ends_with("run the command without --skip-precheck"),
+                "{said}"
+            );
+            assert!(!advice::lines(&failed(true))
+                .iter()
+                .any(|line| line == read_the_log));
+        }
+        // A log with the guest's words in it is named, with or without the precheck.
+        std::fs::write(log, "panicked at ...\n").unwrap();
+        for skipped in [false, true] {
+            let e = failed(skipped);
+            let said = e.to_string();
+            assert!(
+                said.ends_with(&format!("(guest output in {}, private)", log.display())),
+                "{said}"
+            );
+            assert_eq!(advice::lines(&e)[0], read_the_log);
+        }
+    }
+
+    // A run that Pico refuses at its end for its global rows is not "the guest rejected the
+    // input", and no log has more to say: the error names the way out, the proof in several
+    // parts, where the checker has one.
+    #[test]
+    fn a_run_over_the_row_limit_is_told_to_prove_in_several_parts() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let log = &dir.path().join("prove.log");
+        std::fs::write(log, "a panic of a preparer\n").unwrap();
+        let failed = |checker| {
+            let over = pico_prover::ProveError::TooManyGlobalRows {
+                count: 2_076_800,
+                max: 2_076_672,
+            };
+            let asked = Asked {
+                checker,
+                skipped_precheck: false,
+            };
+            guest_failed(caught(|| Err::<(), _>(over)).unwrap_err(), log, asked)
+        };
+        let e = failed(Checker::Nanoda);
+        assert_eq!(advice::kind_of(&e), Kind::RowsOverOneRun);
+        let said = e.to_string();
+        assert!(
+            said.starts_with("one run does not hold this proof: ")
+                && said.contains("reached 2076800, and a run may reach 2076672")
+                && said.ends_with("Nothing was proved")
+                && !said.contains("prove.log"),
+            "{said}"
+        );
+        assert_eq!(
+            advice::lines(&e)[0],
+            "what to do: prove it in several parts: run the same command with `--split \
+             always`, in place of `--split never` where it has that"
+        );
+        // The second checker has no leaf program: its way out is the default checker's.
+        let e = failed(Checker::Both);
+        assert_eq!(advice::kind_of(&e), Kind::OneRunOnly);
+        let said = e.to_string();
+        assert!(
+            said.contains("Without `--checker both`, `--split always` proves it in several parts"),
+            "{said}"
+        );
+        assert!(advice::lines(&e)[0].starts_with("guide: "));
     }
 
     #[test]
