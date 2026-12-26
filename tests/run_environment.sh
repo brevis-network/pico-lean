@@ -16,9 +16,11 @@
 # Observed is `honest` when the root and the statement are those of the project with `library`
 # as its sources have it, `planted` when they are those of the other value, `other` for any
 # other, `refuse:<why>` when the run ended with the refusal named, and `ERROR` for anything
-# else; two rows add a word for what else they look at. Four rows expect `planted`, and say
-# why below: two show the state a case starts from, and `forged-in-place` and
-# `prebuilt-archive` show what Lake itself takes, which is what `--from-source` is for. Exit
+# else; some rows add a word or a count for what else they look at. The rows that expect
+# `planted` or `other` say why below: two show the state a case starts from;
+# `forged-in-place`, `prebuilt-archive` and `release-archive` show what Lake itself takes,
+# which is what `--from-source` is for; and `toolchain-module-removed` shows what the advice
+# of a refusal is for. Exit
 # status 1 if any row differs from its expectation or no row ran.
 #
 # Needs `lake`, `git`, `curl` and `tar` on PATH beside the pico-lean binary.
@@ -53,13 +55,18 @@ row() { # case expected observed
   local verdict=ok
   [[ $2 == "$3" ]] || { verdict=DIFFERS; fails=$((fails + 1)); KEEP=1; }
   rows=$((rows + 1))
-  printf '%-34s %-7s expected=%-30s observed=%s\n' "$1" "$verdict" "$2" "$3"
+  printf '%-36s %-7s expected=%-30s observed=%s\n' "$1" "$verdict" "$2" "$3"
 }
 want() { [[ $1 =~ $ONLY ]]; }
 stop() { KEEP=1; echo "$1" >&2; exit 1; }
 
-# The cache of a case: the one all cases share, or its own.
-cache_of() { if [[ -n ${EACH_CASE_ITS_CACHE:-} ]]; then echo "$W/cache-$1"; else echo "$W/cache"; fi; }
+# The cache of a case: the one all cases share, or its own; or the directory CACHE_AT, for a
+# case that looks at what a run exports and must not be served what another case exported.
+cache_of() {
+  if [[ -n ${CACHE_AT:-} ]]; then echo "$CACHE_AT"
+  elif [[ -n ${EACH_CASE_ITS_CACHE:-} ]]; then echo "$W/cache-$1"
+  else echo "$W/cache"; fi
+}
 # run <case> <dir> <pico-lean arguments...>: in <dir>, what it prints; its other output is
 # added to the case's log.
 run() {
@@ -84,6 +91,9 @@ refusal_in() {
   elif grep -qF 'is imported, and Lake names no compiled file for it' "$1"; then echo refuse:undeclared-module
   elif grep -qF "of the toolchain's own library" "$1"; then echo refuse:toolchain-name
   elif grep -qF -- '--from-source: `lake clean' "$1"; then echo refuse:no-such-package
+  elif grep -qF 'is not the one `lake-manifest.json` pins' "$1"; then echo refuse:package-override
+  elif grep -qF 'is of no package that `lake-manifest.json` pins' "$1"; then echo refuse:unpinned-library
+  elif grep -qF 'Lake was about to unpack a prebuilt archive' "$1"; then echo refuse:prebuilt-archive
   else echo ERROR; fi
 }
 # whose <case> <observed values> <honest values> <planted values>
@@ -258,8 +268,10 @@ if want leftover-of-a-public-module; then
   rm -r "$d/project/Lib" "$d/project/lake-manifest.json" 2>/dev/null
   project "$d/project" "$ROOTS" library=path:../library
   package library "$d/library"
+  # In a cache of its own: the shared one has this environment from other cases, and the
+  # case is that an export with the leftover in place does not read it.
   row leftover-of-a-public-module honest \
-    "$(observed_root leftover-of-a-public-module "$d/project" Bare.lean --public-module Lib.Defs)"
+    "$(CACHE_AT=$d/cache observed_root leftover-of-a-public-module "$d/project" Bare.lean --public-module Lib.Defs)"
 fi
 for order in first last; do
   want "moved-from-a-dependency-$order" || continue
@@ -316,6 +328,44 @@ if want toolchain-name-in-the-project; then
     "$(observed toolchain-name-in-the-project "$d/project")"
 fi
 
+# A module of the toolchain's own library, really altered: the whole of `Init` in the library
+# directory of `shadowing`, with `Init.Data.Range.Basic` compiled from a source in which a
+# range starts at 1 where none is given. Lake compiles `Ranged`, whose `bound` is
+# `[:3].start`, against it. The run is refused; with the entry removed and nothing
+# else, Lake finds `Ranged` built and the altered value stays (`other`): Lake's record of a
+# module does not cover the toolchain's modules. Removing what was compiled as well, as the
+# refusal says, gives the sources' value.
+if want toolchain-module; then
+  d=$W/toolchain-module
+  roots="$ROOTS, \"Ranged\", \"RangedChallenge\""
+  project "$d-reference/project" "$roots" library=path:../library shadowing=path:../shadowing
+  package library "$d-reference/library"; package shadowing "$d-reference/shadowing"
+  reference=$(values toolchain-module-reference "$d-reference/project" RangedChallenge.lean bounded)
+  project "$d/project" "$roots" library=path:../library shadowing=path:../shadowing
+  package library "$d/library"; package shadowing "$d/shadowing"
+  tc_lib=$(cd "$d/project" && lean --print-libdir)
+  tc_src=$(cd "$d/project" && lean --print-prefix)/src/lean
+  altered=$W/src/altered
+  rm -rf "$altered"; mkdir -p "$altered/src/Init/Data/Range" "$altered/lib/Init/Data/Range"
+  cp "$F/project/lean-toolchain" "$altered/src/"
+  sed 's/^  start : Nat := 0$/  start : Nat := 1/' \
+    "$tc_src/Init/Data/Range/Basic.lean" > "$altered/src/Init/Data/Range/Basic.lean"
+  if [[ -z ${reference// /} ]] || cmp -s "$tc_src/Init/Data/Range/Basic.lean" "$altered/src/Init/Data/Range/Basic.lean" ||
+     ! (cd "$altered/src" && lean Init/Data/Range/Basic.lean -o "$altered/lib/Init/Data/Range/Basic.olean") >> "$W/setup.log" 2>&1; then
+    row toolchain-module-altered refuse:toolchain-name ERROR
+  else
+    planted=$d/shadowing/$LIB
+    mkdir -p "$planted" && cp -R "$tc_lib/Init" "$planted/Init" && cp "$tc_lib"/Init.olean* "$planted/" &&
+      cp -f "$altered"/lib/Init/Data/Range/Basic.* "$planted/Init/Data/Range/"
+    got() { whose "$1" "$(values "$1" "$d/project" RangedChallenge.lean bounded)" "$reference" ""; }
+    row toolchain-module-altered refuse:toolchain-name "$(got toolchain-module-altered)"
+    rm -rf "$planted/Init" "$planted"/Init.olean*
+    row toolchain-module-removed other "$(got toolchain-module-removed)"
+    (cd "$d/project" && lake clean) >> "$W/setup.log" 2>&1
+    row toolchain-module-cleaned honest "$(got toolchain-module-cleaned)"
+  fi
+fi
+
 # `library` as a git dependency: as Lake fetches and builds it; with a source edited in the
 # checkout, with the stored environment and with `--refresh-env`; with a file its repository
 # does not have.
@@ -348,6 +398,77 @@ if want git-dependency; then
   fi
 fi
 
+# A git dependency whose name is no identifier: the manifest has the name quoted
+# (`«my-lib»`), and the directory of its checkout has it as it is.
+if want hyphenated-name; then
+  d=$W/hyphenated-name
+  rm -rf "$W/src/my-lib"; package library "$W/src/my-lib"
+  printf 'name = "my-lib"\n\n[[lean_lib]]\nname = "Lib"\nroots = ["Lib.Defs"]\n' > "$W/src/my-lib/lakefile.toml"
+  repository my-lib "$W/src/my-lib"
+  project "$d" "$ROOTS" "my-lib=$(at_head my-lib)"
+  got=$(observed hyphenated-name "$d")
+  grep -q '"«my-lib»"' "$d/lake-manifest.json" 2>/dev/null || got=$got,not-quoted
+  row hyphenated-name honest "$got"
+fi
+
+# An entry of the manifest for a package that no lakefile requires any more: Lake does not
+# fetch it, and there is no checkout to look at.
+if want manifest-entry-not-loaded; then
+  d=$W/not-loaded
+  repository library "$F/library"
+  repository shadowing "$F/shadowing"
+  project "$d" "$ROOTS" "library=$(at_head library)" "shadowing=$(at_head shadowing)"
+  (cd "$d" && lake build Challenge) >> "$W/setup.log" 2>&1
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  rm -rf "$d/.lake/packages/shadowing"
+  got=$(observed manifest-entry-not-loaded "$d")
+  grep -q '"shadowing"' "$d/lake-manifest.json" 2>/dev/null && [[ ! -e $d/.lake/packages/shadowing ]] ||
+    got=$got,not-the-case
+  row manifest-entry-not-loaded honest "$got"
+fi
+
+# Lake's own file of overrides, which replaces an entry of the manifest: `library` is taken
+# from a directory with the other value, and the checkout the manifest pins is not used.
+if want package-override; then
+  d=$W/package-override
+  repository library "$F/library"
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  got=$(observed package-override-before "$d")
+  rm -rf "$W/src/elsewhere"; cp -r "$OTHER" "$W/src/elsewhere"; rm -rf "$W/src/elsewhere/.lake"
+  printf '{"schemaVersion": "1.3.0", "packages": [{"type": "path", "scope": "", "name": "library", "manifestFile": "lake-manifest.json", "inherited": false, "dir": "%s", "copy": false, "configFile": "lakefile.toml"}]}\n' \
+    "$W/src/elsewhere" > "$d/.lake/package-overrides.json"
+  row package-override honest,refuse:package-override "$got,$(observed package-override "$d")"
+fi
+
+# Lake's artifact cache on, in a directory of the case: Lake keeps what it compiles there,
+# and names the files where the export is shown them.
+if want artifact-cache; then
+  d=$W/artifact-cache
+  repository library "$F/library"
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  row artifact-cache-on honest \
+    "$(LAKE_ARTIFACT_CACHE=true LAKE_CACHE_DIR=$d/lake-cache observed artifact-cache-on "$d")"
+fi
+
+# The cache of the public environments does not change with the Challenge's own file: after
+# an edit of the Challenge (a theorem more), and for a second Challenge that imports the same
+# modules, the environment that the first run exported is served, and nothing is exported.
+if want challenge-edited; then
+  d=$W/challenge-edited
+  project "$d/project" "$ROOTS, \"Second\"" library=path:../library
+  package library "$d/library"
+  exported() { grep -c 'exporting the public environment' "$W/$1.log"; }
+  got=$(CACHE_AT=$d/cache observed challenge-edited "$d/project"),$(exported challenge-edited)
+  # The edit changes what the Challenge compiles to: a theorem more.
+  printf '\ntheorem more : secret = secret := rfl\n' >> "$d/project/Challenge.lean"
+  got=$got,$(CACHE_AT=$d/cache observed challenge-edited-again "$d/project"),$(exported challenge-edited-again)
+  row challenge-edited honest,1,honest,0 "$got"
+  : > "$W/second-challenge.log"
+  got=$(CACHE_AT=$d/cache root_of second-challenge "$d/project" env-root Second.lean)
+  row second-challenge-same-imports honest,0 \
+    "$(whose second-challenge "$got" "${HONEST% *}" "${PLANTED% *}"),$(exported second-challenge)"
+fi
+
 # The same forged output delivered by the dependency's repository, which tracks its build
 # directory, with and without `--from-source`.
 if want forged-by-git; then
@@ -360,6 +481,39 @@ if want forged-by-git; then
   row forged-by-git refuse:compiled-in-repository "$(observed forged-by-git "$d")"
   row forged-by-git-from-source refuse:compiled-in-repository \
     "$(observed forged-by-git-from-source "$d" --from-source library)"
+fi
+
+# The forged output as an archive of the module's compiled files, which Lake unpacks in
+# place of compiling where it finds one beside a record of the build that matches the
+# source. The dependency builds into `out`, not `.lake`; its repository tracks the archive
+# of the other value and the record of the sources' build, and ignores what Lake unpacks.
+if want module-archive-by-git; then
+  d=$W/module-archive
+  for value in sources other; do
+    rm -rf "$W/src/archive-$value"; package library "$W/src/archive-$value"
+    [[ $value == other ]] && cp "$OTHER/Lib/Defs.lean" "$W/src/archive-$value/Lib/Defs.lean"
+    printf 'name = "library"\nbuildDir = "out"\n\n[[lean_lib]]\nname = "Lib"\nroots = ["Lib.Defs"]\n' \
+      > "$W/src/archive-$value/lakefile.toml"
+    (cd "$W/src/archive-$value" && lake build Lib.Defs:ltar) >> "$W/setup.log" 2>&1
+  done
+  if [[ -f $W/src/archive-other/out/ir/Lib/Defs.ltar && -f $W/src/archive-sources/out/lib/lean/Lib/Defs.trace ]]; then
+    rm -rf "$W/src/archive"; package library "$W/src/archive"
+    cp "$W/src/archive-sources/lakefile.toml" "$W/src/archive/"
+    repository library "$W/src/archive"
+    mkdir -p "$W/git/library/out/ir/Lib" "$W/git/library/out/lib/lean/Lib"
+    cp "$W/src/archive-other/out/ir/Lib/Defs.ltar" "$W/git/library/out/ir/Lib/"
+    cp "$W/src/archive-sources/out/lib/lean/Lib/Defs.trace" "$W/git/library/out/lib/lean/Lib/"
+    printf '/.lake\n/out/**\n!/out/ir/Lib/Defs.ltar\n!/out/lib/lean/Lib/Defs.trace\n' > "$W/git/library/.gitignore"
+    git -C "$W/git/library" add -f .gitignore out/ir/Lib/Defs.ltar out/lib/lean/Lib/Defs.trace &&
+      commit "$W/git/library" "an archive of the module" &&
+      git -C "$W/git/library" push -q "$W/git/library.git" main
+    project "$d" "$ROOTS" "library=$(at_head library)"
+    row module-archive-by-git refuse:compiled-in-repository "$(observed module-archive-by-git "$d")"
+    row module-archive-by-git-again refuse:compiled-in-repository \
+      "$(observed module-archive-by-git-again "$d")"
+  else
+    row module-archive-by-git refuse:compiled-in-repository ERROR
+  fi
 fi
 
 # A prebuilt archive, which Lake downloads and unpacks by itself for a dependency whose
@@ -384,6 +538,37 @@ if want prebuilt-archive; then
     "$(observed prebuilt-archive-from-source "$d" --from-source library)"
 fi
 
+# The same archive asked for by name: the library of the dependency needs the package's
+# release (`needs = [":release"]`), which Lake fetches and unpacks whatever it is told about
+# prebuilt files, and unpacks again from the archive it has kept where the build directory
+# is gone. Without `--from-source` Lake takes it, as above. A run with `--from-source`
+# unpacks no archive: it is refused, in a fresh workspace and in the one that has the
+# archive already.
+if want release-archive; then
+  d=$W/release-archive
+  release=$W/git/release-needed
+  rm -rf "$W/src/needs-release" "$release"
+  package library "$W/src/needs-release"
+  printf 'name = "library"\nreleaseRepo = "file://%s"\nbuildArchive = "build.tar.gz"\n\n[[lean_lib]]\nname = "Lib"\nroots = ["Lib.Defs"]\nneeds = [":release"]\n' \
+    "$release" > "$W/src/needs-release/lakefile.toml"
+  repository library "$W/src/needs-release"
+  git -C "$W/git/library" tag v1 && git -C "$W/git/library" push -q "$W/git/library.git" v1
+  # The record Lake keeps of a module of this library covers the release it needs, by its
+  # address: the forged output is built where an archive is at that address already, an
+  # empty one, and then put in its place.
+  mkdir -p "$release/releases/download/v1"
+  tar -czf "$release/releases/download/v1/build.tar.gz" -T /dev/null
+  (cd "$W/git/library" && lake build Lib.Defs) >> "$W/setup.log" 2>&1 && forge "$W/git/library" &&
+    tar -czf "$release/releases/download/v1/build.tar.gz" -C "$W/git/library/.lake/build" .
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  project "$d-fresh" "$ROOTS" "library=$(at_head library)"
+  row release-archive planted "$(observed release-archive "$d")"
+  row release-archive-kept-from-source refuse:prebuilt-archive \
+    "$(observed release-archive-kept-from-source "$d" --from-source library)"
+  row release-archive-from-source refuse:prebuilt-archive \
+    "$(observed release-archive-from-source "$d-fresh" --from-source library)"
+fi
+
 # `--from-source` for a package as its sources have it: the same values, from files compiled
 # in this run; for the project itself; and for a name that is no package of the workspace.
 if want from-source; then
@@ -399,6 +584,38 @@ if want from-source; then
   row from-source-the-project honest "$(observed from-source-the-project "$d/project" --from-source project)"
   row from-source-no-such-package refuse:no-such-package \
     "$(observed from-source-no-such-package "$d/project" --from-source nosuchpackage)"
+fi
+
+# A dependency whose lakefile is written in Lean: Lake keeps it compiled, under `.lake/config`
+# of the project, and reads it from there while its record matches. A run with
+# `--from-source` has Lake read the lakefiles of the workspace from their sources again.
+if want from-source-lakefile; then
+  d=$W/from-source-lakefile
+  project "$d/project" "$ROOTS" library=path:../library
+  package library "$d/library"
+  rm "$d/library/lakefile.toml"
+  printf 'import Lake\nopen Lake DSL\n\npackage library\n\nlean_lib Lib where\n  roots := #[`Lib.Defs]\n' \
+    > "$d/library/lakefile.lean"
+  got=$(observed from-source-lakefile-first "$d/project")
+  kept=$(find "$d" -path '*/.lake/config/*' -name 'lakefile.olean' 2>/dev/null | head -1)
+  : > "$d/marker"; sleep 1
+  got=$got,$(observed from-source-lakefile "$d/project" --from-source library)
+  if [[ -n $kept && $kept -nt $d/marker ]]; then got=$got,read-again; fi
+  row from-source-lakefile honest,honest,read-again "$got"
+fi
+
+# The project itself in a git repository that tracks a compiled file of the project: a clone
+# would come with it.
+if want project-repository; then
+  d=$W/project-repository
+  project "$d/project" "$ROOTS" library=path:../library
+  package library "$d/library"
+  printf '/.lake\n' > "$d/project/.gitignore"
+  git -C "$d/project" init -q -b main && commit "$d/project" sources
+  got=$(observed project-repository-first "$d/project")
+  git -C "$d/project" add -f "$LIB/Challenge.olean" && commit "$d/project" "a compiled file"
+  row compiled-in-the-projects-repository honest,refuse:compiled-in-repository \
+    "$got,$(observed compiled-in-the-projects-repository "$d/project")"
 fi
 
 # The toolchain's library is the pinned toolchain's, whatever the environment names.
