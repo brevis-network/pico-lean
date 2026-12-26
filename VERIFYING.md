@@ -112,8 +112,11 @@ program id of the proof: 0x24fc336e33654cbf17c518ac6618b9d215d26b3522bd1dd56ffc4
 VERIFIED: `Quick.eq_chain` has a proof accepted by the pinned checker
 ```
 
-The first run also prints `exporting the public environment (1 module(s)); cached afterwards in …`.
-The second example:
+Every run also prints the size of the public environment, `public environment: 1 root
+module(s), … leaves`: the modules your Challenge imports directly (here `Init` alone) and each
+`--public-module`, and the declarations of their whole import closure, which the proof takes
+as true. The first run exports that environment before it, with the line `exporting the public
+environment (1 root module(s)); cached afterwards in …`. The second example:
 
 ```sh
 cd ../sum-list-reverse

@@ -541,6 +541,7 @@ fn prove(mut a: ProveArgs, earlier: &mut Vec<layout::Earlier>) -> Result<()> {
     let challenge = challenge_res?;
     #[allow(unused_mut)]
     let (env, mut tree) = env_res?;
+    eprintln!("public environment: {}", public::size_of(&env));
     let expected = challenge
         .map(|c| public::expected_statement_with_leaves(&c, &a.theorem, &env, tree.leaves()))
         .transpose()?

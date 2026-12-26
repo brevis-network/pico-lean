@@ -674,9 +674,8 @@ fn run(cmd: Cmd) -> ExitCode {
             }
             println!("{}", stmt::hex32(&env.root));
             eprintln!(
-                "{} root module(s), {} leaves; axiom whitelist: {}",
-                env.modules.len(),
-                env.leaf_count(),
+                "{}; axiom whitelist: {}",
+                public::size_of(&env),
                 env.axiom_whitelist
                     .iter()
                     .map(|a| a.name.as_str())

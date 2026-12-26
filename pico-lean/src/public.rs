@@ -352,8 +352,10 @@ pub(crate) fn public_env_after_build(
         });
     }
 
+    // The modules named at the root, as `env-root` counts them: their closure, which is the
+    // environment, has its size in the line that follows the export ([`size_of`]).
     eprintln!(
-        "exporting the public environment ({} module(s)); cached afterwards in {}",
+        "exporting the public environment ({} root module(s)); cached afterwards in {}",
         modules.len(),
         dir.display()
     );
@@ -391,6 +393,17 @@ pub(crate) fn public_env_after_build(
     tmp.persist(&cached)
         .with_context(|| format!("cannot write `{}`", cached.display()))?;
     Ok(env)
+}
+
+/// The size of a public environment, as a message gives it: the modules named at its root (the
+/// Challenge's imports and every `--public-module`), and the leaves of their whole closure. A
+/// proof takes every leaf as true, so the second number is the size of what is trusted.
+pub fn size_of(env: &PublicEnv) -> String {
+    format!(
+        "{} root module(s), {} leaves",
+        env.modules.len(),
+        env.leaf_count()
+    )
 }
 
 /// Export `target` from an already-built `challenge_module` into `out`.
@@ -454,6 +467,7 @@ pub fn expectation(
     });
     let challenge_export = challenge_res?;
     let env = env_res?;
+    eprintln!("public environment: {}", size_of(&env));
     let statement = checker.stamp(expected_statement(&challenge_export, target, &env)?);
     Ok(Expectation {
         challenge_export,
