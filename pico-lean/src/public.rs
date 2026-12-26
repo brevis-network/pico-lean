@@ -269,7 +269,8 @@ pub struct EnvArgs {
 /// `lake build` of the Challenge's file and of the extra `--public-module`s, with Lake's output
 /// in `log`. Returns the Challenge's module, which is then exported by name: Lake built it from
 /// the file `challenge`, or this fails. A `--public-module` is a module name, and may be a
-/// dependency's.
+/// dependency's. The git dependencies are held to their repositories
+/// ([`lean::check_dependencies`]).
 pub(crate) fn build_public(
     project: &Path,
     tc: &Toolchain,
@@ -287,6 +288,8 @@ pub(crate) fn build_public(
         }
     }
     tc.build(project, &challenge, &extra, log, true)?;
+    // After the build: Lake has fetched the dependencies by then, at the manifest's revisions.
+    lean::check_dependencies(project)?;
     Ok(challenge.module)
 }
 

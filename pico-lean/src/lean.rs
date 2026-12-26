@@ -453,9 +453,13 @@ struct ManifestPackage {
 /// A lake dependency as `lake-manifest.json` lists it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dependency {
+    pub name: String,
     pub root: PathBuf,
     /// A `path` dependency: its content is pinned by no revision in the manifest.
     pub is_path: bool,
+    /// Of a git dependency, the checkout of its repository: `root`, or the directory `root`
+    /// is in for a package in a subdirectory.
+    checkout: Option<PathBuf>,
 }
 
 /// The project's lake dependencies, as `lake-manifest.json` lists them.
@@ -474,18 +478,132 @@ fn parse_manifest(project: &Path, text: &str) -> Result<Vec<Dependency>> {
         .into_iter()
         .map(|p| {
             let is_path = p.kind == "path";
-            let root = if is_path {
-                project.join(p.dir.context("path package without dir")?)
+            let (root, checkout) = if is_path {
+                (
+                    project.join(p.dir.context("path package without dir")?),
+                    None,
+                )
             } else {
                 let base = pkgs.join(&p.name);
-                match p.sub_dir {
+                let root = match p.sub_dir {
                     Some(s) => base.join(s),
-                    None => base,
-                }
+                    None => base.clone(),
+                };
+                (root, Some(base))
             };
-            Ok(Dependency { root, is_path })
+            Ok(Dependency {
+                name: p.name,
+                root,
+                is_path,
+                checkout,
+            })
         })
         .collect()
+}
+
+/// Hold the project's git dependencies to their repositories: refuse one whose repository
+/// carries compiled files. A `path` dependency is a directory of the user's own, and is taken
+/// as it is.
+pub fn check_dependencies(project: &Path) -> Result<()> {
+    for dep in dependencies(project)? {
+        if let Some(checkout) = &dep.checkout {
+            require_own_repository(&dep.name, checkout)?;
+            refuse_tracked_compiled_files(&dep.name, checkout)?;
+        }
+    }
+    Ok(())
+}
+
+/// The standard output of `git <args>` in `dir`, for the repository that `dir` is in: no
+/// variable of the environment names another.
+fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(dir).arg("--no-optional-locks").args(args);
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        git.env_remove(variable);
+    }
+    let out = git.output().context("cannot run `git`")?;
+    ensure!(
+        out.status.success(),
+        "`git {}` failed in `{}`: {}",
+        args.join(" "),
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(out.stdout)
+}
+
+/// The paths of a NUL-separated list that git printed.
+fn git_paths(list: &[u8]) -> Vec<String> {
+    list.split(|b| *b == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect()
+}
+
+/// `first` and how many more there are, as a refusal names the files it is about.
+fn first_of(files: &[String]) -> String {
+    match files {
+        [] => String::new(),
+        [only] => format!("`{only}`"),
+        [first, rest @ ..] => format!("`{first}` and {} more", rest.len()),
+    }
+}
+
+/// Require `checkout`, where the manifest has the git dependency `name`, to be the top of a
+/// git repository: what git says there is then said of the dependency, and not of a
+/// repository the directory happens to be inside.
+fn require_own_repository(name: &str, checkout: &Path) -> Result<()> {
+    let is_its_top = git(checkout, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|top| PathBuf::from(String::from_utf8_lossy(&top).trim_end_matches(['\r', '\n'])))
+        .is_some_and(|top| match (top.canonicalize(), checkout.canonicalize()) {
+            (Ok(top), Ok(checkout)) => top == checkout,
+            _ => false,
+        });
+    ensure!(
+        is_its_top,
+        "the dependency `{name}` is a git dependency in `lake-manifest.json`, and `{}` is not \
+         the checkout of a git repository: remove the directory, and Lake fetches the \
+         dependency again",
+        checkout.display()
+    );
+    Ok(())
+}
+
+/// What a repository must not track: the directory Lake builds into, at any depth, and a
+/// compiled module anywhere. Whatever the case of the letters: a file system that ignores it
+/// puts `.LAKE` where `.lake` is.
+const COMPILED_FILES: [&str; 4] = [
+    ":(glob,icase)**/.lake",
+    ":(glob,icase)**/.lake/**",
+    ":(glob,icase)**/*.olean",
+    ":(glob,icase)**/*.olean.*",
+];
+
+/// Refuse the git dependency `name`, checked out in `checkout`, if its repository carries
+/// compiled files. Lake takes a compiled module that it finds in a package's build directory
+/// with a matching record of its build for what the package's sources compile to, and
+/// compiles nothing; a repository that tracks such files puts them there with the checkout.
+fn refuse_tracked_compiled_files(name: &str, checkout: &Path) -> Result<()> {
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend(COMPILED_FILES);
+    let tracked = git_paths(&git(checkout, &args)?);
+    if tracked.is_empty() {
+        return Ok(());
+    }
+    Err(Kind::CompiledInRepository.of(anyhow!(
+        "the dependency `{name}` carries compiled files in its repository: it tracks {} (in \
+         `{}`). Files that come with a repository are not what Lake compiled from the \
+         dependency's sources, and Lake would use them as if they were",
+        first_of(&tracked),
+        checkout.display()
+    )))
 }
 
 /// The error of a `lake` command that failed, its output `text` being in `log`. The tail of
@@ -967,15 +1085,188 @@ mod tests {
         assert_eq!(
             deps[0],
             Dependency {
+                name: "mathlib".to_string(),
                 root: PathBuf::from("/proj/.lake/packages/mathlib"),
                 is_path: false,
+                checkout: Some(PathBuf::from("/proj/.lake/packages/mathlib")),
             }
         );
+        // A package in a subdirectory of its repository: the checkout is the repository's.
         assert_eq!(deps[1].root, PathBuf::from("/proj/.lake/packages/sub/lib"));
+        assert_eq!(
+            deps[1].checkout,
+            Some(PathBuf::from("/proj/.lake/packages/sub"))
+        );
         assert_eq!(deps[2].root, PathBuf::from("/proj/../local"));
+        assert_eq!(deps[2].checkout, None);
         assert_eq!(
             deps.iter().map(|d| d.is_path).collect::<Vec<_>>(),
             [false, false, true]
         );
+    }
+
+    /// `git <args>` in `dir`, for a test that makes a repository.
+    fn git_do(dir: &Path, args: &[&str]) {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=test", "-c", "user.email=test@localhost"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    /// A project in `dir` with one git dependency, `library`, checked out with one source
+    /// file and one commit; the project's directory and the checkout.
+    fn project_with_a_git_dependency(dir: &Path) -> (PathBuf, PathBuf) {
+        let project = dir.canonicalize().unwrap().join("project");
+        let checkout = project.join(".lake/packages/library");
+        std::fs::create_dir_all(checkout.join("Lib")).unwrap();
+        std::fs::write(
+            project.join("lake-manifest.json"),
+            r#"{"version":"1.2.0","packagesDir":".lake/packages","packages":[
+                {"type":"git","name":"library","rev":"0","subDir":null}]}"#,
+        )
+        .unwrap();
+        std::fs::write(checkout.join("Lib/Defs.lean"), "def secret : Nat := 1\n").unwrap();
+        std::fs::write(checkout.join(".gitignore"), "/.lake\n").unwrap();
+        git_do(&checkout, &["init", "-q"]);
+        git_do(&checkout, &["add", "-A"]);
+        git_do(&checkout, &["commit", "-q", "-m", "sources"]);
+        (project, checkout)
+    }
+
+    #[test]
+    fn a_repository_with_compiled_files_is_refused() {
+        use crate::advice::kind_of;
+        let dir = tempfile::tempdir().unwrap();
+        let (project, checkout) = project_with_a_git_dependency(dir.path());
+        check_dependencies(&project).unwrap();
+        // What Lake builds there, and the repository ignores, is no file of the repository.
+        let lib = checkout.join(".lake/build/lib/lean/Lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("Defs.olean"), "built here").unwrap();
+        check_dependencies(&project).unwrap();
+        // The same file, tracked.
+        git_do(
+            &checkout,
+            &["add", "-f", ".lake/build/lib/lean/Lib/Defs.olean"],
+        );
+        git_do(&checkout, &["commit", "-q", "-m", "a compiled file"]);
+        let e = check_dependencies(&project).unwrap_err();
+        assert_eq!(kind_of(&e), Kind::CompiledInRepository);
+        let said = format!("{e:#}");
+        assert!(
+            said.starts_with(
+                "the dependency `library` carries compiled files in its repository: it tracks \
+                 `.lake/build/lib/lean/Lib/Defs.olean` (in `"
+            ),
+            "{said}"
+        );
+        assert!(said.contains(&checkout.display().to_string()), "{said}");
+    }
+
+    #[test]
+    fn a_compiled_file_is_one_wherever_the_repository_has_it() {
+        use crate::advice::kind_of;
+        for (tracked, more) in [
+            // A build directory under another name, a package in a subdirectory, and a
+            // module's further parts.
+            (&["out/Lib/Defs.olean"][..], ""),
+            (&["sub/.lake/build/note.txt"][..], ""),
+            (
+                &["Lib/Defs.olean.private", "Lib/Defs.olean.server"][..],
+                " and 1 more",
+            ),
+            // The directory by a name that a file system without case takes for it.
+            (&[".Lake/build/lib/lean/Lib/Defs.trace"][..], ""),
+            (&["Lib/DEFS.OLEAN"][..], ""),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (project, checkout) = project_with_a_git_dependency(dir.path());
+            for file in tracked {
+                let at = checkout.join(file);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(at, "").unwrap();
+                git_do(&checkout, &["add", "-f", file]);
+            }
+            let e = check_dependencies(&project).unwrap_err();
+            assert_eq!(kind_of(&e), Kind::CompiledInRepository, "{tracked:?}");
+            let said = format!("{e:#}");
+            assert!(
+                said.contains(&format!("it tracks `{}`{more} (in `", tracked[0])),
+                "{said}"
+            );
+        }
+        // A link in the directory's place is a file the repository tracks there.
+        let dir = tempfile::tempdir().unwrap();
+        let (project, checkout) = project_with_a_git_dependency(dir.path());
+        std::os::unix::fs::symlink("prebuilt", checkout.join(".lake")).unwrap();
+        git_do(&checkout, &["add", "-f", ".lake"]);
+        let e = check_dependencies(&project).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("it tracks `.lake` (in `"),
+            "{e:#}"
+        );
+        // Sources whose names merely resemble one are none.
+        let dir = tempfile::tempdir().unwrap();
+        let (project, checkout) = project_with_a_git_dependency(dir.path());
+        for file in [
+            "Lib/olean.lean",
+            "Lib/Defs.oleans",
+            "lake/Notes.md",
+            "x.lake/y",
+        ] {
+            let at = checkout.join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, "").unwrap();
+            git_do(&checkout, &["add", "-f", file]);
+        }
+        check_dependencies(&project).unwrap();
+    }
+
+    #[test]
+    fn a_git_dependency_is_held_to_a_repository_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, checkout) = project_with_a_git_dependency(dir.path());
+        // The project is a repository too, and the dependency's directory has lost its own:
+        // git would answer there for the project's.
+        git_do(&project, &["init", "-q"]);
+        std::fs::remove_dir_all(checkout.join(".git")).unwrap();
+        let e = check_dependencies(&project).unwrap_err().to_string();
+        assert!(
+            e.starts_with(
+                "the dependency `library` is a git dependency in `lake-manifest.json`, and `"
+            ) && e.contains("is not the checkout of a git repository"),
+            "{e}"
+        );
+        // A directory that is in no repository at all, and one that is not there.
+        std::fs::remove_dir_all(project.join(".git")).unwrap();
+        assert!(check_dependencies(&project).is_err());
+        std::fs::remove_dir_all(&checkout).unwrap();
+        assert!(check_dependencies(&project).is_err());
+        // A path dependency is not asked about, and a project without a manifest has none.
+        std::fs::write(
+            project.join("lake-manifest.json"),
+            r#"{"version":"1.2.0","packages":[{"type":"path","name":"local","dir":"local"}]}"#,
+        )
+        .unwrap();
+        check_dependencies(&project).unwrap();
+        std::fs::remove_file(project.join("lake-manifest.json")).unwrap();
+        check_dependencies(&project).unwrap();
+    }
+
+    #[test]
+    fn the_files_a_refusal_names() {
+        assert_eq!(git_paths(b"a b/c.olean\0d\0"), ["a b/c.olean", "d"]);
+        assert!(git_paths(b"").is_empty());
+        let files: Vec<String> = ["x", "y", "z"].iter().map(|f| f.to_string()).collect();
+        assert_eq!(first_of(&files[..1]), "`x`");
+        assert_eq!(first_of(&files), "`x` and 2 more");
     }
 }

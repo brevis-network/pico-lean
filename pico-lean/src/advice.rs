@@ -56,6 +56,8 @@ kinds! {
     /// Lake does not build the Challenge or the proof file as the module of this project that
     /// its path stands for.
     NotItsModule,
+    /// A git dependency's repository carries compiled files.
+    CompiledInRepository,
     /// The Challenge declares no theorem of the name given as `--theorem`.
     TheoremNotInChallenge,
     /// The project pins another toolchain than the one accepted.
@@ -123,6 +125,10 @@ impl Kind {
                  its path from the project root gives: name that module in the `roots` of a \
                  `lean_lib` of the project's lakefile, as `MyProject.Challenge` for \
                  `MyProject/Challenge.lean`"
+            }
+            Kind::CompiledInRepository => {
+                "require a revision of that dependency whose repository tracks no file under \
+                 `.lake` and no `.olean` file, and run `lake update`"
             }
             Kind::TheoremNotInChallenge => {
                 "give --theorem the full name, namespaces included, of a theorem the Challenge \
@@ -209,6 +215,9 @@ impl Kind {
         Some(match self {
             Kind::ProofBuild | Kind::PublicBuild => "| `` `lake build …` failed `` |",
             Kind::NotItsModule => "| `` `…` is a module of no library of this project ``",
+            Kind::CompiledInRepository => {
+                "| ``the dependency `…` carries compiled files in its repository``"
+            }
             Kind::TheoremNotInChallenge => "| `challenge: policy: declaration … not found` |",
             Kind::Toolchain => "| ``lean-toolchain pins `…`, but pico-lean supports only",
             Kind::OtherStatement => {
