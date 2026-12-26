@@ -347,11 +347,9 @@ put there by a dependency, is not read.
   came with a copy of a directory. Lake takes a compiled file with a matching record of its
   build for what its source compiles to, and nothing compares the two. `--from-source`
   compiles a package anew.
-- **Compiled files that Lake fetches by itself**, unless the package is named with
-  `--from-source`: a prebuilt archive for a package that asks for one (`preferReleaseBuild`,
-  or a library that needs the package's release) or that Lean's package index serves a build
-  of, and a module that Lake finds in its artifact cache. Lake fetches and unpacks such an
-  archive during the tool's own `lake build`, and prints nothing about it.
+- **What Lake still takes by itself** for a package that is not named with `--from-source`:
+  an archive that the package's lakefile asks for by name (a library that needs the package's
+  release), and a module that Lake finds in its artifact cache, where that is on.
 - **Your project's directory as you left it**: its build directory and the compiled lakefiles
   Lake keeps under `.lake/config`. In a project directory that you received from someone
   else, delete `.lake` before the first run.
@@ -363,6 +361,19 @@ put there by a dependency, is not read.
 - **The toolchain as installed.** Lake compiles with the Lean of that toolchain whatever the
   environment says of another (`LAKE_OVERRIDE_LEAN`, `LEAN_SYSROOT`, `LEAN`), and the exports
   read its library.
+
+**The tool does not let Lake fetch prebuilt builds by itself.** Left to itself, Lake downloads
+a prebuilt build for a package that is not built yet and that asks for its release
+(`preferReleaseBuild`) or that Lean's package index serves a build of, and says nothing about
+it. The tool runs its Lake with `LAKE_NO_CACHE=true`, so a package that is not built yet is
+compiled from its sources, and what you fetched or built beforehand is used as it is. If a
+package cannot be compiled on your machine, the build fails and a line beginning `note:` says
+so; get the package's build first, outside the tool (`lake exe cache get` where the project
+uses Mathlib's cache, or `lake clean <package>` and then the `lake build` command the error
+names: run by itself, Lake fetches a prebuilt build for a package without a build
+directory), and run again. That build is then yours to trust, as the first two entries above
+say. `LAKE_NO_CACHE=false` in
+the environment turns this off.
 
 **`--from-source <package>`** (repeatable; on `verify`, `statement`, `env-root` and `prove`)
 compiles a package from its sources in the run. It removes the package's build directory, has
@@ -451,7 +462,7 @@ comparison of the statements (exit 5). Only exit 0 is an acceptance.
 
 | Exit | Output starts with | Meaning | What to do |
 |---|---|---|---|
-| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; Lake does not build the `--challenge` file as a module of your project; a module is imported that no package declares, a library directory holds a name of Lean's own library, a dependency's repository or your project's own carries compiled files, a dependency's checkout has local changes, or Lake loads a package that the manifest does not account for (an override of the manifest among them) ([What the statement is computed from](#what-the-statement-is-computed-from)); a package named with `--from-source` is not one of the workspace, or the build of such a run needs a prebuilt archive; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; or, for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, another proof system's, or a PLONK test key without `--plonk-test-keys`) | Fix what the message names and run again |
+| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export (the tool does not let Lake fetch prebuilt builds by itself: a package that is not built yet is compiled from its sources, and what you fetched or built beforehand is used as it is; where a package cannot be compiled on your machine, a line `note: …` says how to get its build first, and `LAKE_NO_CACHE=false` turns this off); Lake does not build the `--challenge` file as a module of your project; a module is imported that no package declares, a library directory holds a name of Lean's own library, a dependency's repository or your project's own carries compiled files, a dependency's checkout has local changes, or Lake loads a package that the manifest does not account for (an override of the manifest among them) ([What the statement is computed from](#what-the-statement-is-computed-from)); a package named with `--from-source` is not one of the workspace, or the build of such a run needs a prebuilt archive; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; or, for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, another proof system's, or a PLONK test key without `--plonk-test-keys`) | Fix what the message names and run again |
 | 2 | `error:`, then a usage line, or `[possible values: nanoda, both]` for `--checker` | A required argument is missing or unknown, or `--checker` has an unknown value | Fix the command line |
 | 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than any `--vkey` you gave; for Groth16 or PLONK, the proof verifies under the id of another program of this build (the other `--checker`'s guest, or the aggregator of a proof made in several parts) | Check the id you pinned. If it is right, the proof was made by another program: reject it |
 | 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16 or PLONK, also a proof that verifies under none of the ids you gave (the message names each id tried), unless it verifies under the id of another program of this build (exit 3) | Have the directory sent again; check that both sides built the same commit |

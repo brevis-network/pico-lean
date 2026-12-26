@@ -551,8 +551,12 @@ case also fails if it is served an environment that was exported from other file
 | forged-from-source | the same workspace with `--from-source library` | `honest` |
 | forged-by-git, forged-by-git-from-source | the same forged build directory, tracked by the dependency's repository; without and with `--from-source` | refused: "… carries compiled files in its repository" |
 | module-archive-by-git, -again | the dependency builds into `out`; its repository tracks `out/ir/Lib/Defs.ltar`, the archive of the module compiled with the other value, and the record (`.trace`) of the sources' build, and ignores what Lake unpacks; run twice | refused both times: "… carries compiled files in its repository" |
-| prebuilt-archive | the dependency's lakefile sets `preferReleaseBuild` and names a release archive (a local file, fetched with `curl`), which holds the forged build directory; the workspace is fresh, so Lake downloads and unpacks the archive by itself | `planted`: Lake's own doing, as in `forged-in-place` |
-| prebuilt-archive-from-source | the same workspace with `--from-source library` | `honest`: no archive is fetched, the package is compiled |
+| prebuilt-archive | the dependency's lakefile sets `preferReleaseBuild` and names a release that holds the forged output; fresh workspace | `honest`: the tool does not let Lake fetch the archive, and the package is compiled from its sources |
+| prebuilt-archive-fetched | the same with `LAKE_NO_CACHE=false` in the environment | `planted`: Lake downloads and unpacks the archive by itself, and nothing tells it from what the source compiles to |
+| prebuilt-archive-from-source | that workspace with `--from-source library`, the variable still `false` | `honest` |
+| not-compilable | `Lib.Defs` of the dependency runs a tool when it is compiled, and the tool is not there; the dependency has a release with its build | refused: the build fails, after the line "note: pico-lean does not let Lake fetch prebuilt builds of packages by itself …" |
+| not-compilable-prove | the same workspace, `prove --execute-only` | the same line on the terminal; what Lake said of the build is in the private log only |
+| not-compilable-built-outside | then `lake clean library` and `lake build ./Challenge.lean` outside the tool, where Lake fetches the release | `honest` |
 | release-archive | the dependency's library needs the package's release (`needs = [":release"]`), which holds the forged output | `planted`: Lake fetches and unpacks it; nothing tells it from what the source compiles to |
 | release-archive-from-source, release-archive-kept-from-source | the same with `--from-source library`, in a fresh workspace and in the one that has the archive already | refused: "--from-source: Lake was about to unpack a prebuilt archive" |
 | from-source | `--from-source library` on the honest project | `honest` before and with it, and the compiled module is newer than the first run's |
@@ -567,8 +571,8 @@ case also fails if it is served an environment that was exported from other file
 | module-system-public-module | `--public-module Mid`, a module of the module system, for a Challenge that imports nothing | the root of the Challenge that imports `Mid` |
 
 Rows that expect `planted` or `other` show what is not closed, or the state a case starts from:
-the `-before` rows, `forged-in-place`, `prebuilt-archive` and `release-archive` (what Lake
-itself takes, which `--from-source` is for), `toolchain-module-removed` and
+the `-before` rows, `forged-in-place`, `prebuilt-archive-fetched` and `release-archive` (what
+Lake itself takes, which `--from-source` is for), `toolchain-module-removed` and
 `toolchain-module-cached-cleaned` (what the advice of the refusal is for). Lake writes the
 manifest in the reverse order of the requirements, so the package that is required last is
 searched first: of the paired rows, `planted-required-last` and `moved-from-a-dependency-last`

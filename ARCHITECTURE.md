@@ -867,10 +867,19 @@ follows them:
    refused (`PrebuiltArchive`). A package whose own build runs `tar` cannot be built in such
    a run, and the workspace is configured without the options an earlier `lake -K…` gave it.
 
+Every Lake command of the tool runs with `LAKE_NO_CACHE=true` unless the user has set that
+variable (`Toolchain::lake`). Left to itself Lake downloads a prebuilt build, without a word,
+for a package that is not built yet and that asks for its release or that Lean's package
+index serves one of; such files stand for the package's sources as tracked compiled files
+would. A package that is not built yet is therefore compiled from its sources, and what is
+built already is used as it is. When a build fails, one line says that no prebuilt build
+was fetched and how to get one outside the tool, for the proof's build as for the
+Challenge's.
+
 What is taken on trust: the code a dependency runs when it is built; what Lake finds built
 and takes for up to date in a package that is not named with `--from-source` (a cache the
-user fetched, an archive Lake fetched by itself, which it does without a word during the
-tool's own build, a module from its artifact cache), since Lake compares a record of the
+user fetched, what an earlier build compiled or fetched, an archive a lakefile asks for by
+name, a module from Lake's artifact cache), since Lake compares a record of the
 inputs and never the compiled file with its source; the project's own directory as the user
 left it, with its build directory, Lake's compiled lakefiles under `.lake/config` and the
 directories of its `path` dependencies (the copy Lake made of one, where the manifest says

@@ -18,10 +18,10 @@
 # other, `refuse:<why>` when the run ended with the refusal named, and `ERROR` for anything
 # else; some rows add a word or a count for what else they look at. The rows that expect
 # `planted` or `other` say why below: two show the state a case starts from;
-# `forged-in-place`, `prebuilt-archive` and `release-archive` show what Lake itself takes,
-# which is what `--from-source` is for; and `toolchain-module-removed` and
-# `toolchain-module-cached-cleaned` show what the advice of a refusal is for. Exit
-# status 1 if any row differs from its expectation or no row ran.
+# `forged-in-place`, `prebuilt-archive-fetched` and `release-archive` show what Lake itself
+# takes, which is what `--from-source` is for; and `toolchain-module-removed` and
+# `toolchain-module-cached-cleaned` show what the advice of a refusal is for. Exit status 1
+# if any row differs from its expectation or no row ran.
 #
 # Needs `lake`, `git`, `curl` and `tar` on PATH beside the pico-lean binary.
 #
@@ -94,6 +94,7 @@ refusal_in() {
   elif grep -qF 'is not the one `lake-manifest.json` pins' "$1"; then echo refuse:package-override
   elif grep -qF 'is of no package that `lake-manifest.json` pins' "$1"; then echo refuse:unpinned-library
   elif grep -qF 'Lake was about to unpack a prebuilt archive' "$1"; then echo refuse:prebuilt-archive
+  elif grep -qF 'does not let Lake fetch prebuilt builds' "$1"; then echo refuse:not-built-here
   else echo ERROR; fi
 }
 # whose <case> <observed values> <honest values> <planted values>
@@ -562,10 +563,11 @@ if want module-archive-by-git; then
   fi
 fi
 
-# A prebuilt archive, which Lake downloads and unpacks by itself for a dependency whose
+# A prebuilt archive, which Lake left to itself downloads and unpacks for a dependency whose
 # lakefile asks for one (`preferReleaseBuild`) and that has no build directory yet. The archive
-# holds the forged output. Lake takes it, as it takes `forged-in-place`; `--from-source`
-# fetches no archive and compiles the package.
+# holds the forged output. The tool does not let Lake fetch it: the package is compiled from
+# its sources. A user who turns that off (`LAKE_NO_CACHE=false`) has Lake take the archive,
+# as it takes `forged-in-place`; `--from-source` then compiles the package all the same.
 if want prebuilt-archive; then
   d=$W/prebuilt-archive
   release=$W/git/release
@@ -579,9 +581,57 @@ if want prebuilt-archive; then
   (cd "$W/git/library" && lake build Lib.Defs) >> "$W/setup.log" 2>&1 && forge "$W/git/library" &&
     tar -czf "$release/releases/download/v1/build.tar.gz" -C "$W/git/library/.lake/build" .
   project "$d" "$ROOTS" "library=$(at_head library)"
-  row prebuilt-archive planted "$(observed prebuilt-archive "$d")"
+  project "$d-fetched" "$ROOTS" "library=$(at_head library)"
+  row prebuilt-archive honest "$(observed prebuilt-archive "$d")"
+  row prebuilt-archive-fetched planted \
+    "$(LAKE_NO_CACHE=false observed prebuilt-archive-fetched "$d-fetched")"
   row prebuilt-archive-from-source honest \
-    "$(observed prebuilt-archive-from-source "$d" --from-source library)"
+    "$(LAKE_NO_CACHE=false observed prebuilt-archive-from-source "$d-fetched" --from-source library)"
+fi
+
+# A package that cannot be compiled on this machine: `Lib.Defs` of this `library` runs a tool
+# when it is compiled, and the tool is not there. The package has a release with its build,
+# made where the tool is, which Lake left to itself would fetch. The tool does not let it:
+# the build fails, and a line on the terminal says so and what to do, for the Challenge's
+# build and for the proof's. Built outside the tool, where Lake fetches the release, the
+# package is used as it is.
+if want not-compilable; then
+  d=$W/not-compilable
+  release=$W/git/release-of-a-tool-user
+  tool=$W/src/tool
+  rm -rf "$W/src/needs-a-tool" "$release" "$tool"
+  package library "$W/src/needs-a-tool"
+  printf '#eval show IO Unit from do\n  let ran ← IO.Process.output { cmd := "pico-lean-test-tool" }\n  if ran.exitCode != 0 then throw (IO.userError "the tool failed")\n\ndef secret : Nat := 1\n' \
+    > "$W/src/needs-a-tool/Lib/Defs.lean"
+  printf 'name = "library"\npreferReleaseBuild = true\nreleaseRepo = "file://%s"\nbuildArchive = "build.tar.gz"\n\n[[lean_lib]]\nname = "Lib"\nroots = ["Lib.Defs"]\n' \
+    "$release" > "$W/src/needs-a-tool/lakefile.toml"
+  repository library "$W/src/needs-a-tool"
+  git -C "$W/git/library" tag v1 && git -C "$W/git/library" push -q "$W/git/library.git" v1
+  mkdir -p "$tool" "$release/releases/download/v1"
+  printf '#!/bin/sh\nexit 0\n' > "$tool/pico-lean-test-tool" && chmod +x "$tool/pico-lean-test-tool"
+  (cd "$W/git/library" && PATH=$tool:$PATH lake build Lib.Defs) >> "$W/setup.log" 2>&1 &&
+    tar -czf "$release/releases/download/v1/build.tar.gz" -C "$W/git/library/.lake/build" .
+  project "$d-reference" "$ROOTS" "library=$(at_head library)"
+  reference=$(PATH=$tool:$PATH values not-compilable-reference "$d-reference" Challenge.lean one)
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  seen() { whose "$1" "$(values "$1" "$d" Challenge.lean one)" "$reference" ""; }
+  if [[ -z ${reference// /} ]]; then
+    row not-compilable refuse:not-built-here ERROR
+  else
+    row not-compilable refuse:not-built-here "$(seen not-compilable)"
+    # The proof's side: what Lake said of the build goes to the private log, and the line
+    # that says what to do reaches the terminal.
+    : > "$W/not-compilable-prove.log"
+    run not-compilable-prove "$d" prove MyProof.lean --theorem one --challenge Challenge.lean \
+      --out "$d/out" --execute-only >>"$W/not-compilable-prove.log"
+    got=$(refusal_in "$W/not-compilable-prove.log")
+    grep -qF 'the tool failed' "$W/not-compilable-prove.log" && got=$got,quotes-the-build
+    row not-compilable-prove refuse:not-built-here "$got"
+    # Outside the tool, as the line says: Lake fetches the release of a package that has no
+    # build directory, so the build that was begun goes first.
+    (cd "$d" && lake clean library && lake build ./Challenge.lean) >> "$W/setup.log" 2>&1
+    row not-compilable-built-outside honest "$(seen not-compilable-built-outside)"
+  fi
 fi
 
 # The same archive asked for by name: the library of the dependency needs the package's

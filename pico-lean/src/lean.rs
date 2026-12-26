@@ -648,6 +648,21 @@ pub struct Toolchain {
     from_source: Option<FromSource>,
 }
 
+/// The variable by which Lake is told not to fetch the prebuilt build of a package by itself.
+const NO_CACHE: &str = "LAKE_NO_CACHE";
+
+/// What is said on the terminal when a build fails in a run in which this tool kept Lake
+/// from fetching prebuilt builds: the failure can be a package that cannot be compiled
+/// here. It names no file and quotes nothing of the build.
+const NO_PREBUILT_BUILDS: &str = "note: pico-lean does not let Lake fetch prebuilt builds of \
+    packages by itself: a package that is not built yet is compiled from its sources. If the \
+    build failed because a package cannot be compiled on this machine, get its build first, \
+    outside pico-lean: `lake exe cache get` where the project uses Mathlib's cache, or `lake \
+    clean <package>` and then the `lake build` command named below, which run by itself \
+    fetches a prebuilt build for a package that has no build directory. Then run this \
+    again: what is built already is used as it is. `LAKE_NO_CACHE=false` in the environment \
+    turns this off";
+
 /// What a run with `--from-source` gives Lake, in a directory of the run alone.
 struct FromSource {
     dir: tempfile::TempDir,
@@ -798,6 +813,12 @@ impl Toolchain {
         })
     }
 
+    /// Whether it is this tool, and not the user or `--from-source`, that keeps Lake from
+    /// fetching the prebuilt build of a package ([`Toolchain::lake`]).
+    fn keeps_lake_from_fetching(&self) -> bool {
+        self.from_source.is_none() && std::env::var_os(NO_CACHE).is_none()
+    }
+
     fn path_env(&self) -> Result<OsString> {
         let mut paths: Vec<PathBuf> = self.from_source.iter().map(FromSource::bin).collect();
         paths.push(self.bin.clone());
@@ -827,6 +848,13 @@ impl Toolchain {
     /// Lake compiles with the Lean of its own toolchain, whatever the environment says of
     /// another (`LAKE_OVERRIDE_LEAN`, with `LEAN_SYSROOT` or `LEAN`).
     ///
+    /// Lake does not fetch a prebuilt build of a package by itself (`LAKE_NO_CACHE`): left
+    /// to itself it downloads one, without a word, for a package that is not built yet and
+    /// that asks for its release or that Lean's package index serves a build of, and such
+    /// files stand for the package's sources as a compiled file in a repository would. A
+    /// package that is not built yet is compiled from its sources, and what is built
+    /// already is used as it is. A user who sets the variable has it their way.
+    ///
     /// After [`Toolchain::compile_from_source`], Lake is also kept from the ways it has of
     /// getting a compiled file without compiling it: it does not fetch the prebuilt archive
     /// of a package by itself (`LAKE_NO_CACHE`), it takes no module from its artifact cache,
@@ -843,8 +871,13 @@ impl Toolchain {
         for variable in ["LAKE_OVERRIDE_LEAN", "LEAN_SYSROOT", "LEAN"] {
             lake.env_remove(variable);
         }
+        // Lake fetches no prebuilt build of a package by itself, unless the user says what
+        // it is to do: a package that is not built yet is compiled from its sources.
+        if std::env::var_os(NO_CACHE).is_none() {
+            lake.env(NO_CACHE, "true");
+        }
         if let Some(from_source) = &self.from_source {
-            lake.env("LAKE_NO_CACHE", "true")
+            lake.env(NO_CACHE, "true")
                 .env("LAKE_ARTIFACT_CACHE", "false")
                 .env("LAKE_CACHE_DIR", from_source.cache())
                 .env(RECORD_OF_TAR, from_source.asked());
@@ -969,6 +1002,10 @@ impl Toolchain {
                      `--from-source` unpacks none (`{command}`; Lake's output is in {})",
                     log.display()
                 )));
+            }
+            // Whatever the build is of, the user is told that no prebuilt build was fetched.
+            if self.keeps_lake_from_fetching() {
+                eprintln!("{NO_PREBUILT_BUILDS}");
             }
             let kind = if show_tail {
                 Kind::PublicBuild
@@ -3169,12 +3206,20 @@ mod tests {
             version: String::new(),
             from_source: None,
         };
-        let only_from_source = ["LAKE_NO_CACHE", "LAKE_ARTIFACT_CACHE", "LAKE_CACHE_DIR"];
-        // No package named: nothing is run, and Lake is run as it always is.
+        let only_from_source = ["LAKE_ARTIFACT_CACHE", "LAKE_CACHE_DIR", RECORD_OF_TAR];
+        // No package named: nothing is run, and Lake is run as it always is: it fetches no
+        // prebuilt build of a package by itself, unless the user has set the variable.
         tc.compile_from_source(dir.path(), &[]).unwrap();
         let env = env_of(&tc.lake(dir.path()).unwrap());
         assert_eq!(env["LAKE_RESTORE_ARTIFACTS"].as_deref(), Some("true"));
         assert!(only_from_source.iter().all(|name| !env.contains_key(*name)));
+        if std::env::var_os(NO_CACHE).is_none() {
+            assert_eq!(env[NO_CACHE].as_deref(), Some("true"));
+            assert!(tc.keeps_lake_from_fetching());
+        } else {
+            assert!(!env.contains_key(NO_CACHE) && !tc.keeps_lake_from_fetching());
+        }
+        assert!(!NO_PREBUILT_BUILDS.contains('\n') && NO_PREBUILT_BUILDS.starts_with("note: "));
         // What is no name of a package is refused before Lake is run, as the user's to
         // correct.
         for odd in ["", "-x", "--no-build"] {
@@ -3202,6 +3247,7 @@ mod tests {
         let env = env_of(&tc.lake(dir.path()).unwrap());
         assert_eq!(env["LAKE_RESTORE_ARTIFACTS"].as_deref(), Some("true"));
         assert_eq!(env["LAKE_NO_CACHE"].as_deref(), Some("true"));
+        assert!(!tc.keeps_lake_from_fetching());
         assert_eq!(env["LAKE_ARTIFACT_CACHE"].as_deref(), Some("false"));
         assert_eq!(
             env["LAKE_CACHE_DIR"].as_deref(),
