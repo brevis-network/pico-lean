@@ -407,7 +407,8 @@ ignored, with that reason.
 
 The Challenge and the proof file are built and exported as the files the command names: Lake is
 given each file's path, then asked which `.olean` it made of that file, and the answer has to be
-the file `leanexport` reads for the module. A `--public-module` is built as a module. These
+in the place of the file's module in the project's own library directory. A `--public-module`
+is built as a module. These
 cases hold that against other targets of the same name in the Lake workspace. A case of the
 first four that gives another statement or root than the project's own is a **blocker**: the
 statement would come from another file than the one the command was given.
@@ -498,6 +499,67 @@ wrap and with it: each run moves the proof before it to a directory of its own, 
 under `private/earlier/` side by side, and each verifies from there. An `aggregate` that is refused,
 for a file in `public/` that is not a proof's or (Groth16) for a key directory that is not
 there, leaves the proof in `public/`.
+
+## What an export reads
+
+The statement and the root of the public environment are computed from the compiled modules
+Lake itself uses for the Challenge and for what it imports, and from no other compiled file of
+the workspace; a git dependency is its repository at the pinned commit. These cases hold that
+against compiled files that a search by module name would find. A case that gives the values
+of the planted file where `honest` is expected is a **blocker**: a verifier would accept a
+proof of a statement that the sources it reads do not make.
+
+`run_environment.sh` drives them (any `PL`; needs `lake`, `git`, `curl` and `tar`; one dry run,
+no proof; about five minutes). The packages are in `fixtures/lean/Environment`: `project` (its Challenge imports
+`Lib.Defs` and states `one : secret = 1` and `two : secret = 2`), `library` (`Lib.Defs`, with
+`def secret : Nat := 1`), `shadowing` (a package without that module), `shared-root` and
+`modules`. The script compiles `Lib.Defs` once more with `secret := 2`, which is the file the
+cases plant. `honest` is the root and the statement digest of `project` with `library` as its
+sources have it, `planted` those of the other value. Git dependencies are local bare
+repositories that the script makes. The cases share one cache of public environments, so a
+case also fails if it is served an environment that was exported from other files.
+
+| ID | Case | Expected |
+|---|---|---|
+| planted-required-first, planted-required-last | the planted `Lib/Defs.olean` is in the build directory of `shadowing`, which is required before `library`, and after it | `honest` |
+| planted-dry-run | the same workspace, `prove --execute-only` of the proof of `one` | ACCEPT, and the committed statement digest is the honest one |
+| planted-by-git | the planted file is tracked by the repository of the git dependency `shadowing` | refused: "the dependency `shadowing` carries compiled files in its repository" |
+| leftover-of-an-import | `Lib.Defs` was a module of the project (the row `-before`: `planted`), then moved into `library`; the project's compiled file stays | `honest` |
+| leftover-of-a-public-module | the same for `--public-module Lib.Defs` and a Challenge that imports nothing | the honest root |
+| moved-from-a-dependency-first, -last | `Lib.Defs` was a module of the dependency `former`, then moved into `library`; `former` is required before `library`, and after it | `honest` |
+| stray-module | the Challenge imports `Ghost`, of which there is only a compiled file in the build directory of `shadowing` | refused: "a module under the name `Ghost` is imported, and Lake names no compiled file for it" |
+| toolchain-name-in-a-dependency | a directory `Std` in the library directory of `shadowing` | refused: "… under the root name `Std` of the toolchain's own library" |
+| toolchain-name-in-the-project | a file `Init.olean` in the project's own library directory | refused, for `Init` |
+| git-dependency, git-dependency-restored | `library` as a git dependency, as Lake fetched and built it; and again after the changes of the next three rows are undone | `honest` |
+| git-dependency-edited, -edited-refresh | a source of the checkout is edited; with the stored environment, and with `--refresh-env` | refused: "the dependency `library` has local changes: `Lib/Defs.lean`" |
+| git-dependency-untracked-file | a file in the checkout that the repository neither tracks nor ignores | refused the same way |
+| forged-in-place | in the checkout's build directory, which the repository ignores, the compiled `Lib.Defs` is replaced by the planted one, and its hash and Lake's record of the build are changed to match | `planted`: Lake takes the file for up to date, and nothing in the workspace tells it from what the source compiles to. The environment is the one of the files as they are, not the one stored before |
+| forged-from-source | the same workspace with `--from-source library` | `honest` |
+| forged-by-git, forged-by-git-from-source | the same forged build directory, tracked by the dependency's repository; without and with `--from-source` | refused: "… carries compiled files in its repository" |
+| prebuilt-archive | the dependency's lakefile sets `preferReleaseBuild` and names a release archive (a local file, fetched with `curl`), which holds the forged build directory; the workspace is fresh, so Lake downloads and unpacks the archive by itself | `planted`: Lake's own doing, as in `forged-in-place` |
+| prebuilt-archive-from-source | the same workspace with `--from-source library` | `honest`: no archive is fetched, the package is compiled |
+| from-source | `--from-source library` on the honest project | `honest` before and with it, and the compiled module is newer than the first run's |
+| from-source-the-project | `--from-source project`, the project's own package | `honest` |
+| from-source-no-such-package | `--from-source` with a name that is no package | refused: "--from-source: `lake clean …` failed" |
+| sysroot-variable | `LEAN_SYSROOT` names a directory that is no toolchain | `honest` |
+| killed-run-directory | a directory `modules-left` in the cache, as a killed run leaves one | `honest`; the directory is removed, and the run leaves none of its own |
+| shared-root-name | the project has `Lib.Local`, the dependency `Lib.Defs`, and the Challenge imports both | the root and the statement of the same project with the module under a root name of its own |
+| module-system-challenge | a Challenge with a `module` header, which imports a module that imports another privately | the root and the statement of the same Challenge as a plain file |
+| module-system-public-module | `--public-module Mid`, a module of the module system, for a Challenge that imports nothing | the root of the Challenge that imports `Mid` |
+
+`lean::tests` holds the parts: Lake's answers (`lake_answers_a_query_with_a_path_and_a_setup_for_each_target`,
+`what_is_read_is_what_the_setups_list`, `what_a_module_of_the_module_system_reads_is_what_its_importer_is_given`,
+`a_module_has_one_set_of_files`), the directory of links
+(`a_module_directory_shows_the_named_files_and_nothing_else`,
+`a_directory_is_shown_whole_only_where_it_holds_nothing_else_that_is_compiled`,
+`a_root_name_of_two_packages_is_shown_file_by_file`,
+`a_module_directory_among_others_is_removed_when_no_run_holds_it`), the toolchain's names
+(`root_names_of_a_library`, `a_module_of_the_workspace_under_a_toolchain_name_is_refused`), the
+git dependencies (`a_repository_with_compiled_files_is_refused`,
+`a_compiled_file_is_one_wherever_the_repository_has_it`, `a_checkout_with_local_changes_is_refused`,
+`a_git_dependency_is_held_to_a_repository_of_its_own`), and `--from-source`
+(`from_source_takes_package_names_and_has_lake_compile_locally`); `public::tests` the cache key
+(`files_digest_is_of_the_names_and_the_content`).
 
 ## Leak checks
 

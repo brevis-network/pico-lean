@@ -74,7 +74,11 @@ user or writable by everyone): never copy either from the prover.
 checking, and their axiom-cleanliness flags are computed from the same build output. A `.olean`
 (including one downloaded with `lake exe cache get`) can contain declarations added without kernel
 checking. Either trust the dependencies' builds, or replay them yourself with `leanchecker` or a
-native nanoda run; `pico-lean` does not do this replay. See
+native nanoda run; `pico-lean` does not do this replay. It reads the compiled files Lake itself
+uses for the pinned sources and no other file of the workspace, and refuses a dependency whose
+repository carries compiled files or whose checkout has local changes; compiled files that reach
+a build directory any other way (a download, a copied directory) are used as they are, unless
+the package is named with `--from-source`, which compiles it from its sources. See
 [The public-environment root](../VERIFYING.md#the-public-environment-root) for how to establish the
 root.
 

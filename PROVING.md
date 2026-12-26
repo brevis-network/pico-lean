@@ -132,11 +132,29 @@ check: make the statement's module public, never a proof's. `examples/elliptic-l
 is this layout (its `lakefile.lean` writes the `require` as
 `require «…» from git "<url>" @ "<commit>"`).
 
+The development is used as its sources at that commit, here and by the verifier, who requires
+it at the same commit when the Challenge imports a module of it:
+
+- its repository tracks no compiled file: nothing under `.lake`, and no `.olean`. `prove` and
+  `verify` refuse a dependency that does;
+- its checkout under `.lake/packages` is left as Lake fetched it. An edit there, or a file its
+  repository neither tracks nor ignores, is refused: commit the change in the development's
+  repository, push it and pin the new commit (`lake update mydevelopment`);
+- a verifier who does not take its compiled files on trust compiles it with
+  `--from-source mydevelopment`, so it has to compile from its sources on their machine
+  ([VERIFYING.md](VERIFYING.md#what-the-statement-is-computed-from)).
+
 The development may have a library, an executable or a module named like `Challenge.lean` or
 `MyProof.lean`: the two files of your project are the ones built and exported. If either file
 imports, directly or not, a module of the development that has the name of one of the two and
 another content, Lake refuses the build: give your file a module name of its own, as
 `MyProject/Challenge.lean` with `MyProject.Challenge` in `roots`.
+
+The statement and the public environment are computed from the compiled modules Lake itself
+uses for your files and their imports. A compiled file that is only left in a build directory
+is not read, a module has to be declared by a package of the workspace to be imported, and no
+library directory may hold a file or a directory named like a part of Lean's own library
+(`Init`, `Std`, `Lean`, …).
 
 **What is public.** Everything `Challenge.lean` imports is the public environment: the verifier
 has it too, and the guest takes its declarations without checking them again. What your proof
@@ -330,7 +348,7 @@ proof is.
 |---|---|---|
 | `` `lake build …` failed `` | Lean itself does not accept the proof file (details in `out/private/lake.log`), or the Challenge or a module named with `--public-module` (details on the terminal) | run `lake build` in the project and fix what it reports |
 | `` `…` is a module of no library of this project ``, or ``Lake does not build `…` as the module `…` of this project`` | the Challenge or the proof file is in no `lean_lib` of the project, or Lake builds it elsewhere than as the module its path from the project root names: a library with a `srcDir`, a file of a dependency, a build directory other than `.lake/build`, or a lakefile that keeps Lake from restoring cached files to the build directory (`restoreAllArtifacts = false`) | name the file's module in the `roots` of a `lean_lib` of the project, as `MyProject.Challenge` for `MyProject/Challenge.lean`; where the error names two paths, remove the setting that makes them differ |
-| ``the module `…` is imported, and Lake names no compiled file for it`` | the Challenge, the proof file or a module they import imports a module that no package of the workspace declares: Lake compiled against a compiled file that merely has the module's name, in a build directory. Such a file is not read | declare the module in a library of the package that has its source, or remove the import |
+| ``a module under the name `…` is imported, …``, or ``the module `…` is imported, and Lake names no compiled file for it`` | the Challenge, the proof file or a module they import imports a module that no package of the workspace declares: Lake compiled against a compiled file that merely has the module's name, in a build directory. Such a file is not read | declare the module in a library of the package that has its source, or remove the import |
 | ``… under the root name `…` of the toolchain's own library`` | a library directory of the workspace holds a file or a directory named like a part of Lean's own library (`Init`, `Std`, `Lean`, …), or a package builds a module under such a name: Lean would read the toolchain's modules of that name from there | remove it; give a module of your own another root name |
 | ``the dependency `…` carries compiled files in its repository`` | the repository of a git dependency tracks files under `.lake`, or `.olean` files. Lake would take them for what the dependency's sources compile to, and compile nothing | require a revision of the dependency whose repository has none, and run `lake update` |
 | ``the dependency `…` has local changes: …``, or ``the dependency `…` is checked out at `…`, and `lake-manifest.json` pins `…` `` | the checkout of a git dependency is not what its repository has at the commit the manifest pins: a file is edited, added or removed there, or another commit is checked out. Lake would build the checkout as it is | restore the checkout (`git status` there shows what differs), or commit the change, push it and pin the new revision with `lake update` |

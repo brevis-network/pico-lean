@@ -185,7 +185,7 @@ difference can make verification fail.
 |---|---|
 | `Challenge.lean` and every project-local module it imports (such as `Defs.lean` in `sum-list-reverse`) | They are the statement, and every theorem in the local modules is taken as true without checking |
 | The theorem's full name (`--theorem`) | You name the theorem, never the prover. Both sides must spell it the same way |
-| The dependency revisions: `lean-toolchain`, the lakefile and `lake-manifest.json` | With the Challenge's imports they define the public environment, and everything in it is taken as true. Choose them yourself, or check every URL and revision in them: a manifest can point a library at a fork that holds a false theorem |
+| The dependency revisions: `lean-toolchain`, the lakefile and `lake-manifest.json` | With the Challenge's imports they define the public environment, and everything in it is taken as true. Choose them yourself, or check every URL and revision in them: a manifest can point a library at a fork that holds a false theorem. A dependency is its sources at the pinned commit: one whose repository carries compiled files, or whose checkout has been changed, is refused ([What the statement is computed from](#what-the-statement-is-computed-from)) |
 | The `--public-module` list (usually empty) | Each module on it joins the public environment wholesale. You decide the list; add only modules you have locally and trust |
 | The guest program id (`--vkey`) | It names the program that checked the proof. Take it from a source you trust, never from the prover or from an ELF the prover sent |
 | The `pico-lean` commit | Both sides build from the same commit. A prover on another one may run another guest or another Pico revision; the proof is then rejected after all the proving is done, with exit 3 or 4; if you pinned the program id of the prover's version, it can fail with exit 5 on `checker_id` |
@@ -223,6 +223,11 @@ roots = ["Challenge"]    # add each local module the Challenge imports
 your project, under the module name its path from the project root gives: `roots` makes it one
 here. A library, an executable or a module of a dependency that carries the same name never
 stands in for it.
+
+A development that the prover wrote and your Challenge imports (the module that states the
+theorem, and what it imports) is a dependency like any other: `require` it from its repository
+at a commit, read what your Challenge imports of it, and compile it yourself with
+`--from-source` ([What the statement is computed from](#what-the-statement-is-computed-from)).
 
 If the project depends on Mathlib, run `lake exe cache get` in it first (on Linux after
 `ulimit -n 65536`, as in [The EthLib example](#the-ethlib-example)): `verify` builds the
@@ -291,13 +296,66 @@ Install section, which `pico-lean vkey --checker both` prints. Without `--checke
 `verify` expects a proof of the default guest and refuses one of the second guest. The second
 guest proves in one run only: there is no aggregator id to give with it.
 
+### What the statement is computed from
+
+The statement digest and the root of the public environment are a function of three things:
+your own files (the Challenge, the modules of your project it imports, the lakefile and the
+manifest), the sources of the dependencies at the commits `lake-manifest.json` pins, and the
+Lean toolchain. A dependency enters them through its sources, and through the code it runs
+when Lake builds it (its lakefile, and the code of its files that runs when they are
+compiled). Nothing else in the workspace does:
+
+- **Only the compiled files Lake names are read.** After building your Challenge, `verify` asks
+  Lake which compiled file it used for each module the Challenge imports, directly or not, and
+  for each `--public-module`. The exports read those files and the toolchain's own library, and
+  no other: a compiled file that is merely in a build directory under a module's name, left
+  there by an earlier build or put there by a dependency, is not read. A module that is
+  imported and that no package of the workspace declares is refused.
+- **A dependency whose repository carries compiled files is refused**: a git dependency that
+  tracks a file under `.lake`, or an `.olean` file. Lake would use such files in place of
+  what the dependency's sources compile to.
+- **A git dependency with local changes is refused**: a tracked file edited, added or removed
+  in its checkout under `.lake/packages`, a file there that its repository neither tracks nor
+  ignores, or another commit than the pinned one. Restore the checkout, or commit the change,
+  push it and pin the new revision. What Lake writes into a package's `.lake` directory is no
+  change. A `path` dependency is a directory of yours and is taken as it is.
+- **A file or directory named like a part of Lean's own library** (`Init`, `Std`, `Lean`, …) in
+  a library directory of the workspace is refused, and so is a module of a package under such
+  a name: Lean would read the toolchain's modules from there.
+
+What Lake compiles on your machine from the pinned sources is what those sources say. Compiled
+files that reach a dependency's build directory any other way are used as they are, and nothing
+compares them with the sources: the files `lake exe cache get` downloads for Mathlib, a prebuilt
+archive that Lake fetches by itself for a package that asks for one (`preferReleaseBuild` in
+its lakefile) or that Lean's package index serves a build of, a module that Lake finds in its
+artifact cache, and a build directory that came with a copy of a project. You trust whoever
+made them.
+
+**`--from-source <package>`** (repeatable; on `verify`, `statement`, `env-root` and `prove`)
+uses none of them for that package. It removes the package's build directory and has Lake
+compile, from the package's sources and in this run, the modules your Challenge needs of it,
+with every download of prebuilt files and Lake's artifact cache switched off for the run.
+Give it for every package whose compiled files you would not accept from its author, and
+first of all for a development of the prover's that your Challenge imports:
+
+```sh
+pico-lean verify path/to/received/public --challenge Challenge.lean \
+  --theorem Foo.my_add_comm --vkey "$VKEY" --vkey "$VKEY_AGG" --from-source theirdevelopment
+```
+
+The name is the one the package's lakefile gives it, which is its `name` in
+`lake-manifest.json`; your own project's name is accepted too, for a project directory that
+you did not build yourself. It costs the compilation of those modules, once: the next run
+finds them built. It leaves the other packages as they are, so Mathlib's downloaded files stay
+unless you name `mathlib` as well, which compiles the part of Mathlib the Challenge imports.
+
 ## Where each trusted value comes from
 
 | Value | Where it comes from |
 |---|---|
 | Guest program id | The README's Install section, at a commit of this repository you trust. `pico-lean vkey` prints the id of the default guest embedded in your build, the committed `guest/elf/pico-lean-guest.elf`. To check that this ELF is what the source compiles to, rebuild it on Linux x86_64 ([Do I need to install Pico?](docs/rebuilding-the-guests.md#do-i-need-to-install-pico)); a build on macOS gives another id |
 | Lean toolchain | `leanprover/lean4:v4.36.0` as elan downloads it from Lean's release server. `verify` requires the project's `lean-toolchain` to pin exactly this |
-| Library revisions | Your project's `lake-manifest.json`, and the compiled files Lake builds or downloads for those revisions (`lake exe cache get` for Mathlib). A downloaded cache is trusted as is. For the strictest check, build the dependencies from source and then pass `--refresh-env` (next section) |
+| Library revisions | Your project's `lake-manifest.json`, and the compiled files Lake builds or downloads for those revisions (`lake exe cache get` for Mathlib). A downloaded cache is trusted as is. `--from-source <package>` compiles a package from its sources instead ([What the statement is computed from](#what-the-statement-is-computed-from)) |
 | `pico-lean` | Your own build of a commit you trust. `--locked` holds every crate to `Cargo.lock`; Pico is pinned by git revision in `pico-lean/Cargo.toml`. A proof from a build of another commit fails when the guest or the Pico revision differs: with exit 3 or 4 under the ids of your own build. Under the id of the other build's guest it can fail with exit 5 on `checker_id` |
 | Public-environment cache | Written by your own first run, under `$PICO_LEAN_CACHE`, else `$XDG_CACHE_HOME/pico-lean`, else `~/.cache/pico-lean`; later runs read the environment from it. Never copy it from anyone. `pico-lean` refuses a cache directory that another user owns or that everyone can write |
 
@@ -317,11 +375,12 @@ pico-lean env-root --refresh-env Challenge.lean
 ```
 
 The root is computed once and then read from the cache (step 3 of
-[Prover](docs/prover-reference.md#prover)), whose key does not cover `.lake/packages`. Pass `--refresh-env`, to
-`env-root` and to `verify` alike, whenever the files there may have changed since the root was
-stored, for example after `lake exe cache get` or after rebuilding the dependencies from source,
-and whenever you compare roots. Without the flag, the environment exported from the earlier files
-is used again.
+[Prover](docs/prover-reference.md#prover)). The cache's key covers the content of every compiled
+file the export reads, so a file that has changed, by a rebuild, by `lake exe cache get` or by
+`--from-source`, is never given the environment that was exported from what it was before.
+`--refresh-env`, on `env-root` and on `verify` alike, exports again whatever the cache holds and
+replaces the stored entry: pass it to compute a root in this run and not read it back, as when
+you compare roots, and when a message says that the cache file is corrupt.
 
 [`env-roots/roots.json`](env-roots/roots.json) records the roots of each example, and of Lean
 core alone, and `check.py` recomputes them: from the root of the `pico-lean` checkout,
@@ -348,7 +407,7 @@ comparison of the statements (exit 5). Only exit 0 is an acceptance.
 
 | Exit | Output starts with | Meaning | What to do |
 |---|---|---|---|
-| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; Lake does not build the `--challenge` file as a module of your project; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; or, for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, another proof system's, or a PLONK test key without `--plonk-test-keys`) | Fix what the message names and run again |
+| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export; Lake does not build the `--challenge` file as a module of your project; a module is imported that no package declares, a library directory holds a name of Lean's own library, a dependency's repository carries compiled files, or a dependency's checkout has local changes ([What the statement is computed from](#what-the-statement-is-computed-from)); a package named with `--from-source` is not one of the workspace; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; or, for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, another proof system's, or a PLONK test key without `--plonk-test-keys`) | Fix what the message names and run again |
 | 2 | `error:`, then a usage line, or `[possible values: nanoda, both]` for `--checker` | A required argument is missing or unknown, or `--checker` has an unknown value | Fix the command line |
 | 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than any `--vkey` you gave; for Groth16 or PLONK, the proof verifies under the id of another program of this build (the other `--checker`'s guest, or the aggregator of a proof made in several parts) | Check the id you pinned. If it is right, the proof was made by another program: reject it |
 | 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16 or PLONK, also a proof that verifies under none of the ids you gave (the message names each id tried), unless it verifies under the id of another program of this build (exit 3) | Have the directory sent again; check that both sides built the same commit |
