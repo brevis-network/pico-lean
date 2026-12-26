@@ -485,6 +485,11 @@ impl HowToAggregate {
 }
 
 fn main() -> ExitCode {
+    // Run as the `tar` of a `--from-source` run of this program: it records the call and
+    // unpacks nothing.
+    if let Some(code) = lean::as_the_tar_of_a_run() {
+        return ExitCode::from(code);
+    }
     let cli = Cli::parse();
     safety::raise_open_file_limit();
     run(cli.cmd)

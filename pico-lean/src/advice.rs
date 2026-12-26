@@ -145,19 +145,23 @@ impl Kind {
                 "remove what is named above, and with it what Lake compiled while it was \
                  there, which Lake would not compile again by itself: `lake clean` removes \
                  the build directory of every package of the workspace (fetch a downloaded \
-                 cache again after it); if a package of the workspace builds what is named, \
-                 give that package's modules another root name"
+                 cache again after it), and where Lake's artifact cache is on, `lake cache \
+                 clean` removes what Lake keeps of those builds there; if a package of the \
+                 workspace builds what is named, give that package's modules another root \
+                 name"
             }
             Kind::CompiledInRepository => {
                 "for a dependency, require a revision of it whose repository tracks no file \
                  under `.lake`, no `.olean` file and no `.ltar` file, and run `lake update`; \
                  for the project itself, take the files named above out of its repository \
-                 and delete them"
+                 (`git rm --cached <file>`) and delete them, wherever in the project they are"
             }
             Kind::DependencyChanged => {
                 "restore the checkout of that dependency (`git status` in the directory named \
-                 above shows what differs), or commit the change, push it and pin the new \
-                 revision with `lake update`"
+                 above shows what differs; a mark that keeps git from comparing a file is \
+                 removed with `git update-index --no-assume-unchanged <file>` and with `git \
+                 update-index --no-skip-worktree <file>`), or commit the change, push it and \
+                 pin the new revision with `lake update`"
             }
             Kind::UnpinnedPackage => {
                 "have Lake load every package as `lake-manifest.json` pins it: delete \

@@ -657,32 +657,55 @@ struct FromSource {
 /// it was called with.
 const ASKED_TO_UNPACK: &str = "asked-to-unpack";
 
+/// The variable that names that file to the `tar` of the run ([`as_the_tar_of_a_run`]).
+const RECORD_OF_TAR: &str = "PICO_LEAN_FROM_SOURCE_TAR_RECORD";
+
 impl FromSource {
     /// The directory, with a `tar` in it that unpacks nothing: Lake unpacks the prebuilt
     /// archive of a package with the `tar` it finds on `PATH`, and no setting keeps it from
     /// an archive that a package's lakefile asks for by name (`needs = [":release"]`), or
-    /// from one that an earlier run left beside the build directory. This `tar` records the
-    /// call and fails, so the build fails where Lake would have unpacked.
+    /// from one that an earlier run left beside the build directory. The `tar` of the run is
+    /// this program under that name ([`as_the_tar_of_a_run`]): it records the call and
+    /// fails, so the build fails where Lake would have unpacked.
     fn new() -> Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
+        let this = std::env::current_exe().context("cannot name the running program")?;
+        Self::with_tar(&this)
+    }
+
+    /// As [`FromSource::new`], with `program` as the `tar`. It is a link to the program, so
+    /// it runs wherever the program does, whether or not programs can be run from the
+    /// directory the link is in. It is run once here, and the run is refused unless it
+    /// fails and leaves its record: a `tar` that does not start would be passed over for the
+    /// next one on `PATH`, which unpacks.
+    fn with_tar(program: &Path) -> Result<Self> {
         let dir = private_tempdir("pico-lean-lake-")?;
         let made = Self { dir };
         std::fs::create_dir(made.cache())?;
         std::fs::create_dir(made.bin())?;
-        let asked = made.asked().display().to_string().replace('\'', r"'\''");
         let tar = made.bin().join("tar");
-        std::fs::write(
-            &tar,
-            format!(
-                "#!/bin/sh\n\
-                 # First on the PATH of a `pico-lean --from-source` run: no prebuilt archive is\n\
-                 # unpacked in such a run.\n\
-                 printf '%s\\n' \"in $PWD: tar $*\" >> '{asked}'\n\
-                 echo 'pico-lean: a run with --from-source unpacks no archive' >&2\n\
-                 exit 1\n"
-            ),
-        )?;
-        std::fs::set_permissions(&tar, std::fs::Permissions::from_mode(0o755))?;
+        std::os::unix::fs::symlink(program, &tar)?;
+        let ran = Command::new(&tar)
+            .arg("--version")
+            .env(RECORD_OF_TAR, made.asked())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let failed_as_meant = matches!(&ran, Ok(status) if status.code() == Some(1));
+        if !(failed_as_meant && made.asked_to_unpack().is_some()) {
+            return Err(Kind::Usage.of(anyhow!(
+                "--from-source: this run gives Lake a `tar` that unpacks nothing, `{}`, and it \
+                 does not run as it has to ({}). No run is made in which Lake could unpack a \
+                 prebuilt archive after all; if the directory is one that programs cannot be \
+                 run from, name another with TMPDIR",
+                tar.display(),
+                match ran {
+                    Ok(status) => format!("it ended with {status}"),
+                    Err(e) => format!("it did not start: {e}"),
+                }
+            )));
+        }
+        std::fs::remove_file(made.asked())?;
         Ok(made)
     }
 
@@ -705,6 +728,35 @@ impl FromSource {
         let calls = std::fs::read_to_string(self.asked()).ok()?;
         calls.lines().next().map(str::to_string)
     }
+}
+
+/// What this program does where it is run as the `tar` of a `--from-source` run: under the
+/// name `tar`, with the variable that names the record of the run. It writes what it was
+/// called with to the record, unpacks nothing, and its exit status is that of a `tar` that
+/// failed. `None` where the program is run as itself.
+pub fn as_the_tar_of_a_run() -> Option<u8> {
+    let mut args = std::env::args_os();
+    let name = args.next()?;
+    if Path::new(&name).file_name()? != "tar" {
+        return None;
+    }
+    let record = std::env::var_os(RECORD_OF_TAR)?;
+    let args: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    let here = std::env::current_dir().unwrap_or_default();
+    let written = record_a_call_of_tar(Path::new(&record), &here, &args);
+    eprintln!("pico-lean: a run with --from-source unpacks no archive");
+    // A call that could not be recorded has failed all the same.
+    Some(if written.is_ok() { 1 } else { 2 })
+}
+
+/// Add the call `tar <args>`, made in the directory `here`, to `record`.
+fn record_a_call_of_tar(record: &Path, here: &Path, args: &[String]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut record = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(record)?;
+    writeln!(record, "in {}: tar {}", here.display(), args.join(" "))
 }
 
 impl Toolchain {
@@ -772,6 +824,9 @@ impl Toolchain {
     /// have to be ([`built_as_its_module`]). `LAKE_RESTORE_ARTIFACTS` tells it so; a lakefile
     /// that sets `restoreAllArtifacts` itself is not overridden.
     ///
+    /// Lake compiles with the Lean of its own toolchain, whatever the environment says of
+    /// another (`LAKE_OVERRIDE_LEAN`, with `LEAN_SYSROOT` or `LEAN`).
+    ///
     /// After [`Toolchain::compile_from_source`], Lake is also kept from the ways it has of
     /// getting a compiled file without compiling it: it does not fetch the prebuilt archive
     /// of a package by itself (`LAKE_NO_CACHE`), it takes no module from its artifact cache,
@@ -783,10 +838,16 @@ impl Toolchain {
         lake.current_dir(project)
             .env("PATH", self.path_env()?)
             .env("LAKE_RESTORE_ARTIFACTS", "true");
+        // Lake compiles with the Lean it is installed with. These would have it look for
+        // another.
+        for variable in ["LAKE_OVERRIDE_LEAN", "LEAN_SYSROOT", "LEAN"] {
+            lake.env_remove(variable);
+        }
         if let Some(from_source) = &self.from_source {
             lake.env("LAKE_NO_CACHE", "true")
                 .env("LAKE_ARTIFACT_CACHE", "false")
-                .env("LAKE_CACHE_DIR", from_source.cache());
+                .env("LAKE_CACHE_DIR", from_source.cache())
+                .env(RECORD_OF_TAR, from_source.asked());
         }
         Ok(lake)
     }
@@ -920,19 +981,17 @@ impl Toolchain {
         // revisions, and can itself have put files into a library directory, where it unpacks
         // a prebuilt archive of a package. The workspace is looked at beside the question
         // to Lake.
-        let (libraries, dependencies, built) = std::thread::scope(|scope| {
-            let libraries = scope.spawn(|| self.refuse_toolchain_entries(project, &roots));
-            let dependencies = scope.spawn(|| check_dependencies(project));
+        let (workspace, built) = std::thread::scope(|scope| {
+            // The library directories Lake compiles against say which packages it loads:
+            // those are held to the manifest.
+            let workspace = scope.spawn(|| {
+                let libraries = self.refuse_toolchain_entries(project, &roots)?;
+                check_dependencies(project, &libraries)
+            });
             let built = self.ask_what_was_built(project, file, more, &targets, log, show_tail);
-            (
-                libraries.join().unwrap(),
-                dependencies.join().unwrap(),
-                built,
-            )
+            (workspace.join().unwrap(), built)
         });
-        let libraries = libraries?;
-        // Every library directory Lake compiles against is of a package that was looked at.
-        dependencies?.require_the_libraries(project, &libraries)?;
+        workspace?;
         let built = built?;
         let named = self
             .name_what_is_read(project, &built)
@@ -1064,9 +1123,10 @@ impl Toolchain {
         Ok(dirs)
     }
 
-    /// The library directories of the workspace's packages, as Lake gives them to the `lean`
-    /// that compiles a module (`lake env`, of whose `LEAN_PATH` they are all but the
-    /// toolchain's own library): where `lean` looks for a module that Lake names no file for.
+    /// The library directories of the packages Lake loads for the workspace, as Lake gives
+    /// them to the `lean` that compiles a module (`lake env`, of whose `LEAN_PATH` they are
+    /// all but the toolchain's own library): where `lean` looks for a module that Lake names
+    /// no file for.
     fn library_dirs(&self, project: &Path) -> Result<Vec<PathBuf>> {
         let res = self
             .lake(project)?
@@ -1088,10 +1148,11 @@ impl Toolchain {
             .lib()
             .canonicalize()
             .with_context(|| format!("cannot read `{}`", self.lib().display()))?;
-        // A directory that is not there holds nothing.
+        // Each as Lake prints it, whether or not it is there yet: a package Lake loads is
+        // in the list before anything of it is built.
         Ok(std::env::split_paths(path)
             .map(|dir| project.join(dir))
-            .filter(|dir| dir.canonicalize().is_ok_and(|dir| dir != own))
+            .filter(|dir| dir.canonicalize().map_or(true, |dir| dir != own))
             .collect())
     }
 
@@ -1381,6 +1442,10 @@ struct ManifestPackage {
     /// Of a `path` entry: the package's directory.
     #[serde(default)]
     dir: Option<String>,
+    /// Of a `path` entry: Lake copies the directory into the directory of the checkouts,
+    /// and builds the copy.
+    #[serde(default)]
+    copy: bool,
 }
 
 /// A git dependency as `lake-manifest.json` lists it.
@@ -1400,8 +1465,9 @@ struct Pinned {
     /// Where Lake checks the git dependencies out.
     packages_dir: PathBuf,
     git: Vec<GitDependency>,
-    /// The directories of the `path` dependencies: directories of the user's own, whose
-    /// content no commit pins.
+    /// The directories of the `path` dependencies, as Lake builds them: directories of the
+    /// user's own, whose content no commit pins. One that the manifest has Lake copy is the
+    /// copy.
     paths: Vec<PathBuf>,
 }
 
@@ -1430,9 +1496,11 @@ fn parse_manifest(project: &Path, text: &str) -> Result<Pinned> {
     for p in m.packages {
         let name = unquoted(&p.name);
         if p.kind == "path" {
-            pinned
-                .paths
-                .push(project.join(p.dir.as_deref().unwrap_or(&name)));
+            pinned.paths.push(if p.copy {
+                pinned.packages_dir.join(&name)
+            } else {
+                project.join(p.dir.as_deref().unwrap_or(&name))
+            });
         } else {
             pinned.git.push(GitDependency {
                 checkout: pinned.packages_dir.join(&name),
@@ -1442,6 +1510,29 @@ fn parse_manifest(project: &Path, text: &str) -> Result<Pinned> {
         }
     }
     Ok(pinned)
+}
+
+/// Whether the library directory `library`, as Lake prints it, is in the directory `dir`.
+/// Lake prints the directory of a package as it resolved it, followed by where the package
+/// builds; so the library is in `dir` if its path goes through `dir`, as written or as
+/// resolved, and does not leave it again, or if the two resolve to places one of which is
+/// in the other. A package whose `.lake` is a link to another disk is in its directory by
+/// the path, and not by where the path leads.
+fn lies_in(library: &Path, dir: &Path) -> bool {
+    let through = |dir: &Path| {
+        library.strip_prefix(dir).is_ok_and(|rest| {
+            !rest
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        })
+    };
+    let resolved = dir.canonicalize().ok();
+    through(dir)
+        || resolved.as_deref().is_some_and(through)
+        || match (library.canonicalize(), &resolved) {
+            (Ok(library), Some(dir)) => library.starts_with(dir),
+            _ => false,
+        }
 }
 
 /// The packages of the workspace that [`check_dependencies`] has looked at, and the
@@ -1458,25 +1549,20 @@ impl Checked {
     /// Require every directory of `libraries`, the library directories Lake compiles the
     /// workspace against, to be of a package that the manifest accounts for: in a checkout
     /// that was held to its repository, in a `path` dependency, or in the project itself
-    /// outside the directory of the checkouts. Lake can be told of a package in other ways
-    /// than by the manifest, and a directory that was computed wrongly here would leave a
-    /// package unchecked: either way the package's files are not the pinned ones, and
-    /// nothing has looked at them.
+    /// outside the directory of the checkouts ([`lies_in`]). Lake can be told of a package
+    /// in other ways than by the manifest, and a directory that was computed wrongly here
+    /// would leave a package unchecked: either way the package's files are not the pinned
+    /// ones, and nothing has looked at them.
     fn require_the_libraries(&self, project: &Path, libraries: &[PathBuf]) -> Result<()> {
-        let within = |dir: &Path, of: &[PathBuf]| {
-            of.iter()
-                .filter_map(|d| d.canonicalize().ok())
-                .any(|d| dir.starts_with(d))
-        };
-        let project = in_full(project)?;
+        let within = |library: &Path, of: &[PathBuf]| of.iter().any(|dir| lies_in(library, dir));
         for library in libraries {
             // A directory that is not there holds nothing.
-            let Ok(dir) = library.canonicalize() else {
+            if library.canonicalize().is_err() {
                 continue;
-            };
-            let own = dir.starts_with(&project)
-                && !within(&dir, std::slice::from_ref(&self.packages_dir));
-            if !(own || within(&dir, &self.checkouts) || within(&dir, &self.paths)) {
+            }
+            let own = lies_in(library, project)
+                && !within(library, std::slice::from_ref(&self.packages_dir));
+            if !(own || within(library, &self.checkouts) || within(library, &self.paths)) {
                 return Err(Kind::UnpinnedPackage.of(anyhow!(
                     "the library directory `{}` is of no package that `lake-manifest.json` \
                      pins: it is not in the project itself, not in a `path` dependency of \
@@ -1490,26 +1576,28 @@ impl Checked {
     }
 }
 
-/// Hold the workspace to what `lake-manifest.json` pins. No file of Lake's replaces an entry
-/// of the manifest ([`refuse_package_overrides`]); the project's own repository carries no
-/// compiled files ([`refuse_compiled_files_of_the_project`]); and each git dependency that
-/// Lake has fetched is its repository at the pinned commit: one whose repository carries
-/// compiled files is refused, and one whose checkout is not what the repository has at the
-/// revision the manifest pins. A `path` dependency is a directory of the user's own, and is
-/// taken as it is.
+/// Hold the workspace to what `lake-manifest.json` pins, `libraries` being the library
+/// directories of the packages Lake loads for it ([`Toolchain::library_dirs`]). No file of
+/// Lake's replaces an entry of the manifest ([`refuse_package_overrides`]); the project's
+/// own repository carries no compiled files ([`refuse_compiled_files_of_the_project`]);
+/// each git dependency that Lake loads is its repository at the pinned commit: one whose
+/// repository carries compiled files is refused, and one whose checkout is not what the
+/// repository has at the revision the manifest pins; and every library directory is of a
+/// package that was looked at ([`Checked::require_the_libraries`]). A `path` dependency is
+/// a directory of the user's own, and is taken as it is.
 ///
-/// An entry of the manifest without a checkout is a package that Lake did not load: no
-/// lakefile of the workspace requires it as the workspace is configured. The build is over
-/// by now, so what Lake uses it has fetched, and [`Checked::require_the_libraries`] holds
-/// what Lake compiles against to the packages that were looked at here.
-fn check_dependencies(project: &Path) -> Result<Checked> {
+/// A git dependency of the manifest in whose checkout no library directory lies is one that
+/// Lake does not load: no lakefile of the workspace requires it as the workspace is
+/// configured. Whether or not a checkout of it is there, nothing of it is compiled, and it
+/// is passed over.
+fn check_dependencies(project: &Path, libraries: &[PathBuf]) -> Result<()> {
     refuse_package_overrides(project)?;
     refuse_compiled_files_of_the_project(project)?;
     let pinned = pinned_packages(project)?;
     let loaded: Vec<&GitDependency> = pinned
         .git
         .iter()
-        .filter(|dep| dep.checkout.symlink_metadata().is_ok())
+        .filter(|dep| libraries.iter().any(|l| lies_in(l, &dep.checkout)))
         .collect();
     // A workspace over Mathlib has a dozen of them: each is asked on a thread of its own,
     // and the first that is refused, in the manifest's order, is the one that is named.
@@ -1530,11 +1618,12 @@ fn check_dependencies(project: &Path) -> Result<Checked> {
         asked.into_iter().map(|job| job.join().unwrap()).collect()
     });
     checked.into_iter().collect::<Result<()>>()?;
-    Ok(Checked {
+    Checked {
         checkouts: loaded.iter().map(|dep| dep.checkout.clone()).collect(),
         packages_dir: pinned.packages_dir,
         paths: pinned.paths,
-    })
+    }
+    .require_the_libraries(project, libraries)
 }
 
 /// Lake's file of package entries that replace those of the manifest, in the project.
@@ -1719,7 +1808,10 @@ fn refuse_compiled_files_of_the_project(project: &Path) -> Result<()> {
             return Ok(());
         }
         bail!(
-            "git does not answer for the project's directory `{}`: {}",
+            "git does not answer for the project's directory `{}`, which is in a git \
+             repository whose tracked files are looked at for compiled ones: {}. Have git \
+             answer there: where the repository is another user's, git's words above name \
+             the setting that says it is safe to read",
             project.display(),
             said.trim()
         );
@@ -3093,8 +3185,19 @@ mod tests {
             assert!(tc.from_source.is_none());
         }
         // Asked for: no download of a prebuilt package, an artifact cache that is off and
-        // empty, and first on `PATH` a `tar` that unpacks nothing.
-        tc.from_source = Some(FromSource::new().unwrap());
+        // empty, and first on `PATH` a `tar` that unpacks nothing. Here the `tar` is a link
+        // to a program that does what this one does under that name.
+        let stand_in = dir.path().join("stand-in");
+        std::fs::write(
+            &stand_in,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"in $PWD: tar $*\" >> \"${RECORD_OF_TAR}\"\nexit 1\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tc.from_source = Some(FromSource::with_tar(&stand_in).unwrap());
         let given = tc.from_source.as_ref().unwrap();
         let env = env_of(&tc.lake(dir.path()).unwrap());
         assert_eq!(env["LAKE_RESTORE_ARTIFACTS"].as_deref(), Some("true"));
@@ -3104,18 +3207,23 @@ mod tests {
             env["LAKE_CACHE_DIR"].as_deref(),
             Some(&*given.cache().to_string_lossy())
         );
+        assert_eq!(
+            env[RECORD_OF_TAR].as_deref(),
+            Some(&*given.asked().to_string_lossy())
+        );
         assert_eq!(std::fs::read_dir(given.cache()).unwrap().count(), 0);
         let first = std::env::split_paths(env["PATH"].as_ref().unwrap())
             .next()
             .unwrap();
         assert_eq!(first, given.bin());
-        use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(given.dir.path()), 0o700);
-        // The `tar` fails, and says what it was called with.
+        // It was run once when it was made, and that call is not kept.
         assert!(given.asked_to_unpack().is_none());
+        // Called as Lake would call it, it fails, and the call is on record.
         let called = Command::new(first.join("tar"))
             .args(["-xzf", "build.tar.gz", "-C", "its build"])
+            .env(RECORD_OF_TAR, given.asked())
             .current_dir(dir.path())
             .output()
             .unwrap();
@@ -3128,13 +3236,63 @@ mod tests {
     }
 
     #[test]
+    fn a_tar_that_does_not_run_as_it_has_to_is_no_tar_of_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        // A program that is not there, as a `tar` is that cannot be started where it is: the
+        // next `tar` on `PATH` would be run in its place. And one that does not fail.
+        for program in [
+            dir.path().join("no-such-program"),
+            PathBuf::from("/bin/true"),
+        ] {
+            let e = FromSource::with_tar(&program).err().unwrap();
+            assert_eq!(crate::advice::kind_of(&e), Kind::Usage);
+            assert!(
+                e.to_string().starts_with(
+                    "--from-source: this run gives Lake a `tar` that unpacks nothing, `"
+                ) && e.to_string().contains("does not run as it has to"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_calls_of_the_tar_of_a_run_are_on_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join(ASKED_TO_UNPACK);
+        let args = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        record_a_call_of_tar(&record, Path::new("/p"), &args(&["-xzf", "a.tar.gz"])).unwrap();
+        record_a_call_of_tar(&record, Path::new("/q"), &args(&["--version"])).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            "in /p: tar -xzf a.tar.gz\nin /q: tar --version\n"
+        );
+        // Run as itself, this program is no `tar`.
+        assert_eq!(as_the_tar_of_a_run(), None);
+    }
+
+    #[test]
+    fn lake_is_not_told_of_another_lean() {
+        let dir = tempfile::tempdir().unwrap();
+        let tc = Toolchain {
+            bin: dir.path().join("bin"),
+            version: String::new(),
+            from_source: None,
+        };
+        let env = env_of(&tc.lake(dir.path()).unwrap());
+        for removed in ["LAKE_OVERRIDE_LEAN", "LEAN_SYSROOT", "LEAN"] {
+            assert_eq!(env.get(removed), Some(&None), "{removed}");
+        }
+    }
+
+    #[test]
     fn manifest_packages() {
         let text = r#"{"version":"1.2.0","packagesDir":".lake/packages","packages":[
             {"type":"git","name":"mathlib","rev":"0f1e2d","subDir":null},
             {"type":"git","name":"sub","subDir":"lib"},
             {"type":"git","name":"«doc-gen4»","rev":"abc"},
             {"type":"path","name":"local","dir":"../local"},
-            {"type":"path","name":"«my-lib»","dir":".lake/packages/sub/my-lib"}]}"#;
+            {"type":"path","name":"«my-lib»","dir":".lake/packages/sub/my-lib"},
+            {"type":"path","name":"copied","dir":"../copied","copy":true}]}"#;
         let p = Path::new("/proj");
         let pinned = parse_manifest(p, text).unwrap();
         assert_eq!(pinned.packages_dir, PathBuf::from("/proj/.lake/packages"));
@@ -3162,12 +3320,14 @@ mod tests {
                 },
             ]
         );
-        // The `path` dependencies are directories of the user's own.
+        // The `path` dependencies are directories of the user's own; one that Lake copies
+        // is built where the copy is.
         assert_eq!(
             pinned.paths,
             [
                 PathBuf::from("/proj/../local"),
-                PathBuf::from("/proj/.lake/packages/sub/my-lib")
+                PathBuf::from("/proj/.lake/packages/sub/my-lib"),
+                PathBuf::from("/proj/.lake/packages/copied")
             ]
         );
         assert_eq!(unquoted("a.«b-c».d"), "a.b-c.d");
@@ -3180,6 +3340,21 @@ mod tests {
         let none = parse_manifest(p, r#"{"version":"1.2.0"}"#).unwrap();
         assert!(none.git.is_empty() && none.paths.is_empty());
         assert!(parse_manifest(p, "not json").is_err());
+    }
+
+    /// The library directory of a package, as Lake prints it.
+    fn library_of(package: &Path) -> PathBuf {
+        package.join(".lake/build/lib/lean")
+    }
+
+    /// [`check_dependencies`] for a project of which Lake loads the project itself and the
+    /// dependency `library`.
+    fn check_as_loaded(project: &Path) -> Result<()> {
+        let libraries = [
+            library_of(project),
+            library_of(&project.join(".lake/packages/library")),
+        ];
+        check_dependencies(project, &libraries)
     }
 
     /// `git <args>` in `dir`, for a test that makes a repository.
@@ -3235,12 +3410,12 @@ mod tests {
         use crate::advice::kind_of;
         let dir = tempfile::tempdir().unwrap();
         let (project, checkout) = project_with_a_git_dependency(dir.path());
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         // What Lake builds there, and the repository ignores, is no file of the repository.
         let lib = checkout.join(".lake/build/lib/lean/Lib");
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("Defs.olean"), "built here").unwrap();
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         // The same file, tracked.
         git_do(
             &checkout,
@@ -3248,7 +3423,7 @@ mod tests {
         );
         git_do(&checkout, &["commit", "-q", "-m", "a compiled file"]);
         pin_the_checkout(&project);
-        let e = check_dependencies(&project).unwrap_err();
+        let e = check_as_loaded(&project).unwrap_err();
         assert_eq!(kind_of(&e), Kind::CompiledInRepository);
         let said = format!("{e:#}");
         assert!(
@@ -3288,7 +3463,7 @@ mod tests {
                 std::fs::write(at, "").unwrap();
                 git_do(&checkout, &["add", "-f", file]);
             }
-            let e = check_dependencies(&project).unwrap_err();
+            let e = check_as_loaded(&project).unwrap_err();
             assert_eq!(kind_of(&e), Kind::CompiledInRepository, "{tracked:?}");
             let said = format!("{e:#}");
             assert!(
@@ -3301,7 +3476,7 @@ mod tests {
         let (project, checkout) = project_with_a_git_dependency(dir.path());
         std::os::unix::fs::symlink("prebuilt", checkout.join(".lake")).unwrap();
         git_do(&checkout, &["add", "-f", ".lake"]);
-        let e = check_dependencies(&project).unwrap_err();
+        let e = check_as_loaded(&project).unwrap_err();
         assert!(
             format!("{e:#}").contains("it tracks `.lake` (in `"),
             "{e:#}"
@@ -3326,29 +3501,29 @@ mod tests {
         }
         git_do(&checkout, &["commit", "-q", "-m", "more sources"]);
         pin_the_checkout(&project);
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
     }
 
     #[test]
     fn a_checkout_with_local_changes_is_refused() {
         use crate::advice::kind_of;
         let refusal = |project: &Path| {
-            let e = check_dependencies(project).unwrap_err();
+            let e = check_as_loaded(project).unwrap_err();
             assert_eq!(kind_of(&e), Kind::DependencyChanged);
             format!("{e:#}")
         };
         let dir = tempfile::tempdir().unwrap();
         let (project, checkout) = project_with_a_git_dependency(dir.path());
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         // What Lake writes into a package is no change, with a `.gitignore` for it or
         // without one, and neither is a file the repository ignores.
         std::fs::create_dir_all(checkout.join(".lake/build/lib/lean")).unwrap();
         std::fs::write(checkout.join(".lake/build/lib/lean/Lib.olean"), "").unwrap();
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         git_do(&checkout, &["rm", "-q", ".gitignore"]);
         git_do(&checkout, &["commit", "-q", "-m", "no .gitignore"]);
         pin_the_checkout(&project);
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         // A source that is edited.
         std::fs::write(checkout.join("Lib/Defs.lean"), "def secret : Nat := 2\n").unwrap();
         let said = refusal(&project);
@@ -3375,20 +3550,20 @@ mod tests {
         );
         // Pinned there, it passes; a file removed from it does not.
         pin_the_checkout(&project);
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         std::fs::remove_file(checkout.join("Lib/More.lean")).unwrap();
         assert!(refusal(&project).contains("has local changes: `Lib/More.lean` (in `"));
         git_do(&checkout, &["checkout", "-q", "--", "Lib/More.lean"]);
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         // What a file manager leaves is no change; a file of another name is one, whatever
         // the user has git show of untracked files.
         std::fs::write(checkout.join("Lib/.DS_Store"), "").unwrap();
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         git_do(&checkout, &["config", "status.showUntrackedFiles", "no"]);
         std::fs::write(checkout.join("Lib/Gen.lean"), "def gen : Nat := 4\n").unwrap();
         assert!(refusal(&project).contains("has local changes: `Lib/Gen.lean` (in `"));
         std::fs::remove_file(checkout.join("Lib/Gen.lean")).unwrap();
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         // A file that git is told not to compare, edited or not.
         for mark in ["--assume-unchanged", "--skip-worktree"] {
             git_do(&checkout, &["update-index", mark, "Lib/Defs.lean"]);
@@ -3402,7 +3577,7 @@ mod tests {
             );
             let unmark = mark.replacen("--", "--no-", 1);
             git_do(&checkout, &["update-index", &unmark, "Lib/Defs.lean"]);
-            check_dependencies(&project).unwrap();
+            check_as_loaded(&project).unwrap();
         }
     }
 
@@ -3417,11 +3592,11 @@ mod tests {
         git_do(&checkout, &["add", "-f", ".lake"]);
         git_do(&checkout, &["commit", "-q", "-m", "its build directory"]);
         pin_the_checkout(&project);
-        let e = check_dependencies(&project).unwrap_err();
+        let e = check_as_loaded(&project).unwrap_err();
         assert_eq!(kind_of(&e), Kind::CompiledInRepository);
         // No longer tracked, and still there: the repository has it at the pinned commit.
         git_do(&checkout, &["rm", "-r", "-q", "--cached", ".lake"]);
-        let e = check_dependencies(&project).unwrap_err();
+        let e = check_as_loaded(&project).unwrap_err();
         assert_eq!(kind_of(&e), Kind::DependencyChanged);
         assert!(
             format!("{e:#}")
@@ -3487,7 +3662,7 @@ mod tests {
         // git would answer there for the project's.
         git_do(&project, &["init", "-q"]);
         std::fs::remove_dir_all(checkout.join(".git")).unwrap();
-        let e = check_dependencies(&project).unwrap_err().to_string();
+        let e = check_as_loaded(&project).unwrap_err().to_string();
         assert!(
             e.starts_with(
                 "the dependency `library` is a git dependency in `lake-manifest.json`, and `"
@@ -3496,7 +3671,7 @@ mod tests {
         );
         // A directory that is in no repository at all: git's own words are kept.
         std::fs::remove_dir_all(project.join(".git")).unwrap();
-        let e = format!("{:#}", check_dependencies(&project).unwrap_err());
+        let e = format!("{:#}", check_as_loaded(&project).unwrap_err());
         assert!(
             e.contains("git does not answer for `") && e.contains("not a git repository"),
             "{e}"
@@ -3507,19 +3682,19 @@ mod tests {
             r#"{"version":"1.2.0","packages":[{"type":"path","name":"local","dir":"local"}]}"#,
         )
         .unwrap();
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         std::fs::remove_file(project.join("lake-manifest.json")).unwrap();
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
     }
 
     #[test]
-    fn an_entry_of_the_manifest_that_lake_did_not_load_is_not_asked_about() {
+    fn a_package_that_lake_does_not_load_is_not_asked_about() {
         use crate::advice::kind_of;
         let dir = tempfile::tempdir().unwrap();
         let (project, checkout) = project_with_a_git_dependency(dir.path());
         let head = String::from_utf8(git(&checkout, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         // A second entry, quoted as the manifest quotes a name with a hyphen, that no
-        // lakefile requires: Lake has not fetched it.
+        // lakefile requires: Lake does not load it.
         std::fs::write(
             project.join("lake-manifest.json"),
             format!(
@@ -3530,50 +3705,118 @@ mod tests {
             ),
         )
         .unwrap();
-        let checked = check_dependencies(&project).unwrap();
-        assert_eq!(checked.checkouts, std::slice::from_ref(&checkout));
-        // What Lake compiles against is held to what was looked at: the project's own
-        // library, and the dependency's.
-        let lib = |package: &Path| {
-            let lib = package.join(".lake/build/lib/lean");
-            std::fs::create_dir_all(&lib).unwrap();
-            lib
+        check_as_loaded(&project).unwrap();
+        // Nor is it asked about where a checkout of it is there from another configuration
+        // of the workspace, in whatever state.
+        let other = project.join(".lake/packages/doc-gen4");
+        std::fs::create_dir_all(other.join("Docs")).unwrap();
+        check_as_loaded(&project).unwrap();
+        // Loaded, it is held to the manifest as any other.
+        let with_it = [
+            library_of(&project),
+            library_of(&checkout),
+            library_of(&other),
+        ];
+        let e = check_dependencies(&project, &with_it).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("the dependency `doc-gen4`"),
+            "{e:#}"
+        );
+        // A package that is loaded and that the manifest does not have at all: a library
+        // directory that is there and is of no package that was looked at.
+        std::fs::create_dir_all(library_of(&other)).unwrap();
+        std::fs::write(
+            project.join("lake-manifest.json"),
+            format!(
+                r#"{{"version":"1.2.0","packages":[{{"type":"git","name":"library","rev":"{}"}}]}}"#,
+                head.trim()
+            ),
+        )
+        .unwrap();
+        let e = check_dependencies(&project, &with_it).unwrap_err();
+        assert_eq!(kind_of(&e), Kind::UnpinnedPackage);
+        assert!(
+            e.to_string().starts_with(&format!(
+                "the library directory `{}` is of no package that `lake-manifest.json` pins",
+                library_of(&other).display()
+            )),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_library_is_of_a_package_by_the_path_lake_prints() {
+        use crate::advice::kind_of;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let made = |dir: PathBuf| {
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
         };
-        let (own, its) = (lib(&project), lib(&checkout));
+        let checked = Checked {
+            packages_dir: project.join(".lake/packages"),
+            checkouts: vec![project.join(".lake/packages/library")],
+            paths: vec![
+                project.join("../local"),
+                project.join(".lake/packages/copied"),
+            ],
+        };
+        // The project's own, a checkout's, a `path` dependency's beside the project, and
+        // the copy Lake made of one.
+        let own = made(library_of(&project));
+        let its = made(library_of(&project.join(".lake/packages/library")));
+        let local = made(library_of(&root.join("local")));
+        let copied = made(library_of(&project.join(".lake/packages/copied")));
+        let as_lake_prints_it = project.join("../local/.lake/build/lib/lean");
         checked
-            .require_the_libraries(&project, &[own.clone(), its.clone()])
+            .require_the_libraries(
+                &project,
+                &[own.clone(), its, local, copied, as_lake_prints_it],
+            )
             .unwrap();
-        // A library that is not there holds nothing.
-        let absent = project.join(".lake/packages/doc-gen4/.lake/build/lib/lean");
+        // One that is not there holds nothing.
         checked
-            .require_the_libraries(&project, std::slice::from_ref(&absent))
+            .require_the_libraries(&project, &[root.join("nowhere/.lake/build/lib/lean")])
             .unwrap();
-        // The same directory once it is there: a package that nothing has looked at, as
-        // one is whose directory was computed wrongly, or that Lake was told of otherwise.
-        let unknown = lib(&project.join(".lake/packages/doc-gen4"));
-        let elsewhere = lib(&dir.path().canonicalize().unwrap().join("elsewhere"));
-        for library in [unknown, elsewhere.clone()] {
+        // In the directory of the checkouts and no checkout that was looked at; elsewhere;
+        // and one that a package builds outside its own directory.
+        let unknown = made(library_of(&project.join(".lake/packages/unknown")));
+        let elsewhere = made(library_of(&root.join("elsewhere")));
+        let outside =
+            project.join(".lake/packages/library/../../../../elsewhere/.lake/build/lib/lean");
+        for library in [unknown, elsewhere, outside] {
             let e = checked
                 .require_the_libraries(&project, &[own.clone(), library.clone()])
                 .unwrap_err();
-            assert_eq!(kind_of(&e), Kind::UnpinnedPackage);
-            assert!(
-                e.to_string().starts_with(&format!(
-                    "the library directory `{}` is of no package that `lake-manifest.json` pins",
-                    library.display()
-                )),
-                "{e}"
-            );
+            assert_eq!(kind_of(&e), Kind::UnpinnedPackage, "{}", library.display());
         }
-        // A `path` dependency of the manifest is a directory of the user's own.
-        let with_path = Checked {
-            paths: vec![dir.path().join("elsewhere")],
-            checkouts: checked.checkouts.clone(),
-            packages_dir: checked.packages_dir.clone(),
-        };
-        with_path
-            .require_the_libraries(&project, &[own, its, elsewhere])
-            .unwrap();
+    }
+
+    #[test]
+    fn a_package_whose_build_directory_is_a_link_is_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, checkout) = project_with_a_git_dependency(dir.path());
+        // The project's `.lake` moves to another disk, and a link takes its place.
+        let disk = dir.path().canonicalize().unwrap().join("disk");
+        std::fs::rename(project.join(".lake"), &disk).unwrap();
+        std::os::unix::fs::symlink(&disk, project.join(".lake")).unwrap();
+        std::fs::create_dir_all(library_of(&project)).unwrap();
+        std::fs::create_dir_all(library_of(&checkout)).unwrap();
+        assert!(!library_of(&project)
+            .canonicalize()
+            .unwrap()
+            .starts_with(&project));
+        check_as_loaded(&project).unwrap();
+        // So does the build directory of a dependency alone.
+        let far = dir.path().canonicalize().unwrap().join("far");
+        std::fs::rename(checkout.join(".lake"), &far).unwrap();
+        std::os::unix::fs::symlink(&far, checkout.join(".lake")).unwrap();
+        check_as_loaded(&project).unwrap();
+        // A path that leaves the directory again is not in it.
+        assert!(lies_in(&project.join(".lake/build"), &project));
+        assert!(!lies_in(&project.join("../elsewhere"), &project));
+        assert!(!lies_in(&project.join(".lake/../../elsewhere"), &project));
     }
 
     #[test]
@@ -3584,7 +3827,7 @@ mod tests {
         let overrides = project.join(PACKAGE_OVERRIDES);
         // Lake's file without an entry replaces nothing.
         std::fs::write(&overrides, r#"{"schemaVersion":"1.2.0","packages":[]}"#).unwrap();
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         std::fs::write(
             &overrides,
             r#"{"schemaVersion":"1.2.0","packages":[
@@ -3592,7 +3835,7 @@ mod tests {
             {"type":"path","name":"«my-lib»","dir":"../other"}]}"#,
         )
         .unwrap();
-        let e = check_dependencies(&project).unwrap_err();
+        let e = check_as_loaded(&project).unwrap_err();
         assert_eq!(kind_of(&e), Kind::UnpinnedPackage);
         let said = e.to_string();
         assert!(
@@ -3602,7 +3845,7 @@ mod tests {
         );
         // A file there that cannot be read as one is not passed over.
         std::fs::write(&overrides, "not json").unwrap();
-        assert!(check_dependencies(&project).is_err());
+        assert!(check_as_loaded(&project).is_err());
     }
 
     #[test]
@@ -3622,7 +3865,7 @@ mod tests {
         )
         .unwrap();
         // In no repository: a directory of the user's own.
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         // In a repository that tracks the sources, and a compiled file elsewhere in it.
         let repo = project.parent().unwrap();
         std::fs::create_dir_all(repo.join("other")).unwrap();
@@ -3630,10 +3873,10 @@ mod tests {
         git_do(repo, &["init", "-q"]);
         git_do(repo, &["add", "project/Challenge.lean", "other/Old.olean"]);
         git_do(repo, &["commit", "-q", "-m", "sources"]);
-        check_dependencies(&project).unwrap();
+        check_as_loaded(&project).unwrap();
         // The project's build directory, tracked.
         git_do(repo, &["add", "-f", "project/.lake"]);
-        let e = check_dependencies(&project).unwrap_err();
+        let e = check_as_loaded(&project).unwrap_err();
         assert_eq!(kind_of(&e), Kind::CompiledInRepository);
         assert!(
             e.to_string().starts_with(

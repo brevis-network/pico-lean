@@ -152,8 +152,8 @@ pub struct EnvArgs {
     pub public_modules: Vec<String>,
     /// Compile this package of the Lake workspace from its sources in this run (repeatable):
     /// for a package whose compiled files you do not take on trust. Its build directory is
-    /// removed first, Lake fetches no prebuilt files by itself in the run, and a build in
-    /// which it would unpack a prebuilt archive is refused.
+    /// removed first, Lake fetches no prebuilt files by itself in the run, and the run
+    /// unpacks no prebuilt archive: where the build needs one, the run is refused.
     #[arg(long = "from-source", value_name = "PACKAGE")]
     pub from_source: Vec<String>,
 }
