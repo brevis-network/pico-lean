@@ -209,9 +209,10 @@ forward them either. A proof made in several parts ends with
 line is the aggregator program's id (section 5).
 
 A later run on the same `--out` puts its own files into `out/public`: another proof, a wrap,
-and a dry run too. The proof that was there is not deleted: it is moved to
-`out/private/earlier/` first, and a line says where
-([Prover](docs/prover-reference.md#prover)).
+and a dry run too. The proof that was there is not deleted: it is moved first, to a directory
+of its own under `out/private/earlier/`, and a line names it. `pico-lean` does not remove it
+from there: the directory grows by about 260 KB for every default proof that is moved, and is
+yours to clear ([Prover](docs/prover-reference.md#prover)).
 
 A run that fails after the proof was made, because the output directory could not be written
 or the gnark step of a wrap failed, has not lost the proof. The error says that it is kept

@@ -84,15 +84,17 @@ statement. No mode falls back to another.
 
 **Each wrap takes the place of what `public/` holds.** A wrap is a run of `prove`, or of
 `aggregate`, like any other: its three files become `public/`. A proof that is there when the
-run starts is not deleted. Once the keys and the backend are found, it is moved to
-`out/private/earlier/compress` (the default proof), `out/private/earlier/groth16` or
-`out/private/earlier/plonk`, and one line says so. So the default proof, a Groth16 wrap and a
+run starts is not deleted. Once the keys and the backend are found, it is moved to a
+directory of its own under `out/private/earlier/`, named for its kind and the time it is
+moved: `compress-20261226T101530Z` for the default proof, `groth16-...` or `plonk-...` for a
+wrap. One line says so and names the directory. So the default proof, a Groth16 wrap and a
 PLONK wrap of one statement come from one `--out`, made one after the other: the last one is
-in `public/`, the others under `private/earlier/`, each in a directory that holds exactly the
-public files of its run. Copy such a directory to hand it over; `verify` takes it where it is:
+in `public/`, the others under `private/earlier/`, each in a directory that holds the public
+files of its run. `pico-lean` neither replaces nor removes them: delete the ones you no longer
+need. Copy such a directory to hand it over; `verify` takes it where it is:
 
 ```sh
-pico-lean verify out/private/earlier/compress --challenge Challenge.lean \
+pico-lean verify out/private/earlier/compress-20261226T101530Z --challenge Challenge.lean \
   --theorem Quick.eq_chain --vkey "$VK"
 ```
 

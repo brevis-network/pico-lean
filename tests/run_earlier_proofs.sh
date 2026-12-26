@@ -2,7 +2,8 @@
 # Hold `pico-lean` to what it does with the proof of an earlier run. A later `prove` or
 # `aggregate` on the same output directory first checks what it can be refused for without a
 # build, and changes nothing if it is refused there. Otherwise it takes `public/` over, and a
-# proof that `public/` holds is moved to its place under `private/earlier/`, not deleted.
+# proof that `public/` holds is moved to a directory of its own under `private/earlier/`, not
+# deleted. No proof there is replaced or removed, whatever the later runs come to.
 # The cases start from the proofs that ship in examples/, copied into an output directory as
 # the run that made them released them. No proof is made.
 #
@@ -11,14 +12,13 @@
 # Observed is the exit status of the command, then where the proof is afterwards, if `verify`
 # accepts it there:
 #   public        in `public/`, as before the command: nothing was moved
-#   earlier       in `private/earlier/compress`, and `public/` is empty
+#   earlier       in the one directory `private/earlier/compress-<time>`, and `public/` is empty
 #   earlier+dry   the same, and `public/` holds the two files of a dry run
 #   LOST          in neither place, or `verify` does not accept it
 # and then what the command said of it: `:not-changed` for the last line of a run that was
 # refused before it changed anything (the proof in `public/` is an earlier run's), `:moved` for
 # the line of the run that moved it, `:moved+again` where a failed run named the place once
-# more after its error, `:replaced` where the line says that it took the place of a proof
-# moved there before. Exit status 1 if any row differs from its expectation or no row ran.
+# more after its error. Exit status 1 if any row differs from its expectation or no row ran.
 #
 # Environment:
 #   PL  pico-lean binary, built without `cuda`: no command here is given `--gpu`
@@ -62,14 +62,18 @@ released() { # out example-dir
 verifies() { # proof-dir project theorem
   (cd "$2" && "$PL" verify "$1" --theorem "$3" --challenge Challenge.lean --vkey "$VK") >"$W/verify.log" 2>&1
 }
+# The directories under `private/earlier/` that hold a moved COMPRESS proof, oldest first.
+kept() { # out
+  ls -d "$1"/private/earlier/compress-* 2>/dev/null | LC_ALL=C sort
+}
 # Where the proof is after a command, and what the command said of it.
-observed() { # out log [project theorem]
-  local out=$1 log=$2 proj=${3:-$Q} thm=${4:-$QT} at said="" lines
-  local slot=$out/private/earlier/compress
+observed() { # out log
+  local out=$1 log=$2 proj=$Q thm=$QT at said="" lines
+  local slot; slot=$(kept "$out")
   if [[ -e $out/public/proof.bin && ! -e $out/private/earlier ]]; then
     at=public
     verifies "$out/public" "$proj" "$thm" || at=LOST
-  elif [[ -e $slot/proof.bin && ! -e $out/public/proof.bin && ! -e $out/public/bundle.bin &&
+  elif [[ $(kept "$out" | grep -c .) == 1 && ! -e $out/public/proof.bin && ! -e $out/public/bundle.bin &&
       $(LC_ALL=C ls -A1 "$slot") == $'bundle.bin\ncommitted.bin\nproof.bin\nstatement.json' ]]; then
     case $(LC_ALL=C ls -A1 "$out/public") in
       "") at=earlier ;;
@@ -81,8 +85,7 @@ observed() { # out log [project theorem]
     at=LOST
   fi
   lines=$(grep -c '^earlier proof: ' "$log")
-  if grep -q '^earlier proof: .*in place of the one an earlier run moved there' "$log"; then said=:replaced
-  elif [[ $lines == 1 ]] && tail -1 "$log" | grep -q '^earlier proof: .* was not changed: it holds the COMPRESS proof of an earlier run, not of this command$'; then said=:not-changed
+  if [[ $lines == 1 ]] && tail -1 "$log" | grep -q '^earlier proof: .* was not changed: it holds the COMPRESS proof of an earlier run, not of this command$'; then said=:not-changed
   elif [[ $lines == 2 ]] && grep -q '^earlier proof: the COMPRESS proof that `public/` held when this run started is in ' "$log"; then said=:moved+again
   elif [[ $lines == 1 ]]; then said=:moved
   elif [[ $lines != 0 ]]; then said=:ERROR
@@ -137,12 +140,12 @@ fi
 # where the link leads.
 if [[ public-leads-into-private =~ $ONLY ]]; then
   out=$W/public-leads-into-private/out; released "$out" "$Q"; log=$W/public-leads-into-private/log
-  mkdir -p "$out/private/earlier"; mv "$out/public" "$out/private/earlier/compress"
-  ln -s private/earlier/compress "$out/public"
+  mkdir -p "$out/private/earlier"; mv "$out/public" "$out/private/earlier/compress-20260101T000000Z"
+  ln -s private/earlier/compress-20260101T000000Z "$out/public"
   (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$log" 2>&1; rc=$?
   at=LOST
   [[ -L $out/public ]] && grep -q 'leads into .*Nothing was changed' "$log" &&
-    verifies "$out/private/earlier/compress" "$Q" "$QT" && at=where-the-link-leads
+    verifies "$out/private/earlier/compress-20260101T000000Z" "$Q" "$QT" && at=where-the-link-leads
   row public-leads-into-private "rc=1 where-the-link-leads" "rc=$rc $at"
 fi
 
@@ -161,14 +164,31 @@ if [[ dry-run-again =~ $ONLY ]]; then
   row dry-run-again "rc=0 earlier+dry" "rc=$? $(observed "$out" "$W/dry-run-again/log")"
 fi
 
-# A place is replaced by a later proof of the same kind, and the line says so: here the
-# shipped proof of another example, put into `public/` after the first was moved.
-if [[ replaced =~ $ONLY ]]; then
-  out=$W/replaced/out; released "$out" "$Q"
-  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$W/replaced/log1" 2>&1
+# Three commands on one output directory, the default `--out` of every theorem: a proof, a
+# second proof, and a third run that fails for a mistyped theorem. The second run moves the
+# first proof, the third moves the second, and nothing is replaced: both are under
+# `private/earlier/`, each in a directory of its own, and each verifies from there. (The second
+# proof is the shipped one of another example, put into `public/` as its run would leave it.)
+if [[ two-proofs-then-a-refusal =~ $ONLY ]]; then
+  out=$W/two-proofs-then-a-refusal/out; released "$out" "$Q"; log=$W/two-proofs-then-a-refusal/log
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$log.1" 2>&1
   rm -f "$out"/public/*; cp "$S"/proof/public/* "$out/public/"
-  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$W/replaced/log" 2>&1
-  row replaced "rc=0 earlier+dry:replaced" "rc=$? $(observed "$out" "$W/replaced/log" "$S" "$ST")"
+  (cd "$Q" && "$PL" prove MyProof.lean --theorem Quick.eq_chian --challenge Challenge.lean --out "$out") >"$log" 2>&1; rc=$?
+  at=LOST
+  [[ $(kept "$out" | grep -c .) == 2 && -z $(ls -A "$out/public") && $(grep -c '^earlier proof: ' "$log") == 2 ]] &&
+    verifies "$(kept "$out" | head -1)" "$Q" "$QT" && verifies "$(kept "$out" | tail -1)" "$S" "$ST" && at=both-kept
+  row two-proofs-then-a-refusal "rc=1 both-kept" "rc=$rc $at"
+fi
+
+# Files in `public/` that are no whole proof, here an empty `proof.bin` beside a dry run's
+# files, as a copy that broke off leaves it: removed as a dry run's files are, and the proof
+# under `private/earlier/` is as it was.
+if [[ not-a-whole-proof =~ $ONLY ]]; then
+  out=$W/not-a-whole-proof/out; released "$out" "$Q"; log=$W/not-a-whole-proof/log
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$log.1" 2>&1
+  : >"$out/public/proof.bin"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out "$out" --execute-only) >"$log" 2>&1
+  row not-a-whole-proof "rc=0 earlier+dry" "rc=$? $(observed "$out" "$log")"
 fi
 
 # `aggregate` over a stored split: without the leaf proofs, with something under

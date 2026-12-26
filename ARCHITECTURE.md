@@ -197,13 +197,15 @@ expected statement.
    before it removes a stored split. A run refused at those checks leaves `public/` as it
    was, and where that holds a proof its last line says that the proof is an earlier run's
    (`advice::with_public_as_it_was`). A proof
-   that `public/` holds is then moved, with the files beside it, to its kind's place under
-   `private/earlier/` (`compress`, `groth16`, `plonk`): copied into a new directory there
-   and flushed to disk, which takes the place, and only then removed from `public/`. One
-   line says so, before the removal, and the
-   error of a run that fails afterwards ends with it again (`advice::with_earlier`). A place
-   is replaced only by a later proof of its kind. Files without a proof among them, a dry
-   run's, are removed. Nothing is put back after a failure: `public/` stays empty, so no old
+   that `public/` holds is then moved, with the files beside it, to a directory of its own
+   under `private/earlier/`, named for its kind and the time (`compress-<time>`,
+   `groth16-<time>`, `plonk-<time>`): copied into a new directory there and flushed to disk,
+   which is given that name, and only then removed from `public/`. One line says so, before
+   the removal, and the error of a run that fails afterwards ends with it again
+   (`advice::with_earlier`). No proof under `private/earlier/` is replaced or removed. Only a
+   whole proof is moved (`ProofKind::files`: every file of its kind there, none empty), with
+   the files of its kind; what else of this tool's `public/` holds, a dry run's files or what
+   is left of a set, is removed. Nothing is put back after a failure: `public/` stays empty, so no old
    proof looks like the failed run's. The run's files are
    written into a new directory under `private/` (`Layout::write_public`), which is moved into
    place as `public/` (`Layout::publish`); what stood there is moved under `private/` first,
@@ -216,8 +218,8 @@ expected statement.
    then: the kind of proof asked for, the expected statement, the program asked for, and for a
    COMPRESS proof `verify_compress`. Anything else that is kept is removed there, with a line.
    `aggregate` starts on `public/` as `prove` does, in a directory that holds a stored split
-   (`prove::aggregate_stored`): it moves a proof an earlier run left there to its place under
-   `private/earlier/`, removes a dry run's files and the staging of a killed wrap, and then
+   (`prove::aggregate_stored`): it moves a proof an earlier run left there to a directory of
+   its own under `private/earlier/`, removes a dry run's files and the staging of a killed wrap, and then
    requires `public/` to be empty. What refuses the command comes before that: its flags, such
    as `--gpu` in the wrong build, a file in `public/` that this tool did not write, a stored
    split that is not there or cannot be read (`split::load`), the keys and the backend of a
@@ -648,7 +650,7 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | `public/statement.json` | all | informational JSON; never read by `verify` |
 | `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700; `prove-leaf` and `aggregate` set the mode again, and `private/split/` and each leaf's directory are made with it) |
 | `private/agent-prompt.txt` | all | after a refused `prove` whose kind has one: the prompt for a coding agent, filled in for the command; it names the declaration the check stopped at, where the tool knows it |
-| `private/earlier/compress/`, `private/earlier/groth16/`, `private/earlier/plonk/` | all | the proof that `public/` held when a later run took it over, by its kind, with the files that were beside it: exactly the public files of the run that made it, and nothing private. Each is replaced only when a later proof of the same kind is moved there. `private/earlier/new-*` is such a proof being copied; the next run removes one that a killed run left |
+| `private/earlier/compress-<time>/`, `groth16-<time>/`, `plonk-<time>/` | all | a finished proof that `public/` held when a later run took it over: the public files of its kind and nothing private, in a directory named for its kind and the time it was moved (UTC, as `20261226T101530Z`; `-2`, `-3` follow where the name was taken). `pico-lean` neither replaces nor removes one: they are the user's to clear. `private/earlier/new-*` is such a proof being copied; the next run removes one that a killed run left |
 | `private/release/` | all | a finished proof from the moment it is made until it is in `public/`: the COMPRESS proof, or gnark's input for a wrap, with the bundle and the committed bytes. Removed when the proof is released; what a failed release leaves is released or removed by the next run of the command |
 | `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with a copy of the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
 | `private/public-new-*`, `private/public-replaced-*` | all | the directory a run's public files are written into before it is moved into place as `public/`; and what stood in the place of `public/` at that moment, if it was not an empty directory. Both removed by the next run |

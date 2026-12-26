@@ -154,7 +154,7 @@ fi
 # A's proof there is the second argument. `left`: the run is refused before it changes
 # anything, the proof is still in public/, and the last line says that it is an earlier run's.
 # `moved`: the run fails after it took public/ over, public/ holds no proof, and run A's is in
-# private/earlier/compress.
+# the one directory private/earlier/compress-<time>.
 R=$W/r/out
 rm -rf "$W/r"; mkdir -p "$W/r"; cp -r "$A" "$R"
 refuse() {
@@ -165,7 +165,7 @@ refuse() {
   if cmp -s "$R/public/proof.bin" "$A/public/proof.bin" && [[ ! -e $R/private/earlier ]] &&
     tail -1 "$W/r/$id.stderr" | grep -q '^earlier proof: .* was not changed: it holds the COMPRESS proof of an earlier run'; then
     at=left
-  elif [[ ! -e $R/public/proof.bin ]] && cmp -s "$R/private/earlier/compress/proof.bin" "$A/public/proof.bin"; then
+  elif [[ ! -e $R/public/proof.bin ]] && cmp -s "$(echo "$R"/private/earlier/compress-*)/proof.bin" "$A/public/proof.bin"; then
     at=moved
   fi
   [[ $RC != 0 && $at == "$where" ]] && grep -qE "$pattern" "$W/r/$id.stderr" && ok=1

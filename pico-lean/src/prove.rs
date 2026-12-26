@@ -2940,11 +2940,11 @@ mod tests {
     // taking over that fails says what became of the proof itself.
     #[test]
     fn a_failed_run_says_where_the_earlier_proof_is() {
-        use crate::layout::{Layout, COMMITTED, PROOF};
+        use crate::layout::{Layout, ProofKind, PROOF};
         let dir = tempfile::tempdir().unwrap();
         let out = Layout::new(&dir.path().join("out"));
         out.make().unwrap();
-        for file in [PROOF, COMMITTED] {
+        for file in ProofKind::Compress.files() {
             std::fs::write(out.public(file), b"of an earlier run").unwrap();
         }
         let last = |public: &super::Public| {
@@ -2962,12 +2962,15 @@ mod tests {
         );
         public.take_over(&out).unwrap();
         assert!(!out.public(PROOF).exists());
+        let kept = std::fs::read_dir(out.private("earlier")).unwrap();
+        let kept: Vec<_> = kept.map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(kept.len(), 1);
         assert_eq!(
             last(&public),
             format!(
                 "earlier proof: the COMPRESS proof that `public/` held when this run started is \
                  in `{}`",
-                out.private("earlier/compress").display()
+                kept[0].display()
             )
         );
         // The next run: nothing was there to move, and nothing is said of an earlier proof.
@@ -2977,7 +2980,9 @@ mod tests {
         assert!(!last(&public).starts_with("earlier proof"));
         // A proof that cannot be moved: the error says that it is still in `public/`, and no
         // line is added to it.
-        std::fs::write(out.public(PROOF), b"of a later run").unwrap();
+        for file in ProofKind::Compress.files() {
+            std::fs::write(out.public(file), b"of a later run").unwrap();
+        }
         std::fs::remove_dir_all(out.private("earlier")).unwrap();
         std::fs::write(out.private("earlier"), b"in the way").unwrap();
         let mut public = super::Public::default();

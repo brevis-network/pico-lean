@@ -347,7 +347,7 @@ import sys
 b = bytearray(open(sys.argv[1], 'rb').read()); b[150] ^= 1; open(sys.argv[1], 'wb').write(b)
 PY
   "$PL" aggregate "$D/out" >"$D/stdout" 2>"$D/stderr"; RC=$?
-  mkdir -p "$D/none/public"; echo earlier >"$D/none/public/proof.bin"
+  mkdir -p "$D/none"; cp -r "$D/out/public" "$D/none/public"
   "$PL" aggregate "$D/none" >"$D/stdout2" 2>"$D/stderr2"; r2=$?
   ok=0
   said='^earlier proof: .* was not changed: it holds the COMPRESS proof of an earlier run, not of this command$'
