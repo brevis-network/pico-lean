@@ -121,8 +121,10 @@ case_ split-with-skip-precheck "rc=1 public:not-changed" "$Q" -- prove "${PROVE[
 case_ challenge-of-another-project "rc=1 public:not-changed" "$Q" -- prove MyProof.lean --theorem "$QT" \
   --challenge "$S/Challenge.lean" --out OUT
 case_ elf-is-no-guest "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --elf MyProof.lean
-# A program of the machine this runs on, not of the guest's: this binary itself.
-case_ elf-of-another-machine "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --elf "$PL"
+# A program of the machine this runs on, not of the guest's: this binary itself, by its path
+# (`PL` can be a name that is found on PATH).
+case_ elf-of-another-machine "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT \
+  --elf "$(command -v "$PL")"
 case_ export-is-no-export "rc=1 public:not-changed" "$Q" -- prove --export MyProof.lean --theorem "$QT" \
   --challenge Challenge.lean --out OUT
 # A cache directory that everyone can write is not used.
