@@ -839,21 +839,30 @@ follows them:
    that is in no package the manifest accounts for: not in the project, not in a `path`
    dependency, not in a checked checkout (`UnpinnedPackage`). A library is in a package's
    directory by the path Lake prints for it, so a build directory that is a link to another
-   disk is in its place. Which packages Lake loads is asked of Lake, by the names of the
-   manifest's entries (`lake query @<name>:deps` for each, with `@:deps` for the project): a
-   name that is no package of the workspace fails the query, and a name Lake has a package
-   for answers with the packages that one requires, by the names they are required under.
-   Lake looks a name up in the list of the packages it loaded; its own list of everything
-   the project depends on (`@:transDeps`) is not used, because it leaves out what a package
-   requires that was itself required by a package loaded after it, and fails where two
-   packages require each other. Every package Lake has, or that a loaded package requires,
-   has to have its entry in the manifest, and Lake's list has to have one library directory
-   for each of them and for the project. A git dependency of the manifest is held to its
-   repository if Lake has a package of its name, if a loaded package requires it, or if a
-   library directory of Lake's list begins with its checkout, as written or as resolved:
-   the first two do not go by where a package builds, which its lakefile chooses, and the
-   third does not go by a name. One for which none of the three holds is passed over,
-   whether or not a checkout of it is there. A `:` in what Lake joins into its list of library
+   disk is in its place. Which packages Lake loads is asked of Lake: what the project
+   and each entry of the manifest require (`lake query @:deps @<name>:deps …`, one question,
+   the names as the manifest spells them). A name that is no package of the workspace fails
+   the query, and a name Lake has a package for answers with the packages that one requires.
+   Every package but the project is required by the project or by a package that is loaded,
+   so the names of the answer are the packages Lake loads; the project itself, which a
+   dependency can require back, is not counted among them. Lake looks a name up in the list
+   of the packages it loaded; its own list of everything the project depends on
+   (`@:transDeps`) is not used, because it leaves out what a package requires that was
+   itself required by a package loaded after it, and fails where two packages require each
+   other. Where the manifest has an entry that Lake does not load, the question fails and
+   names one such entry: it is asked again for the entries whose directory one of Lake's
+   library directories begins with, and then for every entry that an answer names and that
+   was not asked for, so that a manifest with entries left over costs one more question,
+   about half a second, whatever their number. A package with a `/` in its name cannot be asked for, because
+   Lake reads the `/` as the end of the package's name: it is named by the package that
+   requires it, and what it alone requires is not counted, which the count that follows
+   refuses, naming that package. Every package Lake loads has to have its entry in the
+   manifest, and Lake's list has to have one library directory for each of them and for the
+   project. A git dependency of the manifest is held to its repository if the project or a
+   loaded package requires it, or if a library directory of Lake's list begins with its
+   checkout, as written or as resolved: the first does not go by where a package builds,
+   which its lakefile chooses, and the second does not go by a name. One for which neither
+   holds is passed over, whether or not a checkout of it is there. A `:` in what Lake joins into its list of library
    directories (the project's path, the directory of the packages, a package's name, the
    directory of a `path` dependency, a build or library directory a lakefile names) is
    refused: the list cannot be read then. A git dependency that Lake loads is its repository

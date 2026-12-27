@@ -331,13 +331,15 @@ put there by a dependency, is not read.
   loads that the manifest has no entry for, and any library directory Lake compiles the
   workspace against that is not in your project, not in a `path` dependency of the manifest
   and not in the checkout of a git dependency of the manifest. A git dependency of the
-  manifest is held to its repository if Lake has a package of its name in the workspace, if a
-  package Lake has loaded requires it, or if one of the library directories Lake compiles
-  against begins with its checkout: so also one whose lakefile puts its build directory
-  outside its checkout. Lake has one library directory for each package it loads; another
-  number than that of the packages found is refused. An entry of the manifest for which none
-  of the three holds, with or without a checkout, is passed over: Lake has loaded no package
-  of its name, and compiles against nothing in its checkout.
+  manifest is held to its repository if the project or a package Lake has loaded requires
+  it, or if one of the library directories Lake compiles against begins with its checkout:
+  so also one whose lakefile puts its build directory outside its checkout. Lake has one
+  library directory for each package it loads; another number than that of the packages
+  found is refused. An entry of the manifest for which neither holds, with or without a
+  checkout, is passed over: no package Lake has loaded requires it, and Lake compiles
+  against nothing in its checkout. Lake cannot be asked what a package with a `/` in its
+  name requires: a workspace in which such a package alone requires another is refused,
+  and the refusal names the package.
 - **A `:` in a path that Lake joins into its list of library directories**: in the path of
   your project, in the directory of the packages, in the name of a package or the directory
   of a `path` dependency, or in the build or library directory a package's lakefile names. A

@@ -1066,18 +1066,28 @@ impl Toolchain {
         // a prebuilt archive of a package. The workspace is looked at beside the question
         // to Lake.
         let (workspace, built) = std::thread::scope(|scope| {
-            // Lake is asked for each package of the manifest, and those it has are held to
-            // the manifest, each of them whatever its library directory is.
+            // Lake is asked what the project and each package of the manifest require, and
+            // the packages it names are held to the manifest, whatever their library
+            // directories are.
             let workspace = scope.spawn(|| {
                 // First what would keep Lake's list of library directories from being read.
                 let pinned = pinned_packages(project)?;
                 pinned.refuse_colons()?;
-                let (libraries, loaded) = std::thread::scope(|beside| {
-                    let loaded = beside.spawn(|| self.loaded_packages(project, &pinned.names()));
+                let (libraries, asked) = std::thread::scope(|beside| {
+                    let asked = beside.spawn(|| self.loaded_packages(project, &pinned.listed));
                     let libraries = self.refuse_toolchain_entries(project, &roots);
-                    (libraries, loaded.join().unwrap())
+                    (libraries, asked.join().unwrap())
                 });
-                check_dependencies(project, &libraries?, &loaded?)
+                let libraries = libraries?;
+                let loaded = match asked? {
+                    Asked::Required(loaded) => loaded,
+                    // The manifest has an entry that Lake does not load: asked again, for
+                    // the entries whose packages build where Lake's list says.
+                    Asked::NotAPackage(name) => {
+                        self.loaded_among(project, &pinned.listed, &libraries, &name)?
+                    }
+                };
+                check_dependencies(project, &libraries, &loaded)
             });
             let built = self.ask_what_was_built(project, file, more, &targets, log, show_tail);
             (workspace.join().unwrap(), built)
@@ -1258,51 +1268,88 @@ impl Toolchain {
             .collect())
     }
 
-    /// Which packages of the manifest Lake has loaded for the workspace, `listed` being the
-    /// names of the manifest's entries, and which packages those and the project require.
-    ///
-    /// Lake is asked for each entry by its name (`lake query @<name>:deps`, with `@:deps` for
-    /// the project): a name that is no package of the workspace fails the query, which names
-    /// it, and is asked for no more; a name Lake has a package for answers with the packages
-    /// that one requires. Lake looks a name up in the list of the packages it loaded, so the
-    /// answer does not depend on the order in which the packages require one another, as its
-    /// list of all the packages the project depends on does (`@:transDeps` leaves out the
-    /// requirements of a package that was required by one loaded after it, and fails where
-    /// two packages require each other).
-    fn loaded_packages(&self, project: &Path, listed: &[String]) -> Result<Loaded> {
+    /// What the project and the packages `asked` for require, as Lake has it: `lake query
+    /// @:deps @<name>:deps …`, the names as the manifest spells them, which Lake reads back
+    /// as it wrote them. Lake looks a name up in the list of the packages it loaded: a name
+    /// that is no package of the workspace fails the query, which names it; a name Lake has
+    /// a package for answers with the packages that one requires. The answer does not
+    /// depend on the order in which the packages require one another, as Lake's list of all
+    /// the packages the project depends on does (`@:transDeps` leaves out the requirements
+    /// of a package that was required by one loaded after it, and fails where two packages
+    /// require each other).
+    fn ask_what_is_required(&self, project: &Path, asked: &[&str]) -> Result<Asked> {
+        let specs: Vec<String> = std::iter::once("@:deps".to_string())
+            .chain(asked.iter().map(|name| format!("@{name}:deps")))
+            .collect();
+        let command = format!("lake query --json {}", specs.join(" "));
+        let res = self
+            .lake(project)?
+            .args(["query", "--json"])
+            .args(&specs)
+            .output()
+            .context("cannot run lake")?;
+        if res.status.success() {
+            let required = packages_in(&String::from_utf8_lossy(&res.stdout), specs.len())
+                .with_context(|| {
+                    format!("`{command}` did not answer with what each package requires")
+                })?;
+            return Ok(Asked::Required(required));
+        }
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        match unknown_package(&stderr).and_then(|named| asked_as(asked, named)) {
+            Some(entry) => Ok(Asked::NotAPackage(entry.to_string())),
+            None => bail!("`{command}` failed: {}", stderr.trim()),
+        }
+    }
+
+    /// The packages Lake loads for the workspace besides the project's own, `listed` being
+    /// the entries of the manifest: Lake is asked what the project and each entry require
+    /// ([`Toolchain::ask_what_is_required`]). Every package but the project is required by
+    /// the project or by a package that is loaded, so the names of the answer are the
+    /// packages Lake loads. Where an entry is no package of the workspace, Lake says so
+    /// and names it ([`Asked::NotAPackage`]): the question has then to be asked again
+    /// ([`Toolchain::loaded_among`]).
+    fn loaded_packages(&self, project: &Path, listed: &[Listed]) -> Result<Asked> {
+        let all: Vec<&str> = listed.iter().filter_map(Listed::to_ask).collect();
+        self.ask_what_is_required(project, &all)
+    }
+
+    /// [`Toolchain::loaded_packages`] where the manifest has an entry, `not_a_package`, that
+    /// Lake does not load. Such a manifest tends to have several, and Lake names one for
+    /// each question. So the question is asked again for the entries only whose directory
+    /// one of `libraries`, Lake's library directories, begins with: those are the packages
+    /// Lake loads, but for one whose lakefile builds outside its directory. Such a one is
+    /// named by the package that requires it, and is then asked for in a further question,
+    /// as is every entry that an answer names and that was not asked for. An entry that
+    /// was asked for and is no package after all is dropped, one for each question.
+    fn loaded_among(
+        &self,
+        project: &Path,
+        listed: &[Listed],
+        libraries: &[PathBuf],
+        not_a_package: &str,
+    ) -> Result<BTreeSet<String>> {
         let mut asked: Vec<&str> = listed
             .iter()
-            .map(String::as_str)
-            .filter(|name| !name.is_empty())
+            .filter(|entry| begins_a_library(&entry.dir, libraries))
+            .filter_map(Listed::to_ask)
+            .filter(|name| *name != not_a_package)
             .collect();
         loop {
-            let specs: Vec<String> = std::iter::once("@:deps".to_string())
-                .chain(asked.iter().map(|name| format!("@{name}:deps")))
-                .collect();
-            let command = format!("lake query --json {}", specs.join(" "));
-            let res = self
-                .lake(project)?
-                .args(["query", "--json"])
-                .args(&specs)
-                .output()
-                .context("cannot run lake")?;
-            let stderr = String::from_utf8_lossy(&res.stderr);
-            if res.status.success() {
-                let required = packages_in(&String::from_utf8_lossy(&res.stdout), specs.len())
-                    .with_context(|| {
-                        format!("`{command}` did not answer with what each package requires")
-                    })?;
-                return Ok(Loaded {
-                    known: asked.iter().map(|name| name.to_string()).collect(),
-                    required,
-                });
-            }
-            // An entry of the manifest that Lake does not load is asked for no more.
-            match unknown_package(&stderr).and_then(|name| asked.iter().position(|n| *n == name)) {
-                Some(not_loaded) => {
-                    asked.remove(not_loaded);
+            match self.ask_what_is_required(project, &asked)? {
+                Asked::Required(loaded) => {
+                    let further: Vec<&str> = listed
+                        .iter()
+                        .filter(|entry| loaded.contains(&entry.name))
+                        .filter_map(Listed::to_ask)
+                        .filter(|name| !asked.contains(name))
+                        .collect();
+                    if further.is_empty() {
+                        return Ok(loaded);
+                    }
+                    asked.extend(further);
                 }
-                None => bail!("`{command}` failed: {}", stderr.trim()),
+                Asked::NotAPackage(name) => asked.retain(|entry| *entry != name),
             }
         }
     }
@@ -1591,27 +1638,40 @@ fn refuse_a_colon(what: &str, path: impl AsRef<std::ffi::OsStr>) -> Result<()> {
     Ok(())
 }
 
-/// What Lake says of the packages of the workspace ([`Toolchain::loaded_packages`]).
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Loaded {
-    /// The entries of the manifest that Lake has a package of the workspace for.
-    known: BTreeSet<String>,
-    /// The packages that the project and those packages require.
-    required: BTreeSet<String>,
+/// What Lake answers when it is asked what the project and some packages require
+/// ([`Toolchain::ask_what_is_required`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// The packages they require, by the names the directories of the checkouts have.
+    Required(BTreeSet<String>),
+    /// A name that was asked for and is no package of the workspace.
+    NotAPackage(String),
 }
 
-impl Loaded {
-    /// The packages Lake loads besides the project's own: every package but the project is
-    /// required by the project or by a package that is loaded.
-    fn packages(&self) -> BTreeSet<&String> {
-        self.known.union(&self.required).collect()
-    }
+/// The one of the names `asked` for that Lake means by `named`, in the words of its error:
+/// the name as it was asked for, or as Lake reads it, without the marks around a component.
+fn asked_as<'a>(asked: &[&'a str], named: &str) -> Option<&'a str> {
+    let named = unquoted(named);
+    asked.iter().copied().find(|entry| unquoted(entry) == named)
+}
+
+/// Whether one of `libraries`, the library directories Lake compiles against, begins with
+/// `dir`, the directory of a package, as it is written or as it resolves, whatever follows.
+fn begins_a_library(dir: &Path, libraries: &[PathBuf]) -> bool {
+    let resolved = dir.canonicalize().ok();
+    libraries.iter().any(|library| {
+        library.starts_with(dir)
+            || resolved
+                .as_deref()
+                .is_some_and(|dir| library.starts_with(dir))
+    })
 }
 
 /// The names in Lake's answer to `count` questions for the packages a package requires: for
 /// each question a JSON list, in which a package is the name it is required under followed
 /// by its place among the packages Lake loaded (`library.1`, `«doc-gen4».2`). The names are
-/// given as the directories of the checkouts have them ([`unquoted`]).
+/// given as the directories of the checkouts have them ([`unquoted`]). The package at place
+/// 0 is the project itself, which a dependency can require back, and is left out.
 fn packages_in(answer: &str, count: usize) -> Result<BTreeSet<String>> {
     let lists = serde_json::Deserializer::from_str(answer).into_iter::<Vec<String>>();
     let lists = lists.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1631,8 +1691,9 @@ fn packages_in(answer: &str, count: usize) -> Result<BTreeSet<String>> {
                 !name.is_empty() && !place.is_empty() && place.bytes().all(|b| b.is_ascii_digit()),
                 "`{key}` is no package with its place"
             );
-            Ok(unquoted(name))
+            Ok((place != "0").then(|| unquoted(name)))
         })
+        .filter_map(Result::transpose)
         .collect()
 }
 
@@ -1689,6 +1750,27 @@ struct Pinned {
     paths: Vec<PathBuf>,
     /// The names of the `path` dependencies.
     path_names: Vec<String>,
+    /// Every entry, as the manifest spells its name, with the directory of its package.
+    listed: Vec<Listed>,
+}
+
+/// An entry of the manifest: its name as the manifest spells it (`«doc-gen4»`), which is how
+/// Lake reads it back, and as the directory has it (`doc-gen4`, [`unquoted`]); and the
+/// directory of the package, where Lake has it or would.
+#[derive(Debug, PartialEq, Eq)]
+struct Listed {
+    spelled: String,
+    name: String,
+    dir: PathBuf,
+}
+
+impl Listed {
+    /// The name to ask Lake for the package by. A name with a `/` in it is not asked for:
+    /// Lake reads a `/` in a target as the end of the package's name. Such a package is
+    /// named by the one that requires it.
+    fn to_ask(&self) -> Option<&str> {
+        (!self.spelled.is_empty() && !self.spelled.contains('/')).then_some(&*self.spelled)
+    }
 }
 
 impl Pinned {
@@ -1708,12 +1790,6 @@ impl Pinned {
             refuse_a_colon("the directory of the `path` dependency", dir)?;
         }
         Ok(())
-    }
-
-    /// The names of the manifest's entries.
-    fn names(&self) -> Vec<String> {
-        let git = self.git.iter().map(|dep| &dep.name);
-        git.chain(&self.path_names).cloned().collect()
     }
 
     /// Whether the manifest has an entry for a package of the name.
@@ -1746,16 +1822,22 @@ fn parse_manifest(project: &Path, text: &str) -> Result<Pinned> {
     };
     for p in m.packages {
         let name = unquoted(&p.name);
+        let dir = if p.kind != "path" || p.copy {
+            pinned.packages_dir.join(&name)
+        } else {
+            project.join(p.dir.as_deref().unwrap_or(&name))
+        };
+        pinned.listed.push(Listed {
+            spelled: p.name,
+            name: name.clone(),
+            dir: dir.clone(),
+        });
         if p.kind == "path" {
-            pinned.paths.push(if p.copy {
-                pinned.packages_dir.join(&name)
-            } else {
-                project.join(p.dir.as_deref().unwrap_or(&name))
-            });
+            pinned.paths.push(dir);
             pinned.path_names.push(name);
         } else {
             pinned.git.push(GitDependency {
-                checkout: pinned.packages_dir.join(&name),
+                checkout: dir,
                 name,
                 rev: p.rev,
             });
@@ -1828,12 +1910,12 @@ impl Checked {
     }
 }
 
-/// Hold the workspace to what `lake-manifest.json` pins. `loaded` is what Lake says of the
-/// packages it loads ([`Toolchain::loaded_packages`]), and `libraries` are the library
-/// directories of the packages it loads ([`Toolchain::library_dirs`]). No file of Lake's
-/// replaces an entry of the manifest ([`refuse_package_overrides`]); the project's own
-/// repository carries no compiled files ([`refuse_compiled_files_of_the_project`]); nothing
-/// that Lake joins into its list of library directories has a `:` in it
+/// Hold the workspace to what `lake-manifest.json` pins. `loaded` are the packages Lake
+/// loads besides the project's own ([`Toolchain::loaded_packages`]), and `libraries` are the
+/// library directories of the packages it loads ([`Toolchain::library_dirs`]). No file of
+/// Lake's replaces an entry of the manifest ([`refuse_package_overrides`]); the project's
+/// own repository carries no compiled files ([`refuse_compiled_files_of_the_project`]);
+/// nothing that Lake joins into its list of library directories has a `:` in it
 /// ([`Pinned::refuse_colons`]); every package Lake loads has its entry in the manifest, and
 /// Lake's list has one library directory for each of them and for the project; each git
 /// dependency that Lake loads is its repository at the pinned commit: one whose repository
@@ -1842,20 +1924,24 @@ impl Checked {
 /// looked at ([`Checked::require_the_libraries`]). A `path` dependency is a directory of the
 /// user's own, and is taken as it is.
 ///
-/// A git dependency of the manifest is held to its repository if Lake has a package of its
-/// name, if a loaded package requires it, or if a library directory of Lake's list begins
-/// with its checkout, as the manifest has the checkout or as it resolves, whatever follows.
-/// The first two are Lake's word and do not go by where a package builds, which its
-/// lakefile chooses; the third does not go by a name. A git dependency of the manifest for
-/// which none of the three holds is passed over, whether or not a checkout of it is there:
-/// Lake has loaded no package of its name, and no library directory is in its checkout.
-fn check_dependencies(project: &Path, libraries: &[PathBuf], loaded: &Loaded) -> Result<()> {
+/// A git dependency of the manifest is held to its repository if the project or a package
+/// that Lake has loaded requires it, or if a library directory of Lake's list begins with
+/// its checkout, as the manifest has the checkout or as it resolves, whatever follows
+/// ([`begins_a_library`]). The first is Lake's word and does not go by where a package
+/// builds, which its lakefile chooses; the second does not go by a name. A git dependency
+/// of the manifest for which neither holds is passed over, whether or not a checkout of it
+/// is there: no package that Lake has loaded requires it, and no library directory is in
+/// its checkout.
+fn check_dependencies(
+    project: &Path,
+    libraries: &[PathBuf],
+    loaded: &BTreeSet<String>,
+) -> Result<()> {
     refuse_package_overrides(project)?;
     refuse_compiled_files_of_the_project(project)?;
     let pinned = pinned_packages(project)?;
     pinned.refuse_colons()?;
-    let packages = loaded.packages();
-    for name in &packages {
+    for name in loaded {
         refuse_a_colon("the name of the package", name)?;
         if !pinned.lists(name) {
             return Err(Kind::UnpinnedPackage.of(anyhow!(
@@ -1866,31 +1952,33 @@ fn check_dependencies(project: &Path, libraries: &[PathBuf], loaded: &Loaded) ->
         }
     }
     // Lake's list has one library directory for each package it loads, the project's own
-    // among them: with another number, a package is loaded that was not asked about, or
-    // the list is not read as Lake wrote it.
-    if libraries.len() != packages.len() + 1 {
+    // among them. With another number, a package is loaded that no package asked about
+    // requires (one required only by a package that was not asked for), or the list is not
+    // read as Lake wrote it (a directory with a `:` in it that is cut into two full paths).
+    if libraries.len() != loaded.len() + 1 {
+        // What a package with a `/` in its name requires is not known.
+        let not_asked = match pinned.listed.iter().find(|entry| entry.to_ask().is_none()) {
+            Some(entry) => format!(
+                ". Lake cannot be asked what the package `{}` requires, for the `/` in its \
+                 name: what only that package requires is not counted. Give the package a \
+                 name without a `/`",
+                entry.name
+            ),
+            None => String::new(),
+        };
         return Err(Kind::UnpinnedPackage.of(anyhow!(
             "the library directories of the workspace are not those of the packages \
              `lake-manifest.json` pins: Lake compiles the workspace against {} of them \
              besides the toolchain's, one for each package it loads, and what it says of \
-             the manifest's packages makes the project and {} other package(s)",
+             the manifest's packages makes the project and {} other package(s){not_asked}",
             libraries.len(),
-            packages.len()
+            loaded.len()
         )));
     }
-    let begins_a_library = |checkout: &Path| {
-        let resolved = checkout.canonicalize().ok();
-        libraries.iter().any(|library| {
-            library.starts_with(checkout)
-                || resolved
-                    .as_deref()
-                    .is_some_and(|dir| library.starts_with(dir))
-        })
-    };
     let loaded: Vec<&GitDependency> = pinned
         .git
         .iter()
-        .filter(|dep| packages.contains(&dep.name) || begins_a_library(&dep.checkout))
+        .filter(|dep| loaded.contains(&dep.name) || begins_a_library(&dep.checkout, libraries))
         .collect();
     // A workspace over Mathlib has a dozen of them: each is asked on a thread of its own,
     // and the first that is refused, in the manifest's order, is the one that is named.
@@ -3669,13 +3757,9 @@ mod tests {
         names.iter().map(|name| name.to_string()).collect()
     }
 
-    /// What Lake says where it has a package for each of the names, each of them required by
-    /// the project or by another of them.
-    fn loaded(packages: &[&str]) -> Loaded {
-        Loaded {
-            known: names(packages),
-            required: names(packages),
-        }
+    /// The packages Lake loads besides the project's own.
+    fn loaded(packages: &[&str]) -> BTreeSet<String> {
+        names(packages)
     }
 
     /// [`check_dependencies`] for a project of which Lake loads the project itself and the
@@ -4103,17 +4187,6 @@ mod tests {
                 .starts_with("the package `doc-gen4` is not the one `lake-manifest.json` pins"),
             "{e}"
         );
-        // So is one that a loaded package requires, whether or not Lake was asked for it.
-        let required = Loaded {
-            known: names(&["library"]),
-            required: names(&["doc-gen4"]),
-        };
-        let e = check_dependencies(&project, &with_it, &required).unwrap_err();
-        assert!(
-            e.to_string()
-                .starts_with("the package `doc-gen4` is not the one `lake-manifest.json` pins"),
-            "{e}"
-        );
         // One library directory more than the packages Lake names: a package is loaded
         // that was not asked about.
         let e = check_dependencies(&project, &with_it, &loaded(&["library"])).unwrap_err();
@@ -4123,6 +4196,29 @@ mod tests {
                 "the library directories of the workspace are not those of the packages \
                  `lake-manifest.json` pins: Lake compiles the workspace against 3 of them"
             ),
+            "{e}"
+        );
+        assert!(!e.to_string().contains("a name without a `/`"), "{e}");
+        // Where the manifest has a package that Lake cannot be asked about, the refusal
+        // names it and says what to do.
+        let slashed = format!(
+            r#"{{"version":"1.2.0","packages":[
+            {{"type":"git","name":"library","rev":"{}"}},
+            {{"type":"path","name":"«with/slash»","dir":"carrier"}}]}}"#,
+            head.trim()
+        );
+        std::fs::write(project.join("lake-manifest.json"), slashed).unwrap();
+        let named = loaded(&["library", "with/slash"]);
+        let four = [&with_it[..], &[library_of(&project.join("carrier"))]].concat();
+        let e = check_dependencies(&project, &four, &named).unwrap_err();
+        assert_eq!(kind_of(&e), Kind::UnpinnedPackage);
+        assert!(
+            e.to_string().contains(
+                "makes the project and 2 other package(s). Lake cannot be asked what the \
+                 package `with/slash` requires, for the `/` in its name"
+            ) && e
+                .to_string()
+                .ends_with("Give the package a name without a `/`"),
             "{e}"
         );
         // As many as the packages, and one of them in no package that was looked at.
@@ -4166,12 +4262,80 @@ mod tests {
             Some("shadowing")
         );
         assert_eq!(unknown_package("error: build failed"), None);
-        let said = Loaded {
-            known: names(&["first", "library"]),
-            required: names(&["first", "second"]),
-        };
-        let packages: Vec<&str> = said.packages().into_iter().map(String::as_str).collect();
-        assert_eq!(packages, ["first", "library", "second"]);
+        // It is one of the names asked for, however Lake writes it.
+        let asked = ["library", "«doc-gen4»"];
+        assert_eq!(asked_as(&asked, "«doc-gen4»"), Some("«doc-gen4»"));
+        assert_eq!(asked_as(&asked, "doc-gen4"), Some("«doc-gen4»"));
+        assert_eq!(asked_as(&asked, "library"), Some("library"));
+        assert_eq!(asked_as(&asked, "«with"), None);
+        // The project itself, which a dependency requires back, is at place 0 and is no
+        // package beside the project.
+        assert_eq!(
+            packages_in("[\"back.1\",\"library.2\"]\n[\"project.0\"]\n[]\n", 3).unwrap(),
+            names(&["back", "library"])
+        );
+    }
+
+    #[test]
+    fn lake_is_asked_for_the_entries_as_the_manifest_spells_them() {
+        let p = Path::new("/proj");
+        let pinned = parse_manifest(
+            p,
+            r#"{"packages":[
+            {"type":"git","name":"mathlib"},
+            {"type":"git","name":"«doc-gen4»"},
+            {"type":"git","name":"«dotted.name»"},
+            {"type":"git","name":"«with/slash»"},
+            {"type":"path","name":"local","dir":"../local"},
+            {"type":"path","name":"copied","dir":"../copied","copy":true}]}"#,
+        )
+        .unwrap();
+        let spelled: Vec<&str> = pinned.listed.iter().map(|e| &*e.spelled).collect();
+        assert_eq!(
+            spelled,
+            [
+                "mathlib",
+                "«doc-gen4»",
+                "«dotted.name»",
+                "«with/slash»",
+                "local",
+                "copied"
+            ]
+        );
+        // A name with a `/` is not asked for.
+        let asked: Vec<&str> = pinned.listed.iter().filter_map(Listed::to_ask).collect();
+        assert_eq!(
+            asked,
+            ["mathlib", "«doc-gen4»", "«dotted.name»", "local", "copied"]
+        );
+        // The directory of each: the checkout, the directory of a `path` entry, its copy.
+        let dirs: Vec<&Path> = pinned.listed.iter().map(|e| &*e.dir).collect();
+        assert_eq!(
+            dirs,
+            [
+                Path::new("/proj/.lake/packages/mathlib"),
+                Path::new("/proj/.lake/packages/doc-gen4"),
+                Path::new("/proj/.lake/packages/dotted.name"),
+                Path::new("/proj/.lake/packages/with/slash"),
+                Path::new("/proj/../local"),
+                Path::new("/proj/.lake/packages/copied"),
+            ]
+        );
+        // Which of them build where Lake's list says: a library directory begins with the
+        // package's directory, whatever follows.
+        let libraries = [
+            PathBuf::from("/proj/.lake/build/lib/lean"),
+            PathBuf::from("/proj/.lake/packages/mathlib/.lake/build/lib/lean"),
+            PathBuf::from("/proj/.lake/packages/doc-gen4/../../outside/lib/lean"),
+            PathBuf::from("/proj/../local/.lake/build/lib/lean"),
+        ];
+        let building: Vec<&str> = pinned
+            .listed
+            .iter()
+            .filter(|entry| begins_a_library(&entry.dir, &libraries))
+            .map(|entry| &*entry.spelled)
+            .collect();
+        assert_eq!(building, ["mathlib", "«doc-gen4»", "local"]);
     }
 
     #[test]
@@ -4192,21 +4356,6 @@ mod tests {
         std::fs::write(checkout.join("Lib/Defs.lean"), "def secret : Nat := 2\n").unwrap();
         let e = check_dependencies(&project, &libraries, &only).unwrap_err();
         assert_eq!(kind_of(&e), Kind::DependencyChanged);
-        // Lake's word alone holds it: asked for and not required by any package it named,
-        // and required without having been asked for.
-        for said in [
-            Loaded {
-                known: names(&["library"]),
-                required: names(&[]),
-            },
-            Loaded {
-                known: names(&[]),
-                required: names(&["library"]),
-            },
-        ] {
-            let e = check_dependencies(&project, &libraries, &said).unwrap_err();
-            assert_eq!(kind_of(&e), Kind::DependencyChanged);
-        }
         git_do(&checkout, &["checkout", "-q", "--", "Lib/Defs.lean"]);
         // An archive of a module, tracked, while the library is in another package's
         // checkout, which is itself as its repository has it.

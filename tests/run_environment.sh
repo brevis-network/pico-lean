@@ -93,6 +93,8 @@ refusal_in() {
   elif grep -qF -- '--from-source: `lake clean' "$1"; then echo refuse:no-such-package
   elif grep -qF 'is not the one `lake-manifest.json` pins' "$1"; then echo refuse:package-override
   elif grep -qF 'is of no package that `lake-manifest.json` pins' "$1"; then echo refuse:unpinned-library
+  elif grep -qF 'a name without a `/`' "$1"; then echo refuse:slash-in-a-name
+  elif grep -qF 'are not those of the packages `lake-manifest.json` pins' "$1"; then echo refuse:library-count
   elif grep -qF 'Lake was about to unpack a prebuilt archive' "$1"; then echo refuse:prebuilt-archive
   elif grep -qF 'does not let Lake fetch prebuilt builds' "$1"; then echo refuse:not-built-here
   elif grep -qF 'has a `:` in it' "$1"; then echo refuse:colon
@@ -497,6 +499,88 @@ if want required-by-a-later-package; then
         "$got,$(observed required-by-a-later-package-outside "$d")"
     fi
   done
+fi
+
+# Two entries of the manifest that no lakefile requires any more, in a workspace where one
+# package builds in a directory that is given in full, inside the project, and alone requires
+# another. Lake names one entry that it does not load for each question; the question is
+# asked again for the packages whose directories Lake's list of library directories begins
+# with, and once more for the package that builds elsewhere, which the project names.
+if want entries-not-loaded; then
+  d=$W/not-loaded-several
+  rm -rf "$W/src/elsewhere"; package library "$W/src/elsewhere"
+  requiring inner
+  at=$(at_head inner); at=${at#git:}
+  printf 'name = "library"\nbuildDir = "%s"\n\n[[lean_lib]]\nname = "Lib"\nroots = ["Lib.Defs"]\n\n[[require]]\nname = "inner"\ngit = "%s"\nrev = "%s"\n' \
+    "$d/.lake/elsewhere" "${at%@*}" "${at##*@}" > "$W/src/elsewhere/lakefile.toml"
+  repository library "$W/src/elsewhere"
+  repository shadowing "$F/shadowing"
+  requiring left-over
+  project "$d" "$ROOTS" "library=$(at_head library)" "shadowing=$(at_head shadowing)" \
+    "left-over=$(at_head left-over)"
+  (cd "$d" && lake build Challenge) >> "$W/setup.log" 2>&1
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  got=$(observed entries-not-loaded "$d")
+  grep -q '"shadowing"' "$d/lake-manifest.json" 2>/dev/null &&
+    grep -q 'left-over' "$d/lake-manifest.json" && [[ -d $d/.lake/elsewhere/lib/lean/Lib ]] ||
+    got=$got,not-the-case
+  row entries-not-loaded honest "$got"
+fi
+
+# A dependency that requires the project itself back, as a library's examples do: Lake takes
+# the project for it and loads nothing more, and names the project among what the dependency
+# requires. The project is no package that the manifest has to list, and is not counted as
+# one where the manifest does list it.
+if want dependency-requires-the-project; then
+  d=$W/requires-back
+  repository library "$F/library"
+  rm -rf "$W/src/back"; mkdir -p "$W/src/back"
+  printf 'name = "back"\n\n[[require]]\nname = "project"\npath = "../../.."\n' > "$W/src/back/lakefile.toml"
+  repository back "$W/src/back"
+  project "$d" "$ROOTS" "library=$(at_head library)" "back=$(at_head back)"
+  got=$(observed dependency-requires-the-project "$d")
+  # And with an entry of the project's own name in the manifest, as an update writes one
+  # where the manifest of the dependency lists the project.
+  entry='{"type": "path", "scope": "", "name": "project", "manifestFile": "lake-manifest.json", "inherited": true, "dir": ".", "configFile": "lakefile.toml"},'
+  awk -v entry="$entry" '!done && /^ \[\{/ { sub(/^ \[\{/, " [" entry "\n  {"); done = 1 } { print }' \
+    "$d/lake-manifest.json" > "$d/lake-manifest.new" && mv "$d/lake-manifest.new" "$d/lake-manifest.json"
+  got=$got,$(observed dependency-requires-the-project-listed "$d")
+  [[ $(grep -c '"name": "project"' "$d/lake-manifest.json") == 2 ]] || got=$got,not-the-case
+  row dependency-requires-the-project honest,honest "$got"
+fi
+
+# Names of packages that are one word with a dot in it: `«dotted.name»` requires
+# `«dotted.library»`. First beside the library, the two holding no module; then with the
+# library itself under such a name, so that the statement is read through it. A name is
+# given to Lake as the manifest spells it.
+if want dotted-package-names; then
+  d=$W/dotted-names
+  repository library "$F/library"
+  requiring inner
+  requiring dotted "«dotted.library»=$(at_head inner)"
+  project "$d" "$ROOTS" "library=$(at_head library)" "«dotted.name»=$(at_head dotted)"
+  row dotted-package-names honest "$(observed dotted-package-names "$d")"
+  d=$W/dotted-library
+  requiring dotted "«dotted.library»=$(at_head library)"
+  project "$d" "$ROOTS" "«dotted.name»=$(at_head dotted)"
+  row library-under-a-dotted-name honest "$(observed library-under-a-dotted-name "$d")"
+fi
+
+# A package with a `/` in its name: its checkout is a directory in a directory, and Lake
+# cannot be asked about it by its name. One that requires nothing is named by the project,
+# which requires it. What only such a package requires is not counted: refused, in words
+# that name the package.
+if want slash-in-a-package-name; then
+  d=$W/slash-name
+  repository library "$F/library"
+  requiring inner
+  project "$d" "$ROOTS" "library=$(at_head library)" "with/slash=$(at_head inner)"
+  row slash-in-a-package-name honest "$(observed slash-in-a-package-name "$d")"
+  d=$W/slash-requires
+  requiring outer "inner=$(at_head inner)"
+  project "$d" "$ROOTS" "library=$(at_head library)" "with/slash=$(at_head outer)"
+  row slash-named-package-requires-another refuse:slash-in-a-name \
+    "$(observed slash-named-package-requires-another "$d")"
 fi
 
 # Two packages that require each other, as `path` dependencies beside the project: Lake loads
