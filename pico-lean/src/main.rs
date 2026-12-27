@@ -485,6 +485,11 @@ impl HowToAggregate {
 }
 
 fn main() -> ExitCode {
+    // Run as the `tar` of a `--from-source` run of this program: it records the call and
+    // unpacks nothing.
+    if let Some(code) = lean::as_the_tar_of_a_run() {
+        return ExitCode::from(code);
+    }
     let cli = Cli::parse();
     safety::raise_open_file_limit();
     run(cli.cmd)
@@ -661,7 +666,8 @@ fn run(cmd: Cmd) -> ExitCode {
             env_args,
         } => (|| {
             let project = lean::find_project(&challenge, project.as_deref())?;
-            let tc = lean::Toolchain::locate(&project)?;
+            let mut tc = lean::Toolchain::locate(&project)?;
+            tc.compile_from_source(&project, &env_args.from_source)?;
             let env = public::public_env(&project, &tc, &challenge, &env_args)?;
             if json {
                 println!(

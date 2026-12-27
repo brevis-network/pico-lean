@@ -1,0 +1,10 @@
+name = "sharedroot"
+
+# `Lib.Local` is this project's; `Lib.Defs` is the dependency's, under the same root name.
+[[lean_lib]]
+name = "Project"
+roots = ["Challenge", "Lib.Local"]
+
+[[require]]
+name = "library"
+path = "../library"

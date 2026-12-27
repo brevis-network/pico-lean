@@ -132,11 +132,31 @@ check: make the statement's module public, never a proof's. `examples/elliptic-l
 is this layout (its `lakefile.lean` writes the `require` as
 `require «…» from git "<url>" @ "<commit>"`).
 
+The development is used as its sources at that commit, here and by the verifier, who requires
+it at the same commit when the Challenge imports a module of it:
+
+- its repository tracks no compiled file: nothing under `.lake`, no `.olean` and no `.ltar`.
+  `prove` and `verify` refuse a dependency that does;
+- its checkout under `.lake/packages` is left as Lake fetched it. An edit there, or a file its
+  repository neither tracks nor ignores, is refused: commit the change in the development's
+  repository, push it and pin the new commit (`lake update mydevelopment`);
+- a verifier who does not take its compiled files on trust compiles it with
+  `--from-source mydevelopment`, so it has to compile from its sources on their machine, and
+  its lakefile must not ask for a prebuilt archive of its build (`needs = [":release"]` or the
+  like), which such a run refuses
+  ([VERIFYING.md](VERIFYING.md#what-the-statement-is-computed-from)).
+
 The development may have a library, an executable or a module named like `Challenge.lean` or
 `MyProof.lean`: the two files of your project are the ones built and exported. If either file
 imports, directly or not, a module of the development that has the name of one of the two and
 another content, Lake refuses the build: give your file a module name of its own, as
 `MyProject/Challenge.lean` with `MyProject.Challenge` in `roots`.
+
+The statement and the public environment are computed from the compiled modules Lake itself
+uses for your files and their imports. A compiled file that is only left in a build directory
+is not read, a module has to be declared by a package of the workspace to be imported, and no
+library directory may hold a file or a directory named like a part of Lean's own library
+(`Init`, `Std`, `Lean`, …).
 
 **What is public.** Everything `Challenge.lean` imports is the public environment: the verifier
 has it too, and the guest takes its declarations without checking them again. What your proof
@@ -310,7 +330,12 @@ last check of a finished run finds in `out/public`, beside the run's own files, 
 run did not write, those files are there, complete, and the error says so and what to do. A
 run that is refused at its start, before it builds anything,
 leaves `out/public` as it found it, with the proof of an earlier run if one was there; a run
-that fails later has moved that proof to `out/private/earlier/` (section 3). A refusal does
+that fails later has moved that proof to `out/private/earlier/` (section 3). The refusals of
+the table that concern the workspace's packages, from "a module under the name … is imported"
+to "--from-source: Lake was about to unpack a prebuilt archive", come after that move, and so
+do a `:` in a path of the workspace and a package named with `--from-source` that the
+workspace does not have. One refusal of a run with `--from-source` comes at the start, before
+anything is moved: an `--out` in the project's `.lake` (the row after those). A refusal does
 not name a declaration on the terminal: where the tool knows which
 one is at fault, the message names a file under `out/private` that holds its name.
 
@@ -328,8 +353,15 @@ proof is.
 
 | What you see | Why | What to do |
 |---|---|---|
-| `` `lake build …` failed `` | Lean itself does not accept the proof file (details in `out/private/lake.log`), or the Challenge or a module named with `--public-module` (details on the terminal) | run `lake build` in the project and fix what it reports |
+| `` `lake build …` failed `` | Lean itself does not accept the proof file (details in `out/private/lake.log`), or the Challenge or a module named with `--public-module` (details on the terminal); or a package of the workspace that is not built yet cannot be compiled on this machine. `pico-lean` does not let Lake fetch prebuilt builds of packages by itself: a package that is not built yet is compiled from its sources, and what you fetched or built beforehand is used as it is. Unless Lake says that nothing failed but the file itself, a line `note: for the case that what failed to compile is a package the project depends on …` follows the error (not in a run with `--from-source`, nor where you have set `LAKE_NO_CACHE` yourself) | run `lake build` in the project and fix what it reports. For a package that cannot be compiled here, get its build first, outside `pico-lean`: `lake exe cache get` where the project uses Mathlib's cache, or `lake clean <package>` and then the `lake build` command the error names (run by itself, Lake fetches a prebuilt build for a package without a build directory, if one is offered: the package's release, or a build from Lean's package index); then run again. `LAKE_NO_CACHE=false` in the environment has Lake fetch such builds by itself in the tool's runs too |
 | `` `…` is a module of no library of this project ``, or ``Lake does not build `…` as the module `…` of this project`` | the Challenge or the proof file is in no `lean_lib` of the project, or Lake builds it elsewhere than as the module its path from the project root names: a library with a `srcDir`, a file of a dependency, a build directory other than `.lake/build`, or a lakefile that keeps Lake from restoring cached files to the build directory (`restoreAllArtifacts = false`) | name the file's module in the `roots` of a `lean_lib` of the project, as `MyProject.Challenge` for `MyProject/Challenge.lean`; where the error names two paths, remove the setting that makes them differ |
+| ``a module under the name `…` is imported, …``, or ``the module `…` is imported, and Lake names no compiled file for it`` | the Challenge, the proof file or a module they import imports a module that no package of the workspace declares: Lake compiled against a compiled file that merely has the module's name, in a build directory. Such a file is not read | declare the module in a library of the package that has its source, or remove the import |
+| ``… under the root name `…` of the toolchain's own library`` | a library directory of the workspace holds a file or a directory named like a part of Lean's own library (`Init`, `Std`, `Lean`, …), or a package builds a module under such a name: Lean reads the toolchain's modules of that name from there, and Lake has compiled against them whatever it compiled while the entry was there | remove it, and with it what was compiled while it was there, which Lake does not compile again by itself: `lake clean` removes the build directory of every package (fetch a downloaded cache again after it); where Lake's artifact cache is, or was, on for the workspace, those builds are in it as well, and `lake cache clean` removes them. That command empties Lake's whole cache on the machine, which other projects share: they compile again what they need. Then build again. Give a module of your own another root name |
+| ``the dependency `…` carries compiled files in its repository``, or ``the project carries compiled files in its repository`` | the repository of a git dependency, or the one the project itself is in, tracks files under `.lake`, `.olean` files or `.ltar` files. Lake would take them for what the sources compile to, and compile nothing | require a revision of the dependency whose repository has none, and run `lake update`; for the project, take the files out of its repository (`git rm --cached <file>`) and delete them, wherever in the project they are. Where git does not answer for the project's repository at all (one of another owner, in a container for instance), its own message names the setting to change |
+| ``the dependency `…` has local changes: …``, or ``the dependency `…` has local changes that git is told not to look for: …``, or ``the dependency `…` is checked out at `…`, and `lake-manifest.json` pins `…` `` | the checkout of a git dependency is not what its repository has at the commit the manifest pins: a file is edited, added or removed there, a file is marked in git's index as one not to compare, or another commit is checked out. Lake would build the checkout as it is | restore the checkout (`git status` there shows what differs; a mark is removed with `git update-index --no-assume-unchanged <file>` and with `git update-index --no-skip-worktree <file>`, one command each), or commit the change, push it and pin the new revision with `lake update` |
+| ``the package `…` is not the one `lake-manifest.json` pins``, or ``the library directories of the workspace are not those of the packages `lake-manifest.json` pins``, or ``the library directory `…` is of no package that `lake-manifest.json` pins`` | Lake loads a package from somewhere the manifest does not say: `.lake/package-overrides.json` replaces an entry of the manifest, Lake loads a package the manifest has no entry for, a library directory Lake compiles against is in no package the manifest accounts for, or Lake compiles against another number of library directories than one for the project and one for each package found by the manifest; the last also where a package with a `/` in its name alone requires another, which the error then says | delete `.lake/package-overrides.json`; a package that is to come from a directory is required with `path` in the lakefile, so that the manifest says so; `lake update` where the manifest lacks an entry; a package with a `/` in its name is required under a name without one |
+| ``--from-source: Lake was about to unpack a prebuilt archive …`` | in a run with `--from-source`, the build needs a prebuilt archive of a package: its lakefile asks for one by itself (`needs = [":release"]`, or the like), or one is left beside its build directory. Such a run unpacks no archive, so the build stops there and the run is refused | use a revision of the package whose lakefile asks for no prebuilt archive; or leave `--from-source` away, and take the compiled files Lake fetches for the workspace on trust |
+| ``--from-source: the output directory `…` is in the project's `.lake` `` | in a run with `--from-source`, Lake removes the build directory of each package named, the project's own among them, with all that is in it; an output directory in `.lake` could go with it, and the proofs it keeps. Refused at the start: nothing is moved or removed | give an `--out` outside the project's `.lake` |
 | `challenge: policy: declaration … not found` | the Challenge has no theorem of the name given as `--theorem` | give the theorem's full name |
 | ``lean-toolchain pins `…`, but pico-lean supports only `leanprover/lean4:v4.36.0` `` | only Lean v4.36.0 is accepted | move the project to v4.36.0 |
 | `native precheck accepted the proof, but for a different statement than the challenge's` | the two files do not state the same theorem, or a definition the statement uses differs between them | make the statements identical; put shared definitions in one module both import |

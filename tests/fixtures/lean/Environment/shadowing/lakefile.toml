@@ -1,0 +1,6 @@
+name = "shadowing"
+
+# One module of its own, which nothing imports. What a case puts into this package's build
+# directory is a compiled file of a module the package does not have.
+[[lean_lib]]
+name = "Shadowing"

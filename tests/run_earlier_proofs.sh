@@ -121,10 +121,21 @@ case_ split-with-skip-precheck "rc=1 public:not-changed" "$Q" -- prove "${PROVE[
 case_ challenge-of-another-project "rc=1 public:not-changed" "$Q" -- prove MyProof.lean --theorem "$QT" \
   --challenge "$S/Challenge.lean" --out OUT
 case_ elf-is-no-guest "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --elf MyProof.lean
-# A program of the machine this runs on, not of the guest's: this binary itself.
-case_ elf-of-another-machine "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT --elf "$PL"
+# A program of the machine this runs on, not of the guest's: this binary itself, by its path
+# (`PL` can be a name that is found on PATH).
+case_ elf-of-another-machine "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]}" --out OUT \
+  --elf "$(command -v "$PL")"
 case_ export-is-no-export "rc=1 public:not-changed" "$Q" -- prove --export MyProof.lean --theorem "$QT" \
   --challenge Challenge.lean --out OUT
+# `--from-source` has Lake remove a build directory under the project's `.lake`, with all
+# that is in it: an output directory there is refused before anything of it is moved.
+if [[ out-in-lake-from-source =~ $ONLY ]]; then
+  out=$Q/.lake/build/proof; released "$out" "$Q"; mkdir -p "$W/out-in-lake-from-source"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out .lake/build/proof --from-source quick) \
+    >"$W/out-in-lake-from-source/log" 2>&1
+  row out-in-lake-from-source "rc=1 public:not-changed" "rc=$? $(observed "$out" "$W/out-in-lake-from-source/log")"
+  rm -rf "$out"
+fi
 # A cache directory that everyone can write is not used.
 if [[ cache-not-trusted =~ $ONLY ]]; then
   out=$W/cache-not-trusted/out; released "$out" "$Q"

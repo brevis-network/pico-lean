@@ -1,0 +1,7 @@
+name = "modules"
+
+# `Challenge`, `Mid` and `Priv` are modules of the module system; `Plain` states the same
+# theorem and is none, and `Bare` imports nothing.
+[[lean_lib]]
+name = "Modules"
+roots = ["Challenge", "Plain", "Bare", "Mid", "Priv"]

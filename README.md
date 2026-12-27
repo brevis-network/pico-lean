@@ -78,7 +78,12 @@ wholesale: its theorems are taken as true and not re-checked in the guest. So ad
 have locally and trust, pinned to a commit (for example EthLib at a fixed revision). Public
 declarations are trusted because the verifier's own Lean build kernel-checked them; if you fetch
 prebuilt Mathlib `.olean` files with `lake exe cache get`, you trust that cache instead. For the
-strictest check, build the dependencies locally from source.
+strictest check, build the dependencies locally from source: `--from-source <package>` does
+that for one package. `pico-lean` does not let Lake fetch prebuilt builds of packages by
+itself: a package that is not built yet is compiled from its sources, and what you fetched or
+built beforehand is used as it is (`LAKE_NO_CACHE=false` turns this off). Both sides read only the compiled files Lake itself uses for the pinned
+sources, and refuse a dependency whose repository carries compiled files or whose checkout has
+been changed ([What the statement is computed from](VERIFYING.md#what-the-statement-is-computed-from)).
 
 Example: the `ethlib-nonce-reuse` Challenge imports `EthLib.Cryptography.Proofs.Secp256k1.Inverse`,
 and the proof rewrites with `Fn.toZMod_inv` from that same module, so the lemma is public and no
@@ -394,8 +399,8 @@ Other commands:
 
 | Command | Prints |
 |---|---|
-| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--public-module M]... [--checker both \| --split]` | expected PublicStatement (`--split`: of a proof made in several parts) |
-| `pico-lean env-root Challenge.lean [--public-module M]...` | the public-environment root |
+| `pico-lean statement Challenge.lean --theorem Foo.my_add_comm [--public-module M]... [--from-source P]... [--checker both \| --split]` | expected PublicStatement (`--split`: of a proof made in several parts) |
+| `pico-lean env-root Challenge.lean [--public-module M]... [--from-source P]...` | the public-environment root |
 | `pico-lean vkey [--elf path \| --checker both \| --program agg]` | the guest program id; with `--program agg`, the id of a proof made in several parts (`--program leaf` prints the id of its leaves, which no verifier pins) |
 | `pico-lean decode out/public/committed.bin` | committed bytes as JSON |
 | `pico-lean plonk-srs DIR [--unsafe-test]` | gnark's progress, while it makes the SRS directory a PLONK `--setup` reads |

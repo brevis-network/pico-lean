@@ -1,0 +1,6 @@
+name = "library"
+
+# The module the Challenge of `project` imports.
+[[lean_lib]]
+name = "Lib"
+roots = ["Lib.Defs"]

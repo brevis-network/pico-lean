@@ -401,6 +401,11 @@ fn forget_the_earlier_run(out: &Layout, reached: Reached) -> Result<()> {
     }
 }
 
+/// The directories under `private/` that hold, while the exports are made, the compiled
+/// modules Lake names for the proof file and for the Challenge (`lean::ModuleDir`).
+const MODULES_OF_THE_PROOF: &str = "modules-of-the-proof";
+const MODULES_OF_THE_CHALLENGE: &str = "modules-of-the-challenge";
+
 /// What the flags of a `prove` rule out by themselves: said before anything is read or built.
 fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
     #[cfg(not(feature = "test-faults"))]
@@ -462,7 +467,7 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
 
     let anchor = a.file.as_deref().unwrap_or(&a.challenge);
     let project = lean::find_project(anchor, a.project.as_deref())?;
-    let tc = Toolchain::locate(&project)?;
+    let mut tc = Toolchain::locate(&project)?;
     // The files this run was given are there: a mistyped path removes nothing of an earlier
     // run, with `--project` as without it.
     for given in a.file.iter().chain(&a.export).chain([&a.challenge]) {
@@ -470,6 +475,10 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
             .canonicalize()
             .with_context(|| format!("`{}`", given.display()))?;
     }
+    // A run with `--from-source` has Lake remove build directories under the project's
+    // `.lake`: an output directory there would go with one, and the proof of an earlier run
+    // that this run is about to keep in it. Refused before the directory is made.
+    lean::refuse_an_output_in_lake(&project, &a.out, &a.env_args.from_source)?;
     // These checks come before anything of the project is built, and before anything of an
     // earlier run is moved or removed: what `public/` holds, the guest (a given `--elf` as a
     // program Pico loads), the proof file and the Challenge as files of the project, an export
@@ -525,12 +534,15 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
     // mode (the files of an earlier run were just moved or removed).
     out.require_empty_public()?;
 
+    // `--from-source`: what is compiled of the packages named goes, before anything is built.
+    tc.compile_from_source(&project, &a.env_args.from_source)?;
+
     // The private export: the proof module's target and everything it uses.
     // Run `lake build` steps sequentially first so `.lake/build` has no writer contention, then
     // run read-only `leanexport` subprocesses, public-environment loading, and Merkle tree
     // construction concurrently.
     let export_path = out.private("export.ndjson");
-    let proof_module = match (&a.export, proof_file) {
+    let proof = match (&a.export, proof_file) {
         (Some(given), _) => {
             std::fs::copy(given, &export_path).with_context(|| format!("`{}`", given.display()))?;
             None
@@ -540,8 +552,8 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
                 "building and exporting `{}` from module {}",
                 a.theorem, proof.module
             );
-            tc.build(&project, &proof, &[], &out.private("lake.log"), false)?;
-            Some(proof.module)
+            let named = tc.build(&project, &proof, &[], &out.private("lake.log"), false)?;
+            Some((proof.module, named))
         }
         (None, None) => bail!("give the proof file, or --export"),
     };
@@ -551,23 +563,37 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
     } else {
         public::cache_dir()?.join(format!("lake-public-{}.log", std::process::id()))
     };
-    let challenge_module =
-        public::build_public(&project, &tc, &a.challenge, &a.env_args, &pub_lake_log)?;
+    let built = public::build_public(&project, &tc, &a.challenge, &a.env_args, &pub_lake_log)?;
     if no_expect {
         std::fs::remove_file(&pub_lake_log).ok();
     }
 
+    // What the exports read: the compiled modules Lake named for the proof file and for the
+    // Challenge, as links in two directories of this run, and no directory of the workspace.
+    let proof = proof
+        .map(|(module, named)| {
+            // What cannot be shown names a module of the proof: it goes to the log.
+            let modules = lean::ModuleDir::at(out.private(MODULES_OF_THE_PROOF), &named)
+                .map_err(|e| lean::in_the_log(e, "the proof file", &out.private("lake.log")))?;
+            Ok::<_, anyhow::Error>((module, modules))
+        })
+        .transpose()?;
+    let public_modules = lean::ModuleDir::at(out.private(MODULES_OF_THE_CHALLENGE), &built.named)?;
     let (export_res, challenge_res, env_res) = std::thread::scope(|scope| {
         let export_job = scope.spawn(|| -> Result<Vec<u8>> {
-            if let Some(module) = &proof_module {
+            if let Some((module, modules)) = &proof {
                 tc.export(
                     &project,
+                    modules,
                     std::slice::from_ref(module),
                     std::slice::from_ref(&a.theorem),
                     &export_path,
                 )
                 .map_err(|e| {
-                    private_error("exporting the proof failed", e, &out.private("export.log"))
+                    let kind = advice::kind_of(&e);
+                    let said =
+                        private_error("exporting the proof failed", e, &out.private("export.log"));
+                    kind.of(said)
                 })?;
             }
             read_export(&export_path)
@@ -578,7 +604,8 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
                     public::export_challenge_after_build(
                         &project,
                         &tc,
-                        &challenge_module,
+                        &public_modules,
+                        &built.module,
                         &a.theorem,
                         &out.private("challenge.ndjson"),
                     )
@@ -586,7 +613,14 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
                 .transpose()
         });
         let env_job = scope.spawn(|| -> Result<(public::PublicEnv, stmt::PublicEnvTree)> {
-            let env = public::public_env_after_build(&project, &tc, &a.challenge, &a.env_args)?;
+            let env = public::public_env_after_build(
+                &project,
+                &tc,
+                &a.challenge,
+                &a.env_args,
+                &built.named,
+                &public_modules,
+            )?;
             let tree = env.tree()?;
             Ok((env, tree))
         });
@@ -596,6 +630,8 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
             env_job.join().unwrap(),
         )
     });
+    // The exports are made: the two directories go.
+    drop((proof, public_modules));
     let export = export_res?;
     let challenge = challenge_res?;
     #[allow(unused_mut)]

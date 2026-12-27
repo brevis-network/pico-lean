@@ -36,12 +36,17 @@ Steps, in order:
    `MLE_RECORD_DIGEST`, `MLE_LEDGER`, `MLE_HEIGHTS`, `MLE_SPANS`, `BYTE_TRACE_DEBUG`, `RUST_LOG`,
    any name containing `DUMP`, …).
 2. `lake build` the proof's module and the Challenge's module, then `leanexport` the theorem's
-   closure from each.
+   closure from each. Each export reads the compiled modules Lake names for the file and its
+   imports, and the toolchain's own library, and no other file. With `--from-source <package>`
+   the package's build directory is removed first and Lake compiles what is needed of it from
+   its sources. A git dependency whose repository carries compiled files, or whose checkout has
+   local changes, is refused
+   ([What the statement is computed from](../VERIFYING.md#what-the-statement-is-computed-from)).
 3. Export the public environment (first run only; cached under `$PICO_LEAN_CACHE`, else
    `$XDG_CACHE_HOME/pico-lean`, else `~/.cache/pico-lean`; keyed by the `pico-lean` binary itself,
-   toolchain, `lake-manifest.json`, module list and the compiled modules of the project and its
-   path dependencies, so a rebuilt `pico-lean` exports afresh). Edits inside `.lake/packages` are not
-   tracked: after changing them, pass `--refresh-env`.
+   toolchain, module list and the content of every compiled module the export reads, so a
+   rebuilt `pico-lean` exports afresh, and so does a run after any of those files changed).
+   `--refresh-env` exports again whatever is stored.
 4. Split the closure for the guest and run the native precheck. It replays the check's memory
    requests through a model of the guest's allocator; if the guest would run out of heap, it
    stops before the guest runs, and the proof is checked in several parts instead (see
@@ -100,7 +105,10 @@ step 1, which it makes before it builds anything of the project. In this order:
    found but does not run, an image that is not there or a Docker daemon that does not run
    is met at the gnark step, after the proof is made, and the proof is kept (below). It also
    requires that `public/` holds nothing but files an earlier run of this tool left there,
-   and does not lead into `private/`. A run that is refused here has
+   and does not lead into `private/`. With `--from-source` it refuses an `--out` that lies
+   in the project's `.lake`, as it is written or as it resolves: such a run has Lake remove
+   the build directory of each package it names, with all that is in it, and an output
+   directory there could go with it, with the proofs it keeps. A run that is refused here has
    changed nothing in `public/`, and no stored split. If `public/` holds a finished proof
    then, the last line of the refusal says that it is an earlier run's, and not this
    command's (`earlier proof: ... was not changed ...`). A command line that does not get as
@@ -116,6 +124,19 @@ step 1, which it makes before it builds anything of the project. In this order:
    `statement.json` goes with it if it is there. Other files of this tool, as a dry run leaves
    them or a copy that broke off, are removed.
 3. It removes the split an earlier run stored in `--out`.
+4. It builds the proof file and the Challenge with Lake, and holds the workspace to its
+   manifest. What is refused about the workspace is refused here, after `public/` was taken
+   over. Two of these refusals come before anything is built: a package named with
+   `--from-source` that is none of the workspace's, and a `:` in the path of the project.
+   The others come with or after a build, and need what it fetches and makes: a `:` in
+   another path Lake joins into its list of library directories, a dependency with local
+   changes or with compiled files in its repository, a package the manifest does not
+   account for, a name of Lean's own library in a library directory, a module that no
+   package declares, and a prebuilt archive in a run with `--from-source`. None of them is
+   among the checks of step 1; the one check of step 1 that concerns `--from-source` is that
+   of the output directory. A finished proof that `public/` held is under `private/earlier/`
+   after a refusal of this step, and the last line of the error names it (`earlier proof:
+   ...`). `aggregate` builds nothing of the Lean project and meets none of them.
 
 A dry run (`--execute-only`) and a wrap do the same. `aggregate` takes `public/` over in the
 same way, and keeps the stored split, which it works on. `pico-lean` never replaces or removes

@@ -104,24 +104,36 @@ expected statement.
 1. **Refuse leaky settings.** `safety::refuse_debug_env` stops if any Pico variable that dumps
    witness data is set (`safety::REFUSED_ENV_VARS`, or any name containing `DUMP`).
 2. **Export the proof.** `lean::Toolchain::build` gives Lake the proof file's path
-   (`lake build ./MyProof.lean`), asks it which `.olean` it made of that file
-   (`lake query --json ./MyProof.lean:olean`) and requires the one `leanexport` reads for the
-   file's module name, so that no other target of that name is exported in its place. Both
+   (`lake build ./MyProof.lean`), then asks it, in one `lake query --json`, which `.olean` it
+   made of that file (`./MyProof.lean:olean`) and which compiled files it has the file import,
+   directly or not (`./MyProof.lean:setup`, the setup Lake hands the `lean` that compiles the
+   file). The `.olean` has to be in the place of the file's module name in the project's own
+   library directory, so that no other target of that name is exported in its place. Both
    commands run with `LAKE_RESTORE_ARTIFACTS=true`: with Lake's artifact cache on, Lake then
-   still puts the files into the build directory, where `leanexport` reads them. Then
-   `Toolchain::export` runs the toolchain's `leanexport` on the proof module, restricted to the
-   theorem: the theorem plus its whole dependency closure, as NDJSON (`private/export.ndjson`).
-   Only Lean v4.36.0 is accepted (`lean::LEAN_TOOLCHAIN`), because its exporter writes format
-   3.1.0, the only one the guest parses.
+   still puts the files into the build directory. The files Lake named (`lean::Named`) are
+   linked into a fresh directory under `private/`, each at the path its module name gives
+   (`lean::ModuleDir`), and `Toolchain::export` runs the toolchain's `leanexport` on the proof
+   module with that directory as its whole `LEAN_PATH`, restricted to the theorem: the theorem
+   plus its whole dependency closure, as NDJSON (`private/export.ndjson`). `leanexport` finds a
+   module by its name; it is shown the modules Lake compiled the file against, the toolchain's
+   own library, and nothing else ([What an export reads](#what-an-export-reads)). The
+   directory is removed once the exports are made. Only Lean v4.36.0 is accepted
+   (`lean::LEAN_TOOLCHAIN`), because its exporter writes format 3.1.0, the only one the guest
+   parses.
 3. **Export the Challenge** (`public::build_public`, which builds the Challenge's file in the
-   same way and each `--public-module` as a module, then `public::export_challenge_after_build`).
+   same way and each `--public-module` as a module, and asks Lake for the files of each; then
+   `public::export_challenge_after_build`, from a second directory of links). Each build is
+   followed by two looks at the workspace, beside the query: no library directory holds a
+   name of the toolchain's library, and every git dependency is its repository at the pinned
+   commit ([What an export reads](#what-an-export-reads)).
 4. **Load the public environment** (`public::public_env`). The modules the Challenge imports, plus
    every `--public-module`, are exported in full, turned into a Merkle tree
    (`pubenv::build_public_env_with`) and cached as `env-<key>.bin` under `$PICO_LEAN_CACHE`,
    `$XDG_CACHE_HOME/pico-lean` or `~/.cache/pico-lean`. The key (`public::cache_key`) covers the
-   `pico-lean` binary's own hash, the toolchain, `lake-manifest.json`, the project's local modules
-   and the module list. From the Challenge export and this environment, compute the expected
-   statement (`public::expected_statement`), exactly as the verifier will.
+   `pico-lean` binary's own hash, the toolchain, the module list and the content of every
+   compiled file the export reads (`public::files_digest`). From the Challenge export and this
+   environment, compute the expected statement (`public::expected_statement`), exactly as the
+   verifier will.
 5. **Split the closure** (`pubenv::prune_for_guest`). Each *unit* (one declaration, or a whole
    inductive block) of the proof's closure is public if all its names are leaves with the same
    unit digest, private if none are. A partly public unit, or a public name whose unit digest
@@ -757,10 +769,16 @@ What a verifier relies on when it accepts:
   ceremony (one honest participant among 176) and gnark's PLONK. A key made from the unsafe test
   SRS is accepted only with `--plonk-test-keys`, and anyone can forge proofs for it.
 - **The verifier's own Lean side.** Its toolchain and `leanexport` produce the Challenge export and
-  the public environment from which the expected statement is computed.
+  the public environment from which the expected statement is computed. Lake decides which
+  compiled file stands for each module, and that a file it finds built is what its source
+  compiles to ([What an export reads](#what-an-export-reads)).
 - **The public environment.** Its declarations are loaded without kernel checking, and their
-  `axioms_ok` flags come from the same build output. A downloaded `.olean` cache is trusted as
-  well. The verifier decides the `--public-module` list; any module added is trusted wholesale.
+  `axioms_ok` flags come from the same build output. A dependency enters it through its sources
+  at the pinned commit and through the code it runs when it is built. Compiled files that were
+  not compiled from those sources on the verifier's machine (a downloaded `.olean` cache, a
+  prebuilt archive Lake fetches for a package, a build directory that came with a copy) are
+  trusted as they are, unless the package is compiled with `--from-source`.
+  The verifier decides the `--public-module` list; any module added is trusted wholesale.
   [The public-environment root](#the-public-environment-root) says what the root depends on and
   what recomputing it establishes.
 - **The `pico-lean verify` binary**, built from the same source as the pinned guest.
@@ -775,6 +793,132 @@ The guarantee is about nanoda, not the official Lean kernel. Soundness bugs in n
 this tool. With the second guest a private declaration must also pass con-ron, so a wrong
 acceptance needs both checkers to accept it; the policy, the witness check and the statement
 digest are the same code in both guests.
+
+## What an export reads
+
+The statement digest and the root of the public environment are computed from the user's own
+files, the sources of the dependencies at the commits the manifest pins, and the toolchain.
+`leanexport` and `lean --deps` find a module by its name on a search path, and take the first
+directory that has the module's root name. They are therefore never given a build directory
+of the workspace. Four rules say what is read and what is refused; what is taken on trust
+follows them:
+
+1. **The exporter is shown the files Lake names** (`lean::Toolchain::build`,
+   `lean::ModuleDir`). Lake hands the `lean` that compiles a module an explicit file for
+   every module it imports; `lake query --json <target>:olean <target>:setup` gives the same
+   list, for the file a command names and for each `--public-module`. For a module of the
+   module system the setup lists what its elaboration reads, which lacks the private parts
+   and what is imported privately, and an export reads those too: where a target is such a
+   module, `lake setup-file` is asked what Lake gives a plain file that imports the targets,
+   which is the whole closure with all its parts. The files are linked into a directory of
+   the run's own (under `private/` for `prove`, in the cache directory and under a lock for
+   the other commands; a later run removes one that a killed run left), and that directory
+   is the whole `LEAN_PATH`. A directory of a package's library is linked whole where it
+   holds, down to its last subdirectory, no compiled module besides the named ones and no
+   link, so that a closure over Mathlib is a handful of links; where a compiled file that
+   Lake did not name is left in a directory, that directory is made of links to the named
+   files. A module that is imported and that Lake names no file for, which no package
+   declares, ends the run (`UndeclaredModule`).
+2. **The toolchain's modules come from the toolchain.** No package declares them, so `lean`
+   finds them by search, in Lake's own build too, where the library directories of the
+   workspace's packages come before the toolchain's. An entry under a root name of the
+   toolchain's library (`Init`, `Std`, `Lean`, `Lake`, …) in one of those directories, as
+   `lake env` lists them, is refused once the build is done, whether the build succeeded or
+   not, and so is a module of the workspace under such a name (`ToolchainName`). With none
+   there, what Lake compiled in this build was compiled against the toolchain's modules.
+   A module that Lake compiled while such an entry was there and finds built now is not
+   compiled again: Lake's record of a module does not cover the toolchain's modules it
+   imports. The refusal therefore says to remove the entry together with what was compiled
+   beside it, from the build directories and, where it is or was on for the workspace, from
+   Lake's artifact cache, which `lake cache clean` empties as a whole; nothing can tell
+   later that it was. The exporter's toolchain library is the
+   pinned toolchain's whatever `LEAN_SYSROOT` says.
+3. **Every package is the one the manifest pins** (`lean::check_dependencies`, after each
+   build). Lake's file of overrides (`.lake/package-overrides.json`), which replaces
+   entries of the manifest, is refused, and so is a library directory Lake compiles against
+   that is in no package the manifest accounts for: not in the project, not in a `path`
+   dependency, not in a checked checkout (`UnpinnedPackage`). A library is in a package's
+   directory by the path Lake prints for it, so a build directory that is a link to another
+   disk is in its place. Which packages Lake loads is asked of Lake: what the project
+   and each entry of the manifest require (`lake query @:deps @<name>:deps …`, one question,
+   the names as the manifest spells them). A name that is no package of the workspace fails
+   the query, and a name Lake has a package for answers with the packages that one requires.
+   Every package but the project is required by the project or by a package that is loaded,
+   so the names of the answer are the packages Lake loads; the project itself, which a
+   dependency can require back, is not counted among them. Lake looks a name up in the list
+   of the packages it loaded; its own list of everything the project depends on
+   (`@:transDeps`) is not used, because it leaves out what a package requires that was
+   itself required by a package loaded after it, and fails where two packages require each
+   other. Where the manifest has an entry that Lake does not load, the question fails and
+   names one such entry: it is asked again for the entries whose directory one of Lake's
+   library directories begins with, and then for every entry that an answer names and that
+   was not asked for, so that a manifest with entries left over costs one more question,
+   about half a second, whatever their number. A package with a `/` in its name cannot be asked for, because
+   Lake reads the `/` as the end of the package's name: it is named by the package that
+   requires it, and what it alone requires is not counted, which the count that follows
+   refuses, naming that package. Every package Lake loads has to have its entry in the
+   manifest, and Lake's list has to have one library directory for each of them and for the
+   project. A git dependency of the manifest is held to its repository if the project or a
+   loaded package requires it, or if a library directory of Lake's list begins with its
+   checkout, as written or as resolved: the first does not go by where a package builds,
+   which its lakefile chooses, and the second does not go by a name. One for which neither
+   holds is passed over, whether or not a checkout of it is there. A `:` in what Lake joins into its list of library
+   directories (the project's path, the directory of the packages, a package's name, the
+   directory of a `path` dependency, a build or library directory a lakefile names) is
+   refused: the list cannot be read then. A git dependency that Lake loads is its repository
+   at the pinned commit: its checkout is
+   at the manifest's commit, has no local change (`git status`, with untracked files listed
+   whatever the user's settings; what git does not track under a package's `.lake`, and a
+   `.DS_Store`, aside), has no file that git's index marks as one not to compare, and its
+   repository tracks no file under `.lake`, no `.olean` file and no `.ltar` file. Lake takes
+   a compiled file with a matching record of its build for up to date, and unpacks a
+   module's archive in place of compiling, so files a repository tracks would stand for its
+   sources, and Lake builds an edited checkout as it is (`CompiledInRepository`,
+   `DependencyChanged`). The repository the project itself is in is held to the same for
+   the files under the project. A file that git ignores is not seen. A `path` dependency is
+   the user's own directory.
+4. **`--from-source <package>`** (`lean::Toolchain::compile_from_source`) removes the package's
+   build directory and has Lake read the lakefiles of the workspace from their sources
+   (`lake -R clean`), and runs every Lake command of the run with `LAKE_NO_CACHE` (Lake
+   fetches no prebuilt archive of a package by itself: neither the release a lakefile asks
+   for with `preferReleaseBuild` nor a build from Lean's package index), with
+   `LAKE_ARTIFACT_CACHE=false`, and with an empty directory of the run as `LAKE_CACHE_DIR`,
+   because a package's own lakefile can turn the artifact cache on for itself. No setting
+   keeps Lake from an archive that a lakefile asks for by name (`needs = [":release"]`), or
+   from one that is kept beside the build directory: the run puts a `tar` first on Lake's
+   `PATH` that records its call and fails. It is a link to `pico-lean` itself, which acts as
+   that `tar` under the name, so it runs wherever the tool does, and it is run once when it
+   is made. The run unpacks no archive, and where the build needs one it fails there and is
+   refused (`PrebuiltArchive`). A package whose own build runs `tar` cannot be built in such
+   a run, and the workspace is configured without the options an earlier `lake -K…` gave it.
+
+Every Lake command of the tool runs with `LAKE_NO_CACHE=true` unless the user has set that
+variable (`Toolchain::lake`). Left to itself Lake downloads a prebuilt build, without a word,
+for a package that is not built yet and that asks for its release or that Lean's package
+index serves one of; such files stand for the package's sources as tracked compiled files
+would. A package that is not built yet is therefore compiled from its sources, and what is
+built already is used as it is. A variable that is there without one of the words Lake
+reads as yes or no is to Lake not set, and to the tool too. When a build fails, a line after
+the error says, for the case that what failed is a package, that no prebuilt build was
+fetched and how to get one outside the tool, for the proof's build as for the Challenge's;
+it is left out where Lake's output names the file's own module, and nothing else, as what
+failed, and it is not printed in a run with `--from-source` or where the user has set
+`LAKE_NO_CACHE`. Lake's artifact cache is another thing, which `LAKE_NO_CACHE` does not touch:
+Lake reads it for a package unless it is turned off for that package, by the package's own
+lakefile first, then by `LAKE_ARTIFACT_CACHE`, then by the project's lakefile. The tool turns
+it off only in a run with `--from-source`, where it also gives Lake an empty cache directory
+because a package's own lakefile can turn the cache on for itself.
+
+What is taken on trust: the code a dependency runs when it is built; what Lake finds built
+and takes for up to date in a package that is not named with `--from-source` (a cache the
+user fetched, what an earlier build compiled or fetched, an archive a lakefile asks for by
+name, a module from Lake's artifact cache), since Lake compares a record of the
+inputs and never the compiled file with its source; the project's own directory as the user
+left it, with its build directory, Lake's compiled lakefiles under `.lake/config` and the
+directories of its `path` dependencies (the copy Lake made of one, where the manifest says
+`copy`), whose repositories are not looked at; a file outside a dependency's repository that
+the repository tracks a link to; and the toolchain as installed, with which Lake compiles
+whatever the environment says of another Lean.
 
 ## The public-environment root
 
@@ -795,7 +939,7 @@ the `Lean` namespace (mostly Lean's own elaborator and compiler) and 1,362 in `E
 |---|---|
 | The Lean toolchain: its prebuilt `Init`, `Std`, `Lean` and `Lake` libraries, the elaborator that builds every other module, and `leanexport` | `lean-toolchain`; only `leanprover/lean4:v4.36.0` is accepted |
 | The root modules: those `Challenge.lean` imports directly (`Init` among them), plus every `--public-module`. Only their transitive closure counts | the Challenge's `import` lines and the agreed flag list |
-| Every Lake package the closure reaches | its revision in `lake-manifest.json`. Nothing pins a `path` dependency |
+| Every Lake package the closure reaches | its revision in `lake-manifest.json`: a git dependency has to be its repository's checkout at that commit, unchanged and without compiled files of the repository's, and nothing may replace an entry of the manifest ([What an export reads](#what-an-export-reads)). Nothing pins a `path` dependency |
 | The project-local modules the Challenge imports | their source, their module names, and the project's lakefile, which sets the options they are compiled with |
 | The leaf encoding | `canon.rs` and `merkle.rs` of the `pico-lean-statement` crate. The guest links them, so a change to the encoding comes with a new guest program id |
 | The tree builder: which records enter, and the axiom whitelist behind `axioms_ok` | host-only code of the same crate (`pubenv.rs`, `strip_unsafe` in `canon.rs`, the axiom list in `lib.rs`). A change there can move the root without a new guest program id |
@@ -827,15 +971,21 @@ declarations are left out.
 
 `prove`, `verify`, `statement` and `env-root` export the public environment once and store the
 root and its leaves as `env-<key>.bin` in the cache directory. The key covers the `pico-lean`
-binary, the toolchain's version string, the text of `lake-manifest.json`, the compiled
-project-local modules (for a `path` dependency, its Lake traces) and the list of root modules. It
-does not cover the `.olean` files under `.lake/packages`. A later run with the same key returns
-the stored root and exports nothing.
+binary, the toolchain's version string, the list of root modules, and every compiled file the
+export of the environment reads besides the toolchain's own: the module it is a part of, the
+part, and the SHA-256 of its content (`public::files_digest`; Lake's own hashes of the files
+are 64 bits wide and are not used). Those are the files of the modules the Challenge imports
+and of the `--public-module`s; the Challenge's own module is not one of them unless a
+`--public-module` is it or imports it (`lean::Named::files_besides_the_file`), so an edit of
+the Challenge, and another Challenge with the same imports, find the stored environment.
+Where the files are on disk does not enter. A later run with the same key returns the stored
+root and exports nothing; a run after any of the files changed, by a rebuild, by
+`lake exe cache get` or by `--from-source`, has another key and exports. The files are hashed
+again after an export, which is refused if one changed meanwhile.
 
-So a stored root describes `.lake/packages` as it was when the root was computed. Pass
-`--refresh-env`, to `env-root` and to `verify` alike, whenever those files may have changed since:
-after `lake exe cache get`, after replacing fetched files by a source build or the reverse, after
-any edit there. Pass it also whenever the point is to compare roots.
+`--refresh-env`, on `env-root` and on `verify` alike, exports again whatever is stored and
+replaces the entry. Pass it to compute a root in this run and not read it back, as when the
+point is to compare roots, and when the cache file is reported as corrupt.
 
 ### What recomputing it establishes
 
@@ -851,9 +1001,11 @@ those declarations. That depends on where the `.olean` files came from:
 | any of these, then `leanchecker` on the modules | the same files, each declaration in them well typed for the Lean kernel | the toolchain and its kernel, and, for cached files, that the cache's definitions and statements are those of the sources |
 
 `pico-lean` builds what `lake build` builds: a dependency from source, unless prebuilt files for it
-are already in place or Lake finds them in its artifact cache. To build the dependencies of your
-own project from source, start without `.lake`, do not run `lake exe cache get`, and set
-`LAKE_ARTIFACT_CACHE=false`, plus `MATHLIB_NO_CACHE_ON_UPDATE=1` if you run `lake update`.
+are already in place, Lake downloads a prebuilt archive for it, or Lake finds them in its
+artifact cache. `--from-source <package>` builds one package from source whatever is in place
+([What an export reads](#what-an-export-reads)). To build every dependency of your own project
+from source, start without `.lake`, do not run `lake exe cache get`, and set `LAKE_NO_CACHE=1`
+and `LAKE_ARTIFACT_CACHE=false`, plus `MATHLIB_NO_CACHE_ON_UPDATE=1` if you run `lake update`.
 
 `pico-lean` never runs `leanchecker`. To run it yourself, in the Challenge's project:
 
@@ -878,16 +1030,19 @@ with an empty cache, and fails on any difference, and without names also on an e
 no entry. Name entries to check some of them: the two on all of Mathlib
 (`elliptic-logarithm-search`, `ecdlp-sqrt12-search`, about 740,000 leaves each) take most of the
 time ([Tests](#tests) has the figures). `--core` restricts it to the entries without packages,
-`--libs source` builds every library from source with Lake's artifact cache off, and
+`--libs source` starts without build directories and has Lake build the libraries from source:
+with `LAKE_NO_CACHE`, so that Lake fetches no prebuilt archive of a package by itself, and with
+its artifact cache off (a package whose lakefile asks for its release by name would still get
+it: `--from-source` is what refuses that), and
 `--inputs-only` compares the recorded inputs with the checkout without building anything.
 
 A recorded root is for comparison only. If `pico-lean env-root --refresh-env` prints the recorded
 value for the same inputs, your build produced the recorded environment. That rules out any
-difference in a name, type, definition value or `axioms_ok` flag, wherever it came from: a stale
-build directory, an edit under `.lake/packages`, another revision, a cache that served something
-else. It does not cover what the tree leaves out. A match is never a reason to skip computing the
-root from your own Challenge, and it holds for exactly those imports, flags and revisions: a
-Challenge with one more `import` from outside the closure has another root.
+difference in a name, type, definition value or `axioms_ok` flag, wherever it came from: another
+revision, a cache that served something else, compiled files that are not what the sources
+compile to. It does not cover what the tree leaves out. A match is never a reason to skip
+computing the root from your own Challenge, and it holds for exactly those imports, flags and
+revisions: a Challenge with one more `import` from outside the closure has another root.
 
 When two roots differ, compare the inputs in the table above first. Then compare leaves: the
 cache file `env-<key>.bin` lists each one as name, key, unit digest and `axioms_ok`.
@@ -930,7 +1085,7 @@ recorded one.
 | `pico-lean/src/prove.rs` | the `prove` pipeline, prover settings (concurrency, chunk size, threads, workers) and their memory model, cost estimate |
 | `pico-lean/src/verify.rs` | the `verify` pipeline, `Failure` and its exit codes, byte comparison (`judge`) |
 | `pico-lean/src/public.rs` | the public environment and its cache, Challenge export, `expected_statement` |
-| `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lake query`, `lean --deps`, `leanexport` |
+| `pico-lean/src/lean.rs` | lake project discovery, toolchain pin, `lake build`, `lake query`, the compiled files Lake names and the directory of links an export reads them from, the checks of the git dependencies, `--from-source`, `lean --deps`, `leanexport` |
 | `pico-lean/src/advice.rs` | the kinds of refusal, the lines printed after an error of `prove`, `prove-leaf` or `aggregate`, the prompts for a coding agent (`pico-lean/prompts/`) and `prompt` |
 | `pico-lean/src/precheck.rs` | the native precheck child and its estimate |
 | `pico-lean/src/profile.rs` | the profile child: the unsplit check measured per private declaration |
@@ -1137,6 +1292,11 @@ gives only the second guest a new id leaves them valid.
   holds that a run refused at its start leaves the proof there and that any other run moves
   it under `private/earlier/`, where it still verifies. See "The proof of an earlier run" in
   the matrix.
+- **The environment comes from the sources:** `tests/run_environment.sh` (no proof; needs
+  `lake`, `git`, `curl` and `tar`) holds the root and the statement to those of the pinned
+  sources against compiled files that are planted, left behind, tracked by a dependency's
+  repository or forged, and against an edited dependency. See "What an export reads" in the
+  matrix.
 - **Split proofs:** `tests/run_split.sh` drives `prove --execute-only` with and without
   `--split`, `prove-leaf --execute-only` and the refusals of `prove-leaf` and `aggregate` on the
   two small examples (natively and with the guests in the emulator, no proof; needs the

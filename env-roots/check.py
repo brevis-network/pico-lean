@@ -301,12 +301,15 @@ def recompute(env, record, args, work, fetched, diffs, compare=True):
         if diffs:
             return None
 
-    # Children see the work directory's caches only. A source build must not take a prebuilt
-    # module from anywhere: Lake's artifact cache is off, and Mathlib's hook fetches nothing.
+    # Children see the work directory's caches only. A source build is kept from the ways
+    # Lake has of fetching a prebuilt module by itself: no prebuilt archive of a package
+    # (LAKE_NO_CACHE), Lake's artifact cache off, and Mathlib's hook fetches nothing. A
+    # package whose lakefile asks for its release by name is not covered: `pico-lean
+    # --from-source` refuses that one.
     child_env = dict(os.environ, PICO_LEAN_CACHE=cache,
                      MATHLIB_CACHE_DIR=os.path.join(work, "mathlib-download"))
     if args.libs == "source":
-        child_env.update(LAKE_ARTIFACT_CACHE="false", LAKE_CACHE_DIR="",
+        child_env.update(LAKE_NO_CACHE="true", LAKE_ARTIFACT_CACHE="false", LAKE_CACHE_DIR="",
                          MATHLIB_NO_CACHE_ON_UPDATE="1")
 
     packages = found["packages"]
