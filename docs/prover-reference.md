@@ -105,7 +105,10 @@ step 1, which it makes before it builds anything of the project. In this order:
    found but does not run, an image that is not there or a Docker daemon that does not run
    is met at the gnark step, after the proof is made, and the proof is kept (below). It also
    requires that `public/` holds nothing but files an earlier run of this tool left there,
-   and does not lead into `private/`. A run that is refused here has
+   and does not lead into `private/`. With `--from-source` it refuses an `--out` that lies
+   in the project's `.lake`, as it is written or as it resolves: such a run has Lake remove
+   the build directory of each package it names, with all that is in it, and an output
+   directory there could go with it, with the proofs it keeps. A run that is refused here has
    changed nothing in `public/`, and no stored split. If `public/` holds a finished proof
    then, the last line of the refusal says that it is an earlier run's, and not this
    command's (`earlier proof: ... was not changed ...`). A command line that does not get as
@@ -122,16 +125,18 @@ step 1, which it makes before it builds anything of the project. In this order:
    them or a copy that broke off, are removed.
 3. It removes the split an earlier run stored in `--out`.
 4. It builds the proof file and the Challenge with Lake, and holds the workspace to its
-   manifest. What is refused about the workspace is refused here, with or after the build,
-   and so after `public/` was taken over: a package named with `--from-source` that is none
-   of the workspace's, a `:` in a path Lake joins into its list of library directories, a
-   dependency with local changes or with compiled files in its repository, a package the
-   manifest does not account for, a name of Lean's own library in a library directory, a
-   module that no package declares, and a prebuilt archive in a run with `--from-source`.
-   None of these is among the checks of step 1: they need what the build fetches and makes.
-   A finished proof that `public/` held is under `private/earlier/` after such a refusal, and
-   the last line of the error names it (`earlier proof: ...`). `aggregate` builds nothing of
-   the Lean project and meets none of them.
+   manifest. What is refused about the workspace is refused here, after `public/` was taken
+   over. Two of these refusals come before anything is built: a package named with
+   `--from-source` that is none of the workspace's, and a `:` in the path of the project.
+   The others come with or after a build, and need what it fetches and makes: a `:` in
+   another path Lake joins into its list of library directories, a dependency with local
+   changes or with compiled files in its repository, a package the manifest does not
+   account for, a name of Lean's own library in a library directory, a module that no
+   package declares, and a prebuilt archive in a run with `--from-source`. None of them is
+   among the checks of step 1; the one check of step 1 that concerns `--from-source` is that
+   of the output directory. A finished proof that `public/` held is under `private/earlier/`
+   after a refusal of this step, and the last line of the error names it (`earlier proof:
+   ...`). `aggregate` builds nothing of the Lean project and meets none of them.
 
 A dry run (`--execute-only`) and a wrap do the same. `aggregate` takes `public/` over in the
 same way, and keeps the stored split, which it works on. `pico-lean` never replaces or removes

@@ -408,7 +408,9 @@ environment turns the tool's setting off; a variable that is there without one o
 Lake reads as yes or no counts as not set.
 
 **`--from-source <package>`** (repeatable; on `verify`, `statement`, `env-root` and `prove`)
-compiles a package from its sources in the run. It removes the package's build directory, has
+compiles a package from its sources in the run. It removes the package's build directory with
+all that is in it (keep no file of your own there, and no proof directory: `prove` refuses an
+`--out` in the project's `.lake` in such a run), has
 Lake read the lakefiles of the workspace from their sources again, and runs Lake so that it
 fetches no prebuilt archive of a package by itself and takes nothing from its artifact cache.
 A package can also ask for its prebuilt archive by name in its lakefile, which no setting of
