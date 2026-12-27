@@ -124,7 +124,8 @@ COMPRESS, Groth16 or PLONK proof. Pico's raw RISC-V proofs do not check the exit
 - Prover and verifier must use the same toolchain, dependency revisions and `--public-module` list;
   otherwise the public-environment roots differ and verification fails with exit 5.
 - Prover and verifier must build `pico-lean` from the same commit: a proof made with another guest
-  or another Pico revision is rejected with exit 3 or 4.
+  or another Pico revision is rejected with exit 3 or 4; for a verifier who pinned the program
+  id of the prover's version it can fail with exit 5 on `checker_id`.
 - Both sides must spell `--theorem` the same way: `foo.bar` and `«foo».bar` name the same theorem,
   but verification fails with exit 5.
 - Definitions the challenge declares itself (not imported) are bound by the statement digest and

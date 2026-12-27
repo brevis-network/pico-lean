@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::{layout::Layout, prove::ProveArgs};
+use crate::{
+    layout::{Earlier, Layout},
+    prove::ProveArgs,
+};
 
 /// The guide's section on refusals, as the `guide:` line gives it. `tests::the_guide_line` holds
 /// the section's number, its title and the link's anchor to the heading in `PROVING.md`.
@@ -81,6 +84,9 @@ kinds! {
     OneDeclarationLeaf,
     /// One run does not hold the proof, where one run was asked for.
     OneRunOnly,
+    /// One run did not hold the proof it was chosen for: Pico's bound on the global rows of
+    /// one proof was met while the run was proved.
+    RowsOverOneRun,
     /// The native check ran longer than its limit.
     Timeout,
     /// The directory holds leaf proofs of an earlier run.
@@ -164,6 +170,13 @@ impl Kind {
                  and its axioms as they are, so that it is cheaper to check or is several \
                  lemmas; or name its module with --public-module if it may be public"
             }
+            Kind::RowsOverOneRun => {
+                "prove it in several parts: run the command again with `--split always`, in \
+                 place of `--split never` where it has that, and without `--skip-precheck`, \
+                 `--elf` and `--checker`, which a proof in several parts does not take"
+            }
+            // Where the run left nothing in its log, the refusal's own words are the answer.
+            Kind::GuestOrProver if !named => return None,
             Kind::GuestOrProver => "read the log named above for the reason",
             Kind::CardMemory => {
                 "prove on a card with more free memory, or with `--concurrency 1` where a higher \
@@ -213,6 +226,9 @@ impl Kind {
             }
             Kind::OneDeclarationLeaf => "| `one private declaration alone needs more than",
             Kind::OneRunOnly => "`one run does not hold this proof: …`",
+            Kind::RowsOverOneRun => {
+                "| `one run does not hold this proof: the run's chunks hold too many"
+            }
             Kind::Timeout => "| `native precheck timed out after 1800 s and was stopped` |",
             Kind::LeafProofsKept => "holds the proof of … leaf(s) from an earlier run `` |",
             Kind::Locked => "| `another pico-lean is working on this output directory` |",
@@ -269,6 +285,7 @@ impl Kind {
             named,
             declaration,
             prompt: None,
+            earlier: Vec::new(),
         })
     }
 }
@@ -285,6 +302,9 @@ pub struct Refusal {
     declaration: Option<String>,
     /// The prompt this run wrote, and the output directory it is under.
     prompt: Option<(PathBuf, PathBuf)>,
+    /// What is said of the proof an earlier run left in `public/`: where it is, if this run
+    /// moved it before it failed, or that it is still there and is not this run's.
+    earlier: Vec<String>,
 }
 
 impl Refusal {
@@ -377,6 +397,9 @@ pub fn lines(e: &anyhow::Error) -> Vec<String> {
             file.display(),
             shell_word(&out.to_string_lossy())
         ));
+    }
+    for earlier in refusal.map_or(&[][..], |r| &r.earlier) {
+        lines.push(format!("earlier proof: {earlier}"));
     }
     lines
 }
@@ -617,6 +640,49 @@ pub fn with_prompt(mut e: anyhow::Error, asked: Option<&Asked>) -> anyhow::Error
     // Best effort, like the file that names the declaration: the refusal stands without it.
     if std::fs::write(&file, text).is_ok() {
         refusal.prompt = Some((file, asked.out.clone()));
+    }
+    e
+}
+
+/// For the error of a run that had moved the proof of an earlier run out of `public/`
+/// (`Layout::take_public`): note where that proof is, for the last of the [`lines`]. After such a
+/// run `public/` is empty, and the proof it held is not lost. The error comes back in every
+/// case, with the kind it has.
+pub fn with_earlier(e: anyhow::Error, earlier: &[Earlier]) -> anyhow::Error {
+    if earlier.is_empty() {
+        return e;
+    }
+    let mut e = Kind::Other.of(e);
+    if let Some(refusal) = e.downcast_mut::<Refusal>() {
+        refusal.earlier = earlier.iter().map(Earlier::after_an_error).collect();
+    }
+    e
+}
+
+/// For the error of a run that ends before it takes `public/` over (`Layout::take_public`): if
+/// `public/` holds a proof, the last of the [`lines`] says that it is an earlier run's. The
+/// run changed nothing there, and the proof is not what the command asked for: after a refused
+/// wrap, for one, it is still the proof the wrap was to hide. The error comes back in every
+/// case, with the kind it has.
+pub fn with_public_as_it_was(e: anyhow::Error, out: &Layout) -> anyhow::Error {
+    let kinds: Vec<&str> = out.proofs_in_public().iter().map(|k| k.name()).collect();
+    if kinds.is_empty() {
+        return e;
+    }
+    let mut e = Kind::Other.of(e);
+    if let Some(refusal) = e.downcast_mut::<Refusal>() {
+        refusal.earlier = vec![format!(
+            "`{}` was not changed: it holds the {} of {}, not of this command",
+            out.public.display(),
+            match kinds.len() {
+                1 => format!("{} proof", kinds[0]),
+                _ => format!("{} proofs", kinds.join(" and ")),
+            },
+            match kinds.len() {
+                1 => "an earlier run",
+                _ => "earlier runs",
+            }
+        )];
     }
     e
 }
@@ -957,8 +1023,9 @@ mod tests {
     }
 
     /// The advice on one declaration over the whole heap points at the declaration only where
-    /// a file names it; without one it says that this run could not name it. No other kind's
-    /// advice depends on the file.
+    /// a file names it; without one it says that this run could not name it. The advice after a
+    /// failed run of the guest sends its reader to a log only where one is named. No other
+    /// kind's advice depends on the file.
     #[test]
     fn a_declaration_no_file_names_is_not_pointed_at() {
         let log = Path::new("out/private/refused-declaration.log");
@@ -975,8 +1042,10 @@ mod tests {
             "{what}"
         );
         assert!(!what.contains("that declaration"), "{what}");
+        assert!(Kind::GuestOrProver.what_to_do(true).is_some());
+        assert_eq!(Kind::GuestOrProver.what_to_do(false), None);
         for &kind in Kind::ALL {
-            if kind != Kind::OneDeclarationHeap {
+            if ![Kind::OneDeclarationHeap, Kind::GuestOrProver].contains(&kind) {
                 assert_eq!(kind.what_to_do(true), kind.what_to_do(false), "{kind:?}");
             }
         }

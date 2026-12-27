@@ -113,8 +113,9 @@ enum Cmd {
         #[arg(long)]
         ignore_heap_estimate: bool,
         /// Check, and prove, in several parts, to one proof: `auto` when one run would not fit
-        /// (the default), `never` (one run or nothing), or `always` (testing). With --execute-only the parts
-        /// are checked natively and stored, for `prove-leaf` and `aggregate`.
+        /// (the default), `never` (one run or nothing), or `always` (several parts whatever the
+        /// estimate says: for a proof that one run turned out not to hold). With --execute-only
+        /// the parts are checked natively and stored, for `prove-leaf` and `aggregate`.
         #[arg(long, value_enum, value_name = "WHEN", conflicts_with = "checker")]
         split: Option<prove::SplitMode>,
         /// A cap on the predicted guest cycles of one part [default: none: a part is filled
@@ -403,7 +404,9 @@ impl HowToProve {
 /// proof made in several parts. One set of flags for both.
 #[derive(clap::Args, Debug)]
 struct WrapFlags {
-    /// Prove through Pico wrap and run gnark (PICO_GNARK_BIN or PICO_GNARK_IMAGE).
+    /// Prove through Pico wrap and run gnark, to a Groth16 proof. The gnark backend is
+    /// `pico-gnark` from PATH or, without one, built on first use (needs Go 1.24 or later);
+    /// PICO_GNARK_BIN or PICO_GNARK_IMAGE names another.
     #[arg(long, group = "wrap", requires = "keys")]
     groth16: bool,
     /// The same with PLONK in place of Groth16, under keys computed from a public SRS.
@@ -673,9 +676,8 @@ fn run(cmd: Cmd) -> ExitCode {
             }
             println!("{}", stmt::hex32(&env.root));
             eprintln!(
-                "{} root module(s), {} leaves; axiom whitelist: {}",
-                env.modules.len(),
-                env.leaf_count(),
+                "{}; axiom whitelist: {}",
+                public::size_of(&env),
                 env.axiom_whitelist
                     .iter()
                     .map(|a| a.name.as_str())

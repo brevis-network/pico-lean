@@ -88,10 +88,9 @@ options: `--gpu` proves on a GPU, `--execute-only` plans and counts the leaves w
 go on with an interrupted run. Without a cap the rows limit sizes the leaves. With a small one,
 the fixed cost of a leaf, loading the public declarations, takes a growing share.
 
-On a 32 GB card the aggregator's proof needs `--concurrency 1`: at the default, `prove` ran out
-of GPU memory there once the leaves were proved, and `pico-lean aggregate out --gpu
---concurrency 1` made the proof from the leaf proofs it had kept. On `prove` itself
-`--concurrency 1` applies to the leaf proofs as well, and slows them.
+No `--concurrency` is needed on a 32 GB card: a GPU build proves one chunk at a time unless it
+is told otherwise, the aggregator's proof included. The run above was made with a build whose
+default was higher, which is why its aggregator was given `--concurrency 1`.
 
 ## Verifying it
 

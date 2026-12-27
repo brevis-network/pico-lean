@@ -188,8 +188,31 @@ expected statement.
    statement, the aggregator's program id, `verify_compress`); a proof that fails one is not
    kept. Then the gnark step of a wrap and the public files. A failure there leaves the proof
    kept, and the error says where it is and what releases it.
-   `public/` was empty when the run began, after the files of an earlier run were removed
-   (`Layout::require_empty_public`). The run's files are
+   `public/` was empty when the run began (`Layout::require_empty_public`): `prove` takes it
+   over from the earlier run (`Layout::take_public`) after these checks, which it makes before
+   it builds anything of the project: the options, the project, the files given, among them
+   the proof file and the Challenge as files of the project and a given `--elf` as a program
+   Pico loads, a file in `public/` that this tool did not write, a `public` that leads into
+   `private/`, the guest, the cache directory, the settings, and for a wrap the keys, the SRS,
+   a gnark backend that is found, and under Docker directories without a colon in their paths
+   (`Layout::require_own_public`, `wrap::Options::prepare`). The PLONK wrap runs its backend
+   there; the Groth16 wrap does not, so a backend that does not run, an image that is not
+   there or a Docker daemon that does not run fails its gnark step, after the proof is made
+   and kept. A run refused at those checks leaves `public/` as it was, and the stored split
+   of an earlier run, which `prove` removes only once it has taken `public/` over
+   (`split::forget`). Where `public/` holds a proof the last line of such a run says that the
+   proof is an earlier run's (`advice::with_public_as_it_was`). A proof
+   that `public/` holds is then moved, with the files beside it, to a directory of its own
+   under `private/earlier/`, named for its kind and the time (`compress-<time>`,
+   `groth16-<time>`, `plonk-<time>`): copied into a new directory there and flushed to disk,
+   which is given that name, and only then removed from `public/`. One line says so, before
+   the removal, and the error of a run that fails afterwards ends with it again
+   (`advice::with_earlier`). No proof under `private/earlier/` is replaced or removed. Only a
+   whole proof is moved (`ProofKind::files`: the files `verify` reads for its kind, none
+   empty), with those files and its `statement.json` if that is there; what else of this
+   tool's `public/` holds, a dry run's files or what is left of a set, is removed. Nothing is
+   put back after a failure: until a run writes its own files, `public/` stays empty, so no
+   old proof looks like the failed run's. The run's files are
    written into a new directory under `private/` (`Layout::write_public`), which is moved into
    place as `public/` (`Layout::publish`); what stood there is moved under `private/` first,
    and named in a warning if it was not an empty directory. `public/` must then hold exactly
@@ -201,9 +224,15 @@ expected statement.
    then: the kind of proof asked for, the expected statement, the program asked for, and for a
    COMPRESS proof `verify_compress`. Anything else that is kept is removed there, with a line.
    `aggregate` starts on `public/` as `prove` does, in a directory that holds a stored split
-   (`prove::start_on_public`): it removes the files an earlier run of this tool left, whichever
-   they are, and the staging of a killed wrap, and then requires `public/` to be empty. What
-   refuses the command from its flags, such as `--gpu` in the wrong build, comes before that.
+   (`prove::aggregate_stored`): it moves a proof an earlier run left there to a directory of
+   its own under `private/earlier/`, removes a dry run's files and the staging of a killed wrap, and then
+   requires `public/` to be empty. What refuses the command comes before that: its flags, such
+   as `--gpu` in the wrong build, a file in `public/` that this tool did not write, a stored
+   split that is not there or cannot be read (`split::load`), what `wrap::Options::prepare`
+   checks of a wrap, and the leaf proofs: a leaf without its proof file, or with a file that
+   is not the proof the aggregator will claim (`splitprove::leaf_proofs`). The leaf proofs are not
+   asked for where an earlier run kept an aggregator's proof of what is asked now
+   (`prove::Kept::look`), which is released without them.
 
 **In several parts** (`split::run`). When one run of the guest does not fit (the precheck ends
 over the guest's heap, or the run's global rows are over the limit of one proof, by the
@@ -323,10 +352,12 @@ when that `prove` does. It still holds the lock of each leaf it proves.
 The locks are the operating system's: they go with the process, and the files stay.
 On a file system without locks a run warns and goes on. A leaf's proof is written whole or
 not at all, under a temporary name first. Every `prove` removes the split an earlier run
-stored, once it has found its project and its toolchain and before it builds anything
+stored, once it has found its project and its toolchain, has made the checks that come
+before a build and has taken `public/` over, and before it builds anything
 (`prove::forget_the_earlier_run`, which says what a new `prove` removes and when): the split
 was checked for the project as it was then, and `prove-leaf` and `aggregate` are to find the
-split of the last `prove` or none. A `prove` that cannot find its project removes no split.
+split of the last `prove` or none. A `prove` that cannot find its project, or that is
+refused for its options or the keys of its wrap, removes no split.
 So `prove`, once the earlier run's prompt is gone, asks `split::refuse_over_leaf_proofs`, in
 every mode, before anything of a split is removed: no leaf proof is removed. `prove-leaf` and `aggregate` print
 the theorem and the statement digest of the split they work on.
@@ -548,9 +579,16 @@ on which con-ron overflows the guest's stack.
    Challenge, load **its own** public environment, and call `PublicStatement::expected`. The
    target name is the verifier's `--theorem`, never read from the proof.
 3. **Compare bytes** (`verify::judge`): `committed.bin` must equal `expected.encode()`. A
-   difference is exit 5, with a field-by-field diff for the message only.
+   difference is exit 5, with a field-by-field diff for the message only. A proof that
+   differs in `checker_id` alone is of the expected theorem, statement and environment: its
+   first line says that another version of the checker checked it, not that it proves another
+   statement.
 4. Print the theorem's type, pretty-printed from the verifier's own export (`pretty::target_type`),
    and `VERIFIED`.
+
+Steps 1 and 2 run at the same time, and `verify` waits for both: the Challenge is built and
+exported whatever the proof is worth. Their results are then taken in the order above, so a
+proof that fails step 1 is reported with exit 3 or 4 even where step 2 failed too.
 
 `statement.json` is never read. The exit codes (`verify::Failure::exit_code`) are listed in
 [VERIFYING.md](VERIFYING.md#failures).
@@ -618,6 +656,7 @@ All are SHA-256 with a domain tag (`canon.rs`, `merkle.rs`):
 | `public/statement.json` | all | informational JSON; never read by `verify` |
 | `private/*` | all | exports, guest input, `lake`/precheck/prove/gnark logs (owner-only, mode 0700; `prove-leaf` and `aggregate` set the mode again, and `private/split/` and each leaf's directory are made with it) |
 | `private/agent-prompt.txt` | all | after a refused `prove` whose kind has one: the prompt for a coding agent, filled in for the command; it names the declaration the check stopped at, where the tool knows it |
+| `private/earlier/compress-<time>/`, `groth16-<time>/`, `plonk-<time>/` | all | a finished proof that `public/` held when a later run took it over: the public files of its kind and nothing private, in a directory named for its kind and the time it was moved (UTC, as `20261226T101530Z`; `-2`, `-3` follow where the name was taken). `pico-lean` neither replaces nor removes one: they are the user's to clear. `private/earlier/new-` and sixteen hex digits is such a proof being copied; the next run removes one that a killed run left |
 | `private/release/` | all | a finished proof from the moment it is made until it is in `public/`: the COMPRESS proof, or gnark's input for a wrap, with the bundle and the committed bytes. Removed when the proof is released; what a failed release leaves is released or removed by the next run of the command |
 | `private/wrap-*` | Groth16, PLONK | the wrap's staging directory, with a copy of the proof it hides in gnark's input files; removed when the wrap ends, and by the next run if that one was killed |
 | `private/public-new-*`, `private/public-replaced-*` | all | the directory a run's public files are written into before it is moved into place as `public/`; and what stood in the place of `public/` at that moment, if it was not an empty directory. Both removed by the next run |
@@ -1093,6 +1132,11 @@ gives only the second guest a new id leaves them valid.
 - **Files named on the command line:** `tests/run_named_files.sh` (no proof) holds that the
   Challenge and the proof file are built and exported as the files given, whatever else in the
   Lake workspace carries their names. See "Files named on the command line" in the matrix.
+- **The proof of an earlier run:** `tests/run_earlier_proofs.sh` (no proof is made) starts
+  `prove` and `aggregate` on output directories whose `public/` holds a shipped proof, and
+  holds that a run refused at its start leaves the proof there and that any other run moves
+  it under `private/earlier/`, where it still verifies. See "The proof of an earlier run" in
+  the matrix.
 - **Split proofs:** `tests/run_split.sh` drives `prove --execute-only` with and without
   `--split`, `prove-leaf --execute-only` and the refusals of `prove-leaf` and `aggregate` on the
   two small examples (natively and with the guests in the emulator, no proof; needs the

@@ -34,16 +34,19 @@ stored leaf proof is held to what the aggregator will claim: a missing, stale or
 is refused in seconds, by leaf.
 
 Repeating `prove` on that directory does not go on with the run. Every `prove` that finds
-its project starts by removing what an earlier run left in its `--out`: the public files, and
-the stored split with its leaf proofs, since a stored split was checked for the project as it
-was then. So it is refused at its start, in every mode and before any of that is changed, while
-a leaf proof is there. `prove-leaf` goes on. To prove anew, give another `--out` or remove
-`out/private/split`.
+its project, and is not refused for its options or its files, starts by taking over what an
+earlier run left in its `--out`: it moves a proof that `public/` holds under
+`private/earlier/` ([Prover](prover-reference.md#prover)), and it removes the stored split
+with its leaf proofs, since a stored split was checked for the project as it was then. So it
+is refused at its start, in every mode and before any of that is changed, while a leaf proof
+is there. `prove-leaf` goes
+on. To prove anew, give another `--out` or remove `out/private/split`.
 
 `prove-leaf` and `aggregate` therefore work on the split of the last `prove` on the directory,
 or find none and say so: a `prove` that ends in one run, or that is refused once it has
-found its project, leaves none. (A `prove` that does not get that far, as one started in the
-wrong directory, removes nothing.) They have no Challenge to hold the split to, and may run on
+found its project and passed the checks of its options, leaves none. (A `prove` that does not
+get that far, as one started in the wrong directory or with a wrap whose keys are not there,
+removes nothing.) They have no Challenge to hold the split to, and may run on
 a machine without the project. Each says first what the stored split is for (`the split
 stored here is for ..., statement digest 0x...`); `pico-lean statement Challenge.lean
 --theorem NAME` prints the digest of the Challenge as it is now.
@@ -103,7 +106,16 @@ The options of `prove` for a proof in several parts:
   does not say that one run holds the proof, the run is counted, and a count over the limit
   ends `prove` before anything is proved, with the figure. `--checker both`, which has no leaf
   program, is treated the same, and is counted with its own guest.
-- `--split always`: several parts whatever the size (testing).
+- `--split always`: several parts, whatever the estimate says. It is the way out when one
+  run did not hold a proof it was chosen for. In the first case above `prove` takes one run
+  on the estimate, without a count, and a run whose rows are then over the limit is refused
+  by Pico while it is proved: `prove` ends with `one run does not hold this proof: the run's
+  chunks hold too many cross-chunk events for one proof: ...`. So can a run with
+  `--skip-precheck`, which has no estimate to choose on. The command with `--split always`,
+  and without `--skip-precheck`, `--elf` and `--checker`, which a proof in several parts does
+  not take, proves it in several parts: the plan is cut by the same estimate, every leaf is
+  then counted in the emulator, and a leaf the count finds over the limit is cut again
+  (below). It also shows a split on a proof that needs none.
 - The count of a single run is kept in `out/private/emulated.txt` with what it was taken on:
   the input, the guest program, the chunk size and the memory tier. A proof in one run that had
   a count is made only on a count of exactly that; if the cards that prove are of the other
@@ -137,7 +149,11 @@ A split run:
    checks looked up in step 1, those of the names the checker treats specially (such as `Nat`,
    `String` and `List.cons`) and, for the leaf that proves the theorem, those its statement
    needs. It runs the leaf's check natively on that input under a model of the guest's heap,
-   up to eight leaves at a time. A leaf that runs out of heap there is cut in two, and both
+   several leaves at a time: twice as many as are counted at once in step 5, no fewer than
+   eight where it has eight threads for this, never more than those threads, and 32 at most.
+   Its threads for checking and counting the leaves are the host's (or `--threads`), less
+   those set aside for the workers of the cards where `prove --gpu` proves leaves while it
+   counts (below). A leaf that runs out of heap there is cut in two, and both
    halves go through this step again. One declaration that is over the heap alone cannot be
    proved in any cut: `prove` stops, and its name is in `out/private/split/failure.log`;
 5. runs every leaf's guest in the emulator on the same input, with `--execute-only` and
@@ -186,7 +202,9 @@ of step 5 is Pico's own. It is exact for the leaf program, the input, the chunk 
 was taken for, and it is kept in each leaf's directory with all four. Each leaf is counted on
 Pico's snapshot pipeline without a GPU; a host emulates as many leaves at once as its thread
 budget and memory budget allow (`8 + (workers - 1)` GiB per leaf, i.e. 11 GiB with 4 replay
-workers, up to 32 leaves at once; fewer with a smaller `--threads`). `prove-leaf --execute-only`
+workers, up to 32 leaves at once; fewer with a smaller `--threads`). Where `prove --gpu`
+proves leaves while it counts (below), the counting has the threads and the memory that are
+not set aside for the workers of the cards. `prove-leaf --execute-only`
 counts stored leaves in batches with up to four replay workers and two shaping threads per leaf
 under the same memory and 32-leaf limits. On a CUDA build, up to
 four visible GPUs prove each leaf together in one process; with more than four visible GPUs and
@@ -226,8 +244,9 @@ estimate were fitted to this checker: 13 leaves, 75.0 G cycles in all
 3.3 times the cycles planned for it (12.0 to 25.6 G), and the 7 over the rows limit were cut in
 two by step 5: 20 leaves, 208.5 G cycles in 24,938 chunks, the largest 14.6 G cycles in 1,749
 chunks (94% of the limit). The leaf proofs took 70 min on the 8 cards, each leaf on all of them,
-and the aggregator's 3 min 55 s at `--concurrency 1`: at the default it ran out of memory on a
-32 GB card, and `aggregate out --gpu --concurrency 1` made it from the stored leaf proofs
+and the aggregator's 3 min 55 s at `--concurrency 1`: at the default of that build, which was
+higher, it ran out of memory on a 32 GB card, and `aggregate out --gpu --concurrency 1` made
+it from the stored leaf proofs. A GPU build's default is now 1
 ([Memory](gpu-and-memory.md#memory)). The same proof on the build before
 this checker typed `let` as Lean's kernel does took 222.7 G cycles in 31 leaves (the largest 9.7 G
 cycles, 1,184 chunks), and on the earlier, recursive checker 176.1 G in 32 leaves of at most

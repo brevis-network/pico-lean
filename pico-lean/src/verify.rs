@@ -126,10 +126,30 @@ impl std::fmt::Display for Failure {
             }
             Failure::ProofRejected(e) => write!(f, "REJECTED: the proof is invalid: {e}"),
             Failure::StatementMismatch(diffs) => {
-                write!(
-                    f,
-                    "REJECTED: the proof is valid but proves a different statement:"
-                )?;
+                // The checker's identity is no part of what was proved. A proof that differs
+                // in it alone is of the theorem, the statement and the environment expected:
+                // it was checked by a guest of another pico-lean version, whose id the
+                // verifier pinned, or by this build's other checker.
+                let checker_of = |d: &FieldDiff| {
+                    Checker::ALL
+                        .into_iter()
+                        .find(|c| stmt::hex32(&c.checker_id()) == d.found)
+                };
+                let another_version = match &diffs[..] {
+                    [d] if d.field == "checker_id" => Some(checker_of(d).is_none()),
+                    _ => None,
+                };
+                f.write_str(match another_version {
+                    Some(true) => {
+                        "REJECTED: the proof is valid, but it was checked by another version of \
+                         the checker than this pico-lean's:"
+                    }
+                    Some(false) => {
+                        "REJECTED: the proof is valid, but it was checked by another checker \
+                         than the one expected:"
+                    }
+                    None => "REJECTED: the proof is valid but proves a different statement:",
+                })?;
                 // Escaped: `found` is chosen by the prover and must not forge terminal lines.
                 for d in diffs {
                     write!(
@@ -140,10 +160,7 @@ impl std::fmt::Display for Failure {
                         printable(&d.found)
                     )?;
                     if d.field == "checker_id" {
-                        if let Some(c) = Checker::ALL
-                            .into_iter()
-                            .find(|c| stmt::hex32(&c.checker_id()) == d.found)
-                        {
+                        if let Some(c) = checker_of(d) {
                             write!(
                                 f,
                                 "\n  the proof commits the checker id of `--checker {}`",
@@ -151,6 +168,14 @@ impl std::fmt::Display for Failure {
                             )?;
                         }
                     }
+                }
+                if another_version == Some(true) {
+                    write!(
+                        f,
+                        "\n  every other field is the one expected: the theorem, its statement \
+                         and the public environment. Verify the proof with the pico-lean \
+                         version it was made with"
+                    )?;
                 }
                 Ok(())
             }
@@ -558,6 +583,66 @@ mod tests {
             !msg.contains("\nVERIFIED") && !msg.contains('\x1b') && msg.contains("x'\\n"),
             "{msg}"
         );
+    }
+
+    // A proof that differs from the expected statement in the checker's identity alone is not
+    // a proof of another statement, and is not called one: the headline says what differs.
+    #[test]
+    fn a_proof_checked_by_another_version_is_not_called_another_statement() {
+        let other_statement = "REJECTED: the proof is valid but proves a different statement:";
+        let said = |mutate: &dyn Fn(&mut PublicStatement)| {
+            let mut found = st();
+            mutate(&mut found);
+            let refused = judge(&st(), &found.encode()).unwrap_err();
+            assert_eq!(refused.exit_code(), 5);
+            refused.to_string()
+        };
+        // The id of no checker of this build: another version's.
+        let version = said(&|s| s.checker_id = [9; 32]);
+        let mut lines = version.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "REJECTED: the proof is valid, but it was checked by another version of the checker \
+             than this pico-lean's:"
+        );
+        assert!(lines
+            .next()
+            .unwrap()
+            .starts_with("  checker_id: expected 0x01"));
+        let last = lines.next().unwrap();
+        assert!(
+            last.contains("every other field is the one expected")
+                && last.ends_with("with the pico-lean version it was made with"),
+            "{version}"
+        );
+        assert_eq!(lines.next(), None);
+        // The id of one of this build's checkers: named, and no other version is spoken of.
+        let both = Checker::Both.checker_id();
+        let checker = said(&|s| s.checker_id = both);
+        assert!(
+            checker.starts_with(
+                "REJECTED: the proof is valid, but it was checked by another checker than the \
+                 one expected:\n  checker_id: "
+            ) && checker.ends_with("the proof commits the checker id of `--checker both`")
+                && !checker.contains("version"),
+            "{checker}"
+        );
+        // Anything else that differs, with the checker's identity or without it: another
+        // statement, as before.
+        type Mutation = Box<dyn Fn(&mut PublicStatement)>;
+        let others: Vec<Mutation> = vec![
+            Box::new(|s| s.statement_digest[0] ^= 1),
+            Box::new(|s| {
+                s.checker_id = [9; 32];
+                s.public_env_root[0] ^= 1
+            }),
+            Box::new(|s| s.lean_export_format = "3.1.1".into()),
+        ];
+        for mutate in &others {
+            let text = said(mutate.as_ref());
+            assert!(text.starts_with(other_statement), "{text}");
+            assert!(!text.contains("every other field"), "{text}");
+        }
     }
 
     #[test]

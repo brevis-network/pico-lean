@@ -86,8 +86,8 @@ any card of the 32 GB tier). On the GPU host, with four cards visible
 leaves named and kept their proofs, `prove-leaf` itself spreading them over the cards: one
 worker to a card then, while with this tree up to four visible cards prove one leaf together.
 `prove-leaf out --gpu` proves every leaf that has none yet. `pico-lean aggregate out --gpu
---concurrency 1` then made the proof from them; on a 32 GB card the aggregator's proof needs
-`--concurrency 1` with this tree's defaults.
+--concurrency 1` then made the proof from them; 1 is the default of a GPU build, so `pico-lean
+aggregate out --gpu` does the same.
 `prove` prints the aggregator's program id, which the verifier pins; `out/public` is then one
 proof, verified in one step.
 

@@ -82,6 +82,38 @@ with `--groth16` and Groth16 keys. The verifier constructs its own gnark inputs 
 id and committed bytes, verifies the proof, then checks those bytes against its own Lean
 statement. No mode falls back to another.
 
+**Each wrap takes the place of what `public/` holds.** A wrap is a run of `prove`, or of
+`aggregate`, like any other: its three files become `public/`. A proof that is there when the
+run starts is not deleted. Once the run's first checks have passed, it is moved to a
+directory of its own under `out/private/earlier/`, named for its kind and the time it is
+moved: `compress-20261226T101530Z` for the default proof, `groth16-...` or `plonk-...` for a
+wrap. One line says so and names the directory. So the default proof, a Groth16 wrap and a
+PLONK wrap of one statement come from one `--out`, made one after the other: the last one is
+in `public/`, the others under `private/earlier/`, each in a directory that holds the public
+files of its run. `pico-lean` neither replaces nor removes them: delete the ones you no longer
+need. Copy such a directory to hand it over; `verify` takes it where it is:
+
+```sh
+pico-lean verify out/private/earlier/compress-20261226T101530Z --challenge Challenge.lean \
+  --theorem Quick.eq_chain --vkey "$VK"
+```
+
+The default proof gives no zero-knowledge guarantee there either: send it only where you
+would send a default proof. A run that is refused at its start moves nothing: for its keys,
+its SRS, a gnark backend that is not found, or with `PICO_GNARK_IMAGE` a directory that Docker
+does not mount for the colon in its path. A Groth16 wrap runs its backend for the first time
+at the gnark step. A backend that is found but does not run, an image that is not there or a
+Docker daemon that does not run fails it there, after the earlier proof is moved and the new
+one is made, and the wrap's input is kept as described above. A PLONK wrap asks its backend
+at the start as well ([below](#optional-plonk-wrap)), and is refused there if the backend
+does not run.
+
+**Each wrap proves again.** `prove --groth16` and `prove --plonk` run the guest and prove it
+through Pico's wrap; they do not start from a default proof that `public/` holds.
+`aggregate --groth16` and `aggregate --plonk` prove the aggregator again, over the stored leaf
+proofs: no leaf is proved again. Only the gnark step is ever repeated alone: after one that
+failed, from the input that was kept (above).
+
 The slow test uses separate prover and verifier projects. It creates disposable keys by
 default or reuses the key directory passed as its first argument. To test Docker from the
 repository root with the local image built above, unset `PICO_GNARK_BIN` and run

@@ -887,9 +887,15 @@ impl NoCount {
     /// What to do about it, after "leaf N is not proved". `--uncounted` is named only where
     /// it does something, and a count over the limit has no way on but another plan, which
     /// the refusal itself says.
-    fn advice(self, n: usize) -> String {
+    ///
+    /// `chunk_log2`: the chunk size this run proves at, where it is not the one the split was
+    /// planned at. A count holds for one chunk size, and a command without the option counts
+    /// at the plan's: the command named here carries it, so that its count is the one this
+    /// run asks for.
+    fn advice(self, n: usize, chunk_log2: Option<u8>) -> String {
         let command = format!(
-            "`pico-lean prove-leaf <OUT> --leaf {n} --execute-only{}`",
+            "`pico-lean prove-leaf <OUT> --leaf {n} --execute-only{}{}`",
+            chunk_log2.map_or(String::new(), |log2| format!(" --chunk-size-log2 {log2}")),
             crate::prove::gpu_flag()
         );
         match self {
@@ -2626,8 +2632,15 @@ pub fn prove_leaves(
                 } else {
                     NoCount::Stale
                 };
+                // The size of this run, where a command without the option would take
+                // another: the plan's.
+                let planned = crate::prove::planned_chunk_log2(dir);
+                let chunk_log2 = Some(settings.chunk_log2).filter(|log2| planned != Some(*log2));
                 return Err(e).with_context(|| {
-                    format!("leaf {n} of {parts} is not proved{}", why.advice(n))
+                    format!(
+                        "leaf {n} of {parts} is not proved{}",
+                        why.advice(n, chunk_log2)
+                    )
                 });
             }
         }
@@ -2699,21 +2712,28 @@ pub fn proved_leaves(checked: &Checked, dir: &Path, term: &Terminal) -> Result<u
     Ok(proved)
 }
 
-/// Prove the aggregator of a checked split over the leaf proofs kept under `dir`
-/// (`private/split/`), read back from their files.
+/// The leaf proofs of a checked split as the aggregator is about to be given them
+/// ([`leaf_proofs`]), with what it will claim for them.
+pub struct LeafProofs {
+    request: Vec<u8>,
+    records: Vec<Vec<u8>>,
+    roots: Vec<Vec<u8>>,
+    stages: Stages,
+}
+
+/// Read the leaf proofs of a checked split back from their files under `dir`
+/// (`private/split/`), and hold what the aggregator will claim against them: a missing, stale
+/// or foreign leaf proof is refused in seconds, by leaf and by file.
 ///
-/// Before anything is proved, what the aggregator will claim is held against those files: a
-/// missing, stale or foreign leaf proof is refused in seconds, by leaf and by file.
-///
-/// With `wrap` the proof is made to the bundle gnark wraps, and carries the wrap to its release.
-pub fn aggregate(
+/// Nothing is proved here, and nothing of the output directory is changed but a private log:
+/// `aggregate` asks before it takes `public/` over.
+pub fn leaf_proofs(
     checked: &Checked,
     dir: &Path,
     settings: &Settings,
     faults: &RootFaults,
     term: &Terminal,
-    wrap: Option<wrap::Plan>,
-) -> Result<AggregatorProof> {
+) -> Result<LeafProofs> {
     let parts = checked.leaves.len();
     let mut stages = Stages::new(dir, "aggregator");
     let root_path = |i: usize| leaf::leaf_dir(dir, &checked.leaves[i].units).join(ROOT);
@@ -2773,7 +2793,32 @@ pub fn aggregate(
             "aggregator: the {parts} leaf proof(s) are the ones it will claim"
         ));
     }
+    Ok(LeafProofs {
+        request,
+        records,
+        roots,
+        stages,
+    })
+}
 
+/// Prove the aggregator of a checked split over its leaf proofs, `given` as [`leaf_proofs`]
+/// read and checked them.
+///
+/// With `wrap` the proof is made to the bundle gnark wraps, and carries the wrap to its release.
+pub fn aggregate(
+    checked: &Checked,
+    dir: &Path,
+    settings: &Settings,
+    given: LeafProofs,
+    term: &Terminal,
+    wrap: Option<wrap::Plan>,
+) -> Result<AggregatorProof> {
+    let LeafProofs {
+        request,
+        records,
+        roots,
+        mut stages,
+    } = given;
     let log = dir.join(AGG_LOG);
     let proof = {
         let _quiet = safety::Redirect::to_file(&log)?;
@@ -3071,21 +3116,48 @@ mod tests {
 
     #[test]
     fn uncounted_is_offered_only_to_a_leaf_without_a_count() {
-        let missing = NoCount::Missing.advice(3);
+        let missing = NoCount::Missing.advice(3, None);
         assert!(missing.contains("--leaf 3 --execute-only"), "{missing}");
         assert!(missing.contains("--uncounted"), "{missing}");
         // A count on another input or at another chunk size: counting again helps, and
         // `--uncounted` would not be taken.
-        let stale = NoCount::Stale.advice(3);
+        let stale = NoCount::Stale.advice(3, None);
         assert!(stale.contains("--leaf 3 --execute-only"), "{stale}");
         assert!(!stale.contains("--uncounted"), "{stale}");
         // Over the limit: neither helps.
-        assert_eq!(NoCount::OverLimit.advice(3), "");
+        assert_eq!(NoCount::OverLimit.advice(3, None), "");
         // Counted for other cards: counted again for these, and never proved uncounted.
-        let tier = NoCount::OtherTier(GpuMemoryTier::Tier24GB).advice(3);
+        let tier = NoCount::OtherTier(GpuMemoryTier::Tier24GB).advice(3, None);
         assert!(tier.contains("--leaf 3 --execute-only"), "{tier}");
         assert!(tier.contains("PICO_GPU_MEM=24gb"), "{tier}");
         assert!(!tier.contains("--uncounted"), "{tier}");
+    }
+
+    // A count holds for one chunk size. Where the run proves at another size than the plan's,
+    // the command that counts again has to be given that size too: without the option it
+    // counts at the plan's, and the leaf is refused as before.
+    #[test]
+    fn the_command_that_counts_again_counts_at_the_chunk_size_of_this_run() {
+        for why in [
+            NoCount::Missing,
+            NoCount::Stale,
+            NoCount::OtherTier(GpuMemoryTier::Tier24GB),
+        ] {
+            let at_the_plans = why.advice(3, None);
+            assert!(
+                !at_the_plans.contains("--chunk-size-log2"),
+                "{at_the_plans}"
+            );
+            let at_another = why.advice(3, Some(22));
+            assert!(
+                at_another.contains(&format!(
+                    "`pico-lean prove-leaf <OUT> --leaf 3 --execute-only --chunk-size-log2 22{}`",
+                    crate::prove::gpu_flag()
+                )),
+                "{at_another}"
+            );
+        }
+        assert_eq!(NoCount::OverLimit.advice(3, Some(22)), "");
     }
 
     #[test]

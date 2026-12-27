@@ -149,43 +149,53 @@ if [[ -n ${OTHER_PROGRAM:-} ]]; then
   fi
 fi
 
-# refuse <id> <pattern> <fault args...>: `aggregate` on a copy of run A must fail with a message
-# that matches, and leave no proof in public/.
+# refuse <id> <left|moved> <pattern> <fault args...>: `aggregate` on a copy of run A must fail
+# with a message that matches, and leave no proof of its own in public/. What becomes of run
+# A's proof there is the second argument. `left`: the run is refused before it changes
+# anything, the proof is still in public/, and the last line says that it is an earlier run's.
+# `moved`: the run fails after it took public/ over, public/ holds no proof, and run A's is in
+# the one directory private/earlier/compress-<time>.
 R=$W/r/out
 rm -rf "$W/r"; mkdir -p "$W/r"; cp -r "$A" "$R"
 refuse() {
-  local id=$1 pattern=$2; shift 2
+  local id=$1 where=$2 pattern=$3; shift 3
   local t0=$SECONDS
   "$PL" aggregate "$R" "${PROVE[@]}" "$@" >"$W/r/$id.stdout" 2>"$W/r/$id.stderr"; RC=$?
-  local ok=0
-  [[ $RC != 0 && ! -e $R/public/proof.bin ]] && grep -qE "$pattern" "$W/r/$id.stderr" && ok=1
-  record "$id" $ok "rc=$RC in $((SECONDS - t0)) s: $(grep -E '^error' "$W/r/$id.stderr" | cut -c1-230)"
+  local ok=0 at=lost
+  if cmp -s "$R/public/proof.bin" "$A/public/proof.bin" && [[ ! -e $R/private/earlier ]] &&
+    tail -1 "$W/r/$id.stderr" | grep -q '^earlier proof: .* was not changed: it holds the COMPRESS proof of an earlier run'; then
+    at=left
+  elif [[ ! -e $R/public/proof.bin ]] && cmp -s "$(echo "$R"/private/earlier/compress-*)/proof.bin" "$A/public/proof.bin"; then
+    at=moved
+  fi
+  [[ $RC != 0 && $at == "$where" ]] && grep -qE "$pattern" "$W/r/$id.stderr" && ok=1
+  record "$id" $ok "rc=$RC in $((SECONDS - t0)) s, the earlier proof $at: $(grep -E '^error' "$W/r/$id.stderr" | cut -c1-230)"
 }
 UNCHECKED=(--fault split-unchecked:own)
 
 say "refusals with pico-lean's own checks: at once, by leaf"
 if [[ -n $OTHER ]]; then
-  refuse SR1 'leaf 1 of 2.*proof of another program' --fault "leaf-root:1=$OTHER"
+  refuse SR1 left 'leaf 1 of 2.*proof of another program' --fault "leaf-root:1=$OTHER"
 else
   skip SR1 "no OTHER_PROGRAM: a leaf proof of another program is not tried"
 fi
-refuse SR2 'leaf 1 of 2.*committed another record' --fault "leaf-root:1=$B/$L1/root.v3"
-refuse SR3 'leaf 1 of 2.*is the proof of leaf 2' --fault leaf-roots-swap:1,2
-refuse SR4 'claims 2 leaf proof\(s\) and 1 are given' --fault leaf-root-drop:2
-refuse SR5 'leaf 1 of 2.*committed another record' --fault "leaf-root:1=$C/$L1/root.v3"
+refuse SR2 left 'leaf 1 of 2.*committed another record' --fault "leaf-root:1=$B/$L1/root.v3"
+refuse SR3 left 'leaf 1 of 2.*is the proof of leaf 2' --fault leaf-roots-swap:1,2
+refuse SR4 left 'claims 2 leaf proof\(s\) and 1 are given' --fault leaf-root-drop:2
+refuse SR5 left 'leaf 1 of 2.*committed another record' --fault "leaf-root:1=$C/$L1/root.v3"
 
 say "the same without them: Pico's prover must refuse, by leaf, before anything is proved"
 if [[ -n $OTHER ]]; then
-  refuse SR1:pico 'proof given for leaf 1 is a proof of another program' \
+  refuse SR1:pico moved 'proof given for leaf 1 is a proof of another program' \
     --fault "leaf-root:1=$OTHER" "${UNCHECKED[@]}"
 else
   skip SR1:pico "no OTHER_PROGRAM"
 fi
 NOT_ITS_RECORD="proof given for leaf 1 is not a proof of that leaf's record"
-refuse SR2:pico "$NOT_ITS_RECORD" --fault "leaf-root:1=$B/$L1/root.v3" "${UNCHECKED[@]}"
-refuse SR3:pico "$NOT_ITS_RECORD" --fault leaf-roots-swap:1,2 "${UNCHECKED[@]}"
-refuse SR4:pico 'none of them is the proof of leaf 2' --fault leaf-root-drop:2 "${UNCHECKED[@]}"
-refuse SR5:pico "$NOT_ITS_RECORD" --fault "leaf-root:1=$C/$L1/root.v3" "${UNCHECKED[@]}"
+refuse SR2:pico moved "$NOT_ITS_RECORD" --fault "leaf-root:1=$B/$L1/root.v3" "${UNCHECKED[@]}"
+refuse SR3:pico moved "$NOT_ITS_RECORD" --fault leaf-roots-swap:1,2 "${UNCHECKED[@]}"
+refuse SR4:pico moved 'none of them is the proof of leaf 2' --fault leaf-root-drop:2 "${UNCHECKED[@]}"
+refuse SR5:pico moved "$NOT_ITS_RECORD" --fault "leaf-root:1=$C/$L1/root.v3" "${UNCHECKED[@]}"
 
 # SC: the control. With no fault the same command proves, and the proof verifies.
 say "SC: control"

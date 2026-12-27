@@ -273,7 +273,7 @@ in them, so "L1" here is the leaf precheck and the native aggregator walk; the l
 emulator only.
 
 `run_split.sh` drives the CLI (`PL` built with `test-faults`; several minutes). It prints one
-line per case, 47 in all. SP21 to SP30 hold behaviours of `prove-leaf`, `aggregate` and the start
+line per case, 51 in all. SP21 to SP30 hold behaviours of `prove-leaf`, `aggregate` and the start
 of `prove`; the script looks in the binary for the message of each behaviour, and a case whose
 behaviour the binary does not have prints SKIP with the reason, counted in the last line. Run
 it with `NO_SKIP=1`, which makes such a case fail.
@@ -302,7 +302,7 @@ it with `NO_SKIP=1`, which makes such a case fail.
 | SP21 | `prove-leaf --leaf 99 --execute-only` on the stored split of SP2 | examples/quick | exit 1: "there is no leaf 99: this proof has 2" |
 | SP22 | a leaf counted at 2^23, then `prove-leaf --leaf 1 --chunk-size-log2 22 --uncounted` | examples/quick | not proved, before any keygen; the refusal names counting again, not `--uncounted` |
 | SP23 | the chunk size of the plan set to 2^22 in `plan.json`; `prove-leaf --execute-only` without `--chunk-size-log2`, then with 23 | examples/quick | counted at 2^22, "the plan's", without the flag, and at 2^23 with it |
-| SP24 | `aggregate` refused (a leaf record changed by one bit) on a directory whose `public/` holds an earlier `proof.bin` and `bundle.bin`; `aggregate` on a directory without a split | examples/quick | `public/` of the stored split is left empty (`aggregate` starts on it as `prove` does: the earlier run's files go, the statement's two with the proof); the directory without a stored split is left as it is |
+| SP24 | `aggregate` refused (a leaf record changed by one bit) on a directory whose `public/` holds an earlier `proof.bin` and `bundle.bin`; `aggregate` on a directory without a split | examples/quick | `public/` of the stored split is left as it was, and nothing is moved under `private/earlier/` (a stored split that cannot be read refuses `aggregate` before it changes anything); the directory without a stored split is left as it is; both end with the line that says that the proof in `public/` is an earlier run's |
 | SP25 | `private/` of a copied directory set to 0755, then `prove-leaf --execute-only` | examples/quick | `private/` is 0700 again |
 | SP26 | another process holds `private/run.lock` alone, then shared (`flock`) | examples/quick | held alone: `prove-leaf` and `aggregate` exit 1 at once with "another pico-lean is working on this output directory"; shared: `prove-leaf` runs. A SKIP line without `flock` |
 | SP27 | `--groth16` with `--split always` and a `--keys` directory that does not exist | examples/quick | a wrap goes with a split: refused for the keys, before the export, and not for the split |
@@ -348,7 +348,8 @@ proof: the SDK leaves no way to, and what the circuits refuse is held by Pico's 
 | SR3 | the two leaf proofs exchanged | refused at once, "leaf 1 of 2 … is the proof of leaf 2" |
 | SR4 | leaf 2's proof left out | refused at once, "claims 2 leaf proof(s) and 1 are given" |
 | SR5 | leaf 1's proof replaced by leaf 1's proof under another public environment (`--public-module`) | refused at once, "leaf 1 of 2 … committed another record" |
-| SR1:pico to SR5:pico | the same five with `--fault split-unchecked:own` | Pico's SDK refuses before anything is proved, and the message names the leaf: a proof of another program (SR1), a proof that is not of that leaf's record under this build's whitelist (SR2, SR3, SR5), a claimed leaf that no sub-proof backs (SR4); no proof is written |
+| SR1 to SR5, the earlier proof | the directory is a copy of SV1's, whose `public/` holds its proof | each of the five is refused before `public/` is taken over: the proof is still there, byte for byte, nothing is under `private/earlier/`, and the last line says that the proof is an earlier run's |
+| SR1:pico to SR5:pico | the same five with `--fault split-unchecked:own` | Pico's SDK refuses before anything is proved, and the message names the leaf: a proof of another program (SR1), a proof that is not of that leaf's record under this build's whitelist (SR2, SR3, SR5), a claimed leaf that no sub-proof backs (SR4); no proof is written. These fail after `public/` was taken over: it holds no proof, and SV1's is in a directory `private/earlier/compress-<time>` |
 | SC | `aggregate` with no fault on the same directory | proved; `verify` accepts |
 | SV5 | a second run by its three commands: `prove --split … --execute-only`, `prove-leaf` (leaf 1 found, leaf 2 proved), `aggregate` | `verify` accepts; same `committed.bin` as SV1 |
 | SU | `cargo test --release -p pico-lean -- --ignored real_leaf_proofs` with `PICO_LEAN_PROVED_SPLIT` set to the directory of SV1 | every refusal of `check_leaf_roots` for its own reason, on real leaf proofs with one public value changed; a leaf's directory holds only its own proof; Pico's SDK refuses exchanged and missing leaf proofs by leaf. A SKIP line without `cargo` |
@@ -375,7 +376,7 @@ ignored, with that reason.
 | `a_leaf_that_lacks_a_declaration_it_needs_is_refused_and_then_given_its_whole_reach`, `a_leaf_whose_whole_reach_is_over_the_heap_is_cut_and_not_refused` | a table damaged so that a leaf's reduced input lacks what it needs: the leaf is refused by its own check, run again with its whole reach, counted (`refused_when_reduced`, `plan.json`) and reported in the run's summary; the undamaged run reports 0. If the whole reach is over the heap, the leaf is cut in two and the run goes on |
 | `a_split_run_holds_the_statement_to_the_challenges_twice` | a split run compares the statement with the Challenge's twice: after the unsplit check, where a proof of another statement ends the run before any leaf is checked, and after the aggregator's walk. In both cases nothing of the split is stored |
 | `a_plan_is_not_made_over_leaf_proofs`, `prove::tests::prove_is_refused_over_leaf_proofs_before_anything_is_touched`, `prove::tests::the_commands_on_a_stored_split_say_what_it_is_for` | a directory that holds a leaf's `root.v3` is not cleared, for a new plan or by a `prove` that removes an earlier run's split, and the refusal names the two ways on; without a leaf proof it is cleared and made 0700, or removed; `prove` asks in every mode, before it empties `public/` or exports; `prove-leaf` and `aggregate` name the theorem and the statement digest of the split they work on |
-| `leaves_are_prepared_a_bounded_number_at_a_time`, `no_leaf_is_started_after_one_has_ended_the_run` | at most 8 leaves are in work at once whatever `--threads` says, and the terminal names that number; after a leaf's error, refusal or crash no further leaf is started |
+| `leaves_are_prepared_a_bounded_number_at_a_time`, `no_leaf_is_started_after_one_has_ended_the_run` | at most 32 leaves are in work at once whatever `--threads` says, and the terminal names that number; after a leaf's error, refusal or crash no further leaf is started |
 | `a_stored_split_reads_back_and_a_changed_one_is_refused` | `split::load` returns the stored split, and refuses another statement beside it, a plan that has lost a leaf, a record that is not the one its lists give, and a directory that holds no split |
 | `a_leaf_is_not_proved_without_its_own_count_within_the_limit` | `prove_leaves` does not prove a leaf that was never run in the emulator, nor one whose count is over the limit, of another chunk size or of another input; `--uncounted` admits none of the last three; a leaf number that does not exist is an error |
 | `a_tampered_leaf_input_is_refused_by_the_leaf_check` | a flipped Merkle sibling, a trailing byte, a missing witness entry: refused by `check_leaf`, with the host sending the input unexamined |
@@ -393,7 +394,7 @@ ignored, with that reason.
 | `pico-lean/tests/child_parent.rs`; `precheck::tests`: `a_child_tells_a_parent_that_is_gone_by_the_id_it_was_handed`, `a_child_is_handed_the_id_its_own_parent_has_for_it`, `the_end_of_a_child_without_its_parent_is_no_verdict_on_the_proof`; `splitprove::tests::the_worker_of_a_card_is_a_child_of_this_process`, `the_tier_of_the_cards_is_asked_of_a_child_of_this_process`, `the_tier_is_read_from_what_the_child_prints`, `the_tier_of_the_cards_is_asked_once_in_a_process`, `a_failed_worker_is_reported_with_the_cause_it_named` | a child tells that the process that started it is gone by the process id it was handed, not by process 1 being its parent, which it is whenever `pico-lean` is the entry point of a container. The real child goes on while its parent is the process that started it, ends at once with a status of its own when another process is, and goes on when it was handed no id (Linux); whoever waited for it reads that status as a failure of the tool, never as a refusal of the proof. The `prove-leaf` that a `cuda` build starts for each card is such a child: it is started with the id, ends at once when another process is its parent, and its status is read the same way; a `prove-leaf` run by hand reads no id. The child that learns the cards' memory tier (`__card-tier`) prints the tier of a build without cards (`PICO_GPU_MEM`, else 32) and ends at once without its parent. Under a lock of the output directory that the test holds alone, the real `prove-leaf` gets past the lock only as the worker of the process that holds it and said so: not when it was not told, not without a parent to take at its word, not when run by hand |
 | `threads::tests` (three), `main::tests::a_command_that_can_reach_pico_builds_the_pool_for_its_work`, `pico-lean/tests/worker_stack.rs` | the workers of rayon's pool, and the threads this tool starts for Pico's work, have a stack of 16 MiB: a recursion of 4 MiB, twice what Rust gives a thread by itself, runs on each; `RUST_MIN_STACK` raises that stack when it names more (a worker of a pool built for 64 MiB holds a recursion of 24 MiB) and never lowers it (a smaller value, or one that is no number, is passed over); every command that can reach Pico's prover, key generation or emulator builds the pool, with `--threads` workers where given, and the children of the native checks build none; the real binary computes a program id with `RUST_MIN_STACK` set to 256 KiB, where a pool that took its stack from the environment aborted with a stack overflow |
 | `rows::tests::chunks_as_the_sdk_does` | the counted run against the SDK's `execute_chunked`: the same committed bytes, cycles and chunk ends |
-| `prove::tests`: `a_split_refuses_elf_before_any_work`, `the_plan_of_a_split_names_the_two_commands_that_go_on`, `a_stored_split_keeps_the_chunk_size_of_its_plan`, `a_refused_aggregate_leaves_no_file_of_an_earlier_run`, `a_stored_split_is_opened_with_private_closed`, `a_split_that_commits_another_statement_writes_no_public_file`, `leaves_are_emulated_as_memory_allows` | what `prove`, `prove-leaf` and `aggregate` do around a split, each as its name says |
+| `prove::tests`: `a_split_refuses_elf_before_any_work`, `the_plan_of_a_split_names_the_two_commands_that_go_on`, `a_stored_split_keeps_the_chunk_size_of_its_plan`, `a_refused_aggregate_changes_nothing_of_an_earlier_run`, `a_stored_split_is_opened_with_private_closed`, `a_split_that_commits_another_statement_writes_no_public_file`, `leaves_are_emulated_as_memory_allows` | what `prove`, `prove-leaf` and `aggregate` do around a split, each as its name says |
 | `prove::tests`: `without_split_the_tool_chooses_for_the_default_checker`, `the_estimate_decides_at_either_end_and_the_count_in_between`, `the_choice_is_stated_with_its_case_and_its_figures`, `a_dry_run_says_its_rows_or_why_they_were_not_counted`; `onerun::tests`: `a_count_is_held_only_for_the_run_it_was_taken_on`, `the_kept_line_names_what_the_count_was_taken_on`; `rows::tests::the_count_stops_once_it_has_passed_its_limit` | the choice between one run and several parts: the three cases of the estimate of one run's global rows on both sides of each bound, the count where the estimate does not decide (always where a split is excluded), the line that states the choice, the count's record refused for another input, program, chunk size or memory tier, and a count that stops once it is over its limit |
 | `splitprove::tests`: `a_named_leaf_must_exist`, `a_file_that_is_no_proof_is_not_counted_as_a_leaf_proof`, `uncounted_is_offered_only_to_a_leaf_without_a_count`, `a_stage_run_in_a_child_has_no_peak_memory` | a leaf number that does not exist is an error; the leaf proofs counted are those that verify; the advice after a refused count; `stages.tsv` |
 | `exclusive::tests` (five) | the lock of an output directory, alone and shared; the worker of a card works under the lock of the `prove` that started it and is refused under any other lock held alone; the lock of a leaf; a file written whole |
@@ -435,6 +436,68 @@ decides it. The two cases with Lake's artifact cache keep that cache in the scra
 | nested-in-no-library | the same, in a directory | `statement Sub/Stray.lean` in `no-lib` | refused: "`Sub/Stray.lean` is a module of no library of this project" |
 | challenge-as-another-module | the Challenge is in a library with a `srcDir`, so Lake builds it as `Moved`, not `src.Moved` | `statement src/Moved.lean` in `no-lib` | refused: "Lake does not build `src/Moved.lean` as the module `src.Moved` of this project" |
 | proof-in-no-library | the proof file is a module of no library | `prove Stray.lean --execute-only` in `no-lib` | refused, with the `what to do:` line of this refusal |
+
+## The proof of an earlier run
+
+A `prove` or an `aggregate` on an output directory whose `public/` holds a finished proof does
+not delete it. A list of checks comes first, before anything of the project is built, and a
+run refused there changes nothing and says in its last line that the proof in `public/` is an
+earlier run's. A run that goes on takes `public/` over: the proof is moved, with its files, to
+a directory of its own under `private/earlier/` (`compress-<time>`, `groth16-<time>`,
+`plonk-<time>`), one line says so, and a run that then fails before it writes `public/` says
+it again after its error and leaves `public/` empty. No proof under `private/earlier/` is
+replaced or removed. A finished proof is one `verify` can read, the files it reads for the
+kind all there and none empty, with or without its `statement.json`: anything less is
+removed, as a dry run's files are.
+
+`run_earlier_proofs.sh` drives the CLI (any `PL` without `cuda`; no proof is made; about a
+minute). Each case starts from an output directory into whose `public/` the shipped proof of
+`examples/quick` was copied, and ends by verifying that proof where it then is. "Refused, not
+changed" stands for: refused; the proof is in `public/` as before, nothing is under
+`private/earlier/`, and the last line is `earlier proof: ... was not changed: it holds the
+COMPRESS proof of an earlier run, not of this command`.
+
+| Case | Second command on the directory | Expected |
+|---|---|---|
+| wrap-without-keys | `prove --groth16 --keys` with a directory that is not there | refused, not changed |
+| plonk-without-srs | `prove --plonk --keys NEW --setup --srs` with a directory that is not there | the same |
+| no-such-file | `prove` with a proof file that is not there | the same |
+| split-with-skip-precheck | `prove --split always --skip-precheck`, which the flags rule out | the same |
+| challenge-of-another-project | `prove --challenge` with the Challenge of another project | the same |
+| elf-is-no-guest | `prove --elf` with a file that is no ELF | the same |
+| elf-of-another-machine | `prove --elf` with the `pico-lean` binary itself, a program of the host | the same |
+| export-is-no-export | `prove --export` with a file that is no Lean export | the same |
+| cache-not-trusted | `prove` with `PICO_LEAN_CACHE` set to a directory everyone can write | the same |
+| docker-keys-with-a-colon | `prove --groth16 --keys DIR --setup` with `PICO_GNARK_IMAGE` set and a colon in `DIR` | refused, not changed, "Docker volume path contains a colon"; no container is started |
+| foreign-file | `prove`, with a file of the user's beside the proof in `public/` | refused, not changed, "Nothing was changed": the proof and the file are in `public/` |
+| public-leads-into-private | the proof moved to a directory under `private/earlier/` by hand and `public` made a link to that directory, then a dry run | refused, "leads into"; the link is left, and the proof verifies where it leads |
+| other-theorem | `prove --theorem` with a name the Challenge does not have | refused after the export: `public/` is empty, the proof is in the one directory `private/earlier/compress-<time>` and verifies from there; the line `earlier proof: ...` when it is moved and again after the error |
+| proof-does-not-compile | `prove` with a proof file Lean does not accept | the same |
+| dry-run | `prove --execute-only` | succeeds: `public/` holds the dry run's two files, the proof is in the one directory `private/earlier/compress-<time>` and verifies from there; one line |
+| dry-run-again | a second dry run | moves nothing and prints no such line; the proof is where the first put it |
+| two-proofs-then-a-refusal | three commands on one directory: the first proof is moved by a second run; the proof of that run (the shipped proof of `sum-list-reverse`, put into `public/`) is there when a third run fails for a mistyped `--theorem` | `public/` is empty and both proofs are under `private/earlier/`, each in its own directory: the first verifies from the older one, the second from the newer one against its own Challenge; nothing was replaced |
+| without-statement-json | the proof's `statement.json` removed from `public/`, then a dry run | the proof is moved all the same, with its three files, and verifies from its directory; one line |
+| not-a-whole-proof | an empty `proof.bin` put beside a dry run's files in `public/`, after the proof was moved, then a dry run | the files are removed, no line is printed, and the proof under `private/earlier/` is as it was and verifies |
+| aggregate-no-leaf-proof | `aggregate` over a stored split (from `prove --split always --execute-only`) none of whose leaves is proved | refused, "has no proof yet", not changed |
+| aggregate-without-keys | `aggregate --groth16 --keys` with a directory that is not there | refused, not changed |
+| aggregate-nothing-kept-serves | the same `aggregate`, with a file under `private/release/` that is no kept proof | refused, "has no proof yet", not changed; what is under `private/release/` is left |
+
+The moves themselves are held by unit tests:
+
+| Test | What it holds |
+|---|---|
+| `layout::tests`: `a_finished_proof_is_moved_to_a_directory_of_its_own_and_not_deleted`, `every_proof_moved_out_of_public_is_kept`, `a_time_stands_in_a_name_as_its_date_and_time_of_day`, `the_files_of_a_dry_run_are_removed`, `a_set_that_is_not_whole_is_removed_and_the_earlier_proofs_stay`, `a_proof_without_its_statement_json_is_whole_and_is_moved`, `a_foreign_file_refuses_the_run_before_anything_is_changed`, `a_failed_run_leaves_public_empty_and_the_earlier_proof_in_its_place`, `a_proof_that_cannot_be_moved_stays_in_public`, `a_public_that_leads_into_private_is_refused` | a proof of each kind is moved to a directory of its own with its files, named for its kind and the time, and the three lie side by side; a second and a third proof of a kind each get their own directory, also within one second, their names sort in the order of the moves, and what is already there is neither replaced nor removed; a dry run's files are removed; a set without one of the files `verify` reads for its kind, or with one of them empty, is removed, nothing is moved for it and the proofs under `private/earlier/` are untouched; a proof without its `statement.json`, or with an empty one, is moved with the files it has; a file that is not this tool's, and a link under one of its names, refuse the run with nothing changed; the files of two whole proofs, which no run leaves, each go to their own directory with the files of their kind; after a run that moved a proof and failed, `public/` is empty, the proof is in its directory, the error's last line names it, and the next run leaves it there; a proof that cannot be copied stays in `public/`; a `public` that is a link into the output's own `private/` refuses the run, and what it leads to is left |
+| `prove::tests`: `a_refused_aggregate_changes_nothing_of_an_earlier_run`, `a_failed_run_says_where_the_earlier_proof_is`, `a_given_export_begins_as_a_lean_export_does`, `a_given_elf_is_one_pico_loads` | `aggregate` refused for its flags, a file in `public/` that is not a proof's, a stored split that cannot be read, or no stored split: `public/` is as it was, nothing is moved, and the last line says that the proof there is an earlier run's; the last line of a failed run before and after it takes `public/` over: none where the move itself fails, and the line of an untouched `public/` where the run fails before the move; `--export` is refused unless it begins as a Lean export does; `--elf` is refused unless Pico loads it (a text file, an ELF of another machine, one that is no executable). In a build without the leaf or the aggregator program, `prove --split always` is refused for that from its flags; in one without the aggregator program, `aggregate` is refused for it before it looks at the directory, with `public/` as it was (`a_split_refuses_elf_before_any_work` and the first of these, which hold in such builds as well) |
+
+A wrap that takes the place of a default proof, and the aggregator's proof made again over a
+released one, need a proof, and are held by the two slow tests. `run_groth16.sh` and
+`run_plonk.sh` start their wrap on a `public/` that holds stale, empty proof files and require
+that the wrap's three files are all it holds at the end, and that nothing of the stale ones is
+kept under `private/earlier/`. For the proof in several parts they run `aggregate` twice more, without a
+wrap and with it: each run moves the proof before it to a directory of its own, both then lie
+under `private/earlier/` side by side, and each verifies from there. An `aggregate` that is refused,
+for a file in `public/` that is not a proof's or (Groth16) for a key directory that is not
+there, leaves the proof in `public/`.
 
 ## Leak checks
 

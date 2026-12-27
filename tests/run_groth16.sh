@@ -41,6 +41,9 @@ touch "$pub/proof.bin" "$pub/bundle.bin"
     --challenge "$tmp/prover/Challenge.lean" \
     --out "$tmp/out" --groth16 "${key_args[@]}" "${ck[@]}"
 [[ $(LC_ALL=C ls -A1 "$pub") == $'committed.bin\nproof.data\nstatement.json' ]]
+# What public/ held is not in the wrap's public/. It was no finished proof, two empty files:
+# it is removed like a dry run's files, and nothing of it is kept.
+[[ ! -e "$tmp/out/private/earlier" ]]
 cp "$keys/vk" "$tmp/trusted-vk"
 verify=("$PL" verify "$pub" --theorem Quick.eq_chain --challenge "$tmp/verifier/Challenge.lean")
 verify_own=("${verify[@]}" "${ck[@]}")
@@ -129,19 +132,43 @@ if [[ $checker == nanoda ]]; then
         because "under $agg_vk"
     done
     # `aggregate` makes the proof again from the stored leaf proofs, wrapped when asked: the
-    # files of the run before are replaced, never mixed with this run's.
-    "$PL" aggregate "$split"
+    # files of the run before are replaced, never mixed with this run's. The proof they held
+    # is moved to a directory of its own under private/earlier/, and verifies from there.
+    earlier="$split/private/earlier"
+    # The kinds of the proofs kept there, by the names of their directories.
+    kinds() { LC_ALL=C ls -A1 "$earlier" | sed -E 's/-[0-9]{8}T[0-9]{6}Z(-[0-9]+)?$//' | tr '\n' ' '; }
+    verify_earlier() { # kind, then what `verify` is given besides
+        local dir; dir=$(echo "$earlier/$1"-*); shift
+        expect 0 "$PL" verify "$dir" --theorem Quick.eq_chain \
+            --challenge "$tmp/verifier/Challenge.lean" --vkey "$agg_vk" "$@"
+    }
+    "$PL" aggregate "$split" 2> "$tmp/agg.log"
+    grep -Fq "earlier proof: \`$spub\` held a Groth16 proof (proof.data, committed.bin, statement.json)" \
+        "$tmp/agg.log" || { cat "$tmp/agg.log" >&2; exit 1; }
     [[ $(LC_ALL=C ls -A1 "$spub") == $'bundle.bin\ncommitted.bin\nproof.bin\nstatement.json' ]]
     expect 0 "${verify_split[@]}" --vkey "$vk" --vkey "$agg_vk"
     because "program id of the proof: $agg_vk"
+    [[ $(kinds) == "groth16 " ]]
+    verify_earlier groth16 "${trust[@]}"
     "$PL" aggregate "$split" --groth16 --keys "$keys"
     [[ $(LC_ALL=C ls -A1 "$spub") == $'committed.bin\nproof.data\nstatement.json' ]]
     expect 0 "${verify_split[@]}" --vkey "$agg_vk" "${trust[@]}"
-    # What this tool did not write refuses `aggregate`, and stays.
+    # The default proof and the first wrap are both there, each in a directory of its own.
+    [[ $(kinds) == "compress groth16 " ]]
+    [[ $(LC_ALL=C ls -A1 "$earlier"/compress-*) == $'bundle.bin\ncommitted.bin\nproof.bin\nstatement.json' ]]
+    verify_earlier compress
+    verify_earlier groth16 "${trust[@]}"
+    # What this tool did not write refuses `aggregate` before it changes anything: the file
+    # and the proof stay.
     touch "$spub/notes.txt"
     expect 1 "$PL" aggregate "$split" --groth16 --keys "$keys"
     because 'holds files that are not a proof'
-    [[ $(LC_ALL=C ls -A1 "$spub") == notes.txt ]]
+    [[ $(LC_ALL=C ls -A1 "$spub") == $'committed.bin\nnotes.txt\nproof.data\nstatement.json' ]]
+    rm "$spub/notes.txt"
+    # So does a wrap whose keys are not there.
+    expect 1 "$PL" aggregate "$split" --groth16 --keys "$tmp/no-such-keys"
+    because 'missing pk in --keys'
+    expect 0 "${verify_split[@]}" --vkey "$agg_vk" "${trust[@]}"
 fi
 
 cp "$tmp/trusted-vk" "$pub/vk"

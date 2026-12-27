@@ -30,7 +30,8 @@ pub enum SplitMode {
     Auto,
     /// Always one run.
     Never,
-    /// Always several parts (testing).
+    /// Always several parts, whatever the estimate says: for a proof that one run turned out
+    /// not to hold, and to see a split on a small proof.
     Always,
 }
 
@@ -320,7 +321,45 @@ fn warn_of_plonk_memory(wrap: Option<wrap::System>, mem_gib: u64) {
 /// prompt for a coding agent under `private/`, filled in for this command (`advice`).
 pub fn run(a: ProveArgs) -> Result<()> {
     let asked = advice::Asked::of(&a);
-    prove(a).map_err(|e| advice::with_prompt(e, asked.as_ref()))
+    let out = Layout::new(&a.out);
+    let mut public = Public::default();
+    prove(a, &mut public)
+        .map_err(|e| advice::with_prompt(e, asked.as_ref()))
+        .map_err(|e| public.said_with(e, &out))
+}
+
+/// What a run has done with the `public/` an earlier run left it: for the last line of a run
+/// that ends with an error.
+#[derive(Default)]
+enum Public {
+    /// Nothing: the run is still at the checks that come before.
+    #[default]
+    AsItWas,
+    /// Taken over (`Layout::take_public`), with the proofs that were moved out of it.
+    TakenOver(Vec<layout::Earlier>),
+}
+
+impl Public {
+    /// Take `public/` over for this run, in the two steps of `Layout`.
+    fn take_over(&mut self, out: &Layout) -> Result<()> {
+        // What a killed run left under `private/` goes first. A run that fails there has not
+        // touched `public/`: it is as it was, and the last line says so.
+        out.clear_leftovers()?;
+        // Not as it was from here on, even where the move fails: that error says itself what
+        // became of the proof.
+        *self = Self::TakenOver(Vec::new());
+        *self = Self::TakenOver(out.take_public()?);
+        Ok(())
+    }
+
+    /// The error of the run with its last line: where the proof is that the run moved out of
+    /// `public/`, or that the proof `public/` holds is an earlier run's and was not touched.
+    fn said_with(&self, e: anyhow::Error, out: &Layout) -> anyhow::Error {
+        match self {
+            Self::AsItWas => advice::with_public_as_it_was(e, out),
+            Self::TakenOver(moved) => advice::with_earlier(e, moved),
+        }
+    }
 }
 
 /// How far a new `prove` has come, for [`forget_the_earlier_run`].
@@ -340,15 +379,17 @@ enum Reached {
 ///    left for its user to act on, the prompt and the name of the declaration a check stopped
 ///    at (`advice::forget`). They are the last refused run's, and this run is the next, however
 ///    it ends: neither outlives the refusal it belongs to, as the guide says.
-/// 2. Once the project, its toolchain and the files the run was given are found, and before
-///    anything is built ([`Reached::TheProject`]): the split an earlier run stored, whatever
-///    this run comes to
-///    (`split::forget`). A stored split was checked for the project as it was then, and
-///    `prove-leaf` and `aggregate`, which work on what is stored, are to find the split of
-///    this run or none. Not earlier: a stored split can be most of an hour of counting, and a
-///    `prove` started in the wrong directory, or with a mistyped proof file, must not cost it.
-/// 3. A little later, where the output directories are made: the earlier run's public files
-///    (`Layout::create`).
+/// 2. Once the project, its toolchain and the files the run was given are found and the
+///    checks are done that need no build ([`prove`] lists them), and before anything is
+///    built: the earlier run's public files (`Layout::take_public`). A proof among them is not
+///    removed but moved, to `private/earlier/`.
+/// 3. Right after ([`Reached::TheProject`]): the split an earlier run stored, whatever this
+///    run comes to (`split::forget`). A stored split was checked for the project as it was
+///    then, and `prove-leaf` and `aggregate`, which work on what is stored, are to find the
+///    split of this run or none. Not earlier: a stored split can be most of an hour of
+///    counting, and a `prove` started in the wrong directory, with a mistyped proof file or
+///    Challenge, with a wrap whose keys are not there, or on a `public/` whose proof cannot be
+///    moved, must not cost it.
 /// 4. Not at all: a finished proof that an earlier run made and could not release
 ///    (`private/release`, `kept`). It stays until this run would start proving, and is
 ///    released there if it is a proof of exactly what is asked then ([`release_kept`]). A run
@@ -381,19 +422,36 @@ fn check_flags(a: &ProveArgs, no_expect: bool) -> Result<()> {
         "--split-cycles and --split-heap-mib are the budgets of a leaf, and this run makes no \
          leaves (--split never and --checker both make none)"
     );
+    ensure!(
+        a.split.is_none() || a.checker == Checker::Nanoda,
+        "--split is for the default checker: a proof made in several parts is checked by \
+         nanoda alone, and `--checker both` has no leaf or aggregator"
+    );
+    ensure!(
+        !(a.skip_precheck && a.split == Some(SplitMode::Always)),
+        "--split always needs the native check: leave out --skip-precheck"
+    );
+    // A proof in several parts is made with the leaf and the aggregator programs of this
+    // build. Where the flags ask for one, a build without them says so here, and not after
+    // the parts are checked. (`--split auto` asks only once the native check has run.)
+    if a.split == Some(SplitMode::Always) && !a.execute_only {
+        for program in [Program::Leaf, Program::Agg] {
+            program.embedded_elf()?;
+        }
+    }
     Ok(())
 }
 
-fn prove(mut a: ProveArgs) -> Result<()> {
+fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
     // What an earlier refused run left for its user to act on is not this run's, however this
     // run ends: removed before any refusal. Nothing of a stored split is touched.
     forget_the_earlier_run(&Layout::new(&a.out), Reached::ItsStart)?;
     setup(a.gpu)?;
     // From here on `a.split` is what decides, given or not.
     a.split = chosen_split(a.split, a.checker);
-    // Every `prove` that finds its project removes the split an earlier run stored here, with
-    // its leaf proofs (below). Asked before anything of a split is changed, in every mode: a
-    // run that plans no split would remove them as well.
+    // Every `prove` that is not refused in the checks below removes the split an earlier run
+    // stored here, with its leaf proofs. Asked before anything of a split is changed, in every
+    // mode: a run that plans no split would remove them as well.
     split::refuse_over_leaf_proofs(&Layout::new(&a.out).private("split"))?;
     #[cfg(feature = "test-faults")]
     let no_expect = crate::witness::faults::no_expect(&a.faults);
@@ -412,17 +470,59 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             .canonicalize()
             .with_context(|| format!("`{}`", given.display()))?;
     }
+    // These checks come before anything of the project is built, and before anything of an
+    // earlier run is moved or removed: what `public/` holds, the guest (a given `--elf` as a
+    // program Pico loads), the proof file and the Challenge as files of the project, an export
+    // as one of Lean's, the cache directory, the settings, and what a wrap's `prepare` checks
+    // of its keys and its backend. A run refused here has changed nothing.
     let mut out = Layout::new(&a.out);
-    // The project is found: the split an earlier run stored goes, before anything is built.
-    forget_the_earlier_run(&out, Reached::TheProject)?;
-    out.create()?;
+    out.make()?;
+    out.require_own_public()?;
+    let elf = a
+        .checker
+        .load_elf(a.elf.as_deref())
+        .refused_as(Kind::Usage)?;
+    if let Some(given) = &a.elf {
+        a.checker
+            .refuse_the_other_guest(&elf)
+            .refused_as(Kind::Usage)?;
+        // Held to what Pico loads, and to the heap that is read from it where the proof is
+        // checked: asked here of a file that may be no guest at all.
+        require_a_guest_elf(&elf)
+            .with_context(|| format!("--elf `{}`", given.display()))
+            .refused_as(Kind::Usage)?;
+    }
+    if let Some(given) = &a.export {
+        require_an_export(given)?;
+    }
+    let proof_file = match (&a.export, &a.file) {
+        (None, Some(file)) => Some(lean::ProjectFile::new(&project, file)?),
+        _ => None,
+    };
+    lean::ProjectFile::new(&project, &a.challenge)?;
+    public::cache_dir()?;
+    let how = How::resolve(
+        a.gpu,
+        a.concurrency,
+        a.emulation_workers,
+        a.chunk_size_log2,
+        None,
+    )?;
+    let chunk_log2 = how.chunk_log2;
     let wrap = a
         .wrap
         .take()
         .map(|opts| opts.prepare(&out.public))
         .transpose()?;
+    // The project is found and the run is not refused for its options: `public/` is taken
+    // over, and a proof it holds is moved under `private/`, with a line that says where. Then
+    // the split an earlier run stored goes, before anything is built. In this order: a proof
+    // that cannot be moved, on a full disk, refuses the run, and costs the stored split
+    // nothing.
+    public.take_over(&out)?;
+    forget_the_earlier_run(&out, Reached::TheProject)?;
     // Whatever is in public/ at the end is handed to the verifier, so it starts empty in every
-    // mode (the files of an earlier run were just removed).
+    // mode (the files of an earlier run were just moved or removed).
     out.require_empty_public()?;
 
     // The private export: the proof module's target and everything it uses.
@@ -430,13 +530,12 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     // run read-only `leanexport` subprocesses, public-environment loading, and Merkle tree
     // construction concurrently.
     let export_path = out.private("export.ndjson");
-    let proof_module = match (&a.export, &a.file) {
+    let proof_module = match (&a.export, proof_file) {
         (Some(given), _) => {
             std::fs::copy(given, &export_path).with_context(|| format!("`{}`", given.display()))?;
             None
         }
-        (None, Some(file)) => {
-            let proof = lean::ProjectFile::new(&project, file)?;
+        (None, Some(proof)) => {
             eprintln!(
                 "building and exporting `{}` from module {}",
                 a.theorem, proof.module
@@ -501,6 +600,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     let challenge = challenge_res?;
     #[allow(unused_mut)]
     let (env, mut tree) = env_res?;
+    eprintln!("public environment: {}", public::size_of(&env));
     let expected = challenge
         .map(|c| public::expected_statement_with_leaves(&c, &a.theorem, &env, tree.leaves()))
         .transpose()?
@@ -595,29 +695,6 @@ fn prove(mut a: ProveArgs) -> Result<()> {
         Ok(())
     })?;
 
-    let elf = a
-        .checker
-        .load_elf(a.elf.as_deref())
-        .refused_as(Kind::Usage)?;
-    if a.elf.is_some() {
-        a.checker
-            .refuse_the_other_guest(&elf)
-            .refused_as(Kind::Usage)?;
-    }
-    let how = How::resolve(
-        a.gpu,
-        a.concurrency,
-        a.emulation_workers,
-        a.chunk_size_log2,
-        None,
-    )?;
-    let chunk_log2 = how.chunk_log2;
-    if a.split.is_some() && a.checker != Checker::Nanoda {
-        return Err(Kind::Usage.of(anyhow::anyhow!(
-            "--split is for the default checker: a proof made in several parts is checked by \
-             nanoda alone, and `--checker both` has no leaf or aggregator"
-        )));
-    }
     // What a refusal by the native check is explained from.
     let refused = Refused {
         guest_export: &guest_export,
@@ -662,11 +739,6 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     ) = (None, None);
     let mut prebuilt_prover: Option<Result<Prover>> = None;
     if a.skip_precheck {
-        if a.split == Some(SplitMode::Always) {
-            return Err(Kind::Usage.of(anyhow::anyhow!(
-                "--split always needs the native check: leave out --skip-precheck"
-            )));
-        }
         eprintln!("warning: --skip-precheck: going to the guest without the native check");
         uncounted = "--skip-precheck leaves no estimate to decide from".into();
     } else if a.split == Some(SplitMode::Always) {
@@ -1171,8 +1243,8 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
             // The wrap, where one was asked for, is of the aggregator's proof: the leaves are
             // proved as they are without one.
-            let proof =
-                splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term, wrap)?;
+            let given = splitprove::leaf_proofs(&checked, &dir, &settings, &root_faults, &term)?;
+            let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, wrap)?;
             return finish_split(&mut out, proof, expected, parts, &again);
         }
         // `--execute-only`: every leaf's guest has run in the emulator where the leaf guest is
@@ -1225,6 +1297,10 @@ fn prove(mut a: ProveArgs) -> Result<()> {
     how.announce(!a.execute_only);
     warn_of_plonk_memory(wrap.as_ref().map(wrap::Plan::system), how.mem_gib);
     let log = out.private("prove.log");
+    let asked_as = Asked {
+        checker: a.checker,
+        skipped_precheck: a.skip_precheck,
+    };
 
     if a.execute_only {
         let (cycles, chunks, committed_bytes) = match &counted {
@@ -1243,7 +1319,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                     let _quiet = safety::Redirect::to_file(&log)?;
                     builder.execute_chunked(stdin)
                 };
-                let execution = execution.map_err(|e| guest_failed(e.into(), &log))?;
+                let execution = execution.map_err(|e| guest_failed(e.into(), &log, asked_as))?;
                 (
                     execution.cycles.to_string(),
                     execution.chunks.to_string(),
@@ -1267,13 +1343,8 @@ fn prove(mut a: ProveArgs) -> Result<()> {
                 Some(_) => private.join(onerun::LOG),
                 None => log,
             };
-            return Err(Kind::GuestOrProver.naming(
-                anyhow::anyhow!(
-                    "the guest committed nothing (guest output in {}, private)",
-                    log.display()
-                ),
-                &log,
-            ));
+            let said = "the guest committed nothing".to_string();
+            return Err(with_its_log(said, Kind::GuestOrProver, &log, asked_as));
         }
         out.write_public(layout::COMMITTED, &committed_bytes)?;
         let found = PublicStatement::decode(&committed_bytes)?;
@@ -1375,7 +1446,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             let _quiet = safety::Redirect::to_file(&log)?;
             caught(|| prover.prove_evm(stdin))
         }
-        .map_err(|e| guest_failed(e, &log))?;
+        .map_err(|e| guest_failed(e, &log, asked_as))?;
         drop(prover);
         safety::trim_host_heap();
         chunks(bundle.proof());
@@ -1386,7 +1457,7 @@ fn prove(mut a: ProveArgs) -> Result<()> {
             let _quiet = safety::Redirect::to_file(&log)?;
             caught(|| prover.prove_to(stdin, Phase::Compress))
         }
-        .map_err(|e| guest_failed(e, &log))?;
+        .map_err(|e| guest_failed(e, &log, asked_as))?;
         drop(prover);
         safety::trim_host_heap();
         chunks(&proof);
@@ -1667,33 +1738,73 @@ fn release_kept(
     wrap: &mut Option<wrap::Plan>,
     again: &Again,
 ) -> Result<Option<String>> {
-    let dir = out.private(kept::DIR);
-    let unusable = |out: &Layout, why: String| {
-        eprintln!(
-            "kept proof: what an earlier run kept in {} {why}; it is removed and the proof is \
-             made again",
-            dir.display()
-        );
-        kept::remove(out);
-    };
-    let finished = match kept::load(out) {
-        Ok(None) => return Ok(None),
-        Ok(Some(finished)) => finished,
-        Err(e) => {
-            unusable(
-                out,
-                format!("is not a proof as this pico-lean keeps one ({e:#})"),
-            );
-            return Ok(None);
-        }
-    };
     let system = wrap.as_ref().map(wrap::Plan::system);
-    if let Some(why) = not_what_is_asked(&finished, expected, proved, system)? {
-        unusable(out, why);
-        return Ok(None);
+    let kept = Kept::look(out, expected, proved, system)?;
+    kept.release(out, expected, proved, wrap, again)
+}
+
+/// What an earlier run kept under `private/release`, held to what is asked now.
+enum Kept {
+    Nothing,
+    /// A proof of exactly what is asked now ([`release_kept`]).
+    Serves(Box<kept::Finished>),
+    /// Something else, with what it is.
+    Unusable(String),
+}
+
+impl Kept {
+    /// Look at what is kept, and change nothing: `aggregate` asks before it takes `public/`
+    /// over whether it will need the leaf proofs.
+    fn look(
+        out: &Layout,
+        expected: &PublicStatement,
+        proved: Proved,
+        wrap: Option<wrap::System>,
+    ) -> Result<Self> {
+        let finished = match kept::load(out) {
+            Ok(None) => return Ok(Self::Nothing),
+            Ok(Some(finished)) => finished,
+            Err(e) => {
+                let why = format!("is not a proof as this pico-lean keeps one ({e:#})");
+                return Ok(Self::Unusable(why));
+            }
+        };
+        Ok(
+            match not_what_is_asked(&finished, expected, proved, wrap)? {
+                Some(why) => Self::Unusable(why),
+                None => Self::Serves(Box::new(finished)),
+            },
+        )
     }
-    eprintln!("{}", kept_line(&finished, &dir, system));
-    release(out, finished, wrap.take(), expected, proved, again).map(Some)
+
+    /// The second half of [`release_kept`], where the run would start proving: release the
+    /// proof that serves, or remove what does not.
+    fn release(
+        self,
+        out: &mut Layout,
+        expected: &PublicStatement,
+        proved: Proved,
+        wrap: &mut Option<wrap::Plan>,
+        again: &Again,
+    ) -> Result<Option<String>> {
+        let dir = out.private(kept::DIR);
+        let finished = match self {
+            Self::Nothing => return Ok(None),
+            Self::Unusable(why) => {
+                eprintln!(
+                    "kept proof: what an earlier run kept in {} {why}; it is removed and the \
+                     proof is made again",
+                    dir.display()
+                );
+                kept::remove(out);
+                return Ok(None);
+            }
+            Self::Serves(finished) => *finished,
+        };
+        let system = wrap.as_ref().map(wrap::Plan::system);
+        eprintln!("{}", kept_line(&finished, &dir, system));
+        release(out, finished, wrap.take(), expected, proved, again).map(Some)
+    }
 }
 
 /// The line of a run that releases a kept proof instead of proving. `wrap`: the wrap this run
@@ -1922,7 +2033,7 @@ fn plan_overlap_resources(
 
 /// The chunk size a stored split was planned at, from its plan. `None` where the plan does not
 /// say, or names a size this pico-lean does not prove at.
-fn planned_chunk_log2(dir: &Path) -> Option<u8> {
+pub(crate) fn planned_chunk_log2(dir: &Path) -> Option<u8> {
     let plan = std::fs::read(dir.join(split::PLAN)).ok()?;
     let plan: serde_json::Value = serde_json::from_slice(&plan).ok()?;
     u8::try_from(plan["chunk_log2"].as_u64()?)
@@ -2010,47 +2121,71 @@ pub fn prove_leaves_cmd(
 ///
 /// `wrap`: the gnark wrap of the aggregator's proof, as `prove` takes it for the proof it makes.
 pub fn aggregate_cmd(a: StoredArgs, wrap: Option<wrap::Options>) -> Result<()> {
+    let out = Layout::new(&a.out);
+    let mut public = Public::default();
+    aggregate_stored(a, wrap, &mut public).map_err(|e| public.said_with(e, &out))
+}
+
+/// What `aggregate` says of files in `public/` that are not a proof's.
+const AGGREGATE_WAY_OUT: &str = "move them out of it before `aggregate`";
+
+fn aggregate_stored(a: StoredArgs, wrap: Option<wrap::Options>, public: &mut Public) -> Result<()> {
     let (root_faults, unchecked) = split_faults(&a.faults)?;
-    // What refuses the run from its flags and environment alone, such as a `cuda` build
-    // without --gpu, comes first: such a run touches nothing.
+    // What refuses the run from its flags, its environment and its build alone comes first,
+    // such as a `cuda` build without --gpu, or a build without the aggregator program: such a
+    // run touches nothing.
     setup(a.gpu)?;
-    // Then `public/`, before the stored split is read, which can refuse this run.
-    start_on_public(&Layout::new(&a.out))?;
+    Program::Agg.embedded_elf().refused_as(Kind::Usage)?;
+    // So does what else the run is refused for before it proves: what `public/` holds, a
+    // stored split that is not there or not whole, what a wrap's `prepare` checks of its keys
+    // and its backend, and the leaf proofs. A directory without a stored split is not what
+    // `aggregate` is for, and is left as it is.
+    let found = Layout::new(&a.out);
+    if found.private("split").join(split::PLAN).is_file() {
+        found.make()?;
+        found.require_own_public_or(AGGREGATE_WAY_OUT)?;
+    }
     let (mut out, dir, checked, how) = a.load()?;
-    // The keys and the gnark backend, before anything is proved.
     let mut wrap = wrap
         .map(|options| options.prepare(&out.public))
         .transpose()?;
-    how.announce(true);
-    warn_of_plonk_memory(wrap.as_ref().map(wrap::Plan::system), how.mem_gib);
-    let parts = checked.leaves.len();
-    // Where the proving would start: an aggregator's proof that an earlier run kept, held to
-    // the statement of the stored split as this run holds its own.
+    // An aggregator's proof that an earlier run kept is released without the leaf proofs, if
+    // it is a proof of what is asked now: held to the statement of the stored split as this
+    // run holds its own, here, so that the run knows whether it needs the leaf proofs. Where
+    // it does, they are read, and held against what the aggregator will claim for them.
     let (again, asked) = (Again::SameCommand, Proved::InSeveralParts);
-    if let Some(vkey) = release_kept(&mut out, &checked.statement, asked, &mut wrap, &again)? {
+    let system = wrap.as_ref().map(wrap::Plan::system);
+    let kept = Kept::look(&out, &checked.statement, asked, system)?;
+    let term = safety::Terminal::stderr()?;
+    let settings = how.split(unchecked);
+    let given = match &kept {
+        Kept::Serves(_) => None,
+        Kept::Nothing | Kept::Unusable(_) => Some(splitprove::leaf_proofs(
+            &checked,
+            &dir,
+            &settings,
+            &root_faults,
+            &term,
+        )?),
+    };
+    // Then `public/`, as `prove` starts on it: a proof an earlier run left there is moved
+    // under `private/`, with a line, and a dry run's files are removed. So a run that fails
+    // from here on leaves no proof that looks like its own, and a finished one no mixture of
+    // two runs' files.
+    public.take_over(&out)?;
+    out.require_empty_public_or(AGGREGATE_WAY_OUT)?;
+    how.announce(true);
+    warn_of_plonk_memory(system, how.mem_gib);
+    let parts = checked.leaves.len();
+    // Where the proving would start: the kept proof is released, or what is kept and does
+    // not serve is removed.
+    if let Some(vkey) = kept.release(&mut out, &checked.statement, asked, &mut wrap, &again)? {
         split_lines(&out, &checked.statement, parts, &vkey);
         return Ok(());
     }
-    let term = safety::Terminal::stderr()?;
-    let settings = how.split(unchecked);
-    let proof = splitprove::aggregate(&checked, &dir, &settings, &root_faults, &term, wrap)?;
+    let given = given.context("the leaf proofs were not read")?;
+    let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, wrap)?;
     finish_split(&mut out, proof, &checked.statement, parts, &again)
-}
-
-/// `aggregate` starts on `public/` as `prove` does, in a directory that holds a stored split.
-/// The files an earlier run of this tool wrote there are removed, whichever they are: the dry
-/// run's two, a proof of an earlier `aggregate` or of a `prove` that was stopped while it wrote.
-/// So a refused run leaves no proof that looks like its own, and a finished one no mixture of
-/// two runs' files. Anything else in `public/` refuses the run, since the whole directory is
-/// handed to the verifier.
-///
-/// A directory without a stored split is not what `aggregate` is for, and is left as it is.
-fn start_on_public(out: &Layout) -> Result<()> {
-    if !out.private("split").join(split::PLAN).is_file() {
-        return Ok(());
-    }
-    out.create()?;
-    out.require_empty_public_or("move them out of it before `aggregate`")
 }
 
 /// Print what the precheck predicts the guest will cost, before the long run.
@@ -2446,6 +2581,33 @@ fn read_export(path: &Path) -> Result<Vec<u8>> {
     Ok(export)
 }
 
+/// `elf` is a program Pico loads, with a heap this tool can size: asked of the file `--elf`
+/// names before anything of an earlier run is changed. Pico's loader is the one the proving
+/// ends on (a statically linked RV64 executable, its segments and entry point in order), so
+/// an ELF of another machine is refused here and not after the proof is built.
+fn require_a_guest_elf(elf: &[u8]) -> Result<()> {
+    use pico_vm::compiler::riscv::compiler::{Compiler, SourceType};
+    Compiler::new(SourceType::RISCV, elf)
+        .map_err(|e| anyhow::anyhow!("the guest ELF could not be loaded: {e}"))?;
+    heapsim::guest_heap_bytes(elf)?;
+    Ok(())
+}
+
+/// `--export` names a file that begins as a Lean export does, with the meta line
+/// [`read_export`] requires: asked before anything of an earlier run is changed, of the first
+/// line alone. The file is read whole where it is used.
+fn require_an_export(given: &Path) -> Result<()> {
+    use std::io::{BufRead, Read};
+    // The meta line is a few hundred bytes: a megabyte without a line's end is not one.
+    let mut first = Vec::new();
+    std::fs::File::open(given)
+        .and_then(|file| std::io::BufReader::new(file.take(1 << 20)).read_until(b'\n', &mut first))
+        .with_context(|| format!("--export `{}`", given.display()))?;
+    stmt::export_format_version(&first)
+        .with_context(|| format!("--export `{}` is not a Lean export", given.display()))?;
+    Ok(())
+}
+
 /// An error whose text can name private declarations or quote private source: the details go to
 /// `log` only, and the returned error carries just `what` and the path.
 fn private_error(what: &str, e: impl std::fmt::Display, log: &Path) -> anyhow::Error {
@@ -2499,21 +2661,68 @@ fn build_error(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn guest_failed(e: anyhow::Error, log: &Path) -> anyhow::Error {
-    if let Some(pico_prover::ProveError::InvalidElf(_)) = e.downcast_ref() {
-        return build_error(e);
+/// How a run of the guest was asked for, as far as the error of one that failed depends on it.
+#[derive(Clone, Copy)]
+struct Asked {
+    checker: Checker,
+    /// `--skip-precheck`: the native check, whose log has the reason of a refusal, did not run.
+    skipped_precheck: bool,
+}
+
+/// The error of a run of the guest, or of its proof, that failed. `log` is where the guest and
+/// Pico wrote while it ran: the error names it only if something is in it.
+fn guest_failed(e: anyhow::Error, log: &Path, asked: Asked) -> anyhow::Error {
+    match e.downcast_ref() {
+        Some(pico_prover::ProveError::InvalidElf(_)) => return build_error(e),
+        // Pico's bound on the global rows of one proof, met while the run was proved: one run
+        // was chosen on an estimate, or was all that was asked for. Nothing in the log adds
+        // to it, and the way out is the proof in several parts.
+        Some(pico_prover::ProveError::TooManyGlobalRows { .. }) => {
+            let said = format!("one run does not hold this proof: {e}");
+            return match asked.checker {
+                Checker::Nanoda => {
+                    Kind::RowsOverOneRun.of(anyhow::anyhow!("{said}. Nothing was proved"))
+                }
+                Checker::Both => Kind::OneRunOnly.of(anyhow::anyhow!(
+                    "{said}. `--checker both` proves in one run only: there is no leaf program \
+                     for the second checker. Without `--checker both`, `--split always` proves \
+                     it in several parts with the default checker. Nothing was proved"
+                )),
+            };
+        }
+        _ => {}
     }
     let kind = match advice::kind_of(&e) {
         Kind::Other => Kind::GuestOrProver,
         known => known,
     };
-    kind.naming(
-        anyhow::anyhow!(
-            "the guest rejected the input or proving failed: {e} (guest output in {}, private)",
-            log.display()
-        ),
-        log,
-    )
+    let said = format!("the guest rejected the input or proving failed: {e}");
+    with_its_log(said, kind, log, asked)
+}
+
+/// `said`, the error of a run of the guest, with the log the guest and Pico wrote into while
+/// it ran: named if something is in it. A run can end without a word in its log, and the
+/// reader is not sent to an empty file.
+fn with_its_log(said: String, kind: Kind, log: &Path, asked: Asked) -> anyhow::Error {
+    if std::fs::metadata(log).is_ok_and(|log| log.len() > 0) {
+        return kind.naming(
+            anyhow::anyhow!("{said} (guest output in {}, private)", log.display()),
+            log,
+        );
+    }
+    // Only where the failure may be the guest's refusal: an error of a known kind, such as a
+    // card out of memory, has its own way on.
+    let way_on = match asked.skipped_precheck && kind == Kind::GuestOrProver {
+        true => {
+            ". If the guest refused the proof, the native check, which --skip-precheck left \
+             out, stops at the same and says why: run the command without --skip-precheck"
+        }
+        false => "",
+    };
+    kind.of(anyhow::anyhow!(
+        "{said} (the guest and Pico wrote nothing: {} is empty){way_on}",
+        log.display()
+    ))
 }
 
 fn check_gpu(gpu: bool) -> Result<()> {
@@ -2601,8 +2810,15 @@ mod tests {
     #[test]
     fn a_panic_of_the_prover_is_an_error_that_names_its_cause() {
         use super::*;
-        let log = Path::new("out/private/prove.log");
-        let failed = |work: fn() -> Result<()>| guest_failed(caught(work).unwrap_err(), log);
+        // The log of a run that wrote into it.
+        let dir = tempfile::tempdir().unwrap();
+        let log = &dir.path().join("prove.log");
+        std::fs::write(log, "what the guest wrote\n").unwrap();
+        let asked = Asked {
+            checker: Checker::Nanoda,
+            skipped_precheck: false,
+        };
+        let failed = |work: fn() -> Result<()>| guest_failed(caught(work).unwrap_err(), log, asked);
         let status = "Cuda(CudaError { name: \"cudaErrorMemoryAllocation\" })";
         let e = failed(|| {
             let allocated: std::result::Result<(), _> =
@@ -2614,8 +2830,9 @@ mod tests {
             e.to_string(),
             format!(
                 "the guest rejected the input or proving failed: a card ran out of memory: Pico's \
-                 prover panicked: device allocation failed: {status} (guest output in \
-                 out/private/prove.log, private)"
+                 prover panicked: device allocation failed: {status} (guest output in {}, \
+                 private)",
+                log.display()
             )
         );
         // An assertion: what it compared stays in the log.
@@ -2639,6 +2856,269 @@ mod tests {
         let elf = || Err::<(), _>(pico_prover::ProveError::InvalidElf("no header".into()));
         let e = build_error(caught(elf).unwrap_err()).to_string();
         assert_eq!(e, "the guest ELF could not be loaded: no header");
+    }
+
+    // The lines after the error of a failed run send the reader to its log only if the run
+    // wrote into it. With `--skip-precheck` an empty log has a way on, the native check that
+    // was left out, for a failure that may be the guest's refusal.
+    #[test]
+    fn a_failed_run_names_its_log_only_if_the_log_holds_something() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let log = &dir.path().join("prove.log");
+        let failed = |skipped_precheck| {
+            let asked = Asked {
+                checker: Checker::Nanoda,
+                skipped_precheck,
+            };
+            guest_failed(anyhow::anyhow!("the guest panicked"), log, asked)
+        };
+        let read_the_log = "what to do: read the log named above for the reason";
+        // No log at all, and one that is empty.
+        for write in [false, true] {
+            if write {
+                std::fs::write(log, "").unwrap();
+            }
+            let e = failed(false);
+            assert_eq!(advice::kind_of(&e), Kind::GuestOrProver);
+            let said = e.to_string();
+            assert!(
+                said.ends_with(&format!(
+                    "the guest panicked (the guest and Pico wrote nothing: {} is empty)",
+                    log.display()
+                )),
+                "{said}"
+            );
+            assert!(!said.contains("--skip-precheck"), "{said}");
+            assert!(!advice::lines(&e).iter().any(|line| line == read_the_log));
+            let said = failed(true).to_string();
+            assert!(
+                said.contains(
+                    "is empty). If the guest refused the proof, the native check, which \
+                     --skip-precheck left out,"
+                ) && said.ends_with("run the command without --skip-precheck"),
+                "{said}"
+            );
+            assert!(!advice::lines(&failed(true))
+                .iter()
+                .any(|line| line == read_the_log));
+            // A failure of a known kind is not the guest's refusal: its own way on stands
+            // alone.
+            let asked = Asked {
+                checker: Checker::Nanoda,
+                skipped_precheck: true,
+            };
+            let card = Kind::CardMemory.of(anyhow::anyhow!("a card ran out of memory"));
+            let e = guest_failed(card, log, asked);
+            assert_eq!(advice::kind_of(&e), Kind::CardMemory);
+            let said = e.to_string();
+            assert!(
+                said.ends_with("is empty)") && !said.contains("--skip-precheck"),
+                "{said}"
+            );
+            // A dry run whose guest committed nothing ends the same way.
+            let nothing = || "the guest committed nothing".to_string();
+            let said = with_its_log(nothing(), Kind::GuestOrProver, log, asked).to_string();
+            assert!(
+                said.starts_with("the guest committed nothing (the guest and Pico wrote nothing")
+                    && said.ends_with("run the command without --skip-precheck"),
+                "{said}"
+            );
+        }
+        // A log with the guest's words in it is named, with or without the precheck.
+        std::fs::write(log, "panicked at ...\n").unwrap();
+        for skipped in [false, true] {
+            let e = failed(skipped);
+            let said = e.to_string();
+            assert!(
+                said.ends_with(&format!("(guest output in {}, private)", log.display())),
+                "{said}"
+            );
+            assert_eq!(advice::lines(&e)[0], read_the_log);
+        }
+    }
+
+    // `--export` is held to the first line of a Lean export before anything of an earlier
+    // run is changed: a directory, an empty file and a file of another kind are refused.
+    #[test]
+    fn a_given_export_begins_as_a_lean_export_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let given = dir.path().join("export.ndjson");
+        let refused =
+            |given: &std::path::Path| format!("{:#}", super::require_an_export(given).unwrap_err());
+        let e = refused(dir.path());
+        assert!(e.starts_with("--export `"), "{e}");
+        let e = refused(&given);
+        assert!(e.starts_with("--export `"), "{e}");
+        for not_one in ["", "theorem t : True := trivial\n", "{\"meta\":{}}\n"] {
+            std::fs::write(&given, not_one).unwrap();
+            let e = refused(&given);
+            assert!(e.contains("is not a Lean export"), "{e}");
+        }
+        let meta = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"in\":1}\n";
+        std::fs::write(&given, meta).unwrap();
+        super::require_an_export(&given).unwrap();
+    }
+
+    // The last line of a run that ends with an error: before the run takes `public/` over it
+    // says that the proof there is an earlier run's, afterwards where that proof is. A
+    // taking over that fails says what became of the proof itself.
+    #[test]
+    fn a_failed_run_says_where_the_earlier_proof_is() {
+        use crate::layout::{Layout, ProofKind, PROOF};
+        let dir = tempfile::tempdir().unwrap();
+        let out = Layout::new(&dir.path().join("out"));
+        out.make().unwrap();
+        for file in ProofKind::Compress.files() {
+            std::fs::write(out.public(file), b"of an earlier run").unwrap();
+        }
+        let last = |public: &super::Public| {
+            let e = public.said_with(anyhow::anyhow!("refused"), &out);
+            crate::advice::lines(&e).pop().unwrap()
+        };
+        let mut public = super::Public::default();
+        assert_eq!(
+            last(&public),
+            format!(
+                "earlier proof: `{}` was not changed: it holds the COMPRESS proof of an earlier \
+                 run, not of this command",
+                out.public.display()
+            )
+        );
+        public.take_over(&out).unwrap();
+        assert!(!out.public(PROOF).exists());
+        let kept = std::fs::read_dir(out.private("earlier")).unwrap();
+        let kept: Vec<_> = kept.map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            last(&public),
+            format!(
+                "earlier proof: the COMPRESS proof that `public/` held when this run started is \
+                 in `{}`",
+                kept[0].display()
+            )
+        );
+        // The next run: nothing was there to move, and nothing is said of an earlier proof.
+        let mut public = super::Public::default();
+        assert!(!last(&public).starts_with("earlier proof"));
+        public.take_over(&out).unwrap();
+        assert!(!last(&public).starts_with("earlier proof"));
+        // A proof that cannot be moved: the error says that it is still in `public/`, and no
+        // line is added to it.
+        for file in ProofKind::Compress.files() {
+            std::fs::write(out.public(file), b"of a later run").unwrap();
+        }
+        std::fs::remove_dir_all(out.private("earlier")).unwrap();
+        std::fs::write(out.private("earlier"), b"in the way").unwrap();
+        let mut public = super::Public::default();
+        let e = public.take_over(&out).unwrap_err();
+        assert!(format!("{e:#}").contains("It is still in"), "{e:#}");
+        assert!(!last(&public).starts_with("earlier proof"));
+        // A taking over that fails before the move, here because `private/` cannot be made:
+        // nothing in `public/` was touched, and the last line says whose the proof there is.
+        let blocked = Layout::new(&dir.path().join("blocked"));
+        std::fs::create_dir_all(&blocked.public).unwrap();
+        for file in ProofKind::Compress.files() {
+            std::fs::write(blocked.public(file), b"of an earlier run").unwrap();
+        }
+        std::fs::write(&blocked.private, b"in the way").unwrap();
+        let mut public = super::Public::default();
+        assert!(public.take_over(&blocked).is_err());
+        let e = public.said_with(anyhow::anyhow!("refused"), &blocked);
+        assert_eq!(
+            crate::advice::lines(&e).pop().unwrap(),
+            format!(
+                "earlier proof: `{}` was not changed: it holds the COMPRESS proof of an earlier \
+                 run, not of this command",
+                blocked.public.display()
+            )
+        );
+    }
+
+    // `--elf` is held to what Pico loads before anything of an earlier run is changed: a file
+    // that is no ELF, an ELF of another machine, and one that is no executable are refused.
+    #[test]
+    fn a_given_elf_is_one_pico_loads() {
+        let refused = |elf: &[u8]| format!("{:#}", super::require_a_guest_elf(elf).unwrap_err());
+        let e = refused(b"theorem t : True := trivial\n");
+        assert!(e.contains("the guest ELF could not be loaded"), "{e}");
+        // A header alone: 64-bit, little-endian, no segments, of the type and machine given.
+        let header = |e_type: u16, e_machine: u16| {
+            let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+            elf.extend([0u8; 8]);
+            elf.extend(e_type.to_le_bytes());
+            elf.extend(e_machine.to_le_bytes());
+            elf.extend(1u32.to_le_bytes());
+            elf.extend([0u8; 28]);
+            elf.extend(64u16.to_le_bytes());
+            elf.extend(56u16.to_le_bytes());
+            elf.extend(0u16.to_le_bytes());
+            elf.extend(64u16.to_le_bytes());
+            elf.extend([0u8; 4]);
+            assert_eq!(elf.len(), 64);
+            elf
+        };
+        let (executable, shared, x86_64, riscv) = (2, 3, 62, 243);
+        // The size of the heap can be read from each of them: that check alone let them pass.
+        for elf in [header(executable, x86_64), header(shared, riscv)] {
+            crate::heapsim::guest_heap_bytes(&elf).unwrap();
+            let e = refused(&elf);
+            assert!(e.contains("the guest ELF could not be loaded"), "{e}");
+        }
+        // The guests of this build are such programs.
+        for checker in crate::checker::Checker::ALL {
+            if let Ok(elf) = checker.load_elf(None) {
+                super::require_a_guest_elf(&elf).unwrap();
+            }
+        }
+    }
+
+    // A run that Pico refuses at its end for its global rows is not "the guest rejected the
+    // input", and no log has more to say: the error names the way out, the proof in several
+    // parts, where the checker has one.
+    #[test]
+    fn a_run_over_the_row_limit_is_told_to_prove_in_several_parts() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let log = &dir.path().join("prove.log");
+        std::fs::write(log, "a panic of a preparer\n").unwrap();
+        let failed = |checker| {
+            let over = pico_prover::ProveError::TooManyGlobalRows {
+                count: 2_076_800,
+                max: 2_076_672,
+            };
+            let asked = Asked {
+                checker,
+                skipped_precheck: false,
+            };
+            guest_failed(caught(|| Err::<(), _>(over)).unwrap_err(), log, asked)
+        };
+        let e = failed(Checker::Nanoda);
+        assert_eq!(advice::kind_of(&e), Kind::RowsOverOneRun);
+        let said = e.to_string();
+        assert!(
+            said.starts_with("one run does not hold this proof: ")
+                && said.contains("reached 2076800, and a run may reach 2076672")
+                && said.ends_with("Nothing was proved")
+                && !said.contains("prove.log"),
+            "{said}"
+        );
+        assert_eq!(
+            advice::lines(&e)[0],
+            "what to do: prove it in several parts: run the command again with `--split \
+             always`, in place of `--split never` where it has that, and without \
+             `--skip-precheck`, `--elf` and `--checker`, which a proof in several parts does \
+             not take"
+        );
+        // The second checker has no leaf program: its way out is the default checker's.
+        let e = failed(Checker::Both);
+        assert_eq!(advice::kind_of(&e), Kind::OneRunOnly);
+        let said = e.to_string();
+        assert!(
+            said.contains("Without `--checker both`, `--split always` proves it in several parts"),
+            "{said}"
+        );
+        assert!(advice::lines(&e)[0].starts_with("guide: "));
     }
 
     #[test]
@@ -2979,11 +3459,21 @@ mod tests {
             assert!(dry.starts_with("--elf names the single-run guest"), "{dry}");
         }
         // Without `--elf`, with a wrap or without: the run gets as far as looking for what does
-        // not exist.
+        // not exist. In a build without the leaf or the aggregator program it is refused for
+        // that, from the flags as well.
+        let programs = [crate::vkey::Program::Leaf, crate::vkey::Program::Agg]
+            .map(crate::vkey::Program::embedded_elf);
+        let absent = programs.iter().find_map(|program| program.as_ref().err());
         for groth16 in [false, true] {
             let e = refusal(args(None, groth16, false));
-            assert!(!e.contains("several parts") && !e.contains("wrap"), "{e}");
+            match absent {
+                None => assert!(!e.contains("several parts") && !e.contains("wrap"), "{e}"),
+                Some(absent) => assert!(e.starts_with(&format!("{absent:#}")), "{e}"),
+            }
         }
+        // A dry run proves nothing, and is not asked for them.
+        let dry = refusal(args(None, false, true));
+        assert!(!dry.contains("several parts"), "{dry}");
         assert!(!std::path::Path::new("nowhere").exists());
     }
 
@@ -3370,14 +3860,13 @@ mod tests {
         );
     }
 
-    /// `aggregate` starts on `public/` as `prove` does. A refused one leaves no file of an
-    /// earlier run there: they go before the stored split is read, the proof of either wrap
-    /// and the statement's two files with them, so that no later run can end with a mixture.
-    /// What this tool did not write refuses the run, and is left where it is. A directory that
-    /// holds no split is left as it is.
+    /// What refuses `aggregate` before it proves comes before anything of an earlier run is
+    /// moved or removed: its flags, a file in `public/` that this tool did not write, a
+    /// stored split that cannot be read. Such a run leaves `public/` as it found it, with the
+    /// proof an earlier run released there. A directory that holds no split is left as it is.
     #[test]
-    fn a_refused_aggregate_leaves_no_file_of_an_earlier_run() {
-        use crate::layout::{Layout, BUNDLE, COMMITTED, PROOF, PUBLIC_FILES};
+    fn a_refused_aggregate_changes_nothing_of_an_earlier_run() {
+        use crate::layout::{Layout, BUNDLE, COMMITTED, EARLIER, PROOF};
         let tmp = tempfile::tempdir().unwrap();
         let args = |out: &std::path::Path| super::StoredArgs {
             out: out.into(),
@@ -3387,10 +3876,11 @@ mod tests {
             chunk_size_log2: None,
             faults: vec![],
         };
+        let released = [BUNDLE, COMMITTED, PROOF, crate::layout::STATEMENT_JSON];
         let earlier = |name: &str| {
             let out = Layout::new(&tmp.path().join(name));
             out.create().unwrap();
-            for file in PUBLIC_FILES {
+            for file in released {
                 std::fs::write(out.public(file), b"of an earlier run").unwrap();
             }
             out
@@ -3403,30 +3893,46 @@ mod tests {
             names.sort();
             names
         };
-        // A stored split that cannot be read: refused, and the earlier run's files are gone,
-        // with the staging a killed wrap left.
+        // A build without the aggregator program is refused for that, from its build alone,
+        // where another build is refused for what the directory holds.
+        let absent = crate::vkey::Program::Agg.embedded_elf().err();
+        let refused_for = |e: &anyhow::Error, reason: &str| {
+            let e = format!("{e:#}");
+            match &absent {
+                None => assert!(e.contains(reason), "{e}"),
+                Some(absent) => assert!(e.starts_with(&format!("{absent:#}")), "{e}"),
+            }
+        };
+        // A stored split that cannot be read: refused, and the earlier run's proof is where
+        // it was. Nothing was moved.
         let out = earlier("split");
         std::fs::create_dir_all(out.private("split")).unwrap();
         std::fs::write(out.private("split").join(crate::split::PLAN), b"{}").unwrap();
-        let staging = out.private(&format!("{}killed", crate::layout::WRAP_STAGING));
-        std::fs::create_dir(&staging).unwrap();
-        super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
-        assert_eq!(files(&out), Vec::<String>::new());
-        assert!(!staging.exists());
+        let e = super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
+        assert_eq!(files(&out), released);
+        assert!(!out.private(EARLIER).exists());
+        // Its last line says whose proof that is.
+        assert_eq!(
+            crate::advice::lines(&e).pop().unwrap(),
+            format!(
+                "earlier proof: `{}` was not changed: it holds the COMPRESS proof of an earlier \
+                 run, not of this command",
+                out.public.display()
+            )
+        );
         // A file this tool did not write: refused for it, before the stored split is read, and
-        // the file is left.
+        // the file and the proof are left.
         std::fs::write(out.public("notes.txt"), b"not a proof's").unwrap();
         let e = super::aggregate_cmd(args(&tmp.path().join("split")), None).unwrap_err();
-        assert!(
-            format!("{e:#}").contains(
-                "holds files that are not a proof's (\"notes.txt\"): move them out of it before \
-                 `aggregate`"
-            ),
-            "{e:#}"
+        refused_for(
+            &e,
+            "holds files that are not a proof's (\"notes.txt\"): move them out of it before \
+             `aggregate`",
         );
-        assert_eq!(files(&out), ["notes.txt"]);
+        assert_eq!(files(&out).len(), released.len() + 1);
+        assert!(!out.private(EARLIER).exists());
         // Refused from its flags (here --gpu in a build without `cuda`, or its absence in one
-        // with it): before `public/` is looked at, which keeps the earlier run's files.
+        // with it): before `public/` is looked at.
         let out = earlier("flags");
         std::fs::create_dir_all(out.private("split")).unwrap();
         std::fs::write(out.private("split").join(crate::split::PLAN), b"{}").unwrap();
@@ -3436,13 +3942,12 @@ mod tests {
         };
         let e = super::aggregate_cmd(wrong_flag, None).unwrap_err();
         assert!(format!("{e:#}").contains("--gpu"), "{e:#}");
-        assert_eq!(files(&out).len(), PUBLIC_FILES.len());
+        assert_eq!(files(&out), released);
         // No stored split: refused, and nothing is touched.
         let out = earlier("unsplit");
         let e = super::aggregate_cmd(args(&tmp.path().join("unsplit")), None).unwrap_err();
-        assert!(format!("{e:#}").contains("no checked split here"), "{e:#}");
-        assert!(out.public(PROOF).exists() && out.public(BUNDLE).exists());
-        assert!(out.public(COMMITTED).exists());
+        refused_for(&e, "no checked split here");
+        assert_eq!(files(&out), released);
     }
 
     #[test]

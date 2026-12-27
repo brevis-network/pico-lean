@@ -208,6 +208,12 @@ forward them either. A proof made in several parts ends with
 ``proved `Foo.my_add_comm` in N leaf proof(s) and an aggregator proof`` instead, and its `vkey:`
 line is the aggregator program's id (section 5).
 
+A later run on the same `--out` puts its own files into `out/public`: another proof, a wrap,
+and a dry run too. The proof that was there is not deleted: it is moved first, to a directory
+of its own under `out/private/earlier/`, and a line names it. `pico-lean` does not remove it
+from there: the directory grows by about 260 KB for every default proof that is moved, and is
+yours to clear ([Prover](docs/prover-reference.md#prover)).
+
 A run that fails after the proof was made, because the output directory could not be written
 or the gnark step of a wrap failed, has not lost the proof. The error says that it is kept
 under `out/private/release`, and the same command, run again, releases it in seconds instead
@@ -216,7 +222,19 @@ of proving again; for a proof made in several parts that command is `pico-lean a
 
 ## 4. Hand it over
 
-Send `out/public`. The verifier runs, in their own project with their own `Challenge.lean`:
+Send `out/public`: it is all the verifier needs from the proving. Everything else they need
+is what the two of you agreed on before, and none of it is taken from the proof directory:
+`Challenge.lean` and every project-local module it imports, the theorem's full name,
+`lean-toolchain`, the lakefile and `lake-manifest.json`, the `--public-module` list, the
+`pico-lean` commit, and where you used them, `--checker both` and the kind of wrap. A
+dependency the Challenge imports has to be one the verifier can fetch at the pinned revision.
+For a wrap the verifier also needs the verifying key from a source they trust
+([wraps](docs/wraps.md)). VERIFYING.md has the reasons: the table in
+[Verify a proof someone sends you](VERIFYING.md#verify-a-proof-someone-sends-you) for the
+Challenge, the theorem's name, the revisions, the `--public-module` list and the commit, and
+the text after it for `--checker both` and the wraps.
+
+The verifier runs, in their own project with their own `Challenge.lean`:
 
 ```sh
 pico-lean verify out/public --theorem Foo.my_add_comm --challenge Challenge.lean \
@@ -259,8 +277,9 @@ sizes.
 on with the two steps `prove` is made of (repeating `prove` on a directory that holds leaf
 proofs is refused, because it would remove them). A run that stopped before that has stored no
 plan: run `prove` again. A plan is the plan of the last `prove` on the directory: every `prove`
-removes the one an earlier run stored, as soon as it has found its project, and the two
-commands say which theorem and statement the plan they work on is for. An aggregator proof
+removes the one an earlier run stored, once it is past the checks it makes before it builds
+anything (its options, its files, the guest, the keys of a wrap), and the two commands say
+which theorem and statement the plan they work on is for. An aggregator proof
 that was made and could not be released is kept like the proof of one run (section 3), and
 `pico-lean aggregate out` releases it.
 
@@ -285,13 +304,27 @@ machine counts it again ([Proofs too large for one run](docs/large-proofs.md#pro
 
 ## 6. When `prove` stops
 
-Each of these ends `prove` with `error: …` and with no proof in `out/public`, and none is
-decided on an estimate. A refusal does not name a declaration on the terminal: where the tool knows which
+Each of these ends `prove` with `error: …`, and none is decided on an estimate. None leaves a
+proof of this run in `out/public`, with one exception that the error states itself: where the
+last check of a finished run finds in `out/public`, beside the run's own files, something the
+run did not write, those files are there, complete, and the error says so and what to do. A
+run that is refused at its start, before it builds anything,
+leaves `out/public` as it found it, with the proof of an earlier run if one was there; a run
+that fails later has moved that proof to `out/private/earlier/` (section 3). A refusal does
+not name a declaration on the terminal: where the tool knows which
 one is at fault, the message names a file under `out/private` that holds its name.
 
 After the error, `prove` says what to do next, in up to three lines: `what to do: …`, one
 sentence, where the error's own words do not say it already; `guide: …`, which names this
-section; and `prompt: …`, where it has written a prompt for a coding agent (below).
+section; and `prompt: …`, where it has written a prompt for a coding agent (below). Where
+`out/public` held a finished proof when the run started, a last line, `earlier proof: …`,
+says that the proof is still there and is the earlier run's, or where this run moved it.
+Errors that end the command before `prove` itself starts have no such line, and leave
+`out/public` as it was: among them a command line that the argument parser does not take (as
+`--groth16` without `--keys`, or `--split always` with `--checker`), options of a wrap that
+do not go together, and a command that is refused because another `pico-lean` works on the
+directory. Nor has a move of that proof that fails, which says in its own words where the
+proof is.
 
 | What you see | Why | What to do |
 |---|---|---|
@@ -308,10 +341,11 @@ section; and `prompt: …`, where it has written a prompt for a coding agent (be
 | `one private declaration alone needs more than the … MiB of guest heap a leaf has`, or `… alone takes … units of global rows in the emulator …, and one proof has 2076672`; details in `out/private/split/failure.log` | one declaration is over a leaf's heap, or over the global rows of one proof, by itself | the same (prompt 2) |
 | from `prove-leaf --execute-only`: `leaf N of M is over the limit of global rows of one proof: … the proof has to be planned again`, then `hint: this leaf is one declaration …` | the leaf's count is over the limit, and it has one declaration, so no cut helps | plan again with `--split always --execute-only`: that run names the declaration in `out/private/split/failure.log` and writes prompt 2 |
 | with `--split never` or `--checker both`: `one run does not hold this proof: …`, or `the guest would run out of heap: …` | one run cannot hold the proof | without `--split never`, and without `--checker both`, the proof is made in several parts |
+| `one run does not hold this proof: the run's chunks hold too many cross-chunk events for one proof: …`, after the proving | `prove` took one run without a count, on its estimate or, with `--skip-precheck`, without one, and the run's global rows passed the limit of one proof while it was proved | prove it in several parts: the command with `--split always`, and without `--skip-precheck`, `--elf` and `--checker`, which a proof in several parts does not take (section 5) |
 | `native precheck timed out after 1800 s and was stopped` | the native check takes longer than the limit | `--precheck-timeout <SECONDS>` |
 | `` `…/private/split` holds the proof of … leaf(s) from an earlier run `` | `prove` was repeated on a directory with leaf proofs | `pico-lean prove-leaf`, then `aggregate` (section 5) |
 | `another pico-lean is working on this output directory` | one `prove` or `aggregate` at a time works on a directory | wait for it, or give another `--out` |
-| `the guest rejected the input or proving failed: … (guest output in out/private/prove.log, private)` | the guest's own run, or Pico's prover, stopped on something the native check does not see; the log has the reason | read the log |
+| `the guest rejected the input or proving failed: …` | the guest's own run, or Pico's prover, stopped on something the native check does not see. The error names `out/private/prove.log` where the run wrote into it, and says so where the log is empty | read the log; where it is empty and the run had `--skip-precheck`, run without that option: if the guest refused the proof, the native check stops at the same, and its log has the reason |
 | an error with `a card ran out of memory: …` in it | the card had less free memory than the proof takes: another process holds part of it, or `--concurrency` or `PROVE_CONCURRENCY` put too many chunk proofs on it at once | prove on a card with more free memory, or with `--concurrency 1` where a higher one was set ([Memory](docs/gpu-and-memory.md#memory)); a proof in several parts goes on from the leaf proofs it has (section 5) |
 | an error, then `The proof itself was made, and is kept in out/private/release (private)` | the proof was made, and what came after it failed: the gnark step of a wrap, or the writing of `out/public` | remove the cause the first line names, then run the same command again: it releases the kept proof in seconds, without proving again (after a `prove` in several parts: `pico-lean aggregate out`) |
 
@@ -320,7 +354,7 @@ machine or the output directory rather than the proof: a missing toolchain, file
 `out/public` that are not a proof's, a stored split that `prove-leaf` or `aggregate` cannot go
 on with, or none because a later `prove` removed it (section 5). Where there is something to do, the error's own words say it. An option
 that does not go with the run or with this build of `pico-lean` is refused in its own words,
-with no line after them.
+with no `what to do:` or `guide:` line after them.
 
 **Without changing your Lean code**: a declaration that is too large or that the checker
 rejects stops mattering once its module is public (`--public-module`, section 1), at that

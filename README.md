@@ -325,7 +325,9 @@ Building the Challenge runs its code on your machine: Lean executes `#eval`, `in
 you did not write (and the local modules it imports) as code before building it. Never pass a
 `--public-module` that is one of your private modules: its declarations would be hashed, unsalted,
 into the public-environment root. `private/` holds your proof in clear: keep it or delete it, but
-never share it.
+never share it. A later run on the same `--out` does not delete a finished proof that `public/`
+holds: it moves it to a directory of its own under `private/earlier/`, where it stays until you
+remove it. Copy out of there what you still want before you delete `private/`.
 
 See [Prover](docs/prover-reference.md).
 
