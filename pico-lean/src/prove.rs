@@ -475,6 +475,10 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
             .canonicalize()
             .with_context(|| format!("`{}`", given.display()))?;
     }
+    // A run with `--from-source` has Lake remove build directories under the project's
+    // `.lake`: an output directory there would go with one, and the proof of an earlier run
+    // that this run is about to keep in it. Refused before the directory is made.
+    lean::refuse_an_output_in_lake(&project, &a.out, &a.env_args.from_source)?;
     // These checks come before anything of the project is built, and before anything of an
     // earlier run is moved or removed: what `public/` holds, the guest (a given `--elf` as a
     // program Pico loads), the proof file and the Challenge as files of the project, an export

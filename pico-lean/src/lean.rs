@@ -594,6 +594,61 @@ fn in_full(dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("cannot read `{}`", dir.display()))
 }
 
+/// `path`, which is given in full, with its links resolved as far as it exists: the part
+/// that is there as the file system has it, and what follows as it is written.
+fn resolved_as_far_as_it_exists(path: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(there) = at.canonicalize() {
+            return Some(rest.iter().rev().fold(there, |path, name| path.join(name)));
+        }
+        rest.push(at.file_name()?);
+        at = at.parent()?;
+    }
+}
+
+/// Whether `path` is `dir` or lies in it, the two as they are written or as they resolve.
+/// A path that does not exist yet is resolved as far as it exists; one that leaves `dir`
+/// again by a `..` does not lie in it.
+fn is_within(path: &Path, dir: &Path) -> bool {
+    let forms = |path: &Path| -> Vec<PathBuf> {
+        let written = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let resolved = resolved_as_far_as_it_exists(&written);
+        std::iter::once(written).chain(resolved).collect()
+    };
+    let dirs = forms(dir);
+    forms(path).iter().any(|path| {
+        dirs.iter().any(|dir| {
+            path.strip_prefix(dir).is_ok_and(|rest| {
+                !rest
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            })
+        })
+    })
+}
+
+/// In a run with `--from-source`, Lake removes the build directory of each package that is
+/// named ([`Toolchain::compile_from_source`]), the project's own where the project is
+/// named, with all that is in it. An output directory in the project's `.lake` can go with
+/// it, and with it a proof of an earlier run that `prove` keeps there. Such an `--out` is
+/// refused, whichever package is named, before anything of the directory is made or moved.
+pub fn refuse_an_output_in_lake(project: &Path, out: &Path, from_source: &[String]) -> Result<()> {
+    let lake = project.join(".lake");
+    if from_source.is_empty() || !is_within(out, &lake) {
+        return Ok(());
+    }
+    Err(Kind::Usage.of(anyhow!(
+        "--from-source: the output directory `{}` is in the project's `.lake` (`{}`). A run \
+         with `--from-source` has Lake remove the build directory of each package it names, \
+         with all that is in it, and an output directory there can go with it, with the \
+         proofs it keeps. Give an `--out` outside `.lake`",
+        out.display(),
+        lake.display()
+    )))
+}
+
 /// Make the directory `dir`, for its owner alone.
 fn make_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -4274,6 +4329,60 @@ mod tests {
             packages_in("[\"back.1\",\"library.2\"]\n[\"project.0\"]\n[]\n", 3).unwrap(),
             names(&["back", "library"])
         );
+    }
+
+    #[test]
+    fn an_output_directory_in_lake_is_refused_with_from_source() {
+        use crate::advice::kind_of;
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir_all(project.join(".lake/build")).unwrap();
+        let named = ["project".to_string()];
+        let refused = |out: &Path| {
+            let e = refuse_an_output_in_lake(&project, out, &named).unwrap_err();
+            assert_eq!(kind_of(&e), Kind::Usage);
+            assert!(
+                e.to_string()
+                    .starts_with("--from-source: the output directory `")
+                    && e.to_string().ends_with("Give an `--out` outside `.lake`"),
+                "{e}"
+            );
+        };
+        // In the build directory, there or not yet; in the checkout of a dependency; `.lake`
+        // itself.
+        refused(&project.join(".lake/build/proof"));
+        std::fs::create_dir_all(project.join(".lake/build/proof/public")).unwrap();
+        refused(&project.join(".lake/build/proof"));
+        refused(&project.join(".lake/packages/library/.lake/build/out"));
+        refused(&project.join(".lake"));
+        // By a link that leads there.
+        std::os::unix::fs::symlink(project.join(".lake/build"), project.join("built")).unwrap();
+        refused(&project.join("built/proof"));
+        // Without `--from-source` nothing is removed, and nothing refused.
+        refuse_an_output_in_lake(&project, &project.join(".lake/build/proof"), &[]).unwrap();
+        // Outside `.lake`: beside it, above the project, and by a path that leaves it again.
+        for out in ["out", "../out", ".lake/../out", ".lakes/out"] {
+            refuse_an_output_in_lake(&project, &project.join(out), &named).unwrap();
+        }
+        // The project's `.lake` is a link to a directory elsewhere: an output directory
+        // there is in it, however it is written.
+        let other = dir.path().canonicalize().unwrap().join("other");
+        std::fs::create_dir_all(other.join("project")).unwrap();
+        std::fs::create_dir_all(other.join("store/build")).unwrap();
+        std::os::unix::fs::symlink(other.join("store"), other.join("project/.lake")).unwrap();
+        let e = refuse_an_output_in_lake(
+            &other.join("project"),
+            &other.join("store/build/proof"),
+            &named,
+        );
+        assert!(e.is_err());
+        let e = refuse_an_output_in_lake(
+            &other.join("project"),
+            &other.join("project/.lake/build/proof"),
+            &named,
+        );
+        assert!(e.is_err());
+        refuse_an_output_in_lake(&other.join("project"), &other.join("out"), &named).unwrap();
     }
 
     #[test]

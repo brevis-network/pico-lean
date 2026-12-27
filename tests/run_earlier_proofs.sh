@@ -127,6 +127,15 @@ case_ elf-of-another-machine "rc=1 public:not-changed" "$Q" -- prove "${PROVE[@]
   --elf "$(command -v "$PL")"
 case_ export-is-no-export "rc=1 public:not-changed" "$Q" -- prove --export MyProof.lean --theorem "$QT" \
   --challenge Challenge.lean --out OUT
+# `--from-source` has Lake remove a build directory under the project's `.lake`, with all
+# that is in it: an output directory there is refused before anything of it is moved.
+if [[ out-in-lake-from-source =~ $ONLY ]]; then
+  out=$Q/.lake/build/proof; released "$out" "$Q"; mkdir -p "$W/out-in-lake-from-source"
+  (cd "$Q" && "$PL" prove "${PROVE[@]}" --out .lake/build/proof --from-source quick) \
+    >"$W/out-in-lake-from-source/log" 2>&1
+  row out-in-lake-from-source "rc=1 public:not-changed" "rc=$? $(observed "$out" "$W/out-in-lake-from-source/log")"
+  rm -rf "$out"
+fi
 # A cache directory that everyone can write is not used.
 if [[ cache-not-trusted =~ $ONLY ]]; then
   out=$W/cache-not-trusted/out; released "$out" "$Q"

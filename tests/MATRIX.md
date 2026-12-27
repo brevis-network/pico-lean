@@ -469,6 +469,7 @@ COMPRESS proof of an earlier run, not of this command`.
 | elf-is-no-guest | `prove --elf` with a file that is no ELF | the same |
 | elf-of-another-machine | `prove --elf` with the `pico-lean` binary itself, a program of the host | the same |
 | export-is-no-export | `prove --export` with a file that is no Lean export | the same |
+| out-in-lake-from-source | `prove --from-source quick --out .lake/build/proof`, the output directory in the build directory that Lake removes for the package named | the same |
 | cache-not-trusted | `prove` with `PICO_LEAN_CACHE` set to a directory everyone can write | the same |
 | docker-keys-with-a-colon | `prove --groth16 --keys DIR --setup` with `PICO_GNARK_IMAGE` set and a colon in `DIR` | refused, not changed, "Docker volume path contains a colon"; no container is started |
 | foreign-file | `prove`, with a file of the user's beside the proof in `public/` | refused, not changed, "Nothing was changed": the proof and the file are in `public/` |
