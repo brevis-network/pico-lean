@@ -566,6 +566,25 @@ if want dotted-package-names; then
   row library-under-a-dotted-name honest "$(observed library-under-a-dotted-name "$d")"
 fi
 
+# A manifest that lists one package under two spellings, `«dotted.name»`, which Lake loads,
+# and `dotted.name`, which is no package to Lake: Lake names the package by the name its
+# directory has. The entry that is no package is asked for once and no more.
+if want name-listed-in-two-spellings; then
+  d=$W/two-spellings
+  repository library "$F/library"
+  requiring inner
+  requiring dotted "«dotted.library»=$(at_head inner)"
+  project "$d" "$ROOTS" "library=$(at_head library)" "«dotted.name»=$(at_head dotted)"
+  (cd "$d" && lake build Challenge) >> "$W/setup.log" 2>&1
+  entry='{"type": "path", "scope": "", "name": "dotted.name", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/dotted.name", "configFile": "lakefile.toml"},'
+  awk -v entry="$entry" '!done && /^ \[\{/ { sub(/^ \[\{/, " [" entry "\n  {"); done = 1 } { print }' \
+    "$d/lake-manifest.json" > "$d/lake-manifest.new" && mv "$d/lake-manifest.new" "$d/lake-manifest.json"
+  got=$(observed name-listed-in-two-spellings "$d")
+  grep -q '"name": "dotted.name"' "$d/lake-manifest.json" &&
+    grep -q '"name": "«dotted.name»"' "$d/lake-manifest.json" || got=$got,not-the-case
+  row name-listed-in-two-spellings honest "$got"
+fi
+
 # A package with a `/` in its name: its checkout is a directory in a directory, and Lake
 # cannot be asked about it by its name. One that requires nothing is named by the project,
 # which requires it. What only such a package requires is not counted: refused, in words

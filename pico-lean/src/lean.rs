@@ -1370,13 +1370,7 @@ impl Toolchain {
     }
 
     /// [`Toolchain::loaded_packages`] where the manifest has an entry, `not_a_package`, that
-    /// Lake does not load. Such a manifest tends to have several, and Lake names one for
-    /// each question. So the question is asked again for the entries only whose directory
-    /// one of `libraries`, Lake's library directories, begins with: those are the packages
-    /// Lake loads, but for one whose lakefile builds outside its directory. Such a one is
-    /// named by the package that requires it, and is then asked for in a further question,
-    /// as is every entry that an answer names and that was not asked for. An entry that
-    /// was asked for and is no package after all is dropped, one for each question.
+    /// Lake does not load ([`loaded_by_asking`], with Lake to ask).
     fn loaded_among(
         &self,
         project: &Path,
@@ -1384,29 +1378,9 @@ impl Toolchain {
         libraries: &[PathBuf],
         not_a_package: &str,
     ) -> Result<BTreeSet<String>> {
-        let mut asked: Vec<&str> = listed
-            .iter()
-            .filter(|entry| begins_a_library(&entry.dir, libraries))
-            .filter_map(Listed::to_ask)
-            .filter(|name| *name != not_a_package)
-            .collect();
-        loop {
-            match self.ask_what_is_required(project, &asked)? {
-                Asked::Required(loaded) => {
-                    let further: Vec<&str> = listed
-                        .iter()
-                        .filter(|entry| loaded.contains(&entry.name))
-                        .filter_map(Listed::to_ask)
-                        .filter(|name| !asked.contains(name))
-                        .collect();
-                    if further.is_empty() {
-                        return Ok(loaded);
-                    }
-                    asked.extend(further);
-                }
-                Asked::NotAPackage(name) => asked.retain(|entry| *entry != name),
-            }
-        }
+        loaded_by_asking(listed, libraries, not_a_package, |asked| {
+            self.ask_what_is_required(project, asked)
+        })
     }
 
     /// `leanexport` or `lean`, to read the modules of `dir` and the toolchain's own and no
@@ -1704,10 +1678,64 @@ enum Asked {
 }
 
 /// The one of the names `asked` for that Lake means by `named`, in the words of its error:
-/// the name as it was asked for, or as Lake reads it, without the marks around a component.
+/// the name as it was asked for, or else as Lake reads it, without the marks around a
+/// component.
 fn asked_as<'a>(asked: &[&'a str], named: &str) -> Option<&'a str> {
-    let named = unquoted(named);
-    asked.iter().copied().find(|entry| unquoted(entry) == named)
+    let as_asked = asked.iter().copied().find(|entry| *entry == named);
+    as_asked.or_else(|| {
+        let named = unquoted(named);
+        asked.iter().copied().find(|entry| unquoted(entry) == named)
+    })
+}
+
+/// The packages Lake loads besides the project's own, where the manifest has an entry,
+/// `not_a_package`, that Lake does not load; `ask` is the question to Lake
+/// ([`Toolchain::ask_what_is_required`]). Such a manifest tends to have several such
+/// entries, and Lake names one for each question. So the question is asked again for the
+/// entries only whose directory one of `libraries`, Lake's library directories, begins
+/// with: those are the packages Lake loads, but for one whose lakefile builds outside its
+/// directory. Such a one is named by the package that requires it, and is then asked for in
+/// a further question, as is every entry that an answer names and that was not asked for.
+///
+/// An entry that was asked for and is no package after all is dropped, one for each
+/// question, and is not asked for again, whatever names it: an answer gives a package by
+/// the name its directory has, and another entry of the manifest can have that name under
+/// another spelling. The name stays in what is returned, so the package is held to the
+/// manifest all the same. Every question asks for an entry more or for one less that is
+/// never asked for again, so the questions end.
+fn loaded_by_asking(
+    listed: &[Listed],
+    libraries: &[PathBuf],
+    not_a_package: &str,
+    mut ask: impl FnMut(&[&str]) -> Result<Asked>,
+) -> Result<BTreeSet<String>> {
+    let mut dropped = BTreeSet::from([not_a_package.to_string()]);
+    let mut asked: Vec<&str> = listed
+        .iter()
+        .filter(|entry| begins_a_library(&entry.dir, libraries))
+        .filter_map(Listed::to_ask)
+        .filter(|name| !dropped.contains(*name))
+        .collect();
+    loop {
+        match ask(&asked)? {
+            Asked::Required(loaded) => {
+                let further: Vec<&str> = listed
+                    .iter()
+                    .filter(|entry| loaded.contains(&entry.name))
+                    .filter_map(Listed::to_ask)
+                    .filter(|name| !asked.contains(name) && !dropped.contains(*name))
+                    .collect();
+                if further.is_empty() {
+                    return Ok(loaded);
+                }
+                asked.extend(further);
+            }
+            Asked::NotAPackage(name) => {
+                asked.retain(|entry| *entry != name);
+                dropped.insert(name);
+            }
+        }
+    }
 }
 
 /// Whether one of `libraries`, the library directories Lake compiles against, begins with
@@ -4323,12 +4351,71 @@ mod tests {
         assert_eq!(asked_as(&asked, "doc-gen4"), Some("«doc-gen4»"));
         assert_eq!(asked_as(&asked, "library"), Some("library"));
         assert_eq!(asked_as(&asked, "«with"), None);
+        // Where two names asked for differ in their spelling alone, it is the one Lake wrote.
+        let twice = ["«a.b»", "a.b"];
+        assert_eq!(asked_as(&twice, "a.b"), Some("a.b"));
+        assert_eq!(asked_as(&twice, "«a.b»"), Some("«a.b»"));
         // The project itself, which a dependency requires back, is at place 0 and is no
         // package beside the project.
         assert_eq!(
             packages_in("[\"back.1\",\"library.2\"]\n[\"project.0\"]\n[]\n", 3).unwrap(),
             names(&["back", "library"])
         );
+    }
+
+    #[test]
+    fn an_entry_that_is_no_package_is_not_asked_for_again() {
+        // The manifest lists `stale`, which Lake does not load, and one package under two
+        // spellings: `a.b`, a directory elsewhere, and `«a.b»`, which Lake loads and which
+        // requires `library`. Lake knows no package `a.b`, and names `«a.b»` by the name its
+        // directory has, which is `a.b`.
+        let pinned = parse_manifest(
+            Path::new("/proj"),
+            r#"{"packages":[
+            {"type":"git","name":"stale"},
+            {"type":"path","name":"a.b","dir":"elsewhere"},
+            {"type":"git","name":"«a.b»"},
+            {"type":"git","name":"library"}]}"#,
+        )
+        .unwrap();
+        let libraries = [
+            PathBuf::from("/proj/.lake/build/lib/lean"),
+            PathBuf::from("/proj/.lake/packages/a.b/.lake/build/lib/lean"),
+            PathBuf::from("/proj/.lake/packages/library/.lake/build/lib/lean"),
+        ];
+        let lake = |asked: &[&str]| -> Asked {
+            if let Some(unknown) = asked.iter().find(|name| ["stale", "a.b"].contains(name)) {
+                return Asked::NotAPackage(unknown.to_string());
+            }
+            let mut required = names(&["a.b"]);
+            if asked.contains(&"«a.b»") {
+                required.insert("library".to_string());
+            }
+            Asked::Required(required)
+        };
+        let mut questions = Vec::new();
+        let loaded = loaded_by_asking(&pinned.listed, &libraries, "stale", |asked| {
+            questions.push(asked.join(" "));
+            assert!(questions.len() < 10, "asked without end: {questions:?}");
+            Ok(lake(asked))
+        })
+        .unwrap();
+        // `a.b` is asked for once, when the answer names it, and no more after Lake said
+        // that it has no such package; the name stays in what Lake loads.
+        assert_eq!(
+            questions,
+            ["«a.b» library", "«a.b» library a.b", "«a.b» library"]
+        );
+        assert_eq!(loaded, names(&["a.b", "library"]));
+        // The same where the entry is the one the first question failed on.
+        let mut questions = 0;
+        let loaded = loaded_by_asking(&pinned.listed[1..], &libraries, "a.b", |asked| {
+            questions += 1;
+            assert!(questions < 10, "asked without end");
+            Ok(lake(asked))
+        })
+        .unwrap();
+        assert_eq!((questions, loaded), (1, names(&["a.b", "library"])));
     }
 
     #[test]
