@@ -304,8 +304,11 @@ machine counts it again ([Proofs too large for one run](docs/large-proofs.md#pro
 
 ## 6. When `prove` stops
 
-Each of these ends `prove` with `error: …` and with no proof of this run in `out/public`, and
-none is decided on an estimate. A run that is refused at its start, before it builds anything,
+Each of these ends `prove` with `error: …`, and none is decided on an estimate. None leaves a
+proof of this run in `out/public`, with one exception that the error states itself: where the
+last check of a finished run finds in `out/public`, beside the run's own files, something the
+run did not write, those files are there, complete, and the error says so and what to do. A
+run that is refused at its start, before it builds anything,
 leaves `out/public` as it found it, with the proof of an earlier run if one was there; a run
 that fails later has moved that proof to `out/private/earlier/` (section 3). A refusal does
 not name a declaration on the terminal: where the tool knows which
@@ -315,10 +318,13 @@ After the error, `prove` says what to do next, in up to three lines: `what to do
 sentence, where the error's own words do not say it already; `guide: …`, which names this
 section; and `prompt: …`, where it has written a prompt for a coding agent (below). Where
 `out/public` held a finished proof when the run started, a last line, `earlier proof: …`,
-says that the proof is still there and is the earlier run's, or where this run moved it. Two
-errors have no such line: a command that is refused because another `pico-lean` works on the
-directory, and a move of that proof that fails, which says in its own words where the proof
-is.
+says that the proof is still there and is the earlier run's, or where this run moved it.
+Errors that end the command before `prove` itself starts have no such line, and leave
+`out/public` as it was: among them a command line that the argument parser does not take (as
+`--groth16` without `--keys`, or `--split always` with `--checker`), options of a wrap that
+do not go together, and a command that is refused because another `pico-lean` works on the
+directory. Nor has a move of that proof that fails, which says in its own words where the
+proof is.
 
 | What you see | Why | What to do |
 |---|---|---|

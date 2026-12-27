@@ -103,7 +103,9 @@ step 1, which it makes before it builds anything of the project. In this order:
    and does not lead into `private/`. A run that is refused here has
    changed nothing in `public/`, and no stored split. If `public/` holds a finished proof
    then, the last line of the refusal says that it is an earlier run's, and not this
-   command's (`earlier proof: ... was not changed ...`).
+   command's (`earlier proof: ... was not changed ...`). A command line that does not get as
+   far as these checks, because the argument parser does not take it or the options of a
+   wrap do not go together, changes nothing either and has no such line.
 2. It takes `public/` over. A finished proof that `public/` holds is moved, with its files, to
    a directory of its own under `private/earlier/`, named for its kind and the time it is
    moved (UTC): `out/private/earlier/compress-20261226T101530Z` for a default proof,

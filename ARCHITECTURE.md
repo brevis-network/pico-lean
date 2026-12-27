@@ -198,9 +198,10 @@ expected statement.
    (`Layout::require_own_public`, `wrap::Options::prepare`). The PLONK wrap runs its backend
    there; the Groth16 wrap does not, so a backend that does not run, an image that is not
    there or a Docker daemon that does not run fails its gnark step, after the proof is made
-   and kept. It removes a stored split only after that. A run refused at those checks leaves
-   `public/` as it was, and where that holds a proof its last line says that the proof is an
-   earlier run's (`advice::with_public_as_it_was`). A proof
+   and kept. A run refused at those checks leaves `public/` as it was, and the stored split
+   of an earlier run, which `prove` removes only once it has taken `public/` over
+   (`split::forget`). Where `public/` holds a proof the last line of such a run says that the
+   proof is an earlier run's (`advice::with_public_as_it_was`). A proof
    that `public/` holds is then moved, with the files beside it, to a directory of its own
    under `private/earlier/`, named for its kind and the time (`compress-<time>`,
    `groth16-<time>`, `plonk-<time>`): copied into a new directory there and flushed to disk,
