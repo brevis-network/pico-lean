@@ -121,6 +121,17 @@ step 1, which it makes before it builds anything of the project. In this order:
    `statement.json` goes with it if it is there. Other files of this tool, as a dry run leaves
    them or a copy that broke off, are removed.
 3. It removes the split an earlier run stored in `--out`.
+4. It builds the proof file and the Challenge with Lake, and holds the workspace to its
+   manifest. What is refused about the workspace is refused here, with or after the build,
+   and so after `public/` was taken over: a package named with `--from-source` that is none
+   of the workspace's, a `:` in a path Lake joins into its list of library directories, a
+   dependency with local changes or with compiled files in its repository, a package the
+   manifest does not account for, a name of Lean's own library in a library directory, a
+   module that no package declares, and a prebuilt archive in a run with `--from-source`.
+   None of these is among the checks of step 1: they need what the build fetches and makes.
+   A finished proof that `public/` held is under `private/earlier/` after such a refusal, and
+   the last line of the error names it (`earlier proof: ...`). `aggregate` builds nothing of
+   the Lean project and meets none of them.
 
 A dry run (`--execute-only`) and a wrap do the same. `aggregate` takes `public/` over in the
 same way, and keeps the stored split, which it works on. `pico-lean` never replaces or removes

@@ -330,7 +330,11 @@ last check of a finished run finds in `out/public`, beside the run's own files, 
 run did not write, those files are there, complete, and the error says so and what to do. A
 run that is refused at its start, before it builds anything,
 leaves `out/public` as it found it, with the proof of an earlier run if one was there; a run
-that fails later has moved that proof to `out/private/earlier/` (section 3). A refusal does
+that fails later has moved that proof to `out/private/earlier/` (section 3). The refusals of
+the table that concern the workspace's packages, from "a module under the name … is imported"
+to "--from-source: Lake was about to unpack a prebuilt archive", come with or after the
+build, and so after that move; so do a `:` in a path of the workspace and a package named
+with `--from-source` that the workspace does not have. A refusal does
 not name a declaration on the terminal: where the tool knows which
 one is at fault, the message names a file under `out/private` that holds its name.
 
