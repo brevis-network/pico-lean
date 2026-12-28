@@ -127,7 +127,8 @@ rustup toolchain install nightly-2026-09-27
 ## Install
 
 `pico-lean` depends on the Pico prover and verifier by git revision (`pico-lean/Cargo.toml`).
-The guests name the revision they are built from (`guest/Cargo.toml`), whose guest SDK is the same. From the root of this repository:
+The guests are built from the revision `guest/Cargo.toml` names; the guest SDK is identical in the
+two. From the root of this repository:
 
 ```sh
 cargo install --locked --path pico-lean
@@ -280,8 +281,8 @@ in several parts on one host with 8 GPUs of the same tier, and its time is end t
 export to the aggregator's proof, the leaves' counts in the emulator included (its README has
 the stages). `ecdlp-sqrt12-search` was counted on a CPU host and proved on another with 4 GPUs
 of the same tier, in batches between other users' turns, so its figures are by stage, not end
-to end (its README has them); the other examples ran on one card. The aggregator of a proof in
-several parts, for a measure: over 47 leaf proofs, 54 s on one card and 27 GiB of host memory.
+to end (its README has them); the other examples ran on one card. The aggregator over
+47 leaf proofs took 54 s on one card and 27 GiB of host memory.
 
 With `--checker both` the guest runs longer, because con-ron checks every private declaration
 before nanoda does:

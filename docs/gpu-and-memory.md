@@ -56,12 +56,12 @@ cards (two 4-GPU workers on 8 GPUs) and prove multiple leaves in parallel while 
 leaf's `root.v3` to disk as it finishes. The aggregator is proved on one card, the first visible
 one, and a wrap of its proof with it: a further card makes the program's keys once more, which
 takes longer than it saves. `prove` does this in a process of its own, which gives the card back
-before gnark runs. The leaf proofs are kept until the proof is released, also where the finished
-aggregator's proof cannot be written to the disk: once there is room, `pico-lean aggregate out
---gpu` makes it again.
+before gnark runs. The leaf proofs stay in `out/private/split`. If the finished aggregator's proof
+cannot be written to the disk, `prove` fails; once there is room, `pico-lean aggregate out --gpu`
+makes it again.
 
-A run takes about 29 GB on every card it proves on, so none of them can be held by another process,
-not even in part. Name the free ones in `CUDA_VISIBLE_DEVICES`:
+A run takes most of the memory of every card it proves on, so none of them can be held by another
+process, not even in part. Name the free ones in `CUDA_VISIBLE_DEVICES`:
 
 | What is proved | Cards it takes |
 |---|---|
@@ -113,11 +113,11 @@ When RAM is below the peak for the chosen settings, `prove` warns that the run w
 `prove` prints the settings it chose before proving. `MEMORY_POOL_SIZE` and the GPU event pool
 affect CUDA builds only.
 
-With `--gpu` the host's memory follows Pico's host-memory tier, which `PICO_HOST_MEM=low` or `high`
-sets and a limit of 500 GB of RAM, or of the container's memory, chooses otherwise. While `prove`
-counts leaves beside the workers that prove them, it sets aside for each worker 80 GiB in the high
-tier and 48 GiB in the low one: a worker that proved 24 leaves on four cards peaked at 72.5 GiB and
-at 43.2 GiB.
+With `--gpu` the host's memory follows Pico's host-memory tier. `PICO_HOST_MEM=low` or `high` sets
+the tier. Without it, a host, or a container, with 500 GB of memory or more is in the high tier.
+While `prove` counts leaves beside the workers that prove them, it sets aside for each worker 80 GiB
+in the high tier and 48 GiB in the low one: a worker that proved 24 leaves on four cards peaked at
+72.5 GiB and at 43.2 GiB.
 
 These are the peaks of the Pico proof. `--plonk` adds one after it: gnark's PLONK prover needs
 55 to 69 GiB of host memory, in GPU builds too, and `prove` warns when the host has less than

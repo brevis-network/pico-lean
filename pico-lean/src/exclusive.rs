@@ -6,9 +6,9 @@
 //! The locks are the operating system's, on files under `private/`: they go when the process
 //! ends, however it ends, and the files stay.
 //!
-//! One process works on a directory that another holds alone: the `prove-leaf` that a `prove`
-//! starts as the worker of one card ([`for_worker`]). It takes no lock on the directory and
-//! works under the one of the `prove` that started it, which waits for it.
+//! A process works on a directory that another holds alone if a `prove` started it to work on its
+//! cards: a worker that proves leaves, or the one that proves the aggregator ([`for_worker`]). It
+//! takes no lock on the directory and works under the one of that `prove`, which waits for it.
 //!
 //! A file written here is written whole or not at all, under a temporary name of the writing
 //! process's own.
@@ -131,8 +131,8 @@ pub fn for_command(out: &Path, shared: bool, create: bool) -> Result<Option<Lock
     run_lock(&private, shared).map(Some)
 }
 
-/// The lock of a `prove-leaf` that another `pico-lean` started as the worker of one card, on
-/// the output directory `out`. It asks for the directory as every `prove-leaf` does, shared,
+/// The lock of a process that another `pico-lean` started to work on its cards, a `prove-leaf` or
+/// the `__aggregate` of a `prove`, on the output directory `out`. It asks for the directory as every `prove-leaf` does, shared,
 /// and holds it where it gets it: beside a `prove-leaf` that started it, or beside nobody.
 ///
 /// Where the directory is held alone, the worker is refused like any other run, with one

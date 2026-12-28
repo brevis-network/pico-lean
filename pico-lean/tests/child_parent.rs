@@ -9,8 +9,8 @@ use std::process::{Command, Output};
 /// child that ends because that process is not its parent (`precheck.rs`).
 const PARENT_VAR: &str = "PICO_LEAN_PARENT_PID";
 const EXIT_PARENT_GONE: i32 = 77;
-/// The variable that marks a `prove-leaf` as the worker of one card, started by another
-/// `pico-lean` (`splitprove.rs`).
+/// The variable that marks a process as one another `pico-lean` started to work on its cards
+/// (`splitprove.rs`).
 const LEAF_WORKER_VAR: &str = "PICO_LEAN_LEAF_WORKER";
 
 /// The child of the unsealed check on files that do not exist, handed `parent` as the id of
@@ -256,5 +256,51 @@ fn the_child_that_learns_the_tier_of_the_cards_prints_it() {
     assert!(
         orphan.stdout.is_empty() && orphan.stderr.is_empty(),
         "{orphan:?}"
+    );
+}
+
+/// The child of a `prove` that proves the aggregator is held to the same as the worker of a card:
+/// it works under the lock of the `prove` that started it and told it so, and under no other, it
+/// ends when that `prove` is gone, and it is no command to run by hand.
+#[test]
+fn the_child_that_proves_the_aggregator_works_only_for_the_prove_that_started_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(out.join("private")).unwrap();
+    let lock = std::fs::File::create(out.join("private").join("run.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let this = std::process::id();
+    let aggregate = |worker: bool, parent: u32, told: bool| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pico-lean"));
+        child
+            .arg("__aggregate")
+            .arg(&out)
+            .env(PARENT_VAR, parent.to_string());
+        for (var, set) in [(LEAF_WORKER_VAR, worker), (HELD_FOR_WORKERS_VAR, told)] {
+            if set {
+                child.env(var, "1");
+            } else {
+                child.env_remove(var);
+            }
+        }
+        child.output().unwrap()
+    };
+    let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let another = "error: another pico-lean is working on this output directory";
+    // It gets past the lock, and fails on what comes next, a directory without a stored split.
+    let child = aggregate(true, this, true);
+    assert!(
+        went_on(&child) && !said(&child).starts_with(another),
+        "{child:?}"
+    );
+    let untold = aggregate(true, this, false);
+    assert!(said(&untold).starts_with(another), "{untold:?}");
+    let orphan = aggregate(true, std::os::unix::process::parent_id(), true);
+    assert_eq!(orphan.status.code(), Some(EXIT_PARENT_GONE), "{orphan:?}");
+    let by_hand = aggregate(false, this, true);
+    assert_eq!(by_hand.status.code(), Some(1), "{by_hand:?}");
+    assert!(
+        said(&by_hand).contains("is an internal card worker command"),
+        "{by_hand:?}"
     );
 }

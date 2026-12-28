@@ -1502,6 +1502,8 @@ mod tests {
         assert_eq!(workers(&["prove-leaf", "out", "--threads", "3"]), count(3));
         assert_eq!(workers(&["aggregate", "out", "--threads", "2"]), count(2));
         assert_eq!(workers(&["aggregate", "out"]), Some(None));
+        assert_eq!(workers(&["__aggregate", "out", "--threads", "5"]), count(5));
+        assert_eq!(workers(&["__aggregate", "out", "--plonk"]), Some(None));
         let verify = [
             "verify",
             "public",

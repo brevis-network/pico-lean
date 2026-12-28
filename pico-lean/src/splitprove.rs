@@ -963,8 +963,8 @@ fn proving_tier(
 /// most of the cards' memory from those workers. So the prover is made in a child
 /// ([`card_tier_child`]), which prints the tier and ends, and the cards' memory goes with it.
 /// This process makes no prover here and does not read Pico's hardware configuration, which
-/// latches at its first reading: a prover it makes later, as `prove` makes the aggregator's
-/// once its workers have ended, still sets that configuration from the cards.
+/// latches at its first reading: a prover made in it later still sets that configuration from the
+/// cards.
 ///
 /// The answer is held to the cards again where a proof depends on it. Each worker makes its
 /// own prover on its own cards, and holds every leaf's count to the tier that prover sets
@@ -1239,8 +1239,9 @@ fn shard_leaves_lpt(items: Vec<(usize, u64)>, workers: usize) -> Vec<Vec<usize>>
 /// Guard env var preventing child GPU workers from recursively sharding.
 const LEAF_WORKER_ENV: &str = "PICO_LEAN_LEAF_WORKER";
 
-/// Whether this process is the worker of one card: a `prove-leaf` that another `pico-lean`
-/// started ([`card_worker`]).
+/// Whether this process works on cards for another `pico-lean` that started it: a `prove-leaf`
+/// or `__prove-leaf-stream` ([`card_worker`]), or the `__aggregate` of a `prove`
+/// ([`aggregate_on_a_card`]).
 pub fn is_card_worker() -> bool {
     std::env::var_os(LEAF_WORKER_ENV).is_some()
 }
@@ -2350,12 +2351,15 @@ fn cards_to_spread_over() -> Vec<String> {
 /// `private/split/`.
 ///
 /// `only` names the leaves to prove, from 1; `None` is all of them. A leaf whose directory
-/// already holds its proof is not proved again.
+/// already holds its proof is not proved again. `cards_needed_after`: another process proves on
+/// this one's cards before this one ends, as `prove` has the aggregator proved, so this process
+/// proves no leaf on them itself.
 pub fn prove_leaves(
     checked: &Checked,
     dir: &Path,
     settings: &Settings,
     only: Option<&[usize]>,
+    cards_needed_after: bool,
     term: &Terminal,
 ) -> Result<()> {
     let parts = checked.leaves.len();
@@ -2369,18 +2373,21 @@ pub fn prove_leaves(
     // Child-process GPU leaf proving & multi-GPU leaf sharding:
     // - Up to `MAX_CARDS_PER_WORKER` (4) GPUs prove a single leaf together via Pico's multi-GPU
     //   pipeline, while 5+ GPUs partition into balanced groups of <= 4 cards (e.g. 2x4 on 8 GPUs).
-    // - Under `prove` (`holds_out_alone == true`), even a single `1..=4`-GPU group
+    // - Under `prove` (`cards_needed_after`), even a single `1..=4`-GPU group
     //   (`min_groups = 1`) dispatches pending leaves to a child `prove-leaf` worker so child exit
     //   returns 100% of Pico's process-global `RESIDENT` GPU VRAM and pinned host memory to the OS
-    //   before `splitprove::aggregate` initializes `Aggregator` in this process. When only 1 card
+    //   before the child that proves the aggregator starts (`aggregate_on_a_card`). When only 1 card
     //   group is formed, we skip `tier_of_the_cards` (`__card-tier`) so no throwaway `LeafProver`
     //   is constructed solely to weight multi-group shards.
-    // - Under standalone `pico-lean prove-leaf` (`holds_out_alone == false`), this process exits
-    //   immediately after proving leaves, so child workers are spawned only when sharding across
-    //   2+ card groups (`min_groups = 2`).
+    // - Under standalone `pico-lean prove-leaf`, this process exits immediately after proving
+    //   leaves, so child workers are spawned only when sharding across 2+ card groups
+    //   (`min_groups = 2`).
     let holds_out_alone = crate::exclusive::holds_out_alone();
-    let min_groups = if holds_out_alone { 1 } else { 2 };
-    if !settings.unchecked.own && !is_card_worker() && dir.join(crate::split::PLAN).is_file() {
+    let min_groups = if cards_needed_after { 1 } else { 2 };
+    if (cards_needed_after || !settings.unchecked.own)
+        && !is_card_worker()
+        && dir.join(crate::split::PLAN).is_file()
+    {
         if let Some(out_root) = dir.parent().and_then(Path::parent).filter(|p| p.is_dir()) {
             let cards = cards_to_spread_over();
             let threads = rayon::current_num_threads();
@@ -2912,17 +2919,20 @@ pub fn see_one_card() {
 }
 
 /// Why the process that proves the aggregator for a `prove` failed, for that `prove`
-/// (`advice::hand_over`). Private.
+/// (`advice::error_for_the_parent`). Private.
 const AGG_FAILURE: &str = "agg-failure.json";
 
 /// For the child, before it ends on `e`: leave the error where the parent reads it. `dir` is
 /// `private/split/`.
 pub fn leave_failure(dir: &Path, e: &anyhow::Error) -> Result<()> {
-    crate::exclusive::write_whole(&dir.join(AGG_FAILURE), &crate::advice::hand_over(e))
+    crate::exclusive::write_whole(
+        &dir.join(AGG_FAILURE),
+        &crate::advice::error_for_the_parent(e),
+    )
 }
 
 /// The process that proves the aggregator of the split under `out` on `card`: a child of this
-/// process like a card's worker, which works under this process's lock and ends with it.
+/// process like a card's worker, which ends with it. `holds_out_alone` as for [`card_worker`].
 fn aggregator_child(
     exe: &Path,
     out: &Path,
@@ -2930,6 +2940,7 @@ fn aggregator_child(
     settings: &Settings,
     wrap: Option<wrap::System>,
     faults: &[String],
+    holds_out_alone: bool,
 ) -> std::process::Command {
     let mut cmd = crate::precheck::child_of_this_process(exe);
     cmd.arg("__aggregate").arg(out);
@@ -2953,8 +2964,12 @@ fn aggregator_child(
         cmd.arg("--fault").arg(fault);
     }
     cmd.env("CUDA_VISIBLE_DEVICES", card)
-        .env(LEAF_WORKER_ENV, "1")
-        .env(crate::exclusive::HELD_FOR_WORKERS_VAR, "1");
+        .env(LEAF_WORKER_ENV, "1");
+    if holds_out_alone {
+        cmd.env(crate::exclusive::HELD_FOR_WORKERS_VAR, "1");
+    } else {
+        cmd.env_remove(crate::exclusive::HELD_FOR_WORKERS_VAR);
+    }
     cmd
 }
 
@@ -2973,6 +2988,18 @@ pub fn aggregate_on_a_card(
     wrap: Option<wrap::System>,
     faults: &[String],
 ) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let holds_out_alone = crate::exclusive::holds_out_alone();
+    run_aggregator_child(
+        dir,
+        aggregator_child(&exe, out, card, settings, wrap, faults, holds_out_alone),
+    )
+}
+
+/// Run `child`, an [`aggregator_child`] or what a test puts in its place, to its end, and return
+/// its error as it left it under `dir` ([`leave_failure`]). A child that left none printed its
+/// error on this process's terminal, or was ended before it could.
+fn run_aggregator_child(dir: &Path, mut child: std::process::Command) -> Result<()> {
     const WHAT: &str = "the process that proves the aggregator";
     let failure = dir.join(AGG_FAILURE);
     match std::fs::remove_file(&failure) {
@@ -2981,8 +3008,7 @@ pub fn aggregate_on_a_card(
         }
         _ => {}
     }
-    let exe = std::env::current_exe()?;
-    let status = aggregator_child(&exe, out, card, settings, wrap, faults)
+    let status = child
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .status()
@@ -2994,15 +3020,14 @@ pub fn aggregate_on_a_card(
     let said = std::fs::read(&failure).ok();
     let _ = std::fs::remove_file(&failure);
     Err(said
-        .and_then(|said| crate::advice::take_over(&said))
+        .and_then(|said| crate::advice::error_of_the_child(&said))
         .unwrap_or_else(|| {
-            let log = dir.join(AGG_LOG);
-            let e = anyhow!(
-                "{WHAT} ended without saying why ({status}); Pico's output is in {} (private). The \
-                 leaf proofs are kept",
-                log.display()
-            );
-            crate::advice::Kind::GuestOrProver.naming(e, &log)
+            crate::advice::Kind::Other.of(anyhow!(
+                "{WHAT} ended with an error ({status}). An `error:` line above, if there is one, \
+                 is its reason; Pico's output is in {} (private). The leaf proofs are kept, and \
+                 `pico-lean aggregate` goes on from them",
+                dir.join(AGG_LOG).display()
+            ))
         }))
 }
 
@@ -3039,6 +3064,7 @@ mod tests {
             &settings,
             wrap,
             &faults,
+            true,
         );
         let args: Vec<_> = child.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args[..2], ["__aggregate", "out"]);
@@ -3058,10 +3084,68 @@ mod tests {
         assert_eq!(env("CUDA_VISIBLE_DEVICES"), "5");
         assert_eq!(env(LEAF_WORKER_ENV), "1");
         assert_eq!(env(crate::exclusive::HELD_FOR_WORKERS_VAR), "1");
+        // Where this process does not hold the directory alone, it does not say that it does.
+        let untold = aggregator_child(
+            Path::new("pico-lean"),
+            Path::new("out"),
+            "5",
+            &settings,
+            None,
+            &[],
+            false,
+        );
+        let held = std::ffi::OsStr::new(crate::exclusive::HELD_FOR_WORKERS_VAR);
+        assert!(untold
+            .get_envs()
+            .any(|(key, value)| key == held && value.is_none()));
         assert_eq!(
             env(crate::precheck::PARENT_VAR),
             std::process::id().to_string()
         );
+    }
+
+    /// The end of the child that proves the aggregator, as `prove` ends on it: its error with its
+    /// kind, or, where it left none, that its reason is what it printed. An error that an earlier
+    /// run left is not taken for this one's.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_aggregator_child_is_reported_with_the_error_it_left() {
+        use crate::advice::{error_for_the_parent, kind_of, Kind};
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, failure) = (tmp.path(), tmp.path().join(AGG_FAILURE));
+        let run = |script: &str| {
+            let mut child = std::process::Command::new("sh");
+            child.args(["-c", script]).current_dir(dir);
+            run_aggregator_child(dir, child)
+        };
+        run("exit 0").unwrap();
+        let of = |text: &str| Kind::CardMemory.of(anyhow!("{text}"));
+        std::fs::write(
+            dir.join("left"),
+            error_for_the_parent(&of("card 0 is held")),
+        )
+        .unwrap();
+        let e = run(&format!("cp left {AGG_FAILURE}; exit 1")).unwrap_err();
+        assert_eq!(
+            (kind_of(&e), e.to_string()),
+            (Kind::CardMemory, "card 0 is held".into())
+        );
+        assert!(!failure.exists());
+        // No error left, by a child that ended by itself and by one that was killed.
+        for script in ["exit 1", "kill -KILL $$"] {
+            leave_failure(dir, &of("an earlier run's")).unwrap();
+            let e = run(script).unwrap_err();
+            assert_eq!(kind_of(&e), Kind::Other, "{e}");
+            let said = e.to_string();
+            assert!(
+                said.contains("ended with an error (") && said.contains(AGG_LOG),
+                "{said}"
+            );
+            assert!(
+                !said.contains("an earlier run's") && !failure.exists(),
+                "{said}"
+            );
+        }
     }
 
     /// Pico's refusals of the aggregator's run name the leaf, counted from 1 as everywhere in

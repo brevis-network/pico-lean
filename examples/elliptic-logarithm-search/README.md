@@ -53,10 +53,11 @@ smallest 4.4 G in 525. The aggregator is about 32.9 M cycles.
 
 The stages: export, precheck and plan, about 11 min; the leaves' counts in the emulator, those of
 the re-cut leaves included, 2 h 20 min, 8 leaves at a time; the 20 leaf proofs 70 min, each leaf
-on all 8 cards, 1.5 to 5 min a leaf. About 3 h 44 min end to end; `prove` peaked at 75 GiB of host
-memory. The aggregator is proved on one card; its time and memory, measured over 47 leaf proofs of
-another development, are 54 s and 27 GiB of host memory. `out/public/proof.bin` is 248 KB. `verify`
-took 16 s and 2.9 GiB, and accepted the proof under the aggregator's program id.
+on all 8 cards, 1.5 to 5 min a leaf. About 3 h 44 min end to end, its
+aggregator included; `prove` peaked at 75 GiB of host memory. The aggregator is proved on one card;
+its time and memory, measured over 47 leaf proofs of another development, are 54 s and 27 GiB of
+host memory. `out/public/proof.bin` is 248 KB. `verify` took 16 s and 2.9 GiB, and accepted the
+proof under the aggregator's program id.
 [docs/large-proofs.md](../../docs/large-proofs.md#proofs-too-large-for-one-run) has these figures
 beside the earlier checkers'.
 

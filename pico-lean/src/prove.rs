@@ -139,7 +139,7 @@ fn setup(gpu: bool) -> Result<()> {
 struct How {
     mem_gib: u64,
     chunk_log2: u8,
-    /// `None`: Pico's own default ([`concurrency_of`]).
+    /// `None` with `--gpu` and no figure given ([`concurrency_of`]).
     concurrency: Option<std::num::NonZeroUsize>,
     workers: Option<std::num::NonZeroUsize>,
     /// The `settings:` line.
@@ -147,8 +147,9 @@ struct How {
 }
 
 /// The chunk proofs in flight, and how the `settings:` line says it: the flag, else the variable,
-/// else on a CPU the most that fit in the host's RAM. On a card with neither it is `None`, and
-/// Pico's own default for a card applies: there the card's memory is the bound, not the host's.
+/// else on a CPU the most that fit in the host's RAM. With `gpu` it sets nothing, since Pico's GPU
+/// pipeline schedules the proofs itself, and the line does not name it; a value that is no number
+/// is refused all the same.
 fn concurrency_of(
     flag: Option<std::num::NonZeroUsize>,
     variable: Option<&str>,
@@ -169,7 +170,7 @@ fn concurrency_of(
         return Ok((Some(n), format!("{n} (PROVE_CONCURRENCY)")));
     }
     if gpu {
-        return Ok((None, "Pico default".to_string()));
+        return Ok((None, String::new()));
     }
     let n = default_concurrency(mem_gib, chunk_log2);
     Ok((
@@ -200,8 +201,12 @@ impl How {
             None if mem_gib < 32 => std::num::NonZeroUsize::new(2),
             None => None,
         };
+        let concurrency_said = match gpu {
+            true => String::new(),
+            false => format!("concurrency {said}, "),
+        };
         let line = format!(
-            "settings: concurrency {said}, chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
+            "settings: {concurrency_said}chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
             match (chunk_size_log2, planned) {
                 (Some(_), _) => String::new(),
                 (None, Some(_)) => " (the plan's)".to_string(),
@@ -1281,10 +1286,11 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
             }
             let term = safety::Terminal::stderr()?;
             let settings = how.split(unchecked);
-            splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
+            let on_a_card = splitprove::card_of_the_aggregator();
+            splitprove::prove_leaves(&checked, &dir, &settings, None, on_a_card.is_some(), &term)?;
             // The wrap, where one was asked for, is of the aggregator's proof: the leaves are
             // proved as they are without one.
-            if let Some(card) = splitprove::card_of_the_aggregator() {
+            if let Some(card) = on_a_card {
                 splitprove::aggregate_on_a_card(&a.out, &dir, &card, &settings, system, &a.faults)?;
                 let finished = kept::load(&out)?
                     .filter(|finished| finished.proof.serves(system))
@@ -2039,8 +2045,9 @@ fn gpu_worker_group_gib(low_memory: bool) -> u64 {
 /// Minimum host RAM headroom beyond the workers' ([`gpu_worker_group_gib`]) required before
 /// overlapping GPU leaf proving with CPU row counting: room for at least two 4-worker emulations
 /// (`2 * 11 GiB = 22 GiB`) plus OS / parent buffers (`10 GiB` = `32 GiB`). Below this threshold
-/// (`< 80 GiB` for 1 GPU group, `< 128 GiB` for 2 GPU groups), `prove` falls back to sequential
-/// `count -> prove_leaves` so low-RAM hosts never stack prover and emulator memory peaks.
+/// (in the low tier `< 80 GiB` for 1 GPU group and `< 128 GiB` for 2; in the high one, which
+/// `PICO_HOST_MEM=high` can set on any host, `< 112 GiB` and `< 192 GiB`), `prove` falls back to
+/// sequential `count -> prove_leaves` so low-RAM hosts never stack prover and emulator memory peaks.
 const MIN_OVERLAP_COUNTING_HEADROOM_GIB: u64 = 2 * rows::emulation_gib(4) + 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2157,15 +2164,15 @@ pub fn aggregate_child_cmd(a: StoredArgs, wrap: Option<wrap::System>) -> Result<
     let term = safety::Terminal::stderr()?;
     let given = splitprove::leaf_proofs(&checked, &dir, &settings, &root_faults, &term)?;
     let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, wrap)?;
-    let finished =
-        kept::save(&out, proof.fresh, &proof.vk_bundle, &proof.committed).map_err(not_kept)?;
     // The `prove` that waits has the proof from the disk alone.
-    ensure!(
-        finished.kept.is_some(),
-        "the aggregator's proof was made, but could not be kept on disk: it is lost with this run. \
-         The leaf proofs are kept"
-    );
-    Ok(())
+    kept::keep(&out, proof.fresh, &proof.vk_bundle, &proof.committed).map_err(|e| {
+        anyhow::anyhow!(
+            "the aggregator's proof was made and could not be kept on disk ({e:#}): it is lost with \
+             this run. The leaf proofs are kept: once that is remedied, such as by making room, {} \
+             makes the proof again from them",
+            aggregate_again(&a.out, wrap, a.gpu)
+        )
+    })
 }
 
 /// `pico-lean prove-leaf`: prove leaves of a checked split from their stored inputs, each to
@@ -2200,6 +2207,7 @@ pub fn prove_leaves_cmd(
         &dir,
         &settings,
         (!only.is_empty()).then_some(&only[..]),
+        false,
         &term,
     )?;
     if splitprove::is_card_worker() {
@@ -4069,10 +4077,10 @@ mod tests {
         assert_eq!(got, [1, 2, 2, 3, 4]);
     }
 
-    /// On a card nothing is taken from the host's RAM: without the flag and the variable, Pico
-    /// is told no figure. Either one is passed on as it is given.
+    /// With `--gpu` no figure is taken from the host's RAM, and the `settings:` line names none.
+    /// The flag and the variable are read the same in every build.
     #[test]
-    fn concurrency_is_the_users_or_on_a_card_picos() {
+    fn concurrency_is_the_users_or_on_a_cpu_what_fits() {
         use super::*;
         let n = std::num::NonZeroUsize::new;
         let of = |flag: usize, variable: Option<&str>, gpu| {
@@ -4088,9 +4096,13 @@ mod tests {
                 assert_eq!(advice::kind_of(&e), Kind::Usage, "{bad}");
             }
         }
-        assert_eq!(of(0, None, true), (None, "Pico default".to_string()));
+        assert_eq!(of(0, None, true), (None, String::new()));
         let said = "4 (for 920 GiB RAM)".to_string();
         assert_eq!(of(0, None, false), (n(4), said));
+        for (flag, gpu) in [(3, true), (0, true), (3, false), (0, false)] {
+            let line = How::resolve(gpu, n(flag), None, None, None).unwrap().line;
+            assert_eq!(line.contains("concurrency"), !gpu, "{line}");
+        }
     }
 
     /// `prove-leaf` and `aggregate` write into `private/` of a directory that may have been

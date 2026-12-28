@@ -148,6 +148,18 @@ fn put(
     }
 }
 
+/// Put a fresh proof on disk, under `private/release/` of `out`, for another process to release: a
+/// proof that cannot be written is an error, whatever it is a proof of.
+pub fn keep(out: &Layout, fresh: Fresh, vk_bundle: &[u8], committed: &[u8]) -> Result<()> {
+    match fresh {
+        Fresh::Compress(envelope) => put(out, vk_bundle, committed, None, |dir| {
+            write_whole(&dir.join(PROOF), &envelope)
+        })
+        .map(drop),
+        wrapped => save(out, wrapped, vk_bundle, committed).map(drop),
+    }
+}
+
 /// Put a fresh proof on disk, under `private/release/` of `out`, and give it back as it is
 /// released.
 ///
@@ -323,6 +335,11 @@ mod tests {
         assert!(matches!(&back.proof, Proof::Compress(p) if p == b"another"));
         remove(&out);
         assert!(load(&out).unwrap().is_none() && !kept.exists());
+        // Kept for another process to release, it is the same save.
+        keep(&out, Fresh::Compress(b"kept".to_vec()), b"b", b"c").unwrap();
+        let back = load(&out).unwrap().unwrap();
+        assert!(matches!(&back.proof, Proof::Compress(p) if p == b"kept"));
+        remove(&out);
         // Nothing to remove is no error.
         remove(&out);
     }
@@ -382,6 +399,9 @@ mod tests {
         let fresh = Fresh::Compress(b"the envelope".to_vec());
         let finished = save(&out, fresh, b"b", b"c").unwrap();
         assert!(finished.kept.is_none());
+        // Kept for another process, it is an error.
+        let fresh = Fresh::Compress(b"the envelope".to_vec());
+        assert!(keep(&out, fresh, b"b", b"c").is_err());
         assert!(matches!(&finished.proof, Proof::Compress(p) if p == b"the envelope"));
     }
 }
