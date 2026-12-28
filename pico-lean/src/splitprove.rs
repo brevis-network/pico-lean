@@ -44,7 +44,7 @@ use pico_vm::{
 };
 
 use crate::{
-    advice::card_memory,
+    advice::of_the_prover,
     leaf,
     prove::{caught, Fresh},
     rows,
@@ -507,7 +507,7 @@ pub fn prove_aggregator(
     request: &[u8],
     leaf_roots: &[Vec<u8>],
     records: &[Vec<u8>],
-    wrap: Option<wrap::Plan>,
+    wrap: Option<wrap::System>,
     stage: &mut dyn FnMut(&'static str, String),
 ) -> Result<AggregatorProof> {
     prove_aggregator_inner(settings, request, leaf_roots, records, wrap, true, stage)
@@ -518,7 +518,7 @@ fn prove_aggregator_inner(
     request: &[u8],
     leaf_roots: &[Vec<u8>],
     records: &[Vec<u8>],
-    wrap: Option<wrap::Plan>,
+    wrap: Option<wrap::System>,
     verify_claims: bool,
     stage: &mut dyn FnMut(&'static str, String),
 ) -> Result<AggregatorProof> {
@@ -558,8 +558,8 @@ fn prove_aggregator_inner(
         sub_proofs.push(res?);
     }
 
-    let to = match &wrap {
-        Some(wrap) => format!("to the bundle of the {} wrap", wrap.system().name()),
+    let to = match wrap {
+        Some(wrap) => format!("to the bundle of the {} wrap", wrap.name()),
         None => String::new(),
     };
     stage(PROVE, to);
@@ -1050,7 +1050,7 @@ fn tier_from(mut child: std::process::Command, log: &Path) -> Result<GpuMemoryTi
         // It works on nothing private: it makes a prover of the leaf program, no more.
         let mut child = WorkerSaid::default();
         said.lines().for_each(|line| child.line(line));
-        return Err(card_memory(anyhow!(
+        return Err(of_the_prover(anyhow!(
             "{WHAT} failed ({status}){}; details in {} (private). Nothing was proved",
             child.cause.map_or(String::new(), |why| format!(": {why}")),
             log.display()
@@ -1102,7 +1102,6 @@ pub fn card_tier_child(
 }
 
 /// Parse `CUDA_VISIBLE_DEVICES` into individual card selectors.
-#[cfg(any(test, feature = "cuda"))]
 fn parse_cuda_visible_devices(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "-1" || trimmed.eq_ignore_ascii_case("none") {
@@ -1883,7 +1882,7 @@ impl StreamingLeafProver {
                             }
                             let leaf_note =
                                 context_leaf.map_or(String::new(), |name| format!(" ({name})"));
-                            card_memory(anyhow!(
+                            of_the_prover(anyhow!(
                                 "GPU worker on device `{card}`{leaf_note} failed ({status}){}",
                                 why.map_or(String::new(), |w| format!(": {w}"))
                             ))
@@ -2082,7 +2081,7 @@ impl StreamingLeafProver {
                                     "It stopped when its parent disappeared",
                                 ) {
                                     Err(parent_gone) => parent_gone,
-                                    Ok(()) => card_memory(anyhow!(
+                                    Ok(()) => of_the_prover(anyhow!(
                                         "GPU worker on device `{card}` failed ({status}){}",
                                         why.map_or(String::new(), |w| format!(": {w}"))
                                     )),
@@ -2543,7 +2542,7 @@ pub fn prove_leaves(
                                             if status.success() {
                                                 return Ok(());
                                             }
-                                            Err(card_memory(anyhow!(
+                                            Err(of_the_prover(anyhow!(
                                                 "GPU worker on device `{card}` (leaves {:?}) \
                                                  failed ({status}){}",
                                                 leaves,
@@ -2823,14 +2822,14 @@ pub fn leaf_proofs(
 /// Prove the aggregator of a checked split over its leaf proofs, `given` as [`leaf_proofs`]
 /// read and checked them.
 ///
-/// With `wrap` the proof is made to the bundle gnark wraps, and carries the wrap to its release.
+/// With `wrap` the proof is made to the bundle gnark wraps.
 pub fn aggregate(
     checked: &Checked,
     dir: &Path,
     settings: &Settings,
     given: LeafProofs,
     term: &Terminal,
-    wrap: Option<wrap::Plan>,
+    wrap: Option<wrap::System>,
 ) -> Result<AggregatorProof> {
     let LeafProofs {
         request,
@@ -2879,9 +2878,191 @@ pub fn aggregate(
     Ok(proof)
 }
 
+/// The card the aggregator is proved on, and a wrap of its proof with it: the first visible one.
+/// `None` where no card is visible, or the build proves on none.
+///
+/// One card, because a further one costs more than it saves: each makes the program's keys once
+/// more, about 6 s, and the aggregator's run is one chunk.
+pub fn card_of_the_aggregator() -> Option<String> {
+    cards_to_spread_over().into_iter().next()
+}
+
+/// The first card that `mask`, a value of `CUDA_VISIBLE_DEVICES`, makes visible; without a value,
+/// card 0. `None` where the value names none.
+fn first_visible_card(mask: Option<&std::ffi::OsStr>) -> Option<String> {
+    match mask {
+        Some(mask) => parse_cuda_visible_devices(mask.to_str()?)
+            .into_iter()
+            .next(),
+        None => Some("0".to_string()),
+    }
+}
+
+/// For `aggregate --gpu`, before anything of this process starts a thread or asks CUDA for its
+/// cards: leave it the one card it proves on. CUDA reads the variable when it is first used and
+/// not again, so a process that has counted its cards cannot do this for itself: `prove` starts a
+/// child ([`aggregate_on_a_card`]).
+pub fn see_one_card() {
+    const VISIBLE: &str = "CUDA_VISIBLE_DEVICES";
+    if cfg!(feature = "cuda") {
+        if let Some(card) = first_visible_card(std::env::var_os(VISIBLE).as_deref()) {
+            std::env::set_var(VISIBLE, card);
+        }
+    }
+}
+
+/// Why the process that proves the aggregator for a `prove` failed, for that `prove`
+/// (`advice::hand_over`). Private.
+const AGG_FAILURE: &str = "agg-failure.json";
+
+/// For the child, before it ends on `e`: leave the error where the parent reads it. `dir` is
+/// `private/split/`.
+pub fn leave_failure(dir: &Path, e: &anyhow::Error) -> Result<()> {
+    crate::exclusive::write_whole(&dir.join(AGG_FAILURE), &crate::advice::hand_over(e))
+}
+
+/// The process that proves the aggregator of the split under `out` on `card`: a child of this
+/// process like a card's worker, which works under this process's lock and ends with it.
+fn aggregator_child(
+    exe: &Path,
+    out: &Path,
+    card: &str,
+    settings: &Settings,
+    wrap: Option<wrap::System>,
+    faults: &[String],
+) -> std::process::Command {
+    let mut cmd = crate::precheck::child_of_this_process(exe);
+    cmd.arg("__aggregate").arg(out);
+    if cfg!(feature = "cuda") {
+        cmd.arg("--gpu");
+    }
+    cmd.arg("--chunk-size-log2")
+        .arg(settings.chunk_log2.to_string())
+        .arg("--threads")
+        .arg(rayon::current_num_threads().to_string());
+    if let Some(n) = settings.concurrency {
+        cmd.arg("--concurrency").arg(n.to_string());
+    }
+    if let Some(n) = settings.emulation_workers {
+        cmd.arg("--emulation-workers").arg(n.to_string());
+    }
+    if let Some(wrap) = wrap {
+        cmd.arg(wrap.flag());
+    }
+    for fault in faults {
+        cmd.arg("--fault").arg(fault);
+    }
+    cmd.env("CUDA_VISIBLE_DEVICES", card)
+        .env(LEAF_WORKER_ENV, "1")
+        .env(crate::exclusive::HELD_FOR_WORKERS_VAR, "1");
+    cmd
+}
+
+/// For `prove`, once its leaf workers have ended: prove the aggregator over the leaf proofs under
+/// `dir` (`private/split/`) in a process that sees `card` alone, and leave its proof kept under
+/// `private/release/`. The card's memory and what the process held of the host's are given back
+/// when it ends, before gnark runs.
+///
+/// The child says its stages on this process's terminal. Its error comes back as this function's,
+/// of the kind it had there.
+pub fn aggregate_on_a_card(
+    out: &Path,
+    dir: &Path,
+    card: &str,
+    settings: &Settings,
+    wrap: Option<wrap::System>,
+    faults: &[String],
+) -> Result<()> {
+    const WHAT: &str = "the process that proves the aggregator";
+    let failure = dir.join(AGG_FAILURE);
+    match std::fs::remove_file(&failure) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("cannot remove `{}`", failure.display()))
+        }
+        _ => {}
+    }
+    let exe = std::env::current_exe()?;
+    let status = aggregator_child(&exe, out, card, settings, wrap, faults)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .with_context(|| format!("cannot start {WHAT}"))?;
+    crate::precheck::not_a_verdict(status, WHAT)?;
+    if status.success() {
+        return Ok(());
+    }
+    let said = std::fs::read(&failure).ok();
+    let _ = std::fs::remove_file(&failure);
+    Err(said
+        .and_then(|said| crate::advice::take_over(&said))
+        .unwrap_or_else(|| {
+            let log = dir.join(AGG_LOG);
+            let e = anyhow!(
+                "{WHAT} ended without saying why ({status}); Pico's output is in {} (private). The \
+                 leaf proofs are kept",
+                log.display()
+            );
+            crate::advice::Kind::GuestOrProver.naming(e, &log)
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_aggregator_is_given_the_first_visible_card() {
+        let first = |mask: Option<&str>| first_visible_card(mask.map(std::ffi::OsStr::new));
+        assert_eq!(first(None).as_deref(), Some("0"));
+        assert_eq!(first(Some("5,2,7")).as_deref(), Some("5"));
+        assert_eq!(first(Some(" GPU-8f1c , 1")).as_deref(), Some("GPU-8f1c"));
+        for none in ["", "-1", "none", "-1,3"] {
+            assert_eq!(first(Some(none)), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn the_aggregators_child_sees_one_card_and_is_told_how_to_prove() {
+        let settings = Settings {
+            chunk_log2: 22,
+            concurrency: NonZeroUsize::new(2),
+            emulation_workers: None,
+            uncounted: false,
+            unchecked: Unchecked::default(),
+        };
+        let wrap = Some(wrap::System::Plonk);
+        let faults = ["leaf-root-drop:2".to_string()];
+        let child = aggregator_child(
+            Path::new("pico-lean"),
+            Path::new("out"),
+            "5",
+            &settings,
+            wrap,
+            &faults,
+        );
+        let args: Vec<_> = child.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args[..2], ["__aggregate", "out"]);
+        assert_eq!(args.contains(&"--gpu"), cfg!(feature = "cuda"));
+        for pair in [
+            ["--chunk-size-log2", "22"],
+            ["--concurrency", "2"],
+            ["--fault", "leaf-root-drop:2"],
+        ] {
+            assert!(args.windows(2).any(|at| at == pair), "{pair:?}: {args:?}");
+        }
+        assert!(args.contains(&"--plonk") && !args.contains(&"--emulation-workers"));
+        let env = |name: &str| {
+            let (_, value) = child.get_envs().find(|(key, _)| *key == name).unwrap();
+            value.unwrap().to_str().unwrap().to_string()
+        };
+        assert_eq!(env("CUDA_VISIBLE_DEVICES"), "5");
+        assert_eq!(env(LEAF_WORKER_ENV), "1");
+        assert_eq!(env(crate::exclusive::HELD_FOR_WORKERS_VAR), "1");
+        assert_eq!(
+            env(crate::precheck::PARENT_VAR),
+            std::process::id().to_string()
+        );
+    }
 
     /// Pico's refusals of the aggregator's run name the leaf, counted from 1 as everywhere in
     /// this tool; the SDK counts claims and sub-proofs from 0.

@@ -40,7 +40,6 @@ macro_rules! kinds {
             $($(#[$doc])* $name,)*
         }
 
-        #[cfg(test)]
         impl Kind {
             /// Every kind, in the order of the guide's table.
             const ALL: &'static [Kind] = &[$(Kind::$name,)*];
@@ -110,6 +109,10 @@ kinds! {
     GuestOrProver,
     /// A card ran out of memory while Pico set up or proved on it.
     CardMemory,
+    /// Pico's proving on the cards failed for another reason.
+    CardsFailed,
+    /// The guest committed its digests in a way Pico cannot prove.
+    GuestCommits,
     /// The proof was made, and what came after it failed: the proof is kept.
     ProofKept,
     /// The command line, the environment or the build of this binary rules the run out.
@@ -232,8 +235,17 @@ impl Kind {
             Kind::GuestOrProver if !named => return None,
             Kind::GuestOrProver => "read the log named above for the reason",
             Kind::CardMemory => {
-                "prove on a card with more free memory, or with `--concurrency 1` where a higher \
-                 one was set"
+                "leave out of `CUDA_VISIBLE_DEVICES` the cards another process holds, in part or \
+                 whole (`nvidia-smi` shows them), and run the command again"
+            }
+            Kind::CardsFailed => {
+                "run the command again, with the cards another process holds left out of \
+                 `CUDA_VISIBLE_DEVICES` (`nvidia-smi` shows them); if it fails again on cards \
+                 that nothing else uses, the run's private log has what Pico said"
+            }
+            Kind::GuestCommits => {
+                "end the guest given with --elf through `pico-sdk`'s halt, which commits each \
+                 digest once and whole, as the guests built into pico-lean do"
             }
             Kind::Toolchain
             | Kind::UnfoldsPrivateTheorem
@@ -297,6 +309,10 @@ impl Kind {
             Kind::Locked => "| `another pico-lean is working on this output directory` |",
             Kind::GuestOrProver => "| `the guest rejected the input or proving failed: …",
             Kind::CardMemory => "| an error with `a card ran out of memory: …` in it |",
+            Kind::CardsFailed => "| an error with `GPU proving failed: …` in it",
+            Kind::GuestCommits => {
+                "| an error with `the guest's commits cannot be proved: …` in it |"
+            }
             Kind::ProofKept => "then `The proof itself was made, and is kept in",
             Kind::Other => "**Any other refusal**",
             Kind::Usage => return None,
@@ -414,15 +430,25 @@ pub fn kind_of(e: &anyhow::Error) -> Kind {
 
 /// How an error says that a card ran out of memory: Pico's own words for it.
 const CARD_MEMORY: &str = "a card ran out of memory";
+/// How one says that proving on the cards failed otherwise, while they were set up or later, or
+/// that it failed in this process before, after which Pico proves nothing more on them there.
+const CARDS_FAILED: [&str; 2] = ["GPU proving failed: ", "a previous GPU prove failed"];
+/// How one says that the guest's commits are of a kind no proof takes.
+const GUEST_COMMITS: &str = "the guest's commits cannot be proved: ";
 
-/// `e`, an error of Pico's prover or of a child that ran it, as a [`Kind::CardMemory`] that says so
-/// if a card ran out of memory; any other error comes back as it is.
-pub fn card_memory(e: anyhow::Error) -> anyhow::Error {
+/// `e`, an error of Pico's prover or of a child that ran it, as a refusal of the kind its words
+/// give: a card that ran out of memory, which the error then says, cards that failed otherwise, or
+/// commits that cannot be proved. Any other error comes back as it is.
+pub fn of_the_prover(e: anyhow::Error) -> anyhow::Error {
     let said = format!("{e:#}");
     if said.contains(CARD_MEMORY) {
         Kind::CardMemory.of(e)
     } else if allocation_failed(&said) {
         Kind::CardMemory.of(anyhow::anyhow!("{CARD_MEMORY}: {said}"))
+    } else if said.contains(GUEST_COMMITS) {
+        Kind::GuestCommits.of(e)
+    } else if CARDS_FAILED.iter().any(|words| said.contains(words)) {
+        Kind::CardsFailed.of(e)
     } else {
         e
     }
@@ -439,6 +465,31 @@ fn allocation_failed(said: &str) -> bool {
     let of_the_host = ["host", "Host", "pinned"].iter().any(|w| said.contains(w));
     !of_the_host
         && (by_number || said.contains("ErrorMemoryAllocation") || said.contains("out of memory"))
+}
+
+/// `e` as a child of this program hands it to the parent that waits for it, in a private file: its
+/// text, its kind, and the private file it names. [`take_over`] reads it back.
+pub fn hand_over(e: &anyhow::Error) -> Vec<u8> {
+    let named = e.downcast_ref::<Refusal>().and_then(|r| r.named.as_ref());
+    serde_json::json!({
+        "kind": format!("{:?}", kind_of(e)),
+        "text": format!("{e:#}"),
+        "named": named.map(|file| file.to_string_lossy()),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The error a child handed over ([`hand_over`]); `None` for bytes that are none.
+pub fn take_over(said: &[u8]) -> Option<anyhow::Error> {
+    let said: serde_json::Value = serde_json::from_slice(said).ok()?;
+    let text = anyhow::anyhow!("{}", said["text"].as_str()?);
+    let kind = said["kind"].as_str()?;
+    let kind = *Kind::ALL.iter().find(|k| format!("{k:?}") == kind)?;
+    Some(match said["named"].as_str() {
+        Some(file) => kind.naming(text, Path::new(file)),
+        None => kind.of(text),
+    })
 }
 
 /// The lines a refused `prove`, `prove-leaf` or `aggregate` prints after `error: ...`.
@@ -1116,7 +1167,7 @@ mod tests {
 
     #[test]
     fn a_card_out_of_memory_is_told_from_other_failures() {
-        let of = |said: &str| card_memory(anyhow::anyhow!("{said}"));
+        let of = |said: &str| of_the_prover(anyhow::anyhow!("{said}"));
         // Pico's words for it, and a child's error that has them.
         for said in [
             "a card ran out of memory: riscv-0: device allocation failed",
@@ -1137,7 +1188,30 @@ mod tests {
             assert_eq!(kind_of(&e), Kind::CardMemory, "{said}");
             let text = format!("leaf 1 of 2: a card ran out of memory: {said}");
             assert_eq!(format!("{e:#}"), text);
-            assert!(lines(&e)[0].contains("--concurrency 1"));
+            assert!(lines(&e)[0].contains("leave out of `CUDA_VISIBLE_DEVICES` the cards"));
+        }
+        // An allocation that failed while Pico set the cards up, in the words of its SDK.
+        let said = "GPU proving failed: failed to initialize small-NTT twiddles for current CUDA \
+                    device: CudaError { code: 2, name: \"cudaErrorMemoryAllocation\", message: \
+                    \"out of memory\" }";
+        assert_eq!(kind_of(&of(said)), Kind::CardMemory);
+        // The cards, for another reason, and the guest's commits: as Pico's SDK words them.
+        for (said, kind) in [
+            (
+                "GPU proving failed: a pipeline stage failed",
+                Kind::CardsFailed,
+            ),
+            (
+                "a previous GPU prove failed in this process; restart the process to prove again",
+                Kind::CardsFailed,
+            ),
+            (
+                "the guest's commits cannot be proved: chunk 2 commits a digest in part",
+                Kind::GuestCommits,
+            ),
+        ] {
+            assert_eq!(kind_of(&of(said)), kind, "{said}");
+            assert_eq!(of(said).to_string(), said);
         }
         // The host's memory, and a failure of another kind.
         for said in [
@@ -1147,6 +1221,28 @@ mod tests {
         ] {
             assert_eq!(kind_of(&of(said)), Kind::Other, "{said}");
             assert_eq!(of(said).to_string(), said);
+        }
+    }
+
+    /// The error of a child is its parent's: the same text and the same lines after it.
+    #[test]
+    fn an_error_handed_over_is_taken_over_whole() {
+        let log = Path::new("out/private/split/agg-prove.log");
+        let failed = || anyhow::anyhow!("proving failed").context("the aggregator's proof");
+        for e in [
+            Kind::GuestOrProver.naming(failed(), log),
+            Kind::CardMemory
+                .of(failed())
+                .context("the leaf proofs are kept"),
+            failed(),
+        ] {
+            let back = take_over(&hand_over(&e)).unwrap();
+            assert_eq!(kind_of(&back), kind_of(&e));
+            assert_eq!(format!("{back:#}"), format!("{e:#}"));
+            assert_eq!(lines(&back), lines(&e));
+        }
+        for none in ["", "{}", r#"{"kind": "NoSuchKind", "text": "t"}"#] {
+            assert!(take_over(none.as_bytes()).is_none(), "{none}");
         }
     }
 

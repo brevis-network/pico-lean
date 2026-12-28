@@ -29,6 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=${W:-$PWD/split-prove-work}
 mkdir -p "$W"
 read -r -a PROVE <<<"${PROVE:-}"
+PRETEND=()
 FAILS=0
 
 record() { # id ok note
@@ -219,11 +220,13 @@ record SV5 $ok "prove-leaf rc=$r1 (leaf 1 found, leaf 2 proved), aggregate rc=$r
 # (`.part`) and then fails on its second leaf, `split::run` still finishes `plan.json`, the first
 # leaf's `.part` is verified and atomically promoted to `root.v3`, any `.part` remnant is cleaned,
 # a fresh `prove` refuses over the kept leaf proof naming `prove-leaf`, and `prove-leaf` +
-# `aggregate` resume without re-proving the kept leaf.
+# `aggregate` resume without re-proving the kept leaf. The run sees one card: the example has two
+# leaves, and a worker proves a second one only where it is the only worker.
 say "SV6: streaming partial failure keeps proved leaf and resumes via prove-leaf"
 S6=$W/s6/out
 rm -rf "$W/s6"; mkdir -p "$W/s6"
-(cd "$Q" && PICO_LEAN_TEST_STREAM=fail-second-leaf \
+ONE_CARD=${CUDA_VISIBLE_DEVICES:-0}
+(cd "$Q" && CUDA_VISIBLE_DEVICES=${ONE_CARD%%,*} PICO_LEAN_TEST_STREAM=fail-second-leaf \
   "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
   --out "$S6" "${SPLIT[@]}" "${PROVE[@]}") >"$S6.stdout" 2>"$S6.stderr"; r_fail=$?
 s6_roots=$(find "$S6/private/split" -name 'root.v3' 2>/dev/null | wc -l | tr -d ' ')
@@ -257,6 +260,29 @@ ok=0
 [[ $r_eof == 0 && $v_eof == 0 && $r_noov == 0 && $v_noov == 0 ]] &&
   ! grep -q 'warming .* GPU leaf worker' "$S8.stderr" && ok=1
 record SV7 $ok "crash-on-eof rc=$r_eof (verify=$v_eof), --no-overlap rc=$r_noov (verify=$v_noov)"
+
+# SV8: a `prove` that is killed while its child proves the aggregator takes the child with it, and
+# leaves the leaf proofs, no proof in `public/` and a directory that `aggregate` finishes. A build
+# without cards starts the child as if it saw one.
+say "SV8: prove killed during the aggregator's proof"
+S9=$W/s9/out
+rm -rf "$W/s9"; mkdir -p "$W/s9"
+[[ " ${PROVE[*]} " == *" --gpu "* ]] || PRETEND=(PICO_LEAN_PRETEND_CARDS=1)
+(cd "$Q" && exec env "${PRETEND[@]}" "$PL" prove MyProof.lean --theorem $QT \
+  --challenge Challenge.lean --out "$S9" "${SPLIT[@]}" "${PROVE[@]}") \
+  >"$S9.stdout" 2>"$S9.stderr" & killed=$!
+while kill -0 $killed 2>/dev/null && ! grep -q '^aggregator: prove' "$S9.stderr"; do sleep 0.2; done
+child=$(pgrep -P $killed -f __aggregate)
+kill -KILL $killed 2>/dev/null; wait $killed 2>/dev/null; r_kill=$?
+for _ in $(seq 50); do [[ -n $child && -e /proc/$child ]] || break; sleep 0.2; done
+ended=0; [[ -n $child && ! -e /proc/$child ]] && ended=1
+s9_roots=$(find "$S9/private/split" -name 'root.v3' | wc -l | tr -d ' ')
+s9_public=$(find "$S9/public" -name 'proof*' 2>/dev/null | wc -l | tr -d ' ')
+"$PL" aggregate "$S9" "${PROVE[@]}" >"$W/sv8.agg.out" 2>"$W/sv8.agg.err"; r_agg=$?
+verify_quick "$S9/public" --vkey "$AGG"
+ok=0
+[[ $ended == 1 && $r_kill == 137 && $s9_roots == 2 && $s9_public == 0 && $r_agg == 0 && $RC == 0 ]] && ok=1
+record SV8 $ok "killed rc=$r_kill, child ended=$ended, leaf proofs=$s9_roots, public proofs=$s9_public, aggregate rc=$r_agg, verify rc=$RC"
 
 # SU: the unit tests that need real leaf proofs, on run A's: every refusal of the comparison of
 # the aggregator's claims with the leaf proofs, one at a time. Nothing is proved. This builds
