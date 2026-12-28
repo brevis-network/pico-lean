@@ -50,9 +50,9 @@ in four rounds, the re-cut leaves 2 h 25 min of it: 8 h 44 min in all for `prove
 --execute-only`. The 99 leaf proofs on 4 GPUs of 32 GB, one worker to a card, in 13 batches
 over seven holds of the machine, each under an hour: 5 h 41 min of holds in all, 5 h 26 min of
 it `prove-leaf` wall clock, 0.65 to 0.70 s a chunk on a card and about 1.5 min of setup a
-batch. The aggregator's proof 12 min 27 s on one card, with `--concurrency 1`
-([Running it](#running-it)). `prove-leaf` peaked at 61.4 GiB of host memory, the aggregator at
-107.5 GiB. `out/public/proof.bin` is 254,668 B (249 KiB). `verify` took 6 min 35 s and
+batch. `prove-leaf` peaked at 61.4 GiB of host memory. The aggregator is proved on one card; its
+time and memory, measured over 47 leaf proofs of another development, are 54 s and 27 GiB of host
+memory. `out/public/proof.bin` is 254,668 B (249 KiB). `verify` took 6 min 35 s and
 15.0 GiB, its first export of the public environment included, and accepted the proof under
 the aggregator's program id.
 
@@ -85,9 +85,8 @@ any card of the 32 GB tier). On the GPU host, with four cards visible
 (`CUDA_VISIBLE_DEVICES=0,1,2,3`), one `prove-leaf out --gpu --leaf N ...` a batch proved the
 leaves named and kept their proofs, `prove-leaf` itself spreading them over the cards: one
 worker to a card then, while with this tree up to four visible cards prove one leaf together.
-`prove-leaf out --gpu` proves every leaf that has none yet. `pico-lean aggregate out --gpu
---concurrency 1` then made the proof from them; 1 is the default of a GPU build, so `pico-lean
-aggregate out --gpu` does the same.
+`prove-leaf out --gpu` proves every leaf that has none yet. `pico-lean aggregate out --gpu`
+then makes the proof from them, on the first visible card.
 `prove` prints the aggregator's program id, which the verifier pins; `out/public` is then one
 proof, verified in one step.
 

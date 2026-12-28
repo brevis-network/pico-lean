@@ -412,10 +412,9 @@ the theorem and the statement digest of the split they work on.
   and `prove`, which has counted its cards by then, starts a child that sees the one
   (`splitprove::aggregate_on_a_card`). The child keeps the proof under `private/release/`, where
   `prove` takes it as it takes any kept proof, or its error in `private/split/agg-failure.json`,
-  which `prove` ends on. The
-  committed bytes must be the native statement; the bundle must name the embedded aggregator;
-  and the same last step as a single run's (`prove::release`) checks the proof as a verifier
-  will before its files are written to `public/`.
+  which `prove` ends on. The committed bytes must be the native statement; the bundle must name the
+  embedded aggregator; and the same last step as a single run's (`prove::release`) checks the proof
+  as a verifier will before its files are written to `public/`.
 
 `private/split/stages.tsv` records the seconds of every stage, and the peak resident memory of
 every stage this process runs itself: a leaf's run in the emulator is a child process and has

@@ -239,8 +239,8 @@ threads, the others at 64):
 gnark's PLONK prover runs after the Pico proof, in a process of its own, and is usually the
 peak of the run: on a CPU proof of `quick` the two processes held 67 to 82 GiB together at
 that point (gnark 55 to 69 GiB, the most in a run that also made the keys, and pico-lean
-13 GiB), and a GPU proof needs far less of the host until then. `prove` warns when the host has
-less than 82 GiB of RAM.
+13 GiB). A GPU proof needs less of the host until then: 26 GiB for `quick` on one card of a host
+with 500 GB of RAM or more. `prove` warns when the host has less than 82 GiB of RAM.
 
 The circuit has 32,300,279 PLONK constraints, 96.3% of the 2^25 domain the SRS is built for.
 A wrap circuit that grows by 3.9% needs a 2^26 domain, an SRS for it, and about twice the

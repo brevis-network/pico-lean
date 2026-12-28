@@ -267,7 +267,7 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | `sum-list-reverse` | 81.6M (10) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 | `elliptic-logarithm-search` | 208.5G (24,938), in 20 leaves (its README) | - | 8 GPUs: ~3 h 44 min end to end, 75 GiB host (its README) | 16 s, 2.9 GB |
-| `ecdlp-sqrt12-search` | 904.9G (108,031), in 99 leaves (its README) | - | 4 GPUs: leaves 5 h 26 min in 13 batches and 61.4 GiB host, aggregator 12 min 27 s and 107.5 GiB host; counts 8 h 28 min on a busy CPU host (its README) | 6 min 35 s with the first export of the public environment, 15.0 GiB |
+| `ecdlp-sqrt12-search` | 904.9G (108,031), in 99 leaves (its README) | - | 4 GPUs: leaves 5 h 26 min in 13 batches and 61.4 GiB host; counts 8 h 28 min on a busy CPU host (its README) | 6 min 35 s with the first export of the public environment, 15.0 GiB |
 
 Machines: CPU on a 124-core x86 server, except where a 192-core one is named, at concurrency 4
 (the default only from 284 GiB of RAM; see [Memory](docs/gpu-and-memory.md#memory)); GPU on an RTX
@@ -280,7 +280,8 @@ in several parts on one host with 8 GPUs of the same tier, and its time is end t
 export to the aggregator's proof, the leaves' counts in the emulator included (its README has
 the stages). `ecdlp-sqrt12-search` was counted on a CPU host and proved on another with 4 GPUs
 of the same tier, in batches between other users' turns, so its figures are by stage, not end
-to end (its README has them); the other examples ran on one card.
+to end (its README has them); the other examples ran on one card. The aggregator of a proof in
+several parts, for a measure: over 47 leaf proofs, 54 s on one card and 27 GiB of host memory.
 
 With `--checker both` the guest runs longer, because con-ron checks every private declaration
 before nanoda does:
@@ -375,17 +376,18 @@ Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc
 [requirements](https://github.com/brevis-network/pico/blob/4354494d08828fe2103bfbc769b1c9424496d213/docs/requirements.md))
 and pass `--gpu`; a CUDA build proves only on the GPU. It takes `--gpu` on the dry run as well:
 `prove --execute-only` without it stops and asks for the flag. A 32 GB card fits every example above
-(29 GB used). Other cards are untested.
+(29 GB used). Other cards are untested. A run needs the memory of every card it proves on: where
+other processes use some, name the free ones in `CUDA_VISIBLE_DEVICES`.
 
 See [GPU proving](docs/gpu-and-memory.md#gpu-proving).
 
 ### Memory
 
-`--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. Lower means less memory,
-slower proving. When RAM is below the peak for the chosen settings, `prove` warns that the run will
-swap. Linux: very large dependencies like Mathlib may need a higher `vm.max_map_count` than the
-default 65530 (importing Mathlib alone takes about 58k memory maps), e.g.
-`sudo sysctl -w vm.max_map_count=1048576`.
+`--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight on a CPU. Lower means less
+memory, slower proving; with `--gpu` it does nothing. When RAM is below the peak for the chosen
+settings, `prove` warns that the run will swap. Linux: very large dependencies like Mathlib may need
+a higher `vm.max_map_count` than the default 65530 (importing Mathlib alone takes about 58k memory
+maps), e.g. `sudo sysctl -w vm.max_map_count=1048576`.
 
 See [Memory](docs/gpu-and-memory.md#memory).
 
