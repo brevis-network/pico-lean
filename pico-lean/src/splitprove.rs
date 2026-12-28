@@ -2376,10 +2376,9 @@ pub fn prove_leaves(
     // - Under `prove` (`cards_needed_after`), even a single `1..=4`-GPU group
     //   (`min_groups = 1`) dispatches pending leaves to a child `prove-leaf` worker so child exit
     //   returns 100% of Pico's process-global `RESIDENT` GPU VRAM and pinned host memory to the OS
-    //   before the child that proves the aggregator starts (`aggregate_on_a_card`). When only 1
-    // card
-    //   group is formed, we skip `tier_of_the_cards` (`__card-tier`) so no throwaway `LeafProver`
-    //   is constructed solely to weight multi-group shards.
+    //   before the child that proves the aggregator starts (`aggregate_on_a_card`). When only
+    //   1 card group is formed, we skip `tier_of_the_cards` (`__card-tier`) so no throwaway
+    //   `LeafProver` is constructed solely to weight multi-group shards.
     // - Under standalone `pico-lean prove-leaf`, this process exits immediately after proving
     //   leaves, so child workers are spawned only when sharding across 2+ card groups
     //   (`min_groups = 2`).
