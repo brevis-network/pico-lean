@@ -252,7 +252,7 @@ record SV6 $ok "partial fail rc=$r_fail (kept=$s6_roots, parts=$s6_parts), refus
 say "SV7: post-EOF worker crash recovery and --no-overlap"
 S7=$W/s7/out
 rm -rf "$W/s7"; mkdir -p "$W/s7"
-(cd "$Q" && PICO_LEAN_TEST_STREAM=crash-on-eof \
+(cd "$Q" && env "${PRETEND[@]}" PICO_LEAN_TEST_STREAM=crash-on-eof \
   "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
   --out "$S7" "${SPLIT[@]}" "${PROVE[@]}") >"$S7.stdout" 2>"$S7.stderr"; r_eof=$?
 verify_quick "$S7/public" --vkey "$AGG"; v_eof=$RC
@@ -312,8 +312,12 @@ if [[ " ${PROVE[*]} " == *" --gpu "* && ${CUDA_VISIBLE_DEVICES:-} == *,* ]]; the
   done
   wait $agg; r_agg=$?
   used=$(sort -u "$W/sv10.cards" | paste -sd' ')
-  ok=0; [[ $r_agg == 0 && $used == "$first" ]] && ok=1
-  record SV10 $ok "aggregate rc=$r_agg, on $(wc -w <<<"$used") card(s), the first visible: $([[ $used == "$first" ]] && echo yes || echo no)"
+  if [[ $r_agg == 0 && -z $used ]]; then
+    skip SV10 "nvidia-smi shows the process on no card, as in a container"
+  else
+    ok=0; [[ $r_agg == 0 && $used == "$first" ]] && ok=1
+    record SV10 $ok "aggregate rc=$r_agg, on $(wc -w <<<"$used") card(s), the first visible: $([[ $used == "$first" ]] && echo yes || echo no)"
+  fi
 else
   skip SV10 "needs --gpu in PROVE and two or more cards in CUDA_VISIBLE_DEVICES"
 fi

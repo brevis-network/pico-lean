@@ -132,8 +132,9 @@ pub fn for_command(out: &Path, shared: bool, create: bool) -> Result<Option<Lock
 }
 
 /// The lock of a process that another `pico-lean` started to work on its cards, a `prove-leaf` or
-/// the `__aggregate` of a `prove`, on the output directory `out`. It asks for the directory as every `prove-leaf` does, shared,
-/// and holds it where it gets it: beside a `prove-leaf` that started it, or beside nobody.
+/// the `__aggregate` of a `prove`, on the output directory `out`. It asks for the directory as
+/// every `prove-leaf` does, shared, and holds it where it gets it: beside a `prove-leaf` that
+/// started it, or beside nobody.
 ///
 /// Where the directory is held alone, the worker is refused like any other run, with one
 /// exception. `under_its_holder`: the process that started this worker said that it holds

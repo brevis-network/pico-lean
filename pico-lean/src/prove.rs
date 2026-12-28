@@ -2047,7 +2047,8 @@ fn gpu_worker_group_gib(low_memory: bool) -> u64 {
 /// (`2 * 11 GiB = 22 GiB`) plus OS / parent buffers (`10 GiB` = `32 GiB`). Below this threshold
 /// (in the low tier `< 80 GiB` for 1 GPU group and `< 128 GiB` for 2; in the high one, which
 /// `PICO_HOST_MEM=high` can set on any host, `< 112 GiB` and `< 192 GiB`), `prove` falls back to
-/// sequential `count -> prove_leaves` so low-RAM hosts never stack prover and emulator memory peaks.
+/// sequential `count -> prove_leaves` so low-RAM hosts never stack prover and emulator memory
+/// peaks.
 const MIN_OVERLAP_COUNTING_HEADROOM_GIB: u64 = 2 * rows::emulation_gib(4) + 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

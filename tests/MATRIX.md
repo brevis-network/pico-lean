@@ -357,7 +357,7 @@ proof: the SDK leaves no way to, and what the circuits refuse is held by Pico's 
 | SV7 | `prove --split` whose workers fail after their last leaf (`crash-on-eof`), and with `--no-overlap` | both proved; `verify` accepts |
 | SV8 | `prove --split` killed while the aggregator is proved | the child that proves it was given the first visible card alone, and ends with the `prove`; both leaf proofs kept and no proof in `public/`; `aggregate` makes the proof and `verify` accepts |
 | SV9 | `prove --split` on one card where no streaming worker proves the leaves (`--fault split-unchecked:own`) | a worker proves them, and the aggregator's child then has the card: proved; `verify` accepts |
-| SV10 | `aggregate --gpu` with more than one card visible (needs two cards; without them the case prints a SKIP line) | proved, with the process seen on the first visible card and on no other |
+| SV10 | `aggregate --gpu` with more than one card visible (needs two or more cards named in `CUDA_VISIBLE_DEVICES`, and `nvidia-smi` to show this process on them, which it does not in a container; without either the case prints a SKIP line) | proved, with the process seen on the first visible card and on no other |
 | SU | `cargo test --release -p pico-lean -- --ignored real_leaf_proofs` with `PICO_LEAN_PROVED_SPLIT` set to the directory of SV1 | every refusal of `check_leaf_roots` for its own reason, on real leaf proofs with one public value changed; a leaf's directory holds only its own proof; Pico's SDK refuses exchanged and missing leaf proofs by leaf. A SKIP line without `cargo` |
 
 The rules themselves are tested in `cargo test -p pico-lean`, through the same host path with the
