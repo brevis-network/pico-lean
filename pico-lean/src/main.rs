@@ -314,6 +314,8 @@ enum Cmd {
         counters: std::num::NonZeroUsize,
         #[arg(long)]
         workers: Option<std::num::NonZeroUsize>,
+        #[arg(long)]
+        stop_over: Option<u64>,
     },
     /// Persistent GPU worker of a card group during `prove --split`: builds one `LeafProver` on
     /// its `CUDA_VISIBLE_DEVICES`, proves ready leaf directories read from stdin into temporary
@@ -752,7 +754,8 @@ fn run(cmd: Cmd) -> ExitCode {
             chunk_log2,
             counters,
             workers,
-        } => leaf::emulate_in_process(&dir, chunk_log2, counters, workers),
+            stop_over,
+        } => leaf::emulate_in_process(&dir, chunk_log2, counters, workers, stop_over),
         Cmd::CardTier {
             chunk_log2,
             concurrency,

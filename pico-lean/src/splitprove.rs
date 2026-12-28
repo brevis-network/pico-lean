@@ -1539,22 +1539,27 @@ pub fn prove_leaf_stream_child(dir: &Path, settings: &Settings, worker_index: us
         }
         let input =
             leaf::read_input(&leaf_dir).with_context(|| format!("the input of {leaf_name}"))?;
-        let counted =
-            match leaf::count_before_proving(&leaf_dir, settings.chunk_log2, rows::LIMIT, tier) {
-                Ok(c) => c,
-                Err(e) => {
-                    if e.downcast_ref::<leaf::TierMismatch>().is_some() {
-                        return Err(e).with_context(|| {
-                            format!(
+        let counted = match leaf::count_before_proving_with_input(
+            &leaf_dir,
+            &input,
+            settings.chunk_log2,
+            rows::LIMIT,
+            tier,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                if e.downcast_ref::<leaf::TierMismatch>().is_some() {
+                    return Err(e).with_context(|| {
+                        format!(
                             "{leaf_name} cannot be proved on these cards: set PICO_GPU_MEM={}gb \
                                  so leaves are counted for this card tier",
                             leaf::tier_gb(tier)
                         )
-                        });
-                    }
-                    return Err(e).with_context(|| format!("{leaf_name} is not proved"));
+                    });
                 }
-            };
+                return Err(e).with_context(|| format!("{leaf_name} is not proved"));
+            }
+        };
         term.line(&format!(
             "{leaf_name}: proving, {} cycles in {} chunk(s), global rows {} of the limit of one \
              proof",
@@ -1588,20 +1593,21 @@ pub fn using_pretend_cards() -> bool {
     pretended_cards().is_some()
 }
 
-/// Number of `<= MAX_CARDS_PER_WORKER` GPU worker groups available for overlapping GPU leaf
-/// proving with CPU leaf row counting (`0` when not proving on cards).
-pub fn streaming_card_groups(gpu: bool, max_threads: usize) -> usize {
+/// Total visible cards and `<= MAX_CARDS_PER_WORKER` GPU worker groups available for overlapping
+/// GPU leaf proving with CPU leaf row counting (`(0, 0)` when not proving on cards).
+pub fn streaming_cards_and_groups(gpu: bool, max_threads: usize) -> (usize, usize) {
     if (!gpu && pretended_cards().is_none()) || is_card_worker() {
-        return 0;
+        return (0, 0);
     }
     let cards = cards_to_spread_over();
     if cards.is_empty() {
-        return 0;
+        return (0, 0);
     }
-    cards
+    let groups = cards
         .len()
         .div_ceil(MAX_CARDS_PER_WORKER)
-        .min(max_threads.max(1))
+        .min(max_threads.max(1));
+    (cards.len(), groups)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -2604,7 +2610,13 @@ pub fn prove_leaves(
         // at its root. The count holds for the memory tier it was taken for, and has to be
         // this prover's.
         let tier = proving_tier(&mut prover, settings, term, &mut stages)?;
-        match leaf::count_before_proving(&leaf_dir, settings.chunk_log2, rows::LIMIT, tier) {
+        match leaf::count_before_proving_with_input(
+            &leaf_dir,
+            &input,
+            settings.chunk_log2,
+            rows::LIMIT,
+            tier,
+        ) {
             Ok(counted) => term.line(&format!(
                 "leaf {n} of {parts}: proving, {} cycles in {} chunk(s), global rows {} of the \
                  limit of one proof",
@@ -2621,8 +2633,15 @@ pub fn prove_leaves(
                 ))
             }
             Err(e) => {
-                let limitless =
-                    || leaf::count_before_proving(&leaf_dir, settings.chunk_log2, u64::MAX, tier);
+                let limitless = || {
+                    leaf::count_before_proving_with_input(
+                        &leaf_dir,
+                        &input,
+                        settings.chunk_log2,
+                        u64::MAX,
+                        tier,
+                    )
+                };
                 let why = if e.downcast_ref::<leaf::TierMismatch>().is_some() {
                     NoCount::OtherTier(tier)
                 } else if !leaf_dir.join(leaf::COUNT).is_file() {

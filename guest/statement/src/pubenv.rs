@@ -50,9 +50,277 @@ pub fn build_public_env_with(
     strict: bool,
 ) -> Result<PublicEnv, Error> {
     let (safe, unsafe_records_dropped) = strip_unsafe(export_ndjson_with_bodies)?;
-    let ef = parse_export(&safe)?;
-    drop(safe);
-    let a = Analysis::new(&ef)?;
+    build_public_env_from_safe(safe, unsafe_records_dropped, whitelist, strict)
+}
+
+/// Like [`build_public_env_with`], taking ownership of the raw NDJSON buffer so it is freed
+/// before building `ExportFile` and [`Analysis`].
+pub fn build_public_env_owned(
+    export_ndjson_with_bodies: Vec<u8>,
+    whitelist: Option<&[AxiomSpec]>,
+    strict: bool,
+) -> Result<PublicEnv, Error> {
+    let (safe, unsafe_records_dropped) =
+        if crate::canon::has_unsafe_marker(&export_ndjson_with_bodies) {
+            let res = strip_unsafe(&export_ndjson_with_bodies)?;
+            drop(export_ndjson_with_bodies);
+            res
+        } else {
+            (export_ndjson_with_bodies, 0)
+        };
+    build_public_env_from_safe(safe, unsafe_records_dropped, whitelist, strict)
+}
+
+fn ndjson_to_binary_parallel_if_sequential(safe: &[u8]) -> Option<Vec<u8>> {
+    use bin_slicer::{BackRef, RawObj, RawVal};
+
+    struct ChunkBin {
+        counts: [u64; 3],
+        ranges: [Option<(u64, u64)>; 3],
+        bytes: Vec<u8>,
+    }
+
+    let raw_lines: Vec<&[u8]> = safe
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    let meta_line = *raw_lines.first()?;
+    let meta_obj: RawObj = serde_json::from_slice(meta_line).ok()?;
+    let meta_bytes = match meta_obj.val {
+        RawVal::Meta(m) => bin_slicer::encode_meta(&m),
+        _ => return None,
+    };
+    let body = &raw_lines[1..];
+    let chunk_size = (body.len() / crate::host_threads().saturating_mul(4).max(1)).max(4096);
+    let parts = crate::par_chunks(body, chunk_size, 1, |_, slice| -> Option<ChunkBin> {
+        let mut counts = [0u64; 3];
+        let mut ranges: [Option<(u64, u64)>; 3] = [None, None, None];
+        let mut bytes = Vec::with_capacity(slice.len() * 8);
+        let id_map = |_: Tab, i: u64| i;
+        for &line in slice {
+            let obj: RawObj = serde_json::from_slice(line).ok()?;
+            let rec = match obj.val {
+                RawVal::Meta(_) => return None,
+                RawVal::NameStr { pre, str } => bin_slicer::BinRec::NameStr {
+                    pre,
+                    s: str.into_boxed_str(),
+                },
+                RawVal::NameNum { pre, i } => bin_slicer::BinRec::NameNum { pre, i },
+                RawVal::LevelSucc(l) => bin_slicer::BinRec::LevelSucc(l),
+                RawVal::LevelMax(p) => bin_slicer::BinRec::LevelMax(p),
+                RawVal::LevelIMax(p) => bin_slicer::BinRec::LevelIMax(p),
+                RawVal::LevelParam(n) => bin_slicer::BinRec::LevelParam(n),
+                RawVal::NatLit(s) => bin_slicer::BinRec::NatLit(
+                    nanoda_lib::parser::parse_nat_literal_bytes(&s)
+                        .ok()?
+                        .into_boxed_slice(),
+                ),
+                RawVal::StrLit(s) => bin_slicer::BinRec::StrLit(s.into_boxed_str()),
+                RawVal::MData { expr, .. } => bin_slicer::BinRec::MData(expr),
+                RawVal::Let {
+                    name,
+                    ty,
+                    value,
+                    body,
+                    nondep,
+                } => bin_slicer::BinRec::Let {
+                    name,
+                    ty,
+                    value,
+                    body,
+                    nondep,
+                },
+                RawVal::Const { name, levels } => bin_slicer::BinRec::Const {
+                    name,
+                    levels: levels.into_boxed_slice(),
+                },
+                RawVal::App { fun, arg } => bin_slicer::BinRec::App { fun, arg },
+                RawVal::Pi {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => bin_slicer::BinRec::Pi {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                },
+                RawVal::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => bin_slicer::BinRec::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                },
+                RawVal::Proj {
+                    type_name,
+                    idx,
+                    structure,
+                } => bin_slicer::BinRec::Proj {
+                    type_name,
+                    idx,
+                    structure,
+                },
+                RawVal::Sort(l) => bin_slicer::BinRec::Sort(l),
+                RawVal::BVar(i) => bin_slicer::BinRec::BVar(i),
+                RawVal::Axiom {
+                    name,
+                    uparams,
+                    ty,
+                    is_unsafe,
+                } => bin_slicer::BinRec::Axiom {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    is_unsafe,
+                },
+                RawVal::Thm {
+                    name,
+                    uparams,
+                    ty,
+                    value,
+                } => bin_slicer::BinRec::Thm {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    value,
+                },
+                RawVal::Defn {
+                    name,
+                    uparams,
+                    ty,
+                    value,
+                    hint,
+                    safety,
+                } => bin_slicer::BinRec::Defn {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    value,
+                    hint,
+                    safety,
+                },
+                RawVal::Opaque {
+                    name,
+                    uparams,
+                    ty,
+                    value,
+                    is_unsafe,
+                } => bin_slicer::BinRec::Opaque {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    value,
+                    is_unsafe,
+                },
+                RawVal::Quot {
+                    name,
+                    uparams,
+                    ty,
+                    kind,
+                } => bin_slicer::BinRec::Quot {
+                    name,
+                    uparams: uparams.into_boxed_slice(),
+                    ty,
+                    kind,
+                },
+                RawVal::Inductive {
+                    ind_vals,
+                    ctor_vals,
+                    rec_vals,
+                } => bin_slicer::BinRec::Inductive(Box::new((ind_vals, ctor_vals, rec_vals))),
+            };
+            if let Some(bref) = obj.i {
+                let (ti, id) = match bref {
+                    BackRef::In(i) => (Tab::Name as usize, u64::from(i)),
+                    BackRef::Il(i) => (Tab::Level as usize, u64::from(i)),
+                    BackRef::Ie(i) => (Tab::Expr as usize, u64::from(i)),
+                };
+                match &mut ranges[ti] {
+                    None => ranges[ti] = Some((id, id)),
+                    Some((_, prev)) => {
+                        if id != *prev + 1 {
+                            return None;
+                        }
+                        *prev = id;
+                    }
+                }
+                counts[ti] += 1;
+            }
+            rec.encode_mapped(false, &id_map, &mut bytes);
+        }
+        Some(ChunkBin {
+            counts,
+            ranges,
+            bytes,
+        })
+    });
+
+    let mut chunks = Vec::with_capacity(parts.len());
+    let mut next_id = [1u64, 1u64, 0u64];
+    let mut total_bytes = meta_bytes.len();
+    for part in parts {
+        let part = part?;
+        for ti in 0..3 {
+            if let Some((first, last)) = part.ranges[ti] {
+                if first != next_id[ti] || last + 1 != first + part.counts[ti] {
+                    return None;
+                }
+                next_id[ti] = last + 1;
+            }
+        }
+        total_bytes += part.bytes.len();
+        chunks.push(part.bytes);
+    }
+
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&meta_bytes);
+    for b in chunks {
+        out.extend_from_slice(&b);
+    }
+    Some(out)
+}
+
+fn parse_safe_ndjson_fast(safe: &[u8]) -> Result<nanoda_lib::util::ExportFile<'static>, Error> {
+    if safe.len() >= (1 << 20) && crate::host_threads() > 1 {
+        if let Some(bin) = ndjson_to_binary_parallel_if_sequential(safe) {
+            if let Ok((ef, _)) = crate::canon::parse_export_binary(&bin) {
+                return Ok(ef);
+            }
+        }
+    }
+    parse_export(safe)
+}
+
+fn build_public_env_from_safe(
+    safe: Vec<u8>,
+    unsafe_records_dropped: usize,
+    whitelist: Option<&[AxiomSpec]>,
+    strict: bool,
+) -> Result<PublicEnv, Error> {
+    let ef = if safe.len() >= (1 << 20) && crate::host_threads() > 1 {
+        if let Some(bin) = ndjson_to_binary_parallel_if_sequential(&safe) {
+            // Free the multi-GiB raw NDJSON buffer before building `ExportFile`.
+            drop(safe);
+            let (ef, _) = crate::canon::parse_export_binary(&bin)?;
+            drop(bin);
+            ef
+        } else {
+            let ef = parse_export(&safe)?;
+            drop(safe);
+            ef
+        }
+    } else {
+        let ef = parse_export(&safe)?;
+        drop(safe);
+        ef
+    };
+    let a = Analysis::new_host(&ef)?;
     drop(ef);
     let whitelist = match whitelist {
         Some(w) => w.to_vec(),
@@ -213,20 +481,22 @@ pub fn prune_for_guest_with_binary(
             "export has unsafe/partial declarations".into(),
         ));
     }
-    let (analysis_res, raw_res) = std::thread::scope(|scope| {
-        let a_job = scope.spawn(|| {
-            let ef = parse_export(full_closure_export)?;
-            Analysis::new(&ef)
-        });
-        let r_job = scope.spawn(|| parse_raw_export_parallel(full_closure_export));
-        (a_job.join().unwrap(), r_job.join().unwrap())
-    });
-    let a = analysis_res?;
+    let raw = parse_raw_export_parallel(full_closure_export)?;
+    let ef = match encode_raw_if_sequential(&raw).and_then(|bin| {
+        crate::canon::parse_export_binary(&bin)
+            .ok()
+            .map(|(ef, _)| ef)
+    }) {
+        Some(ef) => ef,
+        None => parse_safe_ndjson_fast(full_closure_export)?,
+    };
+    let a = Analysis::new_host_with_tree(&ef, Some(tree))?;
+    drop(ef);
     let RawParsedExport {
         meta_line,
         meta_bytes,
         lines: parsed_lines,
-    } = raw_res?;
+    } = raw;
 
     let n = a.units.len();
     let mut public = vec![false; n];
@@ -1981,24 +2251,50 @@ fn rewrite_parsed_with_binary(
     Ok((export_ndjson, export_bin))
 }
 
+fn encode_raw_if_sequential(raw: &RawParsedExport<'_>) -> Option<Vec<u8>> {
+    let mut next_id = [1u64, 1u64, 0u64];
+    for item in &raw.lines {
+        if let ParsedRawLine::Table { tab, id, .. } = item {
+            let ti = *tab as usize;
+            if *id != next_id[ti] {
+                return None;
+            }
+            next_id[ti] += 1;
+        }
+    }
+    let mut bin = Vec::with_capacity(raw.meta_bytes.len() + raw.lines.len() * 8);
+    bin.extend_from_slice(&raw.meta_bytes);
+    let id_map = |_: Tab, i: u64| i;
+    for item in &raw.lines {
+        match item {
+            ParsedRawLine::Table { rec, .. } | ParsedRawLine::Decl { rec, .. } => {
+                rec.encode_mapped(false, &id_map, &mut bin);
+            }
+        }
+    }
+    Some(bin)
+}
+
 impl<'a> LeafSlicer<'a> {
     /// Parse and index `guest_export` once for repeated [`Self::slice_leaf_binary`] and
     /// [`Self::prune_leaf`] calls.
     pub fn new(guest_export: &'a [u8], tree: &'a PublicEnvTree) -> Result<Self, Error> {
-        let (analysis_res, raw_res) = std::thread::scope(|scope| {
-            let a_job = scope.spawn(|| {
-                let ef = parse_export(guest_export)?;
-                Analysis::new(&ef)
-            });
-            let r_job = scope.spawn(|| parse_raw_export_parallel(guest_export));
-            (a_job.join().unwrap(), r_job.join().unwrap())
-        });
-        let a = analysis_res?;
+        let raw = parse_raw_export_parallel(guest_export)?;
+        let ef = match encode_raw_if_sequential(&raw).and_then(|bin| {
+            crate::canon::parse_export_binary(&bin)
+                .ok()
+                .map(|(ef, _)| ef)
+        }) {
+            Some(ef) => ef,
+            None => parse_safe_ndjson_fast(guest_export)?,
+        };
+        let a = Analysis::new_host_with_tree(&ef, Some(tree))?;
+        drop(ef);
         let RawParsedExport {
             meta_line,
             meta_bytes,
             lines: parsed_lines,
-        } = raw_res?;
+        } = raw;
 
         let (public, private) = split_units(&a, tree);
         let n = a.units.len();

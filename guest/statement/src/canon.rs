@@ -1392,3 +1392,805 @@ fn strip_unsafe_host(export_ndjson: &[u8]) -> Result<(Vec<u8>, usize), Error> {
     }
     Ok((out, dropped))
 }
+
+#[cfg(feature = "host")]
+struct SharedExprDigests {
+    state: Box<[std::sync::atomic::AtomicU8]>,
+    digests: Box<[std::cell::UnsafeCell<Digest32>]>,
+}
+
+// SAFETY: Every slot `idx` transitions monotonically `0 -> 1 -> 2`. At most one thread wins
+// `compare_exchange(0, 1)` and writes `digests[idx]` before publishing `2` with `Release`.
+// Readers only read `digests[idx]` after observing `2` with `Acquire`.
+#[cfg(feature = "host")]
+unsafe impl Sync for SharedExprDigests {}
+
+#[cfg(feature = "host")]
+impl SharedExprDigests {
+    fn new(len: usize) -> Self {
+        let state: Vec<std::sync::atomic::AtomicU8> = (0..len)
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect();
+        let digests: Vec<std::cell::UnsafeCell<Digest32>> = (0..len)
+            .map(|_| std::cell::UnsafeCell::new([0u8; 32]))
+            .collect();
+        Self {
+            state: state.into_boxed_slice(),
+            digests: digests.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<Digest32> {
+        use std::sync::atomic::Ordering;
+        if idx < self.state.len() && self.state[idx].load(Ordering::Acquire) == 2 {
+            // SAFETY: Published by a prior `Release` store of `2`.
+            Some(unsafe { *self.digests[idx].get() })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn contains(&self, idx: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        idx < self.state.len() && self.state[idx].load(Ordering::Acquire) == 2
+    }
+
+    #[inline]
+    fn insert(&self, idx: usize, d: Digest32) {
+        use std::sync::atomic::Ordering;
+        if idx >= self.state.len() {
+            return;
+        }
+        match self.state[idx].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // SAFETY: Sole thread that transitioned `0 -> 1` for `idx`.
+                unsafe {
+                    *self.digests[idx].get() = d;
+                }
+                self.state[idx].store(2, Ordering::Release);
+            }
+            Err(2) => {}
+            Err(_) => {
+                while self.state[idx].load(Ordering::Acquire) != 2 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "host")]
+struct HostCanonWorker<'c, 't, 'p> {
+    ctx: &'c TcCtx<'t, 'p>,
+    shared: &'c SharedExprDigests,
+    fallback_exprs: DetMap<ExprPtr<'t>, Digest32>,
+    names: DetMap<NamePtr<'t>, Vec<u8>>,
+    name_chain: Vec<NamePtr<'t>>,
+    level_stack: Vec<LevelPtr<'t>>,
+    expr_stack: Vec<(ExprPtr<'t>, bool)>,
+    expr_buf: Vec<u8>,
+    decl_buf: Vec<u8>,
+    seen_expr_bits: Vec<u64>,
+    touched_words: Vec<usize>,
+    const_stack: Vec<ExprPtr<'t>>,
+    found_names: DetSet<NamePtr<'t>>,
+}
+
+#[cfg(feature = "host")]
+impl<'c, 't, 'p> HostCanonWorker<'c, 't, 'p> {
+    fn new(ctx: &'c TcCtx<'t, 'p>, shared: &'c SharedExprDigests, expr_count: usize) -> Self {
+        let mut expr_buf = Vec::with_capacity(128);
+        expr_buf.extend_from_slice(DOMAIN_EXPR);
+        Self {
+            ctx,
+            shared,
+            fallback_exprs: DetMap::default(),
+            names: DetMap::default(),
+            name_chain: Vec::with_capacity(16),
+            level_stack: Vec::with_capacity(8),
+            expr_stack: Vec::with_capacity(64),
+            expr_buf,
+            decl_buf: Vec::with_capacity(256),
+            seen_expr_bits: vec![0u64; expr_count.div_ceil(64)],
+            touched_words: Vec::with_capacity(128),
+            const_stack: Vec::with_capacity(64),
+            found_names: DetSet::default(),
+        }
+    }
+
+    #[inline]
+    fn get_expr(&self, p: ExprPtr<'t>) -> Option<Digest32> {
+        if !p.is_tc() {
+            if let Some(d) = self.shared.get(p.idx()) {
+                return Some(d);
+            }
+        }
+        self.fallback_exprs.get(&p).copied()
+    }
+
+    #[inline]
+    fn has_expr(&self, p: ExprPtr<'t>) -> bool {
+        if !p.is_tc() && p.idx() < self.shared.state.len() {
+            self.shared.contains(p.idx())
+        } else {
+            self.fallback_exprs.contains_key(&p)
+        }
+    }
+
+    #[inline]
+    fn put_expr(&mut self, p: ExprPtr<'t>, d: Digest32) {
+        if !p.is_tc() && p.idx() < self.shared.state.len() {
+            self.shared.insert(p.idx(), d);
+        } else {
+            self.fallback_exprs.insert(p, d);
+        }
+    }
+
+    fn ensure_name_key(&mut self, n: NamePtr<'t>) {
+        if !self.names.contains_key(&n) {
+            let mut out = Vec::new();
+            append_name_key(self.ctx, n, &mut self.name_chain, &mut out);
+            self.names.insert(n, out);
+        }
+    }
+
+    fn name_key(&mut self, n: NamePtr<'t>) -> Vec<u8> {
+        self.ensure_name_key(n);
+        self.names[&n].clone()
+    }
+
+    #[inline]
+    fn put_name_key(&mut self, n: NamePtr<'t>, out: &mut Vec<u8>) {
+        self.ensure_name_key(n);
+        put_bytes(out, &self.names[&n]);
+    }
+
+    fn display(&self, n: NamePtr<'t>) -> String {
+        let mut comps = Vec::new();
+        let mut cur = n;
+        loop {
+            match self.ctx.read_name(cur) {
+                Name::Anon => break,
+                Name::Str(pfx, s, _) => {
+                    let s = self.ctx.read_string(s);
+                    if s.is_empty() || s.contains('.') || canonical_num(s).is_some() {
+                        comps.push(format!("\u{ab}{s}\u{bb}"));
+                    } else {
+                        comps.push(s.to_string());
+                    }
+                    cur = pfx;
+                }
+                Name::Num(pfx, i, _) => {
+                    comps.push(i.to_string());
+                    cur = pfx;
+                }
+            }
+        }
+        comps.reverse();
+        comps.join(".")
+    }
+
+    fn level(&mut self, l: LevelPtr<'t>, out: &mut Vec<u8>) {
+        self.level_stack.clear();
+        self.level_stack.push(l);
+        while let Some(cur) = self.level_stack.pop() {
+            match self.ctx.read_level(cur) {
+                Level::Zero => out.push(0),
+                Level::Succ(a, _) => {
+                    out.push(1);
+                    self.level_stack.push(a);
+                }
+                Level::Max(a, b, _) => {
+                    out.push(2);
+                    self.level_stack.push(b);
+                    self.level_stack.push(a);
+                }
+                Level::IMax(a, b, _) => {
+                    out.push(3);
+                    self.level_stack.push(b);
+                    self.level_stack.push(a);
+                }
+                Level::Param(n, _) => {
+                    out.push(4);
+                    self.put_name_key(n, out);
+                }
+            }
+        }
+    }
+
+    fn levels(&mut self, ls: LevelsPtr<'t>, out: &mut Vec<u8>) {
+        let slice = self.ctx.read_levels_slice(ls);
+        out.extend_from_slice(&(slice.len() as u64).to_le_bytes());
+        for i in 0..slice.len() {
+            let l = self.ctx.read_levels_slice(ls)[i];
+            self.level(l, out);
+        }
+    }
+
+    fn names_list(&mut self, ns: &[NamePtr<'t>], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(ns.len() as u64).to_le_bytes());
+        for n in ns {
+            self.put_name_key(*n, out);
+        }
+    }
+
+    fn expr(&mut self, root: ExprPtr<'t>) -> Result<Digest32, Error> {
+        if let Some(h) = self.get_expr(root) {
+            return Ok(h);
+        }
+        let mut stack = std::mem::take(&mut self.expr_stack);
+        stack.clear();
+        stack.push((root, false));
+        let mut buf = std::mem::take(&mut self.expr_buf);
+        while let Some((e, ready)) = stack.pop() {
+            if !ready {
+                if self.has_expr(e) {
+                    continue;
+                }
+                let node = self.ctx.read_expr(e);
+                stack.push((e, true));
+                match node {
+                    Expr::App { fun, arg, .. } => {
+                        if !self.has_expr(fun) {
+                            stack.push((fun, false));
+                        }
+                        if !self.has_expr(arg) {
+                            stack.push((arg, false));
+                        }
+                    }
+                    Expr::Pi {
+                        binder_type, body, ..
+                    }
+                    | Expr::Lambda {
+                        binder_type, body, ..
+                    } => {
+                        if !self.has_expr(binder_type) {
+                            stack.push((binder_type, false));
+                        }
+                        if !self.has_expr(body) {
+                            stack.push((body, false));
+                        }
+                    }
+                    Expr::Let {
+                        binder_type,
+                        val,
+                        body,
+                        ..
+                    } => {
+                        if !self.has_expr(binder_type) {
+                            stack.push((binder_type, false));
+                        }
+                        if !self.has_expr(val) {
+                            stack.push((val, false));
+                        }
+                        if !self.has_expr(body) {
+                            stack.push((body, false));
+                        }
+                    }
+                    Expr::Proj { structure, .. } if !self.has_expr(structure) => {
+                        stack.push((structure, false));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if self.has_expr(e) {
+                continue;
+            }
+            let node = self.ctx.read_expr(e);
+            buf.truncate(DOMAIN_EXPR.len());
+            match node {
+                Expr::Var { dbj_idx, .. } => {
+                    buf.push(0);
+                    buf.extend_from_slice(&(dbj_idx as u64).to_le_bytes());
+                }
+                Expr::Sort { level, .. } => {
+                    buf.push(1);
+                    self.level(level, &mut buf);
+                }
+                Expr::Const { name, levels, .. } => {
+                    buf.push(2);
+                    self.put_name_key(name, &mut buf);
+                    self.levels(levels, &mut buf);
+                }
+                Expr::App { fun, arg, .. } => {
+                    buf.push(3);
+                    buf.extend_from_slice(&self.get_expr(fun).unwrap());
+                    buf.extend_from_slice(&self.get_expr(arg).unwrap());
+                }
+                Expr::Pi {
+                    binder_type, body, ..
+                } => {
+                    buf.push(4);
+                    buf.extend_from_slice(&self.get_expr(binder_type).unwrap());
+                    buf.extend_from_slice(&self.get_expr(body).unwrap());
+                }
+                Expr::Lambda {
+                    binder_type, body, ..
+                } => {
+                    buf.push(5);
+                    buf.extend_from_slice(&self.get_expr(binder_type).unwrap());
+                    buf.extend_from_slice(&self.get_expr(body).unwrap());
+                }
+                Expr::Let {
+                    binder_type,
+                    val,
+                    body,
+                    flags,
+                    ..
+                } => {
+                    buf.push(6);
+                    buf.push(flags.nondep() as u8);
+                    buf.extend_from_slice(&self.get_expr(binder_type).unwrap());
+                    buf.extend_from_slice(&self.get_expr(val).unwrap());
+                    buf.extend_from_slice(&self.get_expr(body).unwrap());
+                }
+                Expr::Proj {
+                    ty_name,
+                    idx,
+                    structure,
+                    ..
+                } => {
+                    buf.push(7);
+                    self.put_name_key(ty_name, &mut buf);
+                    buf.extend_from_slice(&(idx as u64).to_le_bytes());
+                    buf.extend_from_slice(&self.get_expr(structure).unwrap());
+                }
+                Expr::NatLit { ptr, .. } => {
+                    buf.push(8);
+                    let n = self
+                        .ctx
+                        .read_bignum(ptr)
+                        .ok_or_else(|| Error::Encoding("nat literal without value".into()))?;
+                    put_bytes(&mut buf, &n.to_bytes_be());
+                }
+                Expr::StringLit { ptr, .. } => {
+                    buf.push(9);
+                    put_bytes(&mut buf, self.ctx.read_string(ptr).as_bytes());
+                }
+                Expr::Local { .. } | Expr::LetLocal { .. } => {
+                    self.expr_stack = stack;
+                    self.expr_buf = buf;
+                    return Err(Error::Encoding("free variable in export".into()));
+                }
+            }
+            let h: Digest32 = Sha256::digest(&buf).into();
+            self.put_expr(e, h);
+        }
+        self.expr_stack = stack;
+        self.expr_buf = buf;
+        Ok(self.get_expr(root).unwrap())
+    }
+
+    fn decl(&mut self, d: &Declar<'t>) -> Result<(Vec<u8>, Digest32), Error> {
+        let info = d.info();
+        let key = self.name_key(info.name);
+        let mut buf = std::mem::take(&mut self.decl_buf);
+        buf.clear();
+        buf.extend_from_slice(DOMAIN_DECL);
+        buf.push(match d {
+            Declar::Axiom { .. } => 0,
+            Declar::Definition { .. } => 1,
+            Declar::Theorem { .. } => 2,
+            Declar::Opaque { .. } => 3,
+            Declar::Quot { .. } => 4,
+            Declar::Inductive(_) => 5,
+            Declar::Constructor(_) => 6,
+            Declar::Recursor(_) => 7,
+        });
+        put_bytes(&mut buf, &key);
+        self.levels(info.uparams, &mut buf);
+        let ty = match self.expr(info.ty) {
+            Ok(v) => v,
+            Err(e) => {
+                self.decl_buf = buf;
+                return Err(e);
+            }
+        };
+        buf.extend_from_slice(&ty);
+        match d {
+            Declar::Axiom { .. } | Declar::Theorem { .. } | Declar::Quot { .. } => {}
+            Declar::Definition { val, hint, .. } => {
+                let v = match self.expr(*val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.decl_buf = buf;
+                        return Err(e);
+                    }
+                };
+                buf.extend_from_slice(&v);
+                match hint {
+                    ReducibilityHint::Opaque => buf.push(0),
+                    ReducibilityHint::Abbrev => buf.push(1),
+                    ReducibilityHint::Regular(h) => {
+                        buf.push(2);
+                        buf.extend_from_slice(&h.to_le_bytes());
+                    }
+                }
+            }
+            Declar::Opaque { val, .. } => {
+                let v = match self.expr(*val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.decl_buf = buf;
+                        return Err(e);
+                    }
+                };
+                buf.extend_from_slice(&v);
+            }
+            Declar::Inductive(i) => {
+                buf.push(i.is_recursive as u8);
+                buf.push(i.is_nested as u8);
+                buf.extend_from_slice(&i.num_params.to_le_bytes());
+                buf.extend_from_slice(&i.num_indices.to_le_bytes());
+                self.names_list(&i.all_ind_names, &mut buf);
+                self.names_list(&i.all_ctor_names, &mut buf);
+            }
+            Declar::Constructor(k) => {
+                self.put_name_key(k.inductive_name, &mut buf);
+                buf.extend_from_slice(&k.ctor_idx.to_le_bytes());
+                buf.extend_from_slice(&k.num_params.to_le_bytes());
+                buf.extend_from_slice(&k.num_fields.to_le_bytes());
+            }
+            Declar::Recursor(r) => {
+                self.names_list(&r.all_inductives, &mut buf);
+                for x in [r.num_params, r.num_indices, r.num_motives, r.num_minors] {
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                buf.push(r.is_k as u8);
+                buf.extend_from_slice(&(r.rec_rules.len() as u64).to_le_bytes());
+                for rule in r.rec_rules.iter() {
+                    self.put_name_key(rule.ctor_name, &mut buf);
+                    buf.extend_from_slice(&rule.ctor_telescope_size_wo_params.to_le_bytes());
+                    let v = match self.expr(rule.val) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.decl_buf = buf;
+                            return Err(e);
+                        }
+                    };
+                    buf.extend_from_slice(&v);
+                }
+            }
+        }
+        let digest: Digest32 = Sha256::digest(&buf).into();
+        self.decl_buf = buf;
+        Ok((key, digest))
+    }
+
+    fn consts_in(&mut self, root: ExprPtr<'t>, out: &mut Vec<NamePtr<'t>>) {
+        self.found_names.clear();
+        self.const_stack.clear();
+        self.const_stack.push(root);
+        let mut fallback_seen: Option<DetSet<ExprPtr<'t>>> = None;
+        while let Some(e) = self.const_stack.pop() {
+            if !e.is_tc() {
+                let idx = e.idx();
+                let word = idx >> 6;
+                if word < self.seen_expr_bits.len() {
+                    let mask = 1u64 << (idx & 63);
+                    let cur = self.seen_expr_bits[word];
+                    if (cur & mask) != 0 {
+                        continue;
+                    }
+                    if cur == 0 {
+                        self.touched_words.push(word);
+                    }
+                    self.seen_expr_bits[word] = cur | mask;
+                } else if !fallback_seen.get_or_insert_with(DetSet::default).insert(e) {
+                    continue;
+                }
+            } else if !fallback_seen.get_or_insert_with(DetSet::default).insert(e) {
+                continue;
+            }
+            match self.ctx.read_expr(e) {
+                Expr::Const { name, .. } => {
+                    if self.found_names.insert(name) {
+                        out.push(name);
+                    }
+                }
+                Expr::App { fun, arg, .. } => {
+                    self.const_stack.push(fun);
+                    self.const_stack.push(arg);
+                }
+                Expr::Pi {
+                    binder_type, body, ..
+                }
+                | Expr::Lambda {
+                    binder_type, body, ..
+                } => {
+                    self.const_stack.push(binder_type);
+                    self.const_stack.push(body);
+                }
+                Expr::Let {
+                    binder_type,
+                    val,
+                    body,
+                    ..
+                } => {
+                    self.const_stack.push(binder_type);
+                    self.const_stack.push(val);
+                    self.const_stack.push(body);
+                }
+                Expr::Proj {
+                    ty_name, structure, ..
+                } => {
+                    if self.found_names.insert(ty_name) {
+                        out.push(ty_name);
+                    }
+                    self.const_stack.push(structure);
+                }
+                Expr::Local { binder_type, .. } => self.const_stack.push(binder_type),
+                Expr::LetLocal {
+                    binder_type, val, ..
+                } => {
+                    self.const_stack.push(binder_type);
+                    self.const_stack.push(val);
+                }
+                _ => {}
+            }
+        }
+        for &w in &self.touched_words {
+            self.seen_expr_bits[w] = 0;
+        }
+        self.touched_words.clear();
+    }
+}
+
+#[cfg(feature = "host")]
+impl Analysis {
+    /// Multi-threaded host-side [`Analysis`] builder sharing a lock-free expression digest table
+    /// and reusable bitset/lookup scratch buffers across Rayon chunks.
+    pub fn new_host(ef: &ExportFile<'_>) -> Result<Self, Error> {
+        Self::new_host_with_tree(ef, None)
+    }
+
+    /// Like [`Self::new_host`], skipping theorem-proof dependency walks for singleton theorem units
+    /// already published as clean leaves in `public_tree` (whose `proof_deps` are unused by
+    /// `prune_for_guest` and `LeafSlicer`).
+    pub fn new_host_with_tree(
+        ef: &ExportFile<'_>,
+        public_tree: Option<&crate::merkle::PublicEnvTree>,
+    ) -> Result<Self, Error> {
+        struct DeclRow {
+            name: String,
+            key: Vec<u8>,
+            kind: Kind,
+            digest: Digest32,
+            type_deps: Vec<Option<usize>>,
+            meaning_deps: Vec<Option<usize>>,
+            proof_deps: Vec<Option<usize>>,
+        }
+
+        let n = ef.declars.len();
+        let expr_count = ef.expr_count();
+        let max_decl_name_idx = ef
+            .declars
+            .keys()
+            .filter(|k| !k.is_tc())
+            .map(|k| k.idx())
+            .max()
+            .unwrap_or(0);
+        let mut name_to_decl = vec![u32::MAX; max_decl_name_idx.saturating_add(1)];
+        let mut has_tc_decl_name = false;
+        for (i, &k) in ef.declars.keys().enumerate() {
+            if !k.is_tc() {
+                if let Ok(i_u32) = u32::try_from(i) {
+                    name_to_decl[k.idx()] = i_u32;
+                } else {
+                    has_tc_decl_name = true;
+                }
+            } else {
+                has_tc_decl_name = true;
+            }
+        }
+        let resolve_name = |k: NamePtr<'_>| -> Option<usize> {
+            if !has_tc_decl_name && !k.is_tc() {
+                let v = name_to_decl.get(k.idx()).copied().unwrap_or(u32::MAX);
+                (v != u32::MAX).then_some(v as usize)
+            } else {
+                ef.declars.get_index_of(&k)
+            }
+        };
+
+        let shared = SharedExprDigests::new(expr_count);
+        let indices: Vec<usize> = (0..n).collect();
+        let chunk_size = (n / crate::host_threads().saturating_mul(2).max(1)).max(512);
+        let chunk_results = crate::par_chunks(
+            &indices,
+            chunk_size,
+            256,
+            |_, slice| -> Result<Vec<DeclRow>, Error> {
+                ef.with_ctx(|ctx| {
+                    let mut c = HostCanonWorker::new(ctx, &shared, expr_count);
+                    let mut out = Vec::with_capacity(slice.len());
+                    let mut ty = Vec::new();
+                    let mut meaning = Vec::new();
+                    let mut proof = Vec::new();
+                    for &decl_idx in slice {
+                        let (_, d) = ef.declars.get_index(decl_idx).unwrap();
+                        let (key, digest) = c.decl(d)?;
+                        let name = c.display(d.info().name);
+                        let k = kind(d);
+                        ty.clear();
+                        meaning.clear();
+                        proof.clear();
+                        c.consts_in(d.info().ty, &mut ty);
+                        match d {
+                            Declar::Definition { val, .. } | Declar::Opaque { val, .. } => {
+                                c.consts_in(*val, &mut meaning);
+                            }
+                            Declar::Theorem { val, .. } => {
+                                let skip_proof = public_tree.is_some_and(|tree| {
+                                    tree.get(&key)
+                                        .is_some_and(|l| l.digest == digest && l.axioms_ok)
+                                });
+                                if !skip_proof {
+                                    c.consts_in(*val, &mut proof);
+                                }
+                            }
+                            Declar::Axiom { .. } | Declar::Quot { .. } => {}
+                            Declar::Inductive(i) => {
+                                meaning.extend(i.all_ind_names.iter().copied());
+                                meaning.extend(i.all_ctor_names.iter().copied());
+                            }
+                            Declar::Constructor(kc) => meaning.push(kc.inductive_name),
+                            Declar::Recursor(r) => {
+                                meaning.extend(r.all_inductives.iter().copied());
+                                for rule in r.rec_rules.iter() {
+                                    meaning.push(rule.ctor_name);
+                                    c.consts_in(rule.val, &mut meaning);
+                                }
+                            }
+                        }
+                        out.push(DeclRow {
+                            name,
+                            key,
+                            kind: k,
+                            digest,
+                            type_deps: ty.iter().copied().map(&resolve_name).collect(),
+                            meaning_deps: meaning.iter().copied().map(&resolve_name).collect(),
+                            proof_deps: proof.iter().copied().map(&resolve_name).collect(),
+                        });
+                    }
+                    Ok(out)
+                })
+            },
+        );
+
+        drop(shared);
+        drop(name_to_decl);
+
+        let mut a = Analysis {
+            names: Vec::with_capacity(n),
+            keys: Vec::with_capacity(n),
+            kinds: Vec::with_capacity(n),
+            decl_digests: Vec::with_capacity(n),
+            unit_of: vec![usize::MAX; n],
+            units: Vec::new(),
+            type_deps: Vec::with_capacity(n),
+            meaning_deps: Vec::with_capacity(n),
+            proof_deps: Vec::with_capacity(n),
+            key_index: DetMap::default(),
+        };
+        a.key_index.reserve(n);
+        for chunk in chunk_results {
+            for row in chunk? {
+                let idx = a.keys.len();
+                if a.key_index.insert(row.key.clone(), idx).is_some() {
+                    return Err(Error::Encoding("two declarations share a name".into()));
+                }
+                a.names.push(row.name);
+                a.keys.push(row.key);
+                a.kinds.push(row.kind);
+                a.decl_digests.push(row.digest);
+                a.type_deps.push(row.type_deps);
+                a.meaning_deps.push(row.meaning_deps);
+                a.proof_deps.push(row.proof_deps);
+            }
+        }
+
+        let mut blocks: Vec<(usize, usize)> = ef
+            .declars
+            .values()
+            .filter_map(|d| match d {
+                Declar::Inductive(i) => ef
+                    .mutual_block_sizes
+                    .get(&i.info.name)
+                    .map(|&(s, k)| (s, s + k)),
+                _ => None,
+            })
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let mut prev_end = 0usize;
+        for &(s, e) in &blocks {
+            if s < prev_end || e > n {
+                return Err(Error::Encoding("overlapping inductive blocks".into()));
+            }
+            if s >= e {
+                return Err(Error::Encoding("inductive member outside a block".into()));
+            }
+            prev_end = e;
+        }
+        let mut i = 0usize;
+        let mut b = 0usize;
+        while i < n {
+            if b < blocks.len() && blocks[b].0 == i {
+                let (s, e) = blocks[b];
+                let u = a.units.len();
+                let mut members: Vec<(&Vec<u8>, &Digest32)> = (s..e)
+                    .map(|idx| (&a.keys[idx], &a.decl_digests[idx]))
+                    .collect();
+                members.sort();
+                let mut buf = Vec::new();
+                buf.extend_from_slice(&(members.len() as u64).to_le_bytes());
+                for (k, d) in members {
+                    put_bytes(&mut buf, k);
+                    buf.extend_from_slice(d);
+                }
+                a.units.push((s, e, sha256(&[DOMAIN_BLOCK, &buf])));
+                a.unit_of[s..e].fill(u);
+                i = e;
+                b += 1;
+            } else {
+                if matches!(
+                    a.kinds[i],
+                    Kind::Constructor | Kind::Recursor | Kind::Inductive
+                ) {
+                    return Err(Error::Encoding("inductive member outside a block".into()));
+                }
+                a.unit_of[i] = a.units.len();
+                a.units.push((i, i + 1, a.decl_digests[i]));
+                i += 1;
+            }
+        }
+        Ok(a)
+    }
+}
+
+#[cfg(all(test, feature = "host"))]
+mod host_analysis_tests {
+    use super::*;
+
+    #[test]
+    fn analysis_new_host_matches_analysis_new_field_for_field() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upstream");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("ndjson") {
+                continue;
+            }
+            let raw = std::fs::read(&path).unwrap();
+            let Ok((safe, _)) = strip_unsafe(&raw) else {
+                continue;
+            };
+            let Ok(ef) = parse_export(&safe) else {
+                continue;
+            };
+            let seq = Analysis::new(&ef);
+            let par = Analysis::new_host(&ef);
+            match (seq, par) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.names, b.names, "{path:?}");
+                    assert_eq!(a.keys, b.keys, "{path:?}");
+                    assert_eq!(a.kinds, b.kinds, "{path:?}");
+                    assert_eq!(a.decl_digests, b.decl_digests, "{path:?}");
+                    assert_eq!(a.unit_of, b.unit_of, "{path:?}");
+                    assert_eq!(a.units, b.units, "{path:?}");
+                    assert_eq!(a.type_deps, b.type_deps, "{path:?}");
+                    assert_eq!(a.meaning_deps, b.meaning_deps, "{path:?}");
+                    assert_eq!(a.proof_deps, b.proof_deps, "{path:?}");
+                }
+                (Err(_), Err(_)) => {}
+                (l, r) => panic!(
+                    "verdict mismatch on {path:?}: seq={} par={}",
+                    l.is_ok(),
+                    r.is_ok()
+                ),
+            }
+        }
+    }
+}

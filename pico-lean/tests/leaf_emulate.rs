@@ -77,4 +77,20 @@ fn the_child_counts_for_the_tier_it_is_told() {
     // The guest's run is the same; only the cut of its precompile records can differ.
     let run = |line: &str| line.split(" rows=").next().unwrap().to_string();
     assert_eq!(run(&small), run(&large));
+
+    // With `--stop-over 1`, an overflowing multi-chunk/multi-record run aborts early and marks
+    // `stopped_over=true` without failing on incomplete committed bytes.
+    let stopped = Command::new(env!("CARGO_BIN_EXE_pico-lean"))
+        .arg("__leaf-emulate")
+        .arg(dir.path())
+        .args(["18", "2", "--stop-over", "1"])
+        .output()
+        .unwrap();
+    let stopped_err = String::from_utf8_lossy(&stopped.stderr);
+    assert!(stopped.status.success(), "{stopped_err}");
+    let stopped_line = String::from_utf8(stopped.stdout).unwrap();
+    assert!(
+        stopped_line.trim().ends_with(" stopped_over=true"),
+        "{stopped_line}"
+    );
 }

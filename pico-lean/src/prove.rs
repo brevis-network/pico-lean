@@ -1105,15 +1105,16 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
             }
             None => false,
         };
-        let raw_gpu_groups = if can_stream_gpu_leaves {
-            splitprove::streaming_card_groups(a.gpu, total_threads)
+        let (active_gpu_cards, raw_gpu_groups) = if can_stream_gpu_leaves {
+            splitprove::streaming_cards_and_groups(a.gpu, total_threads)
         } else {
-            0
+            (0, 0)
         };
         let overlap = plan_overlap_resources(
             total_threads,
             how.mem_gib,
             raw_gpu_groups,
+            active_gpu_cards,
             a.no_overlap,
             splitprove::using_pretend_cards(),
         );
@@ -2025,6 +2026,7 @@ fn plan_overlap_resources(
     total_threads: usize,
     mem_gib: u64,
     raw_gpu_groups: usize,
+    active_cards: usize,
     no_overlap: bool,
     pretend_cards: bool,
 ) -> OverlapBudget {
@@ -2037,6 +2039,7 @@ fn plan_overlap_resources(
             counting_mem_gib: mem_gib,
         };
     }
+    let active_cards = active_cards.max(raw_gpu_groups);
     let min_threads = 10 + 6 * raw_gpu_groups;
     let reserved_gib = (raw_gpu_groups as u64) * GPU_WORKER_GROUP_GIB;
     let min_mem_gib = reserved_gib + MIN_OVERLAP_COUNTING_HEADROOM_GIB;
@@ -2048,7 +2051,14 @@ fn plan_overlap_resources(
             counting_mem_gib: mem_gib,
         };
     }
-    let per_group = (total_threads / (2 * raw_gpu_groups).max(3)).clamp(2, 24);
+    // Scale CPU trace-preparation threads with the number of cards each worker drives (~10-11
+    // threads per GPU card, up to 24 for a 1-GPU worker and up to 44 for a 4-GPU worker) so
+    // persistent multi-GPU streaming workers are not starved during the long post-counting GPU
+    // tail, while keeping a third of host threads free for Stage B CPU row counting.
+    let cards_per_group = active_cards.div_ceil(raw_gpu_groups).max(1);
+    let max_per_group = (11 * cards_per_group).clamp(24, 44);
+    let per_group = (total_threads * cards_per_group / (2 * raw_gpu_groups + active_cards).max(3))
+        .clamp(2, max_per_group);
     let gpu_threads_total =
         (per_group * raw_gpu_groups).min(total_threads.saturating_sub(2).max(1));
     let counting_threads = total_threads.saturating_sub(gpu_threads_total).max(2);
@@ -4406,33 +4416,40 @@ mod tests {
     fn overlap_resource_planner_falls_back_on_small_hosts_and_honors_no_overlap() {
         // 16-thread / 64 GiB researcher machine falls back to sequential count -> prove_leaves
         // so counting runs at full concurrency without stacking GPU prover + emulator RAM.
-        let small = super::plan_overlap_resources(16, 64, 1, false, false);
+        let small = super::plan_overlap_resources(16, 64, 1, 1, false, false);
         assert_eq!(small.gpu_groups, 0);
         assert_eq!(small.counting_threads, 16);
         assert_eq!(small.counting_mem_gib, 64);
 
         // 8-thread / 128 GiB machine also falls back when CPU threads are below threshold.
-        let few_threads = super::plan_overlap_resources(8, 128, 1, false, false);
+        let few_threads = super::plan_overlap_resources(8, 128, 1, 1, false, false);
         assert_eq!(few_threads.gpu_groups, 0);
 
-        // 32-thread / 128 GiB single-group host overlaps cleanly (10 GPU threads, 22 counting
+        // 32-thread / 128 GiB single-GPU host overlaps cleanly (10 GPU threads, 22 counting
         // threads, 80 GiB counting RAM -> 4 concurrent 4-worker emulations).
-        let mid = super::plan_overlap_resources(32, 128, 1, false, false);
+        let mid = super::plan_overlap_resources(32, 128, 1, 1, false, false);
         assert_eq!(mid.gpu_groups, 1);
         assert_eq!(mid.gpu_threads_total, 10);
         assert_eq!(mid.counting_threads, 22);
         assert_eq!(mid.counting_mem_gib, 80);
 
-        // 124-thread / 920 GiB 8-GPU host (2x4 card groups) reserves 24 threads per group and
-        // leaves 76 threads (15 concurrent 4-worker emulations) for Stage B counting.
-        let large = super::plan_overlap_resources(124, 920, 2, false, false);
+        // 124-thread / 920 GiB 4-GPU host (1x4 card group) scales the 4-GPU worker to 44 threads
+        // (~11 threads/GPU) instead of capping at 1-GPU's 24 threads.
+        let four_gpu = super::plan_overlap_resources(124, 920, 1, 4, false, false);
+        assert_eq!(four_gpu.gpu_groups, 1);
+        assert_eq!(four_gpu.gpu_threads_total, 44);
+        assert_eq!(four_gpu.counting_threads, 80);
+
+        // 124-thread / 920 GiB 8-GPU host (2x4 card groups) reserves 41 threads per 4-GPU group
+        // (82 total) and leaves 42 threads (10 concurrent 4-worker emulations) for Stage B.
+        let large = super::plan_overlap_resources(124, 920, 2, 8, false, false);
         assert_eq!(large.gpu_groups, 2);
-        assert_eq!(large.gpu_threads_total, 48);
-        assert_eq!(large.counting_threads, 76);
+        assert_eq!(large.gpu_threads_total, 82);
+        assert_eq!(large.counting_threads, 42);
         assert_eq!(large.counting_mem_gib, 824);
 
         // `--no-overlap` explicitly disables overlap even on a large server or under pretend cards.
-        let disabled = super::plan_overlap_resources(124, 920, 2, true, true);
+        let disabled = super::plan_overlap_resources(124, 920, 2, 8, true, true);
         assert_eq!(disabled.gpu_groups, 0);
         assert_eq!(disabled.counting_threads, 124);
     }
