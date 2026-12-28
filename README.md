@@ -282,7 +282,7 @@ export to the aggregator's proof, the leaves' counts in the emulator included (i
 the stages). `ecdlp-sqrt12-search` was counted on a CPU host and proved on another with 4 GPUs
 of the same tier, in batches between other users' turns, so its figures are by stage, not end
 to end (its README has them); the other examples ran on one card. The aggregator over 47 leaf proofs
-of another development took 54 s on one card and 27 GiB of host memory.
+of another development took 53 s on one card and 28 GiB of host memory.
 
 With `--checker both` the guest runs longer, because con-ron checks every private declaration
 before nanoda does:
