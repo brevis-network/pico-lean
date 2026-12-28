@@ -3,7 +3,7 @@
 ## GPU proving
 
 Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`; see
-Pico's [requirements](https://github.com/brevis-network/pico/blob/4354494d08828fe2103bfbc769b1c9424496d213/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
+Pico's [requirements](https://github.com/brevis-network/pico/blob/c474143606632010862870375b699f4cd9fb3bb6/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
 GPU. It takes `--gpu` on the dry run as well: `prove --execute-only` without it stops and asks for
 the flag. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
 Pico pins; Pico's `gpu-api` crate compiles them with `nvcc`.
@@ -44,7 +44,7 @@ CUDA libraries are. Point the loader at both before running any command of this 
 the toolkit above, or `/usr/local/cuda`):
 
 ```sh
-export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/4354494/libgpu_api.so)):${C:-/usr/local/cuda}/lib64:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/c474143/libgpu_api.so)):${C:-/usr/local/cuda}/lib64:$LD_LIBRARY_PATH
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 

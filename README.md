@@ -126,8 +126,8 @@ rustup toolchain install nightly-2026-09-27
 
 ## Install
 
-`pico-lean` depends on the Pico prover and verifier by git revision (`pico-lean/Cargo.toml`), the
-same revision the guest is built with (`guest/Cargo.toml`). From the root of this repository:
+`pico-lean` depends on the Pico prover and verifier by git revision (`pico-lean/Cargo.toml`).
+The guests name the revision they are built from (`guest/Cargo.toml`), whose guest SDK is the same. From the root of this repository:
 
 ```sh
 cargo install --locked --path pico-lean
@@ -352,7 +352,7 @@ See [Proofs too large for one run](docs/large-proofs.md).
 ### Optional Groth16 wrap
 
 Only `--groth16`, `--plonk` and `plonk-srs` run
-[gnark](https://github.com/brevis-network/pico/tree/4354494d08828fe2103bfbc769b1c9424496d213/gnark),
+[gnark](https://github.com/brevis-network/pico/tree/c474143606632010862870375b699f4cd9fb3bb6/gnark),
 from the pinned Pico revision. By default `--groth16` needs only Go 1.24 or later, a C compiler and
 the Rust toolchain (rustup). **Local setup is for tests only.** A party that controls setup can
 forge proofs.
@@ -373,7 +373,7 @@ See [Optional PLONK wrap](docs/wraps.md#optional-plonk-wrap).
 
 Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`,
 `protoc` 3.15 or later, `libclang`; see Pico's
-[requirements](https://github.com/brevis-network/pico/blob/4354494d08828fe2103bfbc769b1c9424496d213/docs/requirements.md))
+[requirements](https://github.com/brevis-network/pico/blob/c474143606632010862870375b699f4cd9fb3bb6/docs/requirements.md))
 and pass `--gpu`; a CUDA build proves only on the GPU. It takes `--gpu` on the dry run as well:
 `prove --execute-only` without it stops and asks for the flag. A 32 GB card fits every example above
 (29 GB used). Other cards are untested. A run needs the memory of every card it proves on: where
