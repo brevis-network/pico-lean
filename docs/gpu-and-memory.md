@@ -55,9 +55,9 @@ visible cards prove each leaf together in a single process; with more than four 
 cards (two 4-GPU workers on 8 GPUs) and prove multiple leaves in parallel while writing each
 leaf's `root.v3` to disk as it finishes; a leaf that `prove` proves while it still counts others
 is on disk to stay once the plan is stored
-([Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)). The aggregator is proved on one card, the first visible
-one, and a wrap of its proof with it: a further card makes the program's keys once more, which
-takes longer than it saves. `prove` does this in a process of its own, which gives the card back
+([Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)). The aggregator is
+proved on one card, the first visible one, and a wrap of its proof with it: a further card makes
+the program's keys once more, which takes longer than it saves. `prove` does this in a process of its own, which gives the card back
 before gnark runs. The leaf proofs stay in `out/private/split`. If the finished aggregator's proof
 cannot be written to the disk, `prove` fails; once there is room, `pico-lean aggregate out --gpu`
 makes it again.

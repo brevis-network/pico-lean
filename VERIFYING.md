@@ -331,17 +331,18 @@ put there by a dependency, is not read.
   `lake-manifest.json` pins, whatever the lakefile says: for a git dependency the commit `rev` of
   the repository `url`. The manifest also repeats the revision that was asked for, as
   `inputRev`. The tool refuses, naming the dependency, in these cases:
-  - Lake finds that the lakefile has changed since the manifest was written: for a dependency it
-    requires with `git`, another URL or another revision than the manifest repeats, or `git` in
-    one of the two files where the other has `path`;
+  - Lake finds that the two files differ: for a dependency that the lakefile requires with `git`,
+    another URL or another revision than the manifest repeats, or `git` in one of the two files
+    where the other has `path`;
   - an entry of the manifest repeats a full commit id, and pins another commit.
 
   Find out which of the two was agreed on; `lake update <dependency>` has the manifest follow the
   lakefile. **This does not replace reading the manifest.** Where a tag or a branch was asked for,
-  nothing tells whether the pinned commit is the one it stands for. Nothing is compared either
-  for a package required by its name in the package index (`scope = "leanprover-community"`), for
-  the packages that a dependency brings in, for the directory of a `path` dependency, or for a
-  package's directory in its repository (`subDir`). So read `url` and `rev` of every entry.
+  nothing tells whether the pinned commit is the one it stands for. Nor is anything compared with
+  the lakefile for a package required by its name in the package index
+  (`scope = "leanprover-community"`), for the packages that a dependency brings in, for the
+  directory of a `path` dependency, or for a package's directory in its repository (`subDir`).
+  So read `url` and `rev` of every entry.
 - **A package that the manifest does not account for**: Lake's file of overrides
   (`.lake/package-overrides.json`), which replaces entries of the manifest, a package Lake
   loads that the manifest has no entry for, and any library directory Lake compiles the

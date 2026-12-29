@@ -1924,8 +1924,9 @@ impl Pinned {
             return Err(Kind::ManifestOutOfDate.of(anyhow!(
                 "`lake-manifest.json` pins the dependency `{}` to the commit `{rev}`, and has \
                  `{asked}` as the revision that was asked for: Lake builds the first. Find out \
-                 which of the two was agreed on, and have Lake write the manifest from a \
-                 lakefile that names it",
+                 which of the two was agreed on; `lake update {}` has Lake write the entry from \
+                 the lakefile, and what it then pins has to be read",
+                dep.name,
                 dep.name
             )));
         }
@@ -2229,7 +2230,8 @@ fn refuse_package_overrides(project: &Path) -> Result<()> {
 }
 
 /// `git <args>` in `dir`, for the repository that `dir` is in and as git itself would answer:
-/// no variable of the environment names another repository or changes what a path means,
+/// no variable of the environment names another repository or changes what a path means, no
+/// replacement ref of the repository puts another object in the place of the one asked about,
 /// and git's words are in English.
 fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
@@ -2249,7 +2251,7 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
     ] {
         git.env_remove(variable);
     }
-    git.env("LC_ALL", "C");
+    git.env("LC_ALL", "C").env("GIT_NO_REPLACE_OBJECTS", "1");
     git
 }
 
@@ -4239,6 +4241,7 @@ mod tests {
             assert_eq!(env.get(removed), Some(&None), "{removed}");
         }
         assert_eq!(env["LC_ALL"].as_deref(), Some("C"));
+        assert_eq!(env["GIT_NO_REPLACE_OBJECTS"].as_deref(), Some("1"));
     }
 
     #[test]
@@ -4975,6 +4978,23 @@ mod tests {
             assert!(said.contains("`dep`") && said.contains(asked), "{said}");
             assert!(said.contains(rev), "{said}");
         }
+        // A replacement ref in the checkout, which would have git answer for the commit that was
+        // asked for with the tag of another one, is not followed.
+        std::fs::write(checkout.join("Another.lean"), "").unwrap();
+        git_do(&checkout, &["add", "Another.lean"]);
+        git_do(&checkout, &["commit", "-q", "-m", "another"]);
+        git_do(&checkout, &["tag", "-a", "-m", "another release", "v2"]);
+        let another = id("HEAD");
+        let replaced = format!("refs/replace/{head}");
+        git_do(&checkout, &["update-ref", &replaced, &id("v2")]);
+        let commit = format!("{head}^{{commit}}");
+        let followed = git_command(&checkout, &["rev-parse", "--verify", &commit])
+            .env_remove("GIT_NO_REPLACE_OBJECTS")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&followed.stdout).trim(), another);
+        assert!(held(&head, &another).is_err());
+        held(&another, &another).unwrap();
         // A manifest without the field is from before Lake wrote it.
         let old = r#"{"packages":[{"type":"git","name":"dep","rev":"0f1e2d"}]}"#;
         let old = parse_manifest(&project, old).unwrap();

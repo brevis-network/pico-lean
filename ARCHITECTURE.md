@@ -584,8 +584,8 @@ on which con-ron overflows the guest's stack.
      key made from the test SRS without `--plonk-test-keys`) is exit 1. Before that, a
      `--plonk-vk` file is held, by its SHA-256, to the key published in docs/wraps.md
      (`plonk::check_key`): another one is exit 1, unless `--plonk-test-keys` or
-     `--plonk-unpublished-key` is given. Nothing in the proof file is trusted to say which program it is of, so the proof is checked under each `--vkey`
-     given, sorted and each once (`verify::verify_wrapped`, `under_one_id`): the id is a public
+     `--plonk-unpublished-key` is given. Nothing in the proof file is trusted to say which
+     program it is of, so the proof is checked under each `--vkey` given, sorted and each once (`verify::verify_wrapped`, `under_one_id`): the id is a public
      input, so the proof verifies under one of them at most, and that one is the program it is
      of, as the id the bundle names is for COMPRESS. A proof that verifies under none is exit
      4, with every id tried named. One case is told apart: when a `--vkey` is the id of one of
