@@ -623,6 +623,7 @@ had.
 packages of the workspace (`manifest_packages`, `a_repository_with_compiled_files_is_refused`,
 `a_compiled_file_is_one_wherever_the_repository_has_it`, `a_checkout_with_local_changes_is_refused`,
 `a_file_taken_out_of_the_index_under_lakes_directory_is_a_change`,
+`a_replacement_ref_does_not_hide_a_change`,
 `git_is_asked_whatever_the_environment_says`, `the_changes_git_lists`,
 `a_git_dependency_is_held_to_a_repository_of_its_own`,
 `a_package_that_lake_does_not_load_is_not_asked_about`,

@@ -4203,6 +4203,39 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_ref_does_not_hide_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, checkout) = project_with_a_git_dependency(dir.path());
+        let id = || {
+            let said = git(&checkout, &["rev-parse", "HEAD"]).unwrap();
+            String::from_utf8_lossy(&said).trim().to_string()
+        };
+        let head = id();
+        // Another commit, with another value; then the pinned one is checked out again, has the
+        // other put in its place, and the files are the other's.
+        git_do(&checkout, &["checkout", "-q", "--orphan", "another"]);
+        let defs = checkout.join("Lib/Defs.lean");
+        std::fs::write(&defs, "def secret : Nat := 2\n").unwrap();
+        git_do(&checkout, &["add", "-A"]);
+        git_do(&checkout, &["commit", "-q", "-m", "another"]);
+        let another = id();
+        git_do(&checkout, &["checkout", "-q", "--detach", &head]);
+        refuse_local_changes("library", &checkout, Some(&head)).unwrap();
+        git_do(&checkout, &["replace", &head, &another]);
+        std::fs::write(&defs, "def secret : Nat := 2\n").unwrap();
+        git_do(&checkout, &["add", "-A"]);
+        // Git that follows the ref finds the pinned commit checked out, and no change.
+        let status = git_command(&checkout, &["status", "--porcelain"])
+            .env_remove("GIT_NO_REPLACE_OBJECTS")
+            .output()
+            .unwrap();
+        assert!(status.status.success() && status.stdout.is_empty());
+        assert_eq!(id(), head);
+        let e = refuse_local_changes("library", &checkout, Some(&head)).unwrap_err();
+        assert!(e.to_string().contains("`Lib/Defs.lean`"), "{e}");
+    }
+
+    #[test]
     fn a_file_taken_out_of_the_index_under_lakes_directory_is_a_change() {
         use crate::advice::kind_of;
         let dir = tempfile::tempdir().unwrap();
@@ -4980,8 +5013,7 @@ mod tests {
         }
         // A replacement ref in the checkout, which would have git answer for the commit that was
         // asked for with the tag of another one, is not followed.
-        std::fs::write(checkout.join("Another.lean"), "").unwrap();
-        git_do(&checkout, &["add", "Another.lean"]);
+        git_do(&checkout, &["checkout", "-q", "--orphan", "another"]);
         git_do(&checkout, &["commit", "-q", "-m", "another"]);
         git_do(&checkout, &["tag", "-a", "-m", "another release", "v2"]);
         let another = id("HEAD");
