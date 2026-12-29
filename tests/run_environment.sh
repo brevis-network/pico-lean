@@ -663,22 +663,38 @@ if want manifest-out-of-date; then
   row manifest-out-of-date-url refuse:manifest-out-of-date "$(observed manifest-out-of-date-url "$d")"
   row manifest-out-of-date-from-source refuse:manifest-out-of-date \
     "$(observed manifest-out-of-date-from-source "$d" --from-source library)"
-  got=
-  for command in env-root statement prove verify; do
-    name=manifest-out-of-date-$command
-    : > "$W/$name.log"
-    case $command in
-      env-root) args=(env-root Challenge.lean) ;;
-      statement) args=(statement Challenge.lean --theorem one) ;;
-      prove) args=(prove MyProof.lean --theorem one --challenge Challenge.lean --out "$d/out" --execute-only) ;;
-      verify) args=(verify "$HERE/../examples/quick/proof/public" --theorem one --challenge Challenge.lean
-        --vkey "$("$PL" vkey 2>/dev/null)") ;;
-    esac
-    run "$name" "$d" "${args[@]}" >/dev/null
-    got=$got${got:+,}$?:$(refusal_in "$W/$name.log")
-  done
+  # each_command <case> <dir>: exit status and refusal of the four commands, in this order.
+  each_command() {
+    local case=$1 dir=$2 command name said=
+    for command in env-root statement prove verify; do
+      name=$case-$command
+      : > "$W/$name.log"
+      case $command in
+        env-root) args=(env-root Challenge.lean) ;;
+        statement) args=(statement Challenge.lean --theorem one) ;;
+        prove) args=(prove MyProof.lean --theorem one --challenge Challenge.lean --out "$dir/out" --execute-only) ;;
+        verify) args=(verify "$HERE/../examples/quick/proof/public" --theorem one --challenge Challenge.lean
+          --vkey "$("$PL" vkey 2>/dev/null)") ;;
+      esac
+      run "$name" "$dir" "${args[@]}" >/dev/null
+      said=$said${said:+,}$?:$(refusal_in "$W/$name.log")
+    done
+    echo "$said"
+  }
   r=1:refuse:manifest-out-of-date
-  row manifest-out-of-date-commands "$r,$r,$r,$r" "$got"
+  row manifest-out-of-date-commands "$r,$r,$r,$r" "$(each_command manifest-out-of-date "$d")"
+  # The manifest alone is changed, in a project whose environment and whose build are there from
+  # a run before: that run stored the environment of the sources, and is served from it once more.
+  d=$W/manifest-out-of-date-stored
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  export CACHE_AT=$d/cache
+  stored() { grep -c 'exporting the public environment' "$W/$1.log"; }
+  got=$(observed manifest-out-of-date-stored-first "$d"),$(stored manifest-out-of-date-stored-first)
+  got=$got,$(observed manifest-out-of-date-stored-again "$d"),$(stored manifest-out-of-date-stored-again)
+  cp "$W/manifest-out-of-date/lake-manifest.json" "$d/lake-manifest.json"
+  row manifest-out-of-date-stored "honest,1,honest,0,$r,$r,$r,$r" \
+    "$got,$(each_command manifest-out-of-date-stored "$d")"
+  unset CACHE_AT
   # Then a newer revision in the lakefile alone; and `lake update`, as the refusal says.
   d=$W/manifest-out-of-date-rev
   project "$d" "$ROOTS" "library=$(at_head library)"
