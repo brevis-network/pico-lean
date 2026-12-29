@@ -581,7 +581,10 @@ on which con-ron overflows the guest's stack.
      itself, the program id in BN254 form (`vkey::vkey_hash_bn254(--vkey)`) and `committed.bin`,
      and runs `pico-gnark -cmd verify`. A proof gnark rejects, including one for another program
      id, is exit 4; a key the backend does not take (unreadable, the other system's, or a PLONK
-     key made from the test SRS without `--plonk-test-keys`) is exit 1. Nothing in the proof
+     key made from the test SRS without `--plonk-test-keys`) is exit 1. A `--plonk-vk` file
+     is first held, by its SHA-256, to the key published in docs/wraps.md
+     (`plonk::check_key`): another one is exit 1 without `--plonk-test-keys` or
+     `--plonk-unpublished-key`. Nothing in the proof
      file is trusted to say which program it is of, so the proof is checked under each `--vkey`
      given, sorted and each once (`verify::verify_wrapped`, `under_one_id`): the id is a public
      input, so the proof verifies under one of them at most, and that one is the program it is
@@ -774,7 +777,9 @@ What a verifier relies on when it accepts:
 - **For PLONK, the SRS and the verifying key.** The key is computed from the wrap circuit and the
   SRS of the AZTEC Ignition ceremony, so a verifier can recompute it; a proof is as sound as that
   ceremony (one honest participant among 176) and gnark's PLONK. A key made from the unsafe test
-  SRS is accepted only with `--plonk-test-keys`, and anyone can forge proofs for it.
+  SRS is accepted only with `--plonk-test-keys`, and anyone can forge proofs for it. A key over
+  the Ignition SRS can be another circuit's; `verify` takes the published one, by its hash, and
+  any other only with `--plonk-unpublished-key`.
 - **The verifier's own Lean side.** Its toolchain and `leanexport` produce the Challenge export and
   the public environment from which the expected statement is computed. Lake decides which
   compiled file stands for each module, and that a file it finds built is what its source
@@ -841,7 +846,10 @@ follows them:
    later that it was. The exporter's toolchain library is the
    pinned toolchain's whatever `LEAN_SYSROOT` says.
 3. **Every package is the one the manifest pins** (`lean::check_dependencies`, after each
-   build). Lake's file of overrides (`.lake/package-overrides.json`), which replaces
+   build). Where the lakefile requires a dependency from another source than the manifest pins,
+   Lake builds what the manifest pins and warns; the warning is a refusal here
+   (`lean::refuse_an_outdated_manifest`, `ManifestOutOfDate`). It is read from `lake env`,
+   which loads the workspace and runs no code of a module. Lake's file of overrides (`.lake/package-overrides.json`), which replaces
    entries of the manifest, is refused, and so is a library directory Lake compiles against
    that is in no package the manifest accounts for: not in the project, not in a `path`
    dependency, not in a checked checkout (`UnpinnedPackage`). A library is in a package's

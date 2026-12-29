@@ -1083,9 +1083,13 @@ impl Toolchain {
                 )));
             }
             // What stands in front of the toolchain's library is the reason, where Lean's own
-            // words are only that a module of the toolchain is not there.
+            // words are only that a module of the toolchain is not there. So is a manifest that
+            // pins another source of a dependency than the lakefile names.
             if let Err(e) = self.refuse_toolchain_entries(project, &roots) {
-                if crate::advice::kind_of(&e) == Kind::ToolchainName {
+                if matches!(
+                    crate::advice::kind_of(&e),
+                    Kind::ToolchainName | Kind::ManifestOutOfDate
+                ) {
                     return Err(e);
                 }
             }
@@ -1283,6 +1287,10 @@ impl Toolchain {
     /// them to the `lean` that compiles a module (`lake env`, of whose `LEAN_PATH` they are
     /// all but the toolchain's own library): where `lean` looks for a module that Lake names
     /// no file for.
+    ///
+    /// Lake says here as well where the manifest no longer has what the lakefile names
+    /// ([`refuse_an_outdated_manifest`]): it does so whenever it loads the workspace, and this
+    /// command runs nothing else whose output could be taken for it.
     fn library_dirs(&self, project: &Path) -> Result<Vec<PathBuf>> {
         let res = self
             .lake(project)?
@@ -1295,6 +1303,7 @@ impl Toolchain {
             "`lake env` failed: {}",
             String::from_utf8_lossy(&res.stderr).trim()
         );
+        refuse_an_outdated_manifest(&String::from_utf8_lossy(&res.stderr))?;
         let vars = String::from_utf8_lossy(&res.stdout);
         let path = vars
             .lines()
@@ -1879,6 +1888,53 @@ impl Pinned {
     fn lists(&self, name: &str) -> bool {
         self.git.iter().any(|dep| dep.name == name) || self.path_names.iter().any(|n| n == name)
     }
+}
+
+/// Refuse a workspace whose manifest pins another source of a dependency than the lakefile
+/// names, by what Lake says as it loads it, `said`: `manifest out of date: git revision of
+/// dependency 'dev' changed; ...`. Lake warns of it and then builds what the manifest pins, so
+/// whoever reads the lakefile takes the statement to be about other sources than it is.
+///
+/// Lake compares what the lakefile itself requires with `git` or with `path`: which of the two
+/// it is, and for `git` the URL and the revision. It has nothing to compare for a package that
+/// is required by its name in the package index.
+fn refuse_an_outdated_manifest(said: &str) -> Result<()> {
+    let outdated: Vec<(&str, &str)> = said
+        .lines()
+        .filter_map(|line| {
+            let (_, what) = line.split_once("manifest out of date: ")?;
+            let (what, dependency) = what.split_once(" of dependency '")?;
+            Some((dependency.rsplit_once("' changed")?.0, what))
+        })
+        .collect();
+    let Some(&(first, _)) = outdated.first() else {
+        return Ok(());
+    };
+    let differs = |name: &str| {
+        let what: Vec<&str> = outdated
+            .iter()
+            .filter(|(dependency, _)| *dependency == name)
+            .map(|(_, what)| *what)
+            .collect();
+        what.join(" and ")
+    };
+    let mut others: Vec<&str> = Vec::new();
+    for &(name, _) in &outdated {
+        if name != first && !others.contains(&name) {
+            others.push(name);
+        }
+    }
+    Err(Kind::ManifestOutOfDate.of(anyhow!(
+        "the lakefile and `lake-manifest.json` name different sources for the dependency `{}` \
+         (another {}){}: Lake would build what the manifest pins, whatever the lakefile says. \
+         `lake update {first}` has the manifest follow the lakefile",
+        unquoted(first),
+        differs(first),
+        others
+            .iter()
+            .map(|name| format!(", and for `{}` (another {})", unquoted(name), differs(name)))
+            .collect::<String>(),
+    )))
 }
 
 /// The name of a package as Lake names its directory. The manifest has the name as Lean
@@ -4781,6 +4837,49 @@ mod tests {
         assert!(lies_in(&project.join(".lake/build"), &project));
         assert!(!lies_in(&project.join("../elsewhere"), &project));
         assert!(!lies_in(&project.join(".lake/../../elsewhere"), &project));
+    }
+
+    #[test]
+    fn a_manifest_that_lake_calls_out_of_date_is_refused() {
+        let warning = |what: &str, name: &str| {
+            format!(
+                "warning: manifest out of date: {what} of dependency '{name}' changed; use `lake \
+                 update {name}` to update it\n"
+            )
+        };
+        let refusal = |said: &str| {
+            let e = refuse_an_outdated_manifest(said).unwrap_err();
+            assert_eq!(crate::advice::kind_of(&e), Kind::ManifestOutOfDate);
+            e.to_string()
+        };
+        let one = refusal(&warning("git url", "dev"));
+        assert!(
+            one.contains("different sources for the dependency `dev` (another git url): "),
+            "{one}"
+        );
+        assert!(one.contains("`lake update dev`"), "{one}");
+        let several = refusal(&format!(
+            "info: dev: checking out revision\n{}{}{}",
+            warning("git url", "dev"),
+            warning("git revision", "dev"),
+            warning("source kind (git/path)", "«doc-gen4»")
+        ));
+        assert!(
+            several.contains(
+                "`dev` (another git url and git revision), and for `doc-gen4` (another source \
+                 kind (git/path)): "
+            ),
+            "{several}"
+        );
+        // The directory of the packages is no source, and Lake says other things as well.
+        for said in [
+            "",
+            "warning: manifest out of date: packages directory changed; use `lake update` to \
+             rebuild the manifest (warning: this will update ALL workspace dependencies)\n",
+            "warning: dev: repository has local changes\n",
+        ] {
+            refuse_an_outdated_manifest(said).unwrap();
+        }
     }
 
     #[test]

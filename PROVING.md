@@ -224,7 +224,8 @@ out/private/   exports, guest input, logs                              <- never 
 ```
 
 `out/private` holds your proof in clear, and its logs and any error output can quote it: do not
-forward them either. A proof made in several parts ends with
+forward them either. The project directory with its `.lake` is as private: Lake leaves the
+compiled proof, `MyProof.olean`, under `.lake/build`. A proof made in several parts ends with
 ``proved `Foo.my_add_comm` in N leaf proof(s) and an aggregator proof`` instead, and its `vkey:`
 line is the aggregator program's id (section 5).
 
@@ -245,9 +246,20 @@ of proving again; for a proof made in several parts that command is `pico-lean a
 Send `out/public`: it is all the verifier needs from the proving. Everything else they need
 is what the two of you agreed on before, and none of it is taken from the proof directory:
 `Challenge.lean` and every project-local module it imports, the theorem's full name,
-`lean-toolchain`, the lakefile and `lake-manifest.json`, the `--public-module` list, the
-`pico-lean` commit, and where you used them, `--checker both` and the kind of wrap. A
-dependency the Challenge imports has to be one the verifier can fetch at the pinned revision.
+`lean-toolchain`, a lakefile and `lake-manifest.json` for the Challenge alone, the
+`--public-module` list, the `pico-lean` commit, and where you used them, `--checker both` and
+the kind of wrap. A dependency the Challenge imports has to be one the verifier can fetch at the
+pinned revision.
+
+**Do not send your own lakefile and manifest.** Yours name your private modules, and with
+[a development of your own](#1-set-up-the-project) that repository and its commit too. The
+verifier's project needs only what the Challenge needs: a lakefile whose `roots` are `Challenge`
+and the local modules it imports, with a `[[require]]` for each package the Challenge imports
+from or a `--public-module` is in
+([the one in VERIFYING.md](VERIFYING.md#verify-a-proof-someone-sends-you)), and the manifest that
+`lake update` writes beside it. The revisions in it have to be those of your project: compare the
+two manifests, and verify your proof in that project before you send anything.
+
 For a wrap the verifier also needs the verifying key from a source they trust
 ([wraps](docs/wraps.md)). VERIFYING.md has the reasons: the table in
 [Verify a proof someone sends you](VERIFYING.md#verify-a-proof-someone-sends-you) for the
@@ -293,10 +305,19 @@ export, precheck and plan took about 11 min, and the leaves that the emulator co
 rows limit of one proof were cut in two by `prove` itself. Its README has the command and the
 sizes.
 
-**After an interruption**, once the leaves' counts were printed the plan is stored, and you go
+**After an interruption**, once the plan is stored, which it is when the leaves' counts have
+been printed, you go
 on with the two steps `prove` is made of (repeating `prove` on a directory that holds leaf
 proofs is refused, because it would remove them). A run that stopped before that has stored no
-plan: run `prove` again. A plan is the plan of the last `prove` on the directory: every `prove`
+plan: run `prove` again.
+
+With `--gpu`, `prove` can start proving leaves while it still counts others. A leaf proof made in
+that time is kept once the plan is stored, and is discarded if the run stops before then: the
+line of such a leaf ends with `to be kept once the plan is stored`. For a development whose
+leaves take long to count, use the dry run and then the two commands below, or `prove
+--no-overlap`: both store the plan before the first leaf is proved.
+
+A plan is the plan of the last `prove` on the directory: every `prove`
 removes the one an earlier run stored, once it is past the checks it makes before it builds
 anything (its options, its files, the guest, the keys of a wrap), and the two commands say
 which theorem and statement the plan they work on is for. An aggregator proof
@@ -360,6 +381,7 @@ proof is.
 | ``the dependency `…` carries compiled files in its repository``, or ``the project carries compiled files in its repository`` | the repository of a git dependency, or the one the project itself is in, tracks files under `.lake`, `.olean` files or `.ltar` files. Lake would take them for what the sources compile to, and compile nothing | require a revision of the dependency whose repository has none, and run `lake update`; for the project, take the files out of its repository (`git rm --cached <file>`) and delete them, wherever in the project they are. Where git does not answer for the project's repository at all (one of another owner, in a container for instance), its own message names the setting to change |
 | ``the dependency `…` has local changes: …``, or ``the dependency `…` has local changes that git is told not to look for: …``, or ``the dependency `…` is checked out at `…`, and `lake-manifest.json` pins `…` `` | the checkout of a git dependency is not what its repository has at the commit the manifest pins: a file is edited, added or removed there, a file is marked in git's index as one not to compare, or another commit is checked out. Lake would build the checkout as it is | restore the checkout (`git status` there shows what differs; a mark is removed with `git update-index --no-assume-unchanged <file>` and with `git update-index --no-skip-worktree <file>`, one command each), or commit the change, push it and pin the new revision with `lake update` |
 | ``the package `…` is not the one `lake-manifest.json` pins``, or ``the library directories of the workspace are not those of the packages `lake-manifest.json` pins``, or ``the library directory `…` is of no package that `lake-manifest.json` pins`` | Lake loads a package from somewhere the manifest does not say: `.lake/package-overrides.json` replaces an entry of the manifest, Lake loads a package the manifest has no entry for, a library directory Lake compiles against is in no package the manifest accounts for, or Lake compiles against another number of library directories than one for the project and one for each package found by the manifest; the last also where a package with a `/` in its name alone requires another, which the error then says | delete `.lake/package-overrides.json`; a package that is to come from a directory is required with `path` in the lakefile, so that the manifest says so; `lake update` where the manifest lacks an entry; a package with a `/` in its name is required under a name without one |
+| ``the lakefile and `lake-manifest.json` name different sources for the dependency `…` (another …)`` | the lakefile requires the dependency with `git` or with `path`, and the manifest pins it to something else: another URL, another revision, or a repository in place of a directory. Lake warns of it, and builds what the manifest pins | make the two say the same: put back in the lakefile, or in the manifest, what was agreed on; or run `lake update <the dependency>`, which has the manifest follow the lakefile, and read the URL and the revision it then pins |
 | ``--from-source: Lake was about to unpack a prebuilt archive …`` | in a run with `--from-source`, the build needs a prebuilt archive of a package: its lakefile asks for one by itself (`needs = [":release"]`, or the like), or one is left beside its build directory. Such a run unpacks no archive, so the build stops there and the run is refused | use a revision of the package whose lakefile asks for no prebuilt archive; or leave `--from-source` away, and take the compiled files Lake fetches for the workspace on trust |
 | ``--from-source: the output directory `…` is in the project's `.lake` `` | in a run with `--from-source`, Lake removes the build directory of each package named, the project's own among them, with all that is in it; an output directory in `.lake` could go with it, and the proofs it keeps. Refused at the start: nothing is moved or removed | give an `--out` outside the project's `.lake` |
 | `challenge: policy: declaration … not found` | the Challenge has no theorem of the name given as `--theorem` | give the theorem's full name |
@@ -512,5 +534,7 @@ Report each declaration you changed, the rule it broke, and what you did.
 The default proof ends at COMPRESS, which gives no zero-knowledge guarantee. It does not
 contain your Lean proof, and it shows its scale: the chunk count and other sizes, and whether
 it was made in several parts. `--groth16` or `--plonk` wraps it in an outer proof whose public
-inputs are the program id and a digest of the statement alone. Read
+inputs are the program id and a digest of the statement alone. What you hand over beside
+`out/public` can tell more than the proof does: your own lakefile and manifest name your private
+modules and repositories ([Hand it over](#4-hand-it-over)). Read
 [Security and limitations](docs/security-and-limitations.md#security-and-limitations) before relying on either.

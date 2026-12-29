@@ -116,8 +116,8 @@ affect CUDA builds only.
 With `--gpu` the host's memory follows Pico's host-memory tier. `PICO_HOST_MEM=low` or `high` sets
 the tier. Without it, a host, or a container, with 500 GB of memory or more is in the high tier.
 While `prove` counts leaves beside the workers that prove them, it sets aside for each worker 80 GiB
-in the high tier and 48 GiB in the low one: the peak of a worker on four cards, 72.4 GiB over 15
-leaves and 41.5 GiB over 30, plus a tenth, rounded up to a multiple of 8.
+in the high tier and 48 GiB in the low one. A worker on four cards has peaked between 72 and
+76 GiB over 15 leaves in the high tier, and at 41.5 GiB over 30 in the low one.
 
 These are the peaks of the Pico proof. `--plonk` adds one after it: gnark's PLONK prover needs
 55 to 69 GiB of host memory, in GPU builds too, and `prove` warns when the host has less than

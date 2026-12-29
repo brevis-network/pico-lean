@@ -349,6 +349,9 @@ fn verify_wrapped(
     committed: &[u8],
 ) -> Result<String, Failure> {
     let proof = read(dir, trust.system().proof_file())?;
+    if let Some(told) = trust.check_key(dir)? {
+        eprintln!("{told}");
+    }
     under_one_id(accepted, programs_of_this_build, |id| {
         trust.verify(dir, &proof, id, committed)
     })

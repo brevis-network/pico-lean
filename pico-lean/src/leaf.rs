@@ -248,6 +248,31 @@ pub fn leaf_dir(root: &Path, units: &Range<usize>) -> PathBuf {
     root.join(format!("leaf-{:06}-{:06}", units.start, units.end))
 }
 
+/// `text` for the terminal: in the name of every leaf's directory ([`leaf_dir`]) a `*` stands
+/// for the units. They are positions in the list of the private declarations, so the names of a
+/// split's directories say how many declarations there are and where the cuts are. A message
+/// about a leaf gives its number in the plan; the directories are in the order of the leaves.
+pub fn without_units(text: &str) -> String {
+    const NAME: &str = "leaf-";
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let mut said = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(NAME) {
+        let (before, after) = rest.split_at(at + NAME.len());
+        said.push_str(before);
+        let first = digits(after);
+        let end = after[first..].strip_prefix('-').map_or(0, digits);
+        rest = if first > 0 && end > 0 {
+            said.push('*');
+            &after[first + 1 + end..]
+        } else {
+            after
+        };
+    }
+    said.push_str(rest);
+    said
+}
+
 /// The four input vectors of the leaf whose directory is `dir`, as its precheck was given them,
 /// in the order the leaf guest reads them.
 pub fn read_input(dir: &Path) -> Result<[Vec<u8>; 4]> {
@@ -889,6 +914,26 @@ mod tests {
         let (_, other_lists) = write_checked(&request, &other);
         assert!(read_checked(&record, &other_lists).is_err());
         assert!(read_checked(&record[..100], &lists).is_err());
+    }
+
+    #[test]
+    fn the_terminal_is_not_shown_the_units_of_a_leaf() {
+        for (text, said) in [
+            (
+                "leaf 2 of 7: the file out/private/split/leaf-001147-001526/root.v3 is not",
+                "leaf 2 of 7: the file out/private/split/leaf-*/root.v3 is not",
+            ),
+            ("leaf-000000-000001 leaf-1234567-1234568", "leaf-* leaf-*"),
+            (
+                "`pico-lean prove-leaf --leaf 2`: leaf-row-limit:5000, leaf-3, leaf-3-",
+                "`pico-lean prove-leaf --leaf 2`: leaf-row-limit:5000, leaf-3, leaf-3-",
+            ),
+            ("", ""),
+        ] {
+            assert_eq!(without_units(text), said);
+        }
+        let dir = leaf_dir(Path::new("split"), &(1_000_000..1_000_017));
+        assert_eq!(without_units(&dir.display().to_string()), "split/leaf-*");
     }
 
     #[test]

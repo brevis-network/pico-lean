@@ -109,9 +109,10 @@ impl Terminal {
         Ok(Self(unsafe { File::from_raw_fd(dup) }))
     }
 
-    /// One line. Callers pass nothing private: no declaration name, no source text.
+    /// One line. Callers pass nothing private: no declaration name, no source text. The units
+    /// in the name of a leaf's directory are left out ([`crate::leaf::without_units`]).
     pub fn line(&self, text: &str) {
-        let _ = writeln!(&self.0, "{text}");
+        let _ = writeln!(&self.0, "{}", crate::leaf::without_units(text));
     }
 }
 

@@ -1196,7 +1196,7 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
         };
         let on_counting_start = streaming_leaves
             .as_ref()
-            .map(|s| move |planned: usize| s.warm(planned));
+            .map(|s| move |plan: &[std::ops::Range<usize>]| s.warm(plan));
         let on_ready_leaf = streaming_leaves.as_ref().map(|s| {
             move |units: &std::ops::Range<usize>, counted: &crate::leaf::Counted| {
                 s.submit(units, counted)
@@ -2033,9 +2033,8 @@ fn stored_for(statement: &PublicStatement) -> String {
 
 /// Host RAM reserved per active `<= 4`-GPU streaming leaf-prover worker process, in GiB, by Pico's
 /// host-memory tier ([`low_memory_host`]), which sets how much memory such a process pins and keeps
-/// for its emulators. The value is a worker's peak plus a tenth, rounded up to a multiple of 8. On
-/// four cards, over leaves of about 1,060 chunks, the kernel's `VmHWM` of a worker is 72.4 GiB on a
-/// host of 500 GB or more (15 leaves), and 41.5 GiB below (30 leaves).
+/// for its emulators. On four cards, over leaves of about 1,060 chunks, the kernel's `VmHWM` of a
+/// worker is 72 to 76 GiB on a host of 500 GB or more (15 leaves), and 41.5 GiB below (30 leaves).
 fn gpu_worker_group_gib(low_memory: bool) -> u64 {
     if low_memory {
         48

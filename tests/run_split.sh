@@ -44,7 +44,8 @@ same_statement() { # dir project theorem [split]
 leaves_of() { grep -oE 'checked in [0-9]+ leaf' "$1/stdout" | grep -oE '[0-9]+'; }
 units_of() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["leaves"][-1]["units"][1])' "$1/out/private/split/plan.json"; }
 # No private name in what a case printed. A case that left no output is not clean: it did not run.
-clean() { [[ -f $1/stdout && -f $1/stderr ]] && ! grep -qE "$PRIVATE_RE" "$1"/std*; }
+# Neither a private name, nor the name of a leaf's directory, whose numbers count declarations.
+clean() { [[ -f $1/stdout && -f $1/stderr ]] && ! grep -qE "$PRIVATE_RE|leaf-[0-9]+-[0-9]" "$1"/std*; }
 
 for p in quick sum-list-reverse; do
   rm -rf "$W/$p"; cp -r "$HERE/../examples/$p" "$W/$p"
@@ -775,12 +776,13 @@ if with SP47 stream_overlap; then
   ok=0
   [[ $r1 == 1 && $plan1 == 0 && $roots == 0 && $parts == 0 && $r2 == 0 && -f $D/out/private/split/plan.json ]] &&
     grep -q 'warming 2 GPU leaf worker(s) (8 GPU(s) total)' "$D/stderr" &&
-    grep -q 'staged in .*root\.v3\.part' "$D/stderr" &&
+    grep -qE 'leaf [0-9]+ of [0-9]+: staged' "$D/stderr" &&
     grep -q 'one private declaration alone takes' "$D/stderr" && ok=1
   record SP47 $ok "pre-plan refusal after streaming .part: rc=$r1, plan1=$plan1, roots=$roots, parts=$parts, next prove rc=$r2"
 fi
 
-# SP8: no private name on the terminal in any of the runs above.
+# SP8: no private name on the terminal in any of the runs above, and no count of declarations in
+# the name of a leaf's directory.
 leaks=""
 for d in "$W"/SP*; do clean "$d" || leaks="$leaks $(basename "$d")"; done
 ok=0; [[ -z $leaks ]] && ok=1

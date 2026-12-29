@@ -104,6 +104,15 @@ impl Trust {
         }
     }
 
+    /// Check the trusted key itself, once and before the proof: what the verifier is to be
+    /// told of it, if anything.
+    pub fn check_key(&self, public: &Path) -> Result<Option<String>> {
+        match self {
+            Self::Groth16(_) => Ok(None),
+            Self::Plonk(trust) => plonk::check_key(public, trust),
+        }
+    }
+
     pub fn verify(
         &self,
         public: &Path,

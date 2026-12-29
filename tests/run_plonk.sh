@@ -70,6 +70,10 @@ if grep -q '"test_only": true' "$keys/manifest.json"; then
     expect 1 "${verify[@]}" "${inputs[@]}" "${trust[@]}"
     because 'unsafe test SRS'
     because '--plonk-test-keys'
+    # Nor does the word for a key that is not the published one admit a test key.
+    expect 1 "${verify[@]}" "${inputs[@]}" "${trust[@]}" --plonk-unpublished-key
+    because 'the verdict rests on whoever vouches'
+    because 'made from the unsafe test SRS'
     trust+=(--plonk-test-keys)
 fi
 
