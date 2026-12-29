@@ -326,12 +326,14 @@ fi
 # directory, whose numbers count declarations, and without the name a proof has before the plan
 # is stored. In SV1, where workers prove leaves while others are counted, each leaf proof is
 # said to be kept: at once, or once the plan is stored.
-said=("$W"/*.stdout "$W"/*.stderr "$W"/*.out "$W"/*.err "$W"/r/*.stdout "$W"/r/*.stderr)
+said=("$W"/*.stdout "$W"/*.stderr "$W"/*.out "$W"/*.err "$W"/r/*.stdout "$W"/r/*.stderr
+  "$W"/*/out.stdout "$W"/*/out.stderr)
+read_a=0; [[ " ${said[*]} " == *" $A.stderr "* && -s $A.stderr ]] && read_a=1
 ranges=$(cat "${said[@]}" 2>/dev/null | grep -cE 'leaf-[0-9]+-[0-9]|root\.v3\.part')
 proved=$(grep -cE 'leaf [12] of 2: proved in [0-9]+ s.*; (kept|to be kept once the plan is stored)$' "$A.stderr")
 late=$(grep -c 'to be kept once the plan is stored$' "$A.stderr")
 with_plan=$(sed -nE 's/^the plan is stored: ([0-9]+) leaf proof.*/\1/p' "$A.stderr")
-ok=0; [[ $ranges == 0 && $proved == 2 && $late == "${with_plan:-0}" ]] && ok=1
+ok=0; [[ $read_a == 1 && $ranges == 0 && $proved == 2 && $late == "${with_plan:-0}" ]] && ok=1
 record SV11 $ok "directory or .part names: $ranges; leaves said to be proved: $proved, before the plan: $late, kept with it: ${with_plan:-0}"
 
 # SU: the unit tests that need real leaf proofs, on run A's: every refusal of the comparison of

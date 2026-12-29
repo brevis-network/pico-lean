@@ -320,22 +320,28 @@ put there by a dependency, is not read.
   to. The same holds for the repository your project itself is in, for the files under the
   project's directory.
 - **A git dependency with local changes**: a tracked file edited, added or removed in its
-  checkout under `.lake/packages`, a file there that git neither tracks nor ignores, a file
+  checkout under `.lake/packages`, a file there that git neither tracks nor ignores, or a file
   marked in git's index as one not to compare. Restore the checkout, or commit the change, push
   it and pin the new revision. A checkout at another commit than the pinned one is not refused:
   Lake checks the pinned commit out again before it builds, and the result is about the pinned
-  sources. What Lake writes into
-  a package's `.lake` directory, where git does not track it, is no change, and neither is a
-  `.DS_Store`. A file that the dependency's `.gitignore`, or your own git settings, have git
-  ignore is not seen.
-- **A lakefile and a manifest that name different sources for a dependency.** Lake builds what
-  `lake-manifest.json` pins, whatever the lakefile says, and only warns. The tool refuses where
-  Lake warns, naming the dependency: for one that the lakefile requires with `git`, another URL
-  or revision in the manifest; and `git` in one of the two files where the other has `path`. Put
-  back what was agreed on, or run `lake update <dependency>`, which has the manifest follow the
-  lakefile, and read what it then pins. Lake compares nothing for a package required by its name
-  in the package index (`scope = "leanprover-community"`), nor for the directory of a `path`
-  dependency: there, too, the manifest decides, and it is what to read.
+  sources. What Lake writes into a package's `.lake` directory, where git does not track it, is
+  no change, and neither is a `.DS_Store`. A file that the dependency's `.gitignore`, or your own
+  git settings, have git ignore is not seen.
+- **A lakefile and a manifest that disagree on a dependency.** What is built is what
+  `lake-manifest.json` pins, whatever the lakefile says: for a git dependency the commit `rev` of
+  the repository `url`. The manifest also repeats the revision that was asked for, as
+  `inputRev`. The tool refuses, naming the dependency, in these cases:
+  - Lake finds that the lakefile has changed since the manifest was written: for a dependency it
+    requires with `git`, another URL or another revision than the manifest repeats, or `git` in
+    one of the two files where the other has `path`;
+  - an entry of the manifest repeats a full commit id, and pins another commit.
+
+  Find out which of the two was agreed on; `lake update <dependency>` has the manifest follow the
+  lakefile. **This does not replace reading the manifest.** Where a tag or a branch was asked for,
+  nothing tells whether the pinned commit is the one it stands for. Nothing is compared either
+  for a package required by its name in the package index (`scope = "leanprover-community"`), for
+  the packages that a dependency brings in, for the directory of a `path` dependency, or for a
+  package's directory in its repository (`subDir`). So read `url` and `rev` of every entry.
 - **A package that the manifest does not account for**: Lake's file of overrides
   (`.lake/package-overrides.json`), which replaces entries of the manifest, a package Lake
   loads that the manifest has no entry for, and any library directory Lake compiles the
@@ -506,10 +512,10 @@ comparison of the statements (exit 5). Only exit 0 is an acceptance.
 
 | Exit | Output starts with | Meaning | What to do |
 |---|---|---|---|
-| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export (the tool does not let Lake fetch prebuilt builds by itself: a package that is not built yet is compiled from its sources, and what you fetched or built beforehand is used as it is; for the case that a package cannot be compiled on your machine, a line `note: …` after the error says how to get its build first, and `LAKE_NO_CACHE=false` turns this off); Lake does not build the `--challenge` file as a module of your project; a module is imported that no package declares, a library directory holds a name of Lean's own library, a dependency's repository or your project's own carries compiled files, a dependency's checkout has local changes, the lakefile and `lake-manifest.json` name different sources for a dependency, Lake loads a package that the manifest does not account for (an override of the manifest among them), or a path that Lake joins into its list of library directories has a `:` in it ([What the statement is computed from](#what-the-statement-is-computed-from)); a package named with `--from-source` is not one of the workspace, or the build of such a run needs a prebuilt archive; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, or another proof system's); or the `--plonk-vk` file is not the published key and neither `--plonk-test-keys` nor `--plonk-unpublished-key` accepts it ([The verifier's key](docs/wraps.md#optional-plonk-wrap)) | Fix what the message names and run again |
+| 1 | `cannot verify:` or `error:` | Nothing was decided. A file in `public/` is missing (a Groth16 directory holds `proof.data`, a PLONK directory `proof.plonk`, not `proof.bin`), is not a regular file or is over 256 MiB; `--vkey` is not 32 bytes of hex; `--vkey` and `--checker` name different guests and the proof is for the former; your Lean project did not build or export (the tool does not let Lake fetch prebuilt builds by itself: a package that is not built yet is compiled from its sources, and what you fetched or built beforehand is used as it is; for the case that a package cannot be compiled on your machine, a line `note: …` after the error says how to get its build first, and `LAKE_NO_CACHE=false` turns this off); Lake does not build the `--challenge` file as a module of your project; a module is imported that no package declares, a library directory holds a name of Lean's own library, a dependency's repository or your project's own carries compiled files, a dependency's checkout has local changes, the lakefile and `lake-manifest.json` disagree on a dependency, Lake loads a package that the manifest does not account for (an override of the manifest among them), or a path that Lake joins into its list of library directories has a `:` in it ([What the statement is computed from](#what-the-statement-is-computed-from)); a package named with `--from-source` is not one of the workspace, or the build of such a run needs a prebuilt archive; `--theorem` is not in your Challenge (`declaration … not found`); the `--groth16` and `--plonk` flags given do not belong together; for Groth16 or PLONK, the backend could not run or does not take its key (unreadable, or another proof system's); or the `--plonk-vk` file is not the published key and neither `--plonk-test-keys` nor `--plonk-unpublished-key` accepts it ([The verifier's key](docs/wraps.md#optional-plonk-wrap)) | Fix what the message names and run again |
 | 2 | `error:`, then a usage line, or `[possible values: nanoda, both]` for `--checker` | A required argument is missing or unknown, or `--checker` has an unknown value | Fix the command line |
 | 3 | `REJECTED: the proof is for guest program …` | `bundle.bin` names another guest program than any `--vkey` you gave; for Groth16 or PLONK, an id you gave is one of this build's three (either guest's, or the aggregator's), and the proof verifies under another of the three | Check the id you pinned. If it is right, the proof was made by another program: reject it |
-| 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16 or PLONK, also a proof that verifies under none of the ids you gave (the message names each id tried), unless that is exit 3. Where no id you gave is a guest's or the aggregator's, but the leaf program's, say, it is exit 4 | Have the directory sent again; check that both sides built the same commit |
+| 4 | `REJECTED: the proof is invalid:` | `proof.bin`, `bundle.bin` and `committed.bin` do not make a valid proof: a damaged or altered file, or a prover built from another Pico revision. For Groth16 or PLONK, also a proof that verifies under none of the ids you gave (the message names each id tried), unless that is exit 3. This is also the answer where none of the ids you gave is one of those three, for example the leaf program's | Have the directory sent again; check that both sides built the same commit |
 | 5 | `REJECTED: the proof is valid but proves a different statement:`, or `REJECTED: the proof is valid, but it was checked by another version of the checker than this pico-lean's:` | A real proof of something else, or, with the second line, a proof of your statement that a guest of another `pico-lean` version checked. The lines that follow name each field that differs | See below |
 
 Fields named at exit 5:

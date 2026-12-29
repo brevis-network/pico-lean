@@ -53,6 +53,14 @@ pub struct Plan {
 const PUBLISHED_VK_SHA256: &str =
     "a4b6057c0893effb143962869da3941dcf0d1c4a781d66a1fb7b3b1037728bdc";
 
+/// The whitelist root that [`PUBLISHED_VK_SHA256`] is the key for. A test holds the pinned
+/// Pico's root to it, so that a move to a Pico with another whitelist does not keep the old
+/// key. A wrap circuit that changed under the same root is not caught by it.
+#[cfg(test)]
+const PUBLISHED_FOR_VK_ROOT: [u32; 8] = [
+    1339205353, 1686135030, 466217000, 104007347, 1733775948, 86643306, 1561702804, 828972564,
+];
+
 /// What the verifier trusts for a PLONK proof, from outside the proof directory.
 pub struct Trust {
     pub vk: PathBuf,
@@ -78,7 +86,8 @@ pub enum Accept {
 fn hold_to_the_published(sha256: &str, accept: Accept) -> Result<Option<String>> {
     match accept {
         _ if sha256 == PUBLISHED_VK_SHA256 => Ok(None),
-        // What is said of a test key does not depend on the key.
+        // The comparison is off, for any key: what the command says of a test key is the
+        // stronger warning.
         Accept::TestKeys => Ok(None),
         Accept::Published => bail!(
             "the --plonk-vk file is not the verifying key published for this build (its SHA-256 \
@@ -1049,6 +1058,17 @@ esac
         assert!(
             refused.to_string().contains("outside the proof directory"),
             "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_published_key_is_for_the_pinned_whitelist() {
+        assert_eq!(
+            shipped_root(),
+            PUBLISHED_FOR_VK_ROOT,
+            "the pinned Pico has another whitelist than the published PLONK key: make the key \
+             again from the Ignition SRS (`prove --plonk --setup`), publish the SHA-256 of its \
+             files in docs/wraps.md, and set the two constants to it"
         );
     }
 

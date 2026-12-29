@@ -80,7 +80,7 @@ fn take(path: &Path, shared: bool) -> Result<Option<Lock>> {
             eprintln!(
                 "WARNING: `{}` cannot be locked ({e}): nothing keeps a second pico-lean from \
                  working on this directory at the same time",
-                path.display()
+                crate::leaf::without_units(&path.display().to_string())
             );
             false
         }

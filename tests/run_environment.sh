@@ -92,6 +92,7 @@ refusal_in() {
   elif grep -qF "of the toolchain's own library" "$1"; then echo refuse:toolchain-name
   elif grep -qF -- '--from-source: `lake clean' "$1"; then echo refuse:no-such-package
   elif grep -qF 'name different sources for the dependency `library`' "$1"; then echo refuse:manifest-out-of-date
+  elif grep -qF 'pins the dependency `library` to the commit' "$1"; then echo refuse:another-commit
   elif grep -qF 'is not the one `lake-manifest.json` pins' "$1"; then echo refuse:package-override
   elif grep -qF 'is of no package that `lake-manifest.json` pins' "$1"; then echo refuse:unpinned-library
   elif grep -qF 'a name without a `/`' "$1"; then echo refuse:slash-in-a-name
@@ -705,6 +706,16 @@ if want manifest-out-of-date; then
   row manifest-out-of-date-rev honest,refuse:manifest-out-of-date "$got,$(observed manifest-out-of-date-rev "$d")"
   (cd "$d" && lake update library) >> "$W/setup.log" 2>&1
   row manifest-out-of-date-updated planted "$(observed manifest-out-of-date-updated "$d")"
+  # The commit that Lake builds is changed in the manifest, and nothing else: not the revision
+  # it repeats from the lakefile, which is all that Lake compares.
+  d=$W/manifest-another-commit
+  old=$(git -C "$W/git/library" rev-parse HEAD~1); new=$(git -C "$W/git/library" rev-parse HEAD)
+  at=$(at_head library)
+  project "$d" "$ROOTS" "library=${at%@*}@$old"
+  got=$(observed manifest-another-commit-before "$d")
+  sed -i.bak "s/\"rev\": \"$old\"/\"rev\": \"$new\"/" "$d/lake-manifest.json"
+  got=$got,$(grep -c "$old" "$d/lake-manifest.json"),$(grep -c "$new" "$d/lake-manifest.json")
+  row manifest-another-commit honest,1,1,refuse:another-commit "$got,$(observed manifest-another-commit "$d")"
   # A lakefile written in Lean says the same to Lake.
   d=$W/manifest-out-of-date-lean
   at=$(at_head library); at=${at#git:}

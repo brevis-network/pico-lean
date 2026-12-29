@@ -2654,7 +2654,9 @@ pub fn prove_leaves(
         let record = done.checked.record.encode();
         // One run at a time on a leaf: another `prove-leaf` on this directory may be proving
         // it now, and would be proved over.
-        let Some(_proving) = crate::exclusive::leaf_lock(&leaf_dir)? else {
+        let Some(_proving) = crate::exclusive::leaf_lock(&leaf_dir)
+            .with_context(|| format!("leaf {n} of {parts}"))?
+        else {
             term.line(&format!(
                 "leaf {n} of {parts}: another pico-lean is proving it (it holds {}); skipped",
                 leaf_dir.join(crate::exclusive::LEAF_LOCK).display()
@@ -2843,7 +2845,10 @@ pub fn leaf_proofs(
                 i + 1,
                 crate::prove::gpu_flag()
             ),
-            Err(e) => return Err(e).with_context(|| format!("`{}`", path.display())),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("leaf {} of {parts}: `{}`", i + 1, path.display()))
+            }
         }
     }
     faults.apply(&mut roots)?;

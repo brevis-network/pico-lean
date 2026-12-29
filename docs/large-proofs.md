@@ -148,12 +148,13 @@ A split run:
    is printed, and no count of declarations: only a leaf that is one declaration over a budget
    is marked as one. The lines that follow while leaves are proved name a leaf by its number in
    the plan, `leaf 3 of 7`; a leaf that is cut in two in step 4 or 5 moves the numbers after it.
-   The files of a leaf are in a directory of its own under `out/private/split/`, whose name has
-   the leaf's place among the private declarations: a message about such a file writes `leaf-*`
-   for it, and the directories, sorted by name, are in the order of the leaves. The cut is in
-   `out/private/split/plan.json`. The figures still describe
-   your proof: its size, the number of leaves and, through the aggregator's cycles, roughly
-   how many private declarations it has. Share the output only as you would share that;
+   The files of a leaf are in a directory of its own under `out/private/split/`,
+   `leaf-<first>-<end>`, named by the leaf's place among the private declarations: a message
+   about such a file writes `leaf-*` for it. The cut is in `out/private/split/plan.json`: the
+   two numbers of leaf N are the `units` of the N-th entry of `leaves`. A leaf that was cut in
+   two leaves its directory behind. The figures still describe your proof: its size, the number
+   of leaves and, through the aggregator's cycles, roughly how many private declarations it
+   has. Share the output only as you would share that;
 4. builds every leaf's input: its own declarations, and of all the others only those its
    checks looked up in step 1, those of the names the checker treats specially (such as `Nat`,
    `String` and `List.cons`) and, for the leaf that proves the theorem, those its statement
@@ -169,8 +170,8 @@ A split run:
    without. The guest must commit what the native check returned, and the run gives the
    **exact** global row count of every leaf that is proved. The run of a leaf of two or more
    declarations stops as soon as its count is over the limit; the leaf is cut in two and both
-   halves go through steps 4 and 5 again. One declaration that is over the limit alone cannot be proved in any
-   cut: `prove` stops, and its name is in `out/private/split/failure.log`;
+   halves go through steps 4 and 5 again. One declaration that is over the limit alone cannot
+   be proved in any cut: `prove` stops, and its name is in `out/private/split/failure.log`;
 6. runs the aggregator's check over the leaves and requires the Challenge's statement.
 
 An example from an earlier guest build:
@@ -262,10 +263,10 @@ took 222.7 G cycles in 31 leaves (the largest 9.7 G cycles, 1,184 chunks), and o
 recursive checker 176.1 G in 32 leaves of at most 5.97 G (about 712 chunks).
 
 The constants of the estimate of step 2 are fitted to this checker, and a leaf is filled by the
-high end of its estimated rows, so the counts come out lower. In a proof over Mathlib planned
-without `--split-cycles`, of 30 leaves and 266 G cycles, the leaves with a high end of 92 to 95%
-of the limit were counted at 51 to 72%, and step 5 cut none of them again. The leaves took from
-26% fewer to 1% more cycles than predicted.
+high end of its estimated rows, so the counts come out lower: in a proof of 30 leaves over
+Mathlib, planned without `--split-cycles`, the leaves that the estimate filled to the budget
+were counted at between half and three quarters of the limit, and step 5 cut none of them
+again.
 
 What the cut cannot do:
 

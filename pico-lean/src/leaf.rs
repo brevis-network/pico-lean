@@ -251,7 +251,7 @@ pub fn leaf_dir(root: &Path, units: &Range<usize>) -> PathBuf {
 /// `text` for the terminal: in the name of every leaf's directory ([`leaf_dir`]) a `*` stands
 /// for the units. They are positions in the list of the private declarations, so the names of a
 /// split's directories say how many declarations there are and where the cuts are. A message
-/// about a leaf gives its number in the plan; the directories are in the order of the leaves.
+/// about a leaf gives its number in the plan, whose entry of that number has the units.
 pub fn without_units(text: &str) -> String {
     const NAME: &str = "leaf-";
     let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();

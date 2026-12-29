@@ -68,7 +68,7 @@ inputs=(--vkey "$vk")
 # that it cannot verify (exit 1): the refusal is about its own key, not about the proof.
 if grep -q '"test_only": true' "$keys/manifest.json"; then
     expect 1 "${verify[@]}" "${inputs[@]}" "${trust[@]}"
-    because 'unsafe test SRS'
+    because 'is not the verifying key published for this build'
     because '--plonk-test-keys'
     # Nor does the word for a key that is not the published one admit a test key.
     expect 1 "${verify[@]}" "${inputs[@]}" "${trust[@]}" --plonk-unpublished-key

@@ -985,7 +985,7 @@ pub struct RunArgs<'a> {
     /// Runs every leaf's guest in the emulator once its native check has passed (see
     /// [`Job::counter`]).
     pub counter: Option<&'a dyn Counter>,
-    /// Optional hook called once before Stage B (`counter.count`) begins on accepted leaves.
+    /// Optional hook called before Stage B (`counter.count`) of a round begins on accepted leaves.
     pub on_counting_start: Option<OnCountingStart<'a>>,
     /// Optional hook called immediately as each settled leaf (`counted.rows <= row_limit`)
     /// finishes `counter.count`.
@@ -1438,10 +1438,10 @@ pub fn load(dir: &Path, chunk_log2: u8) -> anyhow::Result<Checked> {
     let statement = PublicStatement::decode(&read(STATEMENT)?)?;
     let field = |v: &serde_json::Value, name: &str| v[name].as_u64().unwrap_or(0);
     let mut leaves = Vec::new();
-    for entry in plan["leaves"]
+    let listed = plan["leaves"]
         .as_array()
-        .context("the plan lists no leaves")?
-    {
+        .context("the plan lists no leaves")?;
+    for (i, entry) in listed.iter().enumerate() {
         let units = match entry["units"].as_array().map(Vec::as_slice) {
             Some([start, end]) => {
                 let bound = |v: &serde_json::Value| v.as_u64().context("a leaf's units");
@@ -1449,7 +1449,8 @@ pub fn load(dir: &Path, chunk_log2: u8) -> anyhow::Result<Checked> {
             }
             _ => anyhow::bail!("the plan gives a leaf no units"),
         };
-        let checked = crate::leaf::read_result(&crate::leaf::leaf_dir(dir, &units))?;
+        let checked = crate::leaf::read_result(&crate::leaf::leaf_dir(dir, &units))
+            .with_context(|| format!("leaf {} of {}", i + 1, listed.len()))?;
         // What the leaf's native check measured, where it did.
         let costs = match &entry["measured"] {
             serde_json::Value::Null => &entry["estimated"],
