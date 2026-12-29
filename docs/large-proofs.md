@@ -246,8 +246,8 @@ estimate were fitted to this checker: 13 leaves, 75.0 G cycles in all
 3.3 times the cycles planned for it (12.0 to 25.6 G), and the 7 over the rows limit were cut in
 two by step 5: 20 leaves, 208.5 G cycles in 24,938 chunks, the largest 14.6 G cycles in 1,749
 chunks (94% of the limit). The leaf proofs took 70 min on the 8 cards, each leaf on all of them. An
-aggregator's proof is short beside its leaves': over the 47 leaf proofs of another development,
-53 s on one card and 28 GiB of host memory. The same proof
+aggregator's proof is short beside its leaves': over the 30 leaf proofs of another development,
+44 s on one card and 27 GiB of host memory. The same proof
 of `elliptic-logarithm-search` on the build before this checker typed `let` as Lean's kernel does
 took 222.7 G cycles in 31 leaves (the largest 9.7 G cycles, 1,184 chunks), and on the earlier,
 recursive checker 176.1 G in 32 leaves of at most 5.97 G (about 712 chunks).

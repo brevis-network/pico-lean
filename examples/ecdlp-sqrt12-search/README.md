@@ -51,7 +51,7 @@ in four rounds, the re-cut leaves 2 h 25 min of it: 8 h 44 min in all for `prove
 over seven holds of the machine, each under an hour: 5 h 41 min of holds in all, 5 h 26 min of
 it `prove-leaf` wall clock, 0.65 to 0.70 s a chunk on a card and about 1.5 min of setup a
 batch. `prove-leaf` peaked at 61.4 GiB of host memory. The aggregator is proved on one card; its
-time and memory, measured over 47 leaf proofs of another development, are 53 s and 28 GiB of host
+time and memory, measured over 30 leaf proofs of another development, are 44 s and 27 GiB of host
 memory. `out/public/proof.bin` is 254,668 B (249 KiB). `verify` took 6 min 35 s and
 15.0 GiB, its first export of the public environment included, and accepted the proof under
 the aggregator's program id.

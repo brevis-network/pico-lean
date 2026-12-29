@@ -2033,8 +2033,9 @@ fn stored_for(statement: &PublicStatement) -> String {
 
 /// Host RAM reserved per active `<= 4`-GPU streaming leaf-prover worker process, in GiB, by Pico's
 /// host-memory tier ([`low_memory_host`]), which sets how much memory such a process pins and keeps
-/// for its emulators. The kernel's `VmHWM` of a worker that proved 24 leaves of about 750 chunks
-/// on four cards is 73.5 GiB on a host of 500 GB or more, and 44.5 GiB below.
+/// for its emulators. The value is a worker's peak plus a tenth, rounded up to a multiple of 8. On
+/// four cards, over leaves of about 1,060 chunks, the kernel's `VmHWM` of a worker is 72.4 GiB on a
+/// host of 500 GB or more (15 leaves), and 41.5 GiB below (30 leaves).
 fn gpu_worker_group_gib(low_memory: bool) -> u64 {
     if low_memory {
         48
