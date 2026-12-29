@@ -48,19 +48,18 @@ export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
-`CUDA_VISIBLE_DEVICES` chooses which card(s) to prove on (`0` for a single card, `0,1,2,3` for
-four cards, or unset to use all visible cards). For a proof made in several parts, up to four
-visible cards prove each leaf together in a single process; with more than four visible cards
-(such as an 8-GPU host), `prove` and `prove-leaf` split them into balanced groups of up to four
-cards (two 4-GPU workers on 8 GPUs) and prove multiple leaves in parallel while writing each
-leaf's `root.v3` to disk as it finishes; a leaf that `prove` proves while it still counts others
-is on disk to stay once the plan is stored
-([Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)). The aggregator is
-proved on one card, the first visible one, and a wrap of its proof with it: a further card makes
-the program's keys once more, which takes longer than it saves. `prove` does this in a process of its own, which gives the card back
-before gnark runs. The leaf proofs stay in `out/private/split`. If the finished aggregator's proof
-cannot be written to the disk, `prove` fails; once there is room, `pico-lean aggregate out --gpu`
-makes it again.
+`CUDA_VISIBLE_DEVICES` chooses which card(s) to prove on (`0` for a single card, `0,1,2,3` for four
+cards, or unset to use all visible cards). For a proof made in several parts, up to four visible
+cards prove each leaf together in a single process; with more than four visible cards (such as an
+8-GPU host), `prove` and `prove-leaf` split them into balanced groups of up to four cards (two 4-GPU
+workers on 8 GPUs) and prove multiple leaves in parallel while writing each leaf's `root.v3` to disk
+as it finishes; a leaf that `prove` proves while it still counts others is on disk to stay once the
+plan is stored ([Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)). The
+aggregator is proved on one card, the first visible one, and a wrap of its proof with it: a further
+card makes the program's keys once more, which takes longer than it saves. `prove` does this in a
+process of its own, which gives the card back before gnark runs. The leaf proofs stay in
+`out/private/split`. If the finished aggregator's proof cannot be written to the disk, `prove`
+fails; once there is room, `pico-lean aggregate out --gpu` makes it again.
 
 A run takes most of the memory of every card it proves on, so none of them can be held by another
 process, not even in part. Name the free ones in `CUDA_VISIBLE_DEVICES`:
