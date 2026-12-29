@@ -474,7 +474,12 @@ fn run_pending(
                     continue;
                 };
                 let units = &slots[pending[k]].units;
-                let count_res = counter.count(units, record_bytes);
+                // Multi-unit leaves that cross `row_limit` will be re-cut without using their
+                // full final row count, so stop snapshot replay as soon as overflow is observed;
+                // single-unit leaves run to completion so the refusal reports the declaration's
+                // exact row and cycle count.
+                let stop_over = (units.len() >= 2).then_some(job.budgets.row_limit);
+                let count_res = counter.count_with_limit(units, record_bytes, stop_over);
                 let outcome = match count_res {
                     Ok(counted) => {
                         if counted.rows <= job.budgets.row_limit {

@@ -473,7 +473,37 @@ pub fn count_before_proving(
             path.display()
         )
     })?;
-    let counted = Counted::parse(&line).context("the leaf's count is not readable")?;
+    let input = read_input(dir)?;
+    verify_count_line(&line, &input, chunk_log2, row_limit, tier)
+}
+
+/// Like [`count_before_proving`], reusing a leaf `input` that the caller has already loaded into
+/// memory so `export.bin` and `witness.bin` are not read from disk a second time.
+pub fn count_before_proving_with_input(
+    dir: &Path,
+    input: &[Vec<u8>],
+    chunk_log2: u8,
+    row_limit: u64,
+    tier: GpuMemoryTier,
+) -> Result<Counted> {
+    let path = dir.join(COUNT);
+    let line = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "the leaf has no count of its global rows (`{}`): run it in the emulator first",
+            path.display()
+        )
+    })?;
+    verify_count_line(&line, input, chunk_log2, row_limit, tier)
+}
+
+fn verify_count_line(
+    line: &str,
+    input: &[Vec<u8>],
+    chunk_log2: u8,
+    row_limit: u64,
+    tier: GpuMemoryTier,
+) -> Result<Counted> {
+    let counted = Counted::parse(line).context("the leaf's count is not readable")?;
     let field = |key: &str| {
         line.split_whitespace()
             .filter_map(|kv| kv.split_once('='))
@@ -481,7 +511,7 @@ pub fn count_before_proving(
             .map(|(_, v)| v.to_string())
     };
     ensure!(
-        field("input") == Some(input_digest(&read_input(dir)?)),
+        field("input") == Some(input_digest(input)),
         "the leaf's count was taken on another input than the one in its directory"
     );
     if let (Some(counted), Some(held)) = (field("leaf"), leaf_program()) {
@@ -517,6 +547,18 @@ pub trait Counter: Sync {
     /// `record` is what the native check of the leaf's stored input returned. The guest must
     /// commit exactly these bytes: an error says that it did not, or that it refused the input.
     fn count(&self, units: &Range<usize>, record: &[u8]) -> Result<Counted>;
+
+    /// Like [`Self::count`], optionally stopping emulation early once accumulated global rows
+    /// exceed `stop_over` (used for multi-unit leaves that will be re-cut as soon as overflow is
+    /// observed).
+    fn count_with_limit(
+        &self,
+        units: &Range<usize>,
+        record: &[u8],
+        _stop_over: Option<u64>,
+    ) -> Result<Counted> {
+        self.count(units, record)
+    }
 }
 
 const EMULATE_LOG: &str = "emulate.log";
@@ -571,8 +613,9 @@ impl Emulated {
     }
 
     /// The child that emulates the leaf in `dir`: told the chunk size, its counters (and optional
-    /// replay workers) and, by `PICO_GPU_MEM`, the memory tier to emulate for.
-    fn child(&self, dir: &Path) -> Command {
+    /// replay workers and `stop_over` ceiling) and, by `PICO_GPU_MEM`, the memory tier to emulate
+    /// for.
+    fn child(&self, dir: &Path, stop_over: Option<u64>) -> Command {
         let mut child = precheck::child_of_this_process(&self.exe);
         child
             .arg("__leaf-emulate")
@@ -581,6 +624,9 @@ impl Emulated {
             .arg(self.counters.to_string());
         if let Some(workers) = self.workers {
             child.arg("--workers").arg(workers.to_string());
+        }
+        if let Some(limit) = stop_over {
+            child.arg("--stop-over").arg(limit.to_string());
         }
         child
             .env("PICO_GPU_MEM", format!("{}gb", tier_gb(self.tier)))
@@ -593,12 +639,31 @@ impl Counter for Emulated {
     fn count(&self, units: &Range<usize>, _record: &[u8]) -> Result<Counted> {
         self.count_stored(units)
     }
+
+    fn count_with_limit(
+        &self,
+        units: &Range<usize>,
+        _record: &[u8],
+        stop_over: Option<u64>,
+    ) -> Result<Counted> {
+        self.count_stored_with_limit(units, stop_over)
+    }
 }
 
 impl Emulated {
     /// Run the leaf whose files are stored under [`Self::root`] in the emulator, and keep its
     /// count in its directory. The guest must commit the record stored there.
     pub fn count_stored(&self, units: &Range<usize>) -> Result<Counted> {
+        self.count_stored_with_limit(units, None)
+    }
+
+    /// Like [`Self::count_stored`], aborting emulation early when `stop_over` is `Some(limit)` and
+    /// accumulated global rows exceed `limit` (without writing an incomplete `emulated.txt`).
+    pub fn count_stored_with_limit(
+        &self,
+        units: &Range<usize>,
+        stop_over: Option<u64>,
+    ) -> Result<Counted> {
         // Wait for one of the slots; give it back when this run is over, however it ends.
         struct Slot<'a>(&'a Emulated);
         impl Drop for Slot<'_> {
@@ -619,7 +684,7 @@ impl Emulated {
         // precheck left them.
         let dir = leaf_dir(&self.root, units);
         let log = dir.join(EMULATE_LOG);
-        let mut child = self.child(&dir);
+        let mut child = self.child(&dir, stop_over);
         child.stderr(std::fs::File::create(&log)?);
         let output = child
             .output()
@@ -640,6 +705,9 @@ impl Emulated {
             tier_gb(counted.tier),
             tier_gb(self.tier)
         );
+        if field(line, "stopped_over") == Some("true") {
+            return Ok(counted);
+        }
         // Kept with the leaf, for the step that proves it, on this machine or another.
         // The child is this program: the leaf guest it ran is the one held here.
         let leaf = leaf_program().map_or(String::new(), |elf| format!(" leaf={elf}"));
@@ -655,40 +723,46 @@ impl Emulated {
     }
 }
 
-/// The child: the embedded leaf guest in the emulator over the files of `dir`. The guest must
-/// commit the record the native check wrote there. Prints the run's cycles, chunks and exact
-/// global row count. What the guest prints, and one line per record of the run, go to stderr,
-/// which the parent points at a private log.
+/// The child: the embedded leaf guest in the emulator over the files of `dir`. When `stop_over`
+/// is `Some(limit)`, emulation aborts early as soon as global rows exceed `limit`; otherwise the
+/// guest runs to completion and must commit the record the native check wrote there.
 pub fn emulate_in_process(
     dir: &Path,
     chunk_log2: u8,
     counters: NonZeroUsize,
     workers: Option<NonZeroUsize>,
+    stop_over: Option<u64>,
 ) -> Result<()> {
     precheck::end_with_parent();
     let elf = crate::vkey::Program::Leaf.embedded_elf()?;
     let input = read_input(dir)?;
     let record = std::fs::read(dir.join(RECORD))?;
-    // To its end, whatever it comes to: a leaf over the limit is cut again by its exact count.
     let run = match workers {
         Some(w) => {
-            crate::rows::execute_with_workers(elf, &input, 1 << chunk_log2, w, counters, None)
+            crate::rows::execute_with_workers(elf, &input, 1 << chunk_log2, w, counters, stop_over)
         }
-        None => crate::rows::execute(elf, &input, 1 << chunk_log2, counters, None),
+        None => crate::rows::execute(elf, &input, 1 << chunk_log2, counters, stop_over),
     }
     .map_err(|e| anyhow::anyhow!("the leaf guest did not accept its input: {e}"))?;
-    ensure!(
-        run.committed_bytes == record,
-        "the leaf guest committed other bytes than the record of the native check"
-    );
+    if run.complete {
+        ensure!(
+            run.committed_bytes == record,
+            "the leaf guest committed other bytes than the record of the native check"
+        );
+    }
     let rows = run.rows.map_err(|why| {
         anyhow::anyhow!("a record of the run has no shape the prover takes: {why}")
     })?;
     // The tier the run was emulated for: latched by its first record from `PICO_GPU_MEM`, or
     // the 32 GB tier without it.
     let tier = get_prover_hardware_config().tier();
+    let stopped_suffix = if run.complete {
+        ""
+    } else {
+        " stopped_over=true"
+    };
     println!(
-        "cycles={} chunks={} rows={rows} gpu_mem={}",
+        "cycles={} chunks={} rows={rows} gpu_mem={}{stopped_suffix}",
         run.cycles,
         run.chunks,
         tier_gb(tier)
@@ -1041,7 +1115,7 @@ mod tests {
                 NonZeroUsize::MIN,
                 tier,
             );
-            let child = emulated.child(Path::new("split/leaf-000000-000001"));
+            let child = emulated.child(Path::new("split/leaf-000000-000001"), None);
             let args: Vec<String> = child
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
@@ -1049,6 +1123,22 @@ mod tests {
             assert_eq!(
                 args,
                 ["__leaf-emulate", "split/leaf-000000-000001", "22", "3"]
+            );
+            let capped = emulated.child(Path::new("split/leaf-000000-000001"), Some(2_000));
+            let capped_args: Vec<String> = capped
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                capped_args,
+                [
+                    "__leaf-emulate",
+                    "split/leaf-000000-000001",
+                    "22",
+                    "3",
+                    "--stop-over",
+                    "2000"
+                ]
             );
             let set: Vec<(String, Option<String>)> = child
                 .get_envs()
@@ -1142,5 +1232,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn count_before_proving_with_input_matches_disk_check_and_parses_stopped_over() {
+        use pico_vm::emulator::riscv::record::GpuMemoryTier::Tier32GB;
+
+        let line = "cycles=12345 chunks=2 rows=9876 gpu_mem=32 stopped_over=true";
+        let parsed = Counted::parse(line).unwrap();
+        assert_eq!(parsed.cycles, 12345);
+        assert_eq!(parsed.chunks, 2);
+        assert_eq!(parsed.rows, 9876);
+        assert_eq!(field(line, "stopped_over"), Some("true"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join(SALT), [1u8; 32]).unwrap();
+        std::fs::write(dir.join(REQUEST), b"req").unwrap();
+        std::fs::write(dir.join(EXPORT), b"exp").unwrap();
+        std::fs::write(dir.join(WITNESS), b"wit").unwrap();
+        let input = read_input(dir).unwrap();
+        let leaf_tag = leaf_program().map_or(String::new(), |h| format!(" leaf={h}"));
+        std::fs::write(
+            dir.join(COUNT),
+            format!(
+                "cycles=100 chunks=1 rows=500 gpu_mem=32 chunk_log2=23 input={}{leaf_tag}\n",
+                input_digest(&input)
+            ),
+        )
+        .unwrap();
+
+        let from_disk = count_before_proving(dir, 23, 1000, Tier32GB).unwrap();
+        let from_mem = count_before_proving_with_input(dir, &input, 23, 1000, Tier32GB).unwrap();
+        assert_eq!(from_disk, from_mem);
+
+        let mut tampered = input.clone();
+        tampered[2].push(0xff);
+        let err = count_before_proving_with_input(dir, &tampered, 23, 1000, Tier32GB).unwrap_err();
+        assert!(format!("{err:#}").contains("another input"), "{err:#}");
     }
 }

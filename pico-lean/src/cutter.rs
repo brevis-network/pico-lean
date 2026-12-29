@@ -231,7 +231,7 @@ impl Default for CostModel {
             load_heap_per_export_byte: LOAD_HEAP_PER_EXPORT_BYTE,
             load_heap_per_declaration: LOAD_HEAP_PER_DECLARATION,
             check_heap_factor: CHECK_HEAP_FACTOR,
-            rows: rows::NANODA_GUEST,
+            rows: rows::NANODA_SPLIT_LEAF,
         }
     }
 }
@@ -662,15 +662,27 @@ pub fn halve(t: &Table, m: &CostModel, leaf: &Range<usize>) -> Option<usize> {
     if leaf.len() < 2 {
         return None;
     }
-    let work = |p: usize| {
+    let check_work = |p: usize| {
         let u = &t.units[t.private[p] as usize];
         m.checking_with_steps(u.check_bytes, u.check_requests, u.check_steps)
     };
-    let total: u64 = leaf.clone().map(work).sum();
+    let total_check: u64 = leaf.clone().map(check_work).sum();
+    if total_check > 0 {
+        let mut before = 0;
+        for p in leaf.start..leaf.end - 1 {
+            before += check_work(p);
+            if before * 2 >= total_check {
+                return Some(p + 1);
+            }
+        }
+        return Some(leaf.end - 1);
+    }
+    let load_work = |p: usize| u64::from(t.units[t.private[p] as usize].record_bytes).max(1);
+    let total_load: u64 = leaf.clone().map(load_work).sum();
     let mut before = 0;
     for p in leaf.start..leaf.end - 1 {
-        before += work(p);
-        if before * 2 >= total {
+        before += load_work(p);
+        if before * 2 >= total_load {
             return Some(p + 1);
         }
     }
@@ -1527,5 +1539,20 @@ pub(crate) mod tests {
             &rows_only,
         );
         assert!(lines[1].ends_with("fit one proof)"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn halve_bisects_zero_check_units_by_record_weight() {
+        let u = |bytes| -> (bool, u64, u64, u32, &'static [u32]) { (true, bytes, 0, 0, &[]) };
+        let t = table(&[u(0), u(0), u(0), u(0)]);
+        let m = unit_model();
+        assert_eq!(halve(&t, &m, &(0..4)), Some(2));
+
+        let mut weighted = table(&[u(0), u(0), u(0), u(0)]);
+        weighted.units[0].record_bytes = 300;
+        weighted.units[1].record_bytes = 100;
+        weighted.units[2].record_bytes = 100;
+        weighted.units[3].record_bytes = 100;
+        assert_eq!(halve(&weighted, &m, &(0..4)), Some(1));
     }
 }

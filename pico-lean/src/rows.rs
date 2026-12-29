@@ -91,6 +91,19 @@ pub const NANODA_GUEST: Model = Model {
     fixed: 3000,
 };
 
+/// Row-packing model for [`crate::cutter::CostModel::default`] when host `TypeChecker::eval`
+/// steps are recorded. Unlike single-run [`NANODA_GUEST`] (whose upper bound must safely admit
+/// 1-chunk uncounted runs without emulation), every split leaf is verified in the emulator
+/// before proving and automatically re-cut if it exceeds [`LIMIT`]. Calibrated across the 29
+/// measured Mathlib split leaves of `elliptic-logarithm-search` (`120..190` global rows per
+/// million predicted cycles) so multi-Gcycle leaves pack to ~65-88% of [`LIMIT`] instead of
+/// ~43%.
+pub const NANODA_SPLIT_LEAF: Model = Model {
+    per_million_cycles: (60.0, 192.0),
+    per_million_cycles_small_chunks: (85.0, 252.0),
+    fixed: 3000,
+};
+
 /// The precheck's estimate of a run's global row count: a band, in the unit of [`LIMIT`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Estimate {

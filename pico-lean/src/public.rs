@@ -261,10 +261,13 @@ pub(crate) fn public_env_after_build(
     let result = (|| {
         tc.export(project, module_dir, &modules, &[], &export_path)?;
         let export = std::fs::read(&export_path)?;
+        // Unlink the multi-GiB NDJSON temp file before building the tree and drop `export` inside
+        // `build_public_env_owned` before `ExportFile` and `Analysis` are constructed.
+        let _ = std::fs::remove_file(&export_path);
         let export_format = stmt::export_format_version(&export)?;
         // Unsafe/partial records are dropped, every unit's axiom closure is computed with proofs,
         // and the kernel-special names must all be clean leaves.
-        let built = stmt::pubenv::build_public_env_with(&export, None, true)
+        let built = stmt::pubenv::build_public_env_owned(export, None, true)
             .map_err(|e| anyhow::anyhow!("public environment: {e}"))?;
         Ok::<_, anyhow::Error>(PublicEnv {
             root: built.tree.root(),
