@@ -126,9 +126,11 @@ The options of `prove` for a proof in several parts:
 - `--split-heap-mib N` (default 85% of the guest's heap): the heap budget of one leaf.
   `--split-cycles N` (no default): a cap on the predicted cycles of one leaf, for leaves
   smaller than the row limit allows.
-- `--no-overlap`: finish counting every leaf's global rows before starting GPU leaf proving,
-  rather than proving counted leaves on the GPU while the remaining leaves are still being
-  counted on the CPU.
+- `--no-overlap`: finish counting every leaf's global rows, and store the plan, before starting
+  GPU leaf proving, rather than proving counted leaves on the GPU while the remaining leaves are
+  still being counted on the CPU. A leaf proof made during the counting is discarded if the run
+  stops before the plan is stored, so this is the choice where counting takes long, as is
+  `--execute-only` followed by `prove-leaf` and `aggregate`.
 
 A split run:
 
@@ -144,9 +146,15 @@ A split run:
    than the limits need costs cycles;
 3. prints the plan: per leaf its estimated cycles, chunks, guest heap and global rows. No name
    is printed, and no count of declarations: only a leaf that is one declaration over a budget
-   is marked as one. The cut is in `out/private/split/plan.json`. The figures still describe
-   your proof: its size, the number of leaves and, through the aggregator's cycles, roughly
-   how many private declarations it has. Share the output only as you would share that;
+   is marked as one. The lines that follow while leaves are proved name a leaf by its number in
+   the plan, `leaf 3 of 7`; a leaf that is cut in two in step 4 or 5 moves the numbers after it.
+   The files of a leaf are in a directory of its own under `out/private/split/`,
+   `leaf-<first>-<end>`, named by the leaf's place among the private declarations: a message
+   about such a file writes `leaf-*` for it. The cut is in `out/private/split/plan.json`: the
+   two numbers of leaf N are the `units` of the N-th entry of `leaves`. A leaf that was cut in
+   two leaves its directory behind. The figures still describe your proof: its size, the number
+   of leaves and, through the aggregator's cycles, roughly how many private declarations it
+   has. Share the output only as you would share that;
 4. builds every leaf's input: its own declarations, and of all the others only those its
    checks looked up in step 1, those of the names the checker treats specially (such as `Nat`,
    `String` and `List.cons`) and, for the leaf that proves the theorem, those its statement
@@ -159,10 +167,11 @@ A split run:
    halves go through this step again. One declaration that is over the heap alone cannot be
    proved in any cut: `prove` stops, and its name is in `out/private/split/failure.log`;
 5. runs every leaf's guest in the emulator on the same input, with `--execute-only` and
-   without. The guest must commit what the native check returned, and the run gives the leaf's
-   **exact** global row count. A leaf over the limit is cut in two and both halves go through
-   steps 4 and 5 again. One declaration that is over the limit alone cannot be proved in any
-   cut: `prove` stops, and its name is in `out/private/split/failure.log`;
+   without. The guest must commit what the native check returned, and the run gives the
+   **exact** global row count of every leaf that is proved. The run of a leaf of two or more
+   declarations stops as soon as its count is over the limit; the leaf is cut in two and both
+   halves go through steps 4 and 5 again. One declaration that is over the limit alone cannot
+   be proved in any cut: `prove` stops, and its name is in `out/private/split/failure.log`;
 6. runs the aggregator's check over the leaves and requires the Challenge's statement.
 
 An example from an earlier guest build:
@@ -215,8 +224,9 @@ up to four GPUs (for example, two 4-GPU `prove-leaf` workers on an 8-GPU host) a
 pending leaves across them while sharing the parent's thread budget. When a host has enough CPU
 threads and memory for both, `prove --gpu` warms one persistent worker process per card group
 when step 5 begins, proves settled leaves into temporary `.part` files as their counts finish,
-and renames verified leaf proofs into place once `plan.json` is written (smaller hosts, and runs
-with `--no-overlap`, finish step 5 first and then prove the leaves).
+and renames verified leaf proofs into place once `plan.json` is written; a run that stops before
+then discards them (smaller hosts, and runs with `--no-overlap`, finish step 5 first and then
+prove the leaves).
 
 **What a leaf is given.** A leaf holds the declarations it checks, and of everything else only
 what its checks look up, and the declarations of the names the checker treats specially. That is
@@ -253,11 +263,10 @@ took 222.7 G cycles in 31 leaves (the largest 9.7 G cycles, 1,184 chunks), and o
 recursive checker 176.1 G in 32 leaves of at most 5.97 G (about 712 chunks).
 
 The constants of the estimate of step 2 are fitted to this checker, and a leaf is filled by the
-high end of its estimated rows, so the counts come out lower. Two proofs planned without
-`--split-cycles`, each over the rows limit in one run (19.0 G and 15.3 G cycles): 200 lemmas by
-`omega` came to three leaves with high ends of 95%, 94% and 32% of the limit, counted at 52%, 51%
-and 18%; a theorem over Mathlib to two, with high ends of 94% and 69%, counted at 63% and 48%.
-None was cut again by step 5. The leaves took 23 to 36% more cycles than predicted.
+high end of its estimated rows, so the counts come out lower: in a proof of 30 leaves over
+Mathlib, planned without `--split-cycles`, the leaves that the estimate filled to the budget
+were counted at between half and three quarters of the limit, and step 5 cut none of them
+again.
 
 What the cut cannot do:
 

@@ -2064,7 +2064,7 @@ fn stage_a_refusal_skips_emulation_and_ready_hook_fires_only_for_settled_leaves(
     let starts = AtomicUsize::new(0);
     let ready: Mutex<Vec<Range<usize>>> = Mutex::new(Vec::new());
     let counts = Counts(Mutex::new(Vec::new()));
-    let on_start = |_: usize| {
+    let on_start = |_: &[Range<usize>]| {
         starts.fetch_add(1, Ordering::Relaxed);
         Ok(())
     };

@@ -17,7 +17,7 @@
 # as its sources have it, `planted` when they are those of the other value, `other` for any
 # other, `refuse:<why>` when the run ended with the refusal named, and `ERROR` for anything
 # else; some rows add a word or a count for what else they look at. The rows that expect
-# `planted` or `other` say why below: two show the state a case starts from;
+# `planted` or `other` say why below: some show the state a case starts from;
 # `forged-in-place`, `prebuilt-archive-fetched` and `release-archive` show what Lake itself
 # takes, which is what `--from-source` is for; and `toolchain-module-removed` and
 # `toolchain-module-cached-cleaned` show what the advice of a refusal is for. Exit status 1
@@ -91,6 +91,8 @@ refusal_in() {
   elif grep -qF 'is imported, and Lake names no compiled file for it' "$1"; then echo refuse:undeclared-module
   elif grep -qF "of the toolchain's own library" "$1"; then echo refuse:toolchain-name
   elif grep -qF -- '--from-source: `lake clean' "$1"; then echo refuse:no-such-package
+  elif grep -qF 'name different sources for the dependency `library`' "$1"; then echo refuse:manifest-out-of-date
+  elif grep -qF 'pins the dependency `library` to the commit' "$1"; then echo refuse:another-commit
   elif grep -qF 'is not the one `lake-manifest.json` pins' "$1"; then echo refuse:package-override
   elif grep -qF 'is of no package that `lake-manifest.json` pins' "$1"; then echo refuse:unpinned-library
   elif grep -qF 'a name without a `/`' "$1"; then echo refuse:slash-in-a-name
@@ -647,6 +649,85 @@ if want colon; then
   [[ -d "$d/.lake/packages/co:lib" ]] || (cd "$d" && lake build Challenge) >> "$W/setup.log" 2>&1
   cp "$OTHER/Lib/Defs.lean" "$d/.lake/packages/co:lib/Lib/Defs.lean" 2>/dev/null || got=$got,no-checkout
   row colon-in-a-package-name refuse:colon,refuse:colon "$got,$(observed colon-in-a-package-name "$d")"
+fi
+
+# The lakefile names another source of `library` than the manifest pins. Lake warns of it and
+# builds what the manifest pins. First another repository, with the other value, in the manifest
+# alone: for every command that computes the statement, and with `--from-source`.
+if want manifest-out-of-date; then
+  d=$W/manifest-out-of-date
+  repository library "$F/library"
+  repository fork "$OTHER"
+  project "$d" "$ROOTS" "library=$(at_head fork)"
+  row manifest-out-of-date-before planted "$(observed manifest-out-of-date-before "$d")"
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  row manifest-out-of-date-url refuse:manifest-out-of-date "$(observed manifest-out-of-date-url "$d")"
+  row manifest-out-of-date-from-source refuse:manifest-out-of-date \
+    "$(observed manifest-out-of-date-from-source "$d" --from-source library)"
+  # each_command <case> <dir>: exit status and refusal of the four commands, in this order.
+  each_command() {
+    local case=$1 dir=$2 command name said=
+    for command in env-root statement prove verify; do
+      name=$case-$command
+      : > "$W/$name.log"
+      case $command in
+        env-root) args=(env-root Challenge.lean) ;;
+        statement) args=(statement Challenge.lean --theorem one) ;;
+        prove) args=(prove MyProof.lean --theorem one --challenge Challenge.lean --out "$dir/out" --execute-only) ;;
+        verify) args=(verify "$HERE/../examples/quick/proof/public" --theorem one --challenge Challenge.lean
+          --vkey "$("$PL" vkey 2>/dev/null)") ;;
+      esac
+      run "$name" "$dir" "${args[@]}" >/dev/null
+      said=$said${said:+,}$?:$(refusal_in "$W/$name.log")
+    done
+    echo "$said"
+  }
+  r=1:refuse:manifest-out-of-date
+  row manifest-out-of-date-commands "$r,$r,$r,$r" "$(each_command manifest-out-of-date "$d")"
+  # The manifest alone is changed, in a project whose environment and whose build are there from
+  # a run before: that run stored the environment of the sources, and is served from it once more.
+  d=$W/manifest-out-of-date-stored
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  export CACHE_AT=$d/cache
+  stored() { grep -c 'exporting the public environment' "$W/$1.log"; }
+  got=$(observed manifest-out-of-date-stored-first "$d"),$(stored manifest-out-of-date-stored-first)
+  got=$got,$(observed manifest-out-of-date-stored-again "$d"),$(stored manifest-out-of-date-stored-again)
+  cp "$W/manifest-out-of-date/lake-manifest.json" "$d/lake-manifest.json"
+  row manifest-out-of-date-stored "honest,1,honest,0,$r,$r,$r,$r" \
+    "$got,$(each_command manifest-out-of-date-stored "$d")"
+  unset CACHE_AT
+  # Then a newer revision in the lakefile alone; and `lake update`, as the refusal says.
+  d=$W/manifest-out-of-date-rev
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  got=$(observed manifest-out-of-date-rev-before "$d")
+  cp "$OTHER/Lib/Defs.lean" "$W/git/library/Lib/Defs.lean" && commit "$W/git/library" "another value" &&
+    git -C "$W/git/library" push -q "$W/git/library.git" main
+  project "$d" "$ROOTS" "library=$(at_head library)"
+  row manifest-out-of-date-rev honest,refuse:manifest-out-of-date "$got,$(observed manifest-out-of-date-rev "$d")"
+  (cd "$d" && lake update library) >> "$W/setup.log" 2>&1
+  row manifest-out-of-date-updated planted "$(observed manifest-out-of-date-updated "$d")"
+  # The commit that Lake builds is changed in the manifest, and nothing else: not the revision
+  # it repeats from the lakefile, which is all that Lake compares.
+  d=$W/manifest-another-commit
+  old=$(git -C "$W/git/library" rev-parse HEAD~1); new=$(git -C "$W/git/library" rev-parse HEAD)
+  at=$(at_head library)
+  project "$d" "$ROOTS" "library=${at%@*}@$old"
+  got=$(observed manifest-another-commit-before "$d")
+  sed -i.bak "s/\"rev\": \"$old\"/\"rev\": \"$new\"/" "$d/lake-manifest.json"
+  got=$got,$(grep -c "$old" "$d/lake-manifest.json"),$(grep -c "$new" "$d/lake-manifest.json")
+  row manifest-another-commit honest,1,1,refuse:another-commit "$got,$(observed manifest-another-commit "$d")"
+  # A lakefile written in Lean says the same to Lake.
+  d=$W/manifest-out-of-date-lean
+  at=$(at_head library); at=${at#git:}
+  mkdir -p "$d"; cp -r "$F/project/." "$d/"
+  lakefile() { # revision
+    printf 'import Lake\nopen Lake DSL\n\npackage project\n\nrequire library from git "%s" @ "%s"\n\nlean_lib Project where\n  roots := #[`Challenge, `MyProof, `Bare]\n' \
+      "${at%@*}" "$1" > "$d/lakefile.lean"
+  }
+  rm -f "$d/lakefile.toml"; lakefile "$(git -C "$W/git/library" rev-parse HEAD~1)"
+  got=$(observed manifest-out-of-date-lean-before "$d")
+  lakefile "${at##*@}"
+  row manifest-out-of-date-lean honest,refuse:manifest-out-of-date "$got,$(observed manifest-out-of-date-lean "$d")"
 fi
 
 # Lake's own file of overrides, which replaces an entry of the manifest: `library` is taken

@@ -217,6 +217,10 @@ enum Cmd {
         /// proofs for such a key.
         #[arg(long, requires = "plonk")]
         plonk_test_keys: bool,
+        /// Accept a verifying key that is not the one published for this build, on the word of
+        /// whoever vouches for it.
+        #[arg(long, requires = "plonk", conflicts_with = "plonk_test_keys")]
+        plonk_unpublished_key: bool,
         #[command(flatten)]
         checker_arg: CheckerArg,
         #[command(flatten)]
@@ -577,10 +581,14 @@ fn run(cmd: Cmd) -> ExitCode {
             plonk,
             plonk_vk,
             plonk_test_keys,
+            plonk_unpublished_key,
             checker_arg,
             env_args,
         } => {
-            let wrap = match wrap_trust(groth16, groth16_vk, plonk, plonk_vk, plonk_test_keys) {
+            let accept = plonk_accept(plonk_test_keys, plonk_unpublished_key);
+            let wrap = match accept
+                .and_then(|accept| wrap_trust(groth16, groth16_vk, plonk, plonk_vk, accept))
+            {
                 Ok(w) => w,
                 Err(e) => return failure(e),
             };
@@ -917,7 +925,17 @@ fn wrap_options(
     }))
 }
 
-/// The verifier's wrap choice, decided from all five flags: a system's flag and its trusted key
+/// Which PLONK keys besides the published one the verifier takes, from its two flags.
+fn plonk_accept(test_keys: bool, unpublished: bool) -> Result<plonk::Accept> {
+    Ok(match (test_keys, unpublished) {
+        (false, false) => plonk::Accept::Published,
+        (true, false) => plonk::Accept::TestKeys,
+        (false, true) => plonk::Accept::Unpublished,
+        (true, true) => bail!("give one of --plonk-test-keys and --plonk-unpublished-key"),
+    })
+}
+
+/// The verifier's wrap choice, decided from all six flags: a system's flag and its trusted key
 /// go together, and any other combination is refused. Falling back to COMPRESS on a mix would
 /// print VERIFIED for a check the verifier did not ask for, and clap does not exclude the mixes:
 /// it waives a `requires` whose target conflicts with a flag that is present, so
@@ -927,20 +945,20 @@ fn wrap_trust(
     groth16_vk: Option<PathBuf>,
     plonk: bool,
     plonk_vk: Option<PathBuf>,
-    plonk_test_keys: bool,
+    accept: plonk::Accept,
 ) -> Result<Option<wrap::Trust>> {
-    Ok(
-        match (groth16, groth16_vk, plonk, plonk_vk, plonk_test_keys) {
-            (false, None, false, None, false) => None,
-            (true, Some(vk), false, None, false) => Some(wrap::Trust::Groth16(vk)),
-            (false, None, true, Some(vk), test_keys) => {
-                Some(wrap::Trust::Plonk(plonk::Trust { vk, test_keys }))
-            }
-            _ => bail!(
-            "give either --groth16 --groth16-vk FILE or --plonk --plonk-vk FILE [--plonk-test-keys]"
+    use plonk::Accept::Published;
+    Ok(match (groth16, groth16_vk, plonk, plonk_vk, accept) {
+        (false, None, false, None, Published) => None,
+        (true, Some(vk), false, None, Published) => Some(wrap::Trust::Groth16(vk)),
+        (false, None, true, Some(vk), accept) => {
+            Some(wrap::Trust::Plonk(plonk::Trust { vk, accept }))
+        }
+        _ => bail!(
+            "give either --groth16 --groth16-vk FILE or --plonk --plonk-vk FILE \
+             [--plonk-test-keys | --plonk-unpublished-key]"
         ),
-        },
-    )
+    })
 }
 
 fn failure(e: anyhow::Error) -> ExitCode {
@@ -949,9 +967,9 @@ fn failure(e: anyhow::Error) -> ExitCode {
 }
 
 /// The failure of `prove`, `prove-leaf` or `aggregate`: the error, then what its kind tells the
-/// user to do next (`advice`).
+/// user to do next (`advice`). The path of a leaf's file is given without the leaf's units.
 fn refusal(e: anyhow::Error) -> ExitCode {
-    eprintln!("error: {e:#}");
+    eprintln!("error: {}", leaf::without_units(&format!("{e:#}")));
     for line in advice::lines(&e) {
         eprintln!("{line}");
     }
@@ -968,7 +986,8 @@ fn print_statement(s: &stmt::PublicStatement) -> Result<()> {
 
 fn verify_cmd(args: verify::VerifyArgs) -> ExitCode {
     let checker = args.checker;
-    if matches!(&args.wrap, Some(wrap::Trust::Plonk(trust)) if trust.test_keys) {
+    if matches!(&args.wrap, Some(wrap::Trust::Plonk(trust)) if trust.accept == plonk::Accept::TestKeys)
+    {
         eprintln!(
             "warning: --plonk-test-keys: a verifying key made from the unsafe test SRS is accepted, \
              and anyone can forge proofs for such a key"
@@ -1226,16 +1245,17 @@ mod tests {
             .collect()
     }
 
-    // Over all 32 combinations of the verifier's five wrap flags, four are accepted, and each
+    // Over all 64 combinations of the verifier's six wrap flags, five are accepted, and each
     // checks what its flags say. In particular no mix of the two systems falls back to COMPRESS.
     #[test]
     fn the_verifier_checks_what_its_flags_ask_for_or_nothing() {
-        let flags: [&[&str]; 5] = [
+        let flags: [&[&str]; 6] = [
             &["--groth16"],
             &["--groth16-vk", "g"],
             &["--plonk"],
             &["--plonk-vk", "p"],
             &["--plonk-test-keys"],
+            &["--plonk-unpublished-key"],
         ];
         let mut accepted = Vec::new();
         for opts in subsets(&flags) {
@@ -1260,12 +1280,14 @@ mod tests {
                 plonk,
                 plonk_vk,
                 plonk_test_keys,
+                plonk_unpublished_key,
                 ..
             } = c.cmd
             else {
                 panic!()
             };
-            let Ok(trust) = wrap_trust(groth16, groth16_vk, plonk, plonk_vk, plonk_test_keys)
+            let Ok(trust) = plonk_accept(plonk_test_keys, plonk_unpublished_key)
+                .and_then(|accept| wrap_trust(groth16, groth16_vk, plonk, plonk_vk, accept))
             else {
                 continue;
             };
@@ -1273,7 +1295,7 @@ mod tests {
                 None => "COMPRESS".to_string(),
                 Some(wrap::Trust::Groth16(vk)) => format!("Groth16 under {}", vk.display()),
                 Some(wrap::Trust::Plonk(t)) => {
-                    format!("PLONK under {}, test keys {}", t.vk.display(), t.test_keys)
+                    format!("PLONK under {}, {:?}", t.vk.display(), t.accept)
                 }
             };
             accepted.push((opts.join(" "), chosen));
@@ -1281,10 +1303,14 @@ mod tests {
         let expected = [
             ("", "COMPRESS"),
             ("--groth16 --groth16-vk g", "Groth16 under g"),
-            ("--plonk --plonk-vk p", "PLONK under p, test keys false"),
+            ("--plonk --plonk-vk p", "PLONK under p, Published"),
             (
                 "--plonk --plonk-vk p --plonk-test-keys",
-                "PLONK under p, test keys true",
+                "PLONK under p, TestKeys",
+            ),
+            (
+                "--plonk --plonk-vk p --plonk-unpublished-key",
+                "PLONK under p, Unpublished",
             ),
         ]
         .map(|(flags, chosen)| (flags.to_string(), chosen.to_string()));
@@ -1309,12 +1335,16 @@ mod tests {
             "p"
         ])
         .is_ok());
-        assert!(wrap_trust(true, g(), false, p(), false).is_err());
-        assert!(wrap_trust(false, g(), true, p(), false).is_err());
-        assert!(wrap_trust(true, g(), false, None, true).is_err());
-        assert!(wrap_trust(false, None, false, None, true).is_err());
-        assert!(wrap_trust(true, None, false, None, false).is_err());
-        assert!(wrap_trust(false, None, true, None, false).is_err());
+        use plonk::Accept::{Published, TestKeys, Unpublished};
+        assert!(wrap_trust(true, g(), false, p(), Published).is_err());
+        assert!(wrap_trust(false, g(), true, p(), Published).is_err());
+        for accept in [TestKeys, Unpublished] {
+            assert!(wrap_trust(true, g(), false, None, accept).is_err());
+            assert!(wrap_trust(false, None, false, None, accept).is_err());
+        }
+        assert!(wrap_trust(true, None, false, None, Published).is_err());
+        assert!(wrap_trust(false, None, true, None, Published).is_err());
+        assert!(plonk_accept(true, true).is_err());
     }
 
     /// `aggregate` takes the wrap of the proof it makes by the flags `prove` takes it by.

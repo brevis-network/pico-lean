@@ -66,6 +66,9 @@ kinds! {
     DependencyChanged,
     /// Lake uses a package that `lake-manifest.json` does not account for.
     UnpinnedPackage,
+    /// The lakefile and `lake-manifest.json` name different sources for a dependency, or the
+    /// manifest pins another commit than it says was asked for.
+    ManifestOutOfDate,
     /// In a run with `--from-source`, a package asks Lake for a prebuilt archive of its build.
     PrebuiltArchive,
     /// The Challenge declares no theorem of the name given as `--theorem`.
@@ -175,6 +178,11 @@ impl Kind {
                  that is to come from a directory with `path` in the lakefile, so that the \
                  manifest says so, and run `lake update` where the manifest has no entry \
                  for a package"
+            }
+            Kind::ManifestOutOfDate => {
+                "make the two say the same: put back in the lakefile, or in the manifest, what \
+                 was agreed on, or run `lake update <the dependency>`, which has the manifest \
+                 follow the lakefile, and read the `url` and the `rev` it then pins"
             }
             Kind::PrebuiltArchive => {
                 "that package cannot be compiled from its sources in a run with \
@@ -288,6 +296,10 @@ impl Kind {
             }
             Kind::DependencyChanged => "| ``the dependency `…` has local changes: …``",
             Kind::UnpinnedPackage => "is of no package that `lake-manifest.json` pins`` |",
+            Kind::ManifestOutOfDate => {
+                "| ``the lakefile and `lake-manifest.json` name different sources for the \
+                 dependency `…`"
+            }
             Kind::PrebuiltArchive => {
                 "| ``--from-source: Lake was about to unpack a prebuilt archive …`` |"
             }

@@ -47,11 +47,61 @@ pub struct Plan {
     test_keys: bool,
 }
 
+/// SHA-256 of the `vk` that a setup from the Ignition SRS writes for this build: for the wrap
+/// circuit of the pinned Pico's whitelist. A setup samples nothing, so everyone who makes the
+/// key gets this file. `docs/wraps.md` publishes it, and a test holds the document to it.
+const PUBLISHED_VK_SHA256: &str =
+    "a4b6057c0893effb143962869da3941dcf0d1c4a781d66a1fb7b3b1037728bdc";
+
+/// The whitelist root that [`PUBLISHED_VK_SHA256`] is the key for. A test holds the pinned
+/// Pico's root to it, so that a move to a Pico with another whitelist does not keep the old
+/// key. A wrap circuit that changed under the same root is not caught by it.
+#[cfg(test)]
+const PUBLISHED_FOR_VK_ROOT: [u32; 8] = [
+    1339205353, 1686135030, 466217000, 104007347, 1733775948, 86643306, 1561702804, 828972564,
+];
+
 /// What the verifier trusts for a PLONK proof, from outside the proof directory.
 pub struct Trust {
     pub vk: PathBuf,
-    /// Accept a verifying key made from the unsafe test SRS.
-    pub test_keys: bool,
+    /// Which keys besides the published one are taken.
+    pub accept: Accept,
+}
+
+/// The verifying keys a verifier takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accept {
+    /// The published key alone.
+    Published,
+    /// A key made from the unsafe test SRS as well: `--plonk-test-keys`.
+    TestKeys,
+    /// Any key over an SRS whose secret is not public: `--plonk-unpublished-key`.
+    Unpublished,
+}
+
+/// Hold the verifying key, by its SHA-256 `sha256`, to the published one. A key over the
+/// Ignition SRS can be another circuit's, and a proof under it then says nothing about the
+/// guest: only the file's hash tells. Returns what the verifier is told of a key taken all the
+/// same.
+fn hold_to_the_published(sha256: &str, accept: Accept) -> Result<Option<String>> {
+    match accept {
+        _ if sha256 == PUBLISHED_VK_SHA256 => Ok(None),
+        // The comparison is off, for any key: what the command says of a test key is the
+        // stronger warning.
+        Accept::TestKeys => Ok(None),
+        Accept::Published => bail!(
+            "the --plonk-vk file is not the verifying key published for this build (its SHA-256 \
+             is {sha256}, the published one {PUBLISHED_VK_SHA256}): a key of another circuit \
+             would accept proofs of something else. --plonk-test-keys accepts a key made from \
+             the unsafe test SRS, for tests only; --plonk-unpublished-key accepts another key \
+             on the word of whoever vouches for it"
+        ),
+        Accept::Unpublished => Ok(Some(format!(
+            "warning: --plonk-unpublished-key: the verifying key is not the one published for \
+             this build (its SHA-256 is {sha256}): the verdict rests on whoever vouches for \
+             this key"
+        ))),
+    }
 }
 
 /// What `pico-gnark -cmd capabilities` prints for a build whose PLONK prover always asks for
@@ -359,8 +409,26 @@ pub fn build_srs(dir: &Path, unsafe_test: bool) -> Result<()> {
     Ok(())
 }
 
-/// The verifier supplies both trust anchors. The statement bytes are checked separately by
-/// verify::judge, exactly as for COMPRESS.
+/// The verifying key's file, which has to come from outside the proof directory.
+fn key_file(public: &Path, trust: &Trust) -> Result<PathBuf> {
+    let vk = trust.vk.canonicalize().context("cannot open --plonk-vk")?;
+    ensure!(
+        !vk.starts_with(public.canonicalize()?),
+        "supply --plonk-vk from a trusted source outside the proof directory"
+    );
+    Ok(vk)
+}
+
+/// Hold the key to the published one ([`hold_to_the_published`]), once for a run of `verify`,
+/// before the proof is checked under any program id. Returns what the verifier is to be told.
+pub fn check_key(public: &Path, trust: &Trust) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    let vk = fs::read(key_file(public, trust)?).context("cannot read --plonk-vk")?;
+    hold_to_the_published(&hex::encode(Sha256::digest(vk)), trust.accept)
+}
+
+/// The verifier supplies both trust anchors; the key has passed [`check_key`]. The statement
+/// bytes are checked separately by verify::judge, exactly as for COMPRESS.
 pub fn verify(
     public: &Path,
     trust: &Trust,
@@ -368,14 +436,9 @@ pub fn verify(
     vkey: &str,
     committed: &[u8],
 ) -> Result<(), Failure> {
-    let vk = trust.vk.canonicalize().context("cannot open --plonk-vk")?;
-    if vk.starts_with(public.canonicalize()?) {
-        return Err(anyhow::anyhow!(
-            "supply --plonk-vk from a trusted source outside the proof directory"
-        )
-        .into());
-    }
-    verify_with(&backend()?, &vk, trust.test_keys, proof, vkey, committed)
+    let vk = key_file(public, trust)?;
+    let test_keys = trust.accept == Accept::TestKeys;
+    verify_with(&backend()?, &vk, test_keys, proof, vkey, committed)
 }
 
 fn verify_with(
@@ -661,7 +724,7 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(out.public("vk"), &link).unwrap();
         let trust = Trust {
             vk: link,
-            test_keys: true,
+            accept: Accept::TestKeys,
         };
         let err = verify(&out.public, &trust, &[], "", &[]).unwrap_err();
         assert!(
@@ -926,6 +989,97 @@ esac
         assert!(has(&reuse, "/keys-dir:/keys:ro"));
         assert!(!reuse.iter().any(|a| a.ends_with(":/srs:ro")), "{reuse:?}");
         assert_eq!(reuse.iter().filter(|a| *a == "--volume").count(), 2);
+    }
+
+    #[test]
+    fn a_key_is_the_published_one_or_is_acknowledged() {
+        let other = "00".repeat(32);
+        // The published key: no word about it, whatever is accepted besides.
+        for accept in [Accept::Published, Accept::TestKeys, Accept::Unpublished] {
+            assert_eq!(
+                hold_to_the_published(PUBLISHED_VK_SHA256, accept).unwrap(),
+                None
+            );
+        }
+        // Any other key is refused, with both hashes and both ways out.
+        let refused = hold_to_the_published(&other, Accept::Published).unwrap_err();
+        let refused = Failure::from(refused);
+        assert_eq!(refused.exit_code(), 1);
+        for said in [
+            other.as_str(),
+            PUBLISHED_VK_SHA256,
+            "--plonk-test-keys",
+            "--plonk-unpublished-key",
+        ] {
+            assert!(refused.to_string().contains(said), "{refused}");
+        }
+        // A test key is taken as such, and the command says so before it runs.
+        assert_eq!(
+            hold_to_the_published(&other, Accept::TestKeys).unwrap(),
+            None
+        );
+        let said = hold_to_the_published(&other, Accept::Unpublished)
+            .unwrap()
+            .unwrap();
+        assert!(
+            said.contains(&other) && said.contains("rests on whoever vouches"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_key_file_itself_is_held_to_the_published_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("public");
+        fs::create_dir(&public).unwrap();
+        let vk = dir.path().join("vk");
+        fs::write(&vk, b"a key of another circuit").unwrap();
+        let trust = |accept| Trust {
+            vk: vk.clone(),
+            accept,
+        };
+        let refused = check_key(&public, &trust(Accept::Published)).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("not the verifying key published"),
+            "{refused}"
+        );
+        assert!(check_key(&public, &trust(Accept::Unpublished))
+            .unwrap()
+            .is_some());
+        // A key from the proof directory is not looked at.
+        let inside = Trust {
+            vk: public.join("vk"),
+            accept: Accept::Unpublished,
+        };
+        fs::write(&inside.vk, b"a key").unwrap();
+        let refused = check_key(&public, &inside).unwrap_err();
+        assert!(
+            refused.to_string().contains("outside the proof directory"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_published_key_is_for_the_pinned_whitelist() {
+        assert_eq!(
+            shipped_root(),
+            PUBLISHED_FOR_VK_ROOT,
+            "the pinned Pico has another whitelist than the published PLONK key: make the key \
+             again from the Ignition SRS (`prove --plonk --setup`), publish the SHA-256 of its \
+             files in docs/wraps.md, and set the two constants to it"
+        );
+    }
+
+    #[test]
+    fn the_document_publishes_the_key_the_verifier_is_held_to() {
+        let vk: Vec<&str> = include_str!("../../docs/wraps.md")
+            .lines()
+            .filter_map(|line| line.strip_prefix("vk "))
+            .map(str::trim)
+            .collect();
+        assert_eq!(vk, [PUBLISHED_VK_SHA256]);
     }
 
     #[test]

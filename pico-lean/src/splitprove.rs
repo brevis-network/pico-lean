@@ -1389,7 +1389,8 @@ fn dup_stdout() -> Result<std::fs::File> {
 }
 
 /// Prove one leaf directory whose lock the caller holds and write its root envelope to `out_path`
-/// (`root.v3` in `prove_leaves`, or `root.v3.part` in `prove_leaf_stream_child`).
+/// (`root.v3` in `prove_leaves`, or `root.v3.part` in `prove_leaf_stream_child`). Returns what
+/// the caller says of it: the time, and the number of chunk proofs.
 #[allow(clippy::too_many_arguments)]
 fn prove_locked_leaf_to_path(
     prover: &mut Option<LeafProver>,
@@ -1403,7 +1404,7 @@ fn prove_locked_leaf_to_path(
     label: &str,
     stage_name: String,
     kept_note: &str,
-) -> Result<()> {
+) -> Result<String> {
     leaf_prover(prover, settings, term, stages)?;
     let log = leaf_dir.join(LEAF_LOG);
     stages.begin(stage_name);
@@ -1429,14 +1430,12 @@ fn prove_locked_leaf_to_path(
         "{label} committed another record than its native check returned"
     );
     crate::exclusive::write_whole(out_path, &proof.root_envelope)?;
-    term.line(&format!(
-        "{label}: proved in {seconds:.0} s{}; kept in {}",
+    Ok(format!(
+        "proved in {seconds:.0} s{}",
         proof
             .chunk_proofs
-            .map_or(String::new(), |c| format!(", {c} chunk proof(s)")),
-        out_path.display()
-    ));
-    Ok(())
+            .map_or(String::new(), |c| format!(", {c} chunk proof(s)"))
+    ))
 }
 
 /// Child entry point for `pico-lean __prove-leaf-stream <OUT>`: initializes one `LeafProver` on
@@ -1490,7 +1489,9 @@ pub fn prove_leaf_stream_child(dir: &Path, settings: &Settings, worker_index: us
     let mut leaves_seen = 0usize;
     for line in stdin.lock().lines() {
         let line = line.context("cannot read leaf stream request")?;
-        let leaf_name = line.trim();
+        // The leaf's directory, and how the plan names the leaf, for what is said of it.
+        let line = line.trim();
+        let (leaf_name, label) = line.split_once('\t').unwrap_or((line, "a leaf"));
         if leaf_name.is_empty() {
             continue;
         }
@@ -1507,24 +1508,24 @@ pub fn prove_leaf_stream_child(dir: &Path, settings: &Settings, worker_index: us
             || (test_mode.as_deref() == Some("fail-group-0") && worker_index == 0)
             || (test_mode.as_deref() == Some("fail-second-leaf") && leaves_seen >= 2)
         {
-            anyhow::bail!("simulated GPU worker failure on worker {worker_index} ({leaf_name})");
+            anyhow::bail!("simulated GPU worker failure on worker {worker_index} ({label})");
         }
         let leaf_dir = dir.join(leaf_name);
         let final_path = leaf_dir.join(ROOT);
         let part_path = leaf_dir.join(STREAM_PART_ROOT);
         let Some(_proving) = crate::exclusive::leaf_lock(&leaf_dir)? else {
             term.line(&format!(
-                "{leaf_name}: another pico-lean is proving it (it holds {}); skipped",
+                "{label}: another pico-lean is proving it (it holds {}); skipped",
                 leaf_dir.join(crate::exclusive::LEAF_LOCK).display()
             ));
             write_protocol_line(&mut proto_out, &format!("{STREAM_DONE_MARK}{leaf_name}"))?;
             continue;
         };
         let record = std::fs::read(leaf_dir.join(leaf::RECORD))
-            .with_context(|| format!("the record of {leaf_name}"))?;
+            .with_context(|| format!("the record of {label}"))?;
         if test_mode.as_deref() == Some("write-part-only") {
             crate::exclusive::write_whole(&part_path, b"staged-part-placeholder")?;
-            term.line(&format!("{leaf_name}: staged in {}", part_path.display()));
+            term.line(&format!("{label}: staged"));
             write_protocol_line(&mut proto_out, &format!("{STREAM_DONE_MARK}{leaf_name}"))?;
             continue;
         }
@@ -1532,13 +1533,12 @@ pub fn prove_leaf_stream_child(dir: &Path, settings: &Settings, worker_index: us
             || matches!(stored_root(&part_path, &bundle, &record), Ok(Some(_)))
         {
             term.line(&format!(
-                "{leaf_name}: its proof is already present and verifies; not proved again"
+                "{label}: its proof is already present and verifies; not proved again"
             ));
             write_protocol_line(&mut proto_out, &format!("{STREAM_DONE_MARK}{leaf_name}"))?;
             continue;
         }
-        let input =
-            leaf::read_input(&leaf_dir).with_context(|| format!("the input of {leaf_name}"))?;
+        let input = leaf::read_input(&leaf_dir).with_context(|| format!("the input of {label}"))?;
         let counted = match leaf::count_before_proving_with_input(
             &leaf_dir,
             &input,
@@ -1551,23 +1551,23 @@ pub fn prove_leaf_stream_child(dir: &Path, settings: &Settings, worker_index: us
                 if e.downcast_ref::<leaf::TierMismatch>().is_some() {
                     return Err(e).with_context(|| {
                         format!(
-                            "{leaf_name} cannot be proved on these cards: set PICO_GPU_MEM={}gb \
+                            "{label} cannot be proved on these cards: set PICO_GPU_MEM={}gb \
                                  so leaves are counted for this card tier",
                             leaf::tier_gb(tier)
                         )
                     });
                 }
-                return Err(e).with_context(|| format!("{leaf_name} is not proved"));
+                return Err(e).with_context(|| format!("{label} is not proved"));
             }
         };
         term.line(&format!(
-            "{leaf_name}: proving, {} cycles in {} chunk(s), global rows {} of the limit of one \
+            "{label}: proving, {} cycles in {} chunk(s), global rows {} of the limit of one \
              proof",
             crate::prove::millions(counted.cycles),
             counted.chunks,
             rows::percent(counted.rows, rows::LIMIT)
         ));
-        prove_locked_leaf_to_path(
+        let proved = prove_locked_leaf_to_path(
             &mut prover,
             settings,
             &term,
@@ -1576,11 +1576,16 @@ pub fn prove_leaf_stream_child(dir: &Path, settings: &Settings, worker_index: us
             &record,
             &input,
             &part_path,
-            leaf_name,
+            label,
             leaf_name.to_string(),
             "",
         )?;
-        write_protocol_line(&mut proto_out, &format!("{STREAM_DONE_MARK}{leaf_name}"))?;
+        // The process that started this one says so on the terminal: it knows whether the plan
+        // is stored, and with it whether the proof is kept.
+        write_protocol_line(
+            &mut proto_out,
+            &format!("{STREAM_DONE_MARK}{leaf_name}\t{proved}"),
+        )?;
     }
     if test_mode.as_deref() == Some("crash-on-eof") {
         anyhow::bail!("simulated post-EOF teardown crash");
@@ -1645,6 +1650,44 @@ struct StreamState {
     committed_records: std::collections::HashMap<String, Vec<u8>>,
     bundle: Vec<u8>,
     first_error: Option<anyhow::Error>,
+    /// The directory names of the plan's leaves, in order: the plan as it stood when this
+    /// round of counting began, and once it is stored the stored one.
+    plan: Vec<String>,
+}
+
+impl StreamState {
+    /// The leaf whose directory is `leaf_name`, as the plan names it. A leaf that is cut in two
+    /// while the leaves are counted moves the numbers of those after it.
+    fn label(&self, leaf_name: &str) -> String {
+        match self.plan.iter().position(|name| name == leaf_name) {
+            Some(i) => format!("leaf {} of {}", i + 1, self.plan.len()),
+            None => "a leaf".to_string(),
+        }
+    }
+}
+
+/// The directory names of leaves, in the order of `units`.
+fn leaf_names<'a>(units: impl Iterator<Item = &'a std::ops::Range<usize>>) -> Vec<String> {
+    units
+        .map(|units| {
+            leaf::leaf_dir(Path::new(""), units)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+/// What a worker says after its mark that it is done with the leaf `leaf_name`: nothing for a
+/// leaf it did not prove. `None` for any other line.
+fn done_with<'a>(line: &'a str, leaf_name: &str) -> Option<&'a str> {
+    let said = line
+        .trim()
+        .strip_prefix(STREAM_DONE_MARK)?
+        .strip_prefix(leaf_name)?;
+    if said.is_empty() {
+        return Some(said);
+    }
+    said.strip_prefix('\t')
 }
 
 fn promote_verified_part(
@@ -1662,22 +1705,14 @@ fn promote_verified_part(
     }
     match stored_root(part_path, bundle, expected_record) {
         Ok(Some(_)) => {
-            std::fs::rename(part_path, final_path).with_context(|| {
-                format!(
-                    "cannot promote `{}` to `{}`",
-                    part_path.display(),
-                    final_path.display()
-                )
-            })?;
+            std::fs::rename(part_path, final_path)
+                .with_context(|| format!("cannot write `{}`", final_path.display()))?;
             Ok(true)
         }
         Ok(None) => Ok(false),
         Err(why) => {
             let _ = std::fs::remove_file(part_path);
-            anyhow::bail!(
-                "staged proof `{}` failed verification before promotion: {why}",
-                part_path.display()
-            )
+            anyhow::bail!("the proof just made is not this leaf's proof ({why})")
         }
     }
 }
@@ -1744,14 +1779,18 @@ impl StreamingLeafProver {
     /// Never fails `split::run`: if spawning a worker fails, the unmasked error is recorded on
     /// `self` so CPU counting still finishes `plan.json` before `commit_plan_and_finish` reports
     /// the error.
-    pub fn warm(&self, planned_leaves: usize) -> Result<()> {
+    ///
+    /// `plan` is the units of every leaf of the plan as it stands. Called again when leaves
+    /// that were cut in two are counted, it starts nothing and takes the new plan's numbers.
+    pub fn warm(&self, plan: &[std::ops::Range<usize>]) -> Result<()> {
+        self.shared.0.lock().unwrap().plan = leaf_names(plan.iter());
         let mut started = self.started.lock().unwrap();
         if *started {
             return Ok(());
         }
         *started = true;
         let cards = cards_to_spread_over();
-        let max_workers = planned_leaves.min(self.gpu_threads_total).max(1);
+        let max_workers = plan.len().min(self.gpu_threads_total).max(1);
         let card_groups = group_gpu_cards(&cards, MAX_CARDS_PER_WORKER, max_workers);
         if card_groups.is_empty() {
             return Ok(());
@@ -1767,7 +1806,8 @@ impl StreamingLeafProver {
         if let Ok(term) = Terminal::stderr() {
             term.line(&format!(
                 "warming {} GPU leaf worker(s) ({} GPU(s) total) in parallel with leaf row \
-                 counting",
+                 counting; a leaf proof made before the plan is stored is discarded if the \
+                 run stops before then",
                 card_groups.len(),
                 active_cards
             ));
@@ -1817,6 +1857,7 @@ impl StreamingLeafProver {
             let said_stderr = std::sync::Arc::clone(&said);
             let card_stderr = card.clone();
             let term_stderr = Terminal::stderr().ok();
+            let term_driver = Terminal::stderr().ok();
             let stderr_handle = std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
                 let mut reader = BufReader::new(child_stderr);
@@ -1969,7 +2010,8 @@ impl StreamingLeafProver {
                         break;
                     }
 
-                    let req = format!("{}\n", item.leaf_name);
+                    let label = |name: &str| shared.0.lock().unwrap().label(name);
+                    let req = format!("{}\t{}\n", item.leaf_name, label(&item.leaf_name));
                     if child_stdin.write_all(req.as_bytes()).is_err()
                         || child_stdin.flush().is_err()
                     {
@@ -1978,9 +2020,8 @@ impl StreamingLeafProver {
                         break;
                     }
                     let expected_start = format!("{STREAM_STARTED_MARK}{}", item.leaf_name);
-                    let expected_done = format!("{STREAM_DONE_MARK}{}", item.leaf_name);
                     let mut got_started = false;
-                    let mut got_done = false;
+                    let mut done: Option<String> = None;
                     loop {
                         line.clear();
                         match reader.read_line(&mut line) {
@@ -1989,9 +2030,9 @@ impl StreamingLeafProver {
                                 let trimmed = line.trim();
                                 if trimmed == expected_start {
                                     got_started = true;
-                                } else if trimmed == expected_done {
+                                } else if let Some(said) = done_with(trimmed, &item.leaf_name) {
                                     got_started = true;
-                                    got_done = true;
+                                    done = Some(said.to_string());
                                     break;
                                 }
                             }
@@ -2002,17 +2043,24 @@ impl StreamingLeafProver {
                         failed_leaf = Some(None);
                         break;
                     }
-                    if !got_done {
+                    let Some(proved) = done else {
                         let _ = std::fs::remove_file(&item.part_path);
-                        failed_leaf = Some(Some(item.leaf_name));
+                        failed_leaf = Some(Some(label(&item.leaf_name)));
                         break;
-                    }
+                    };
 
                     // Leaf `.part` finished: if `plan.json` is already committed on disk, verify
                     // and atomically promote `.part -> root.v3` immediately so post-plan progress
                     // survives `SIGINT` or later errors; otherwise stage it in `ready_parts`.
                     let promote_err = {
                         let mut st = shared.0.lock().unwrap();
+                        let label = st.label(&item.leaf_name);
+                        let say = |kept: &str| {
+                            if let Some(term) = term_driver.as_ref().filter(|_| !proved.is_empty())
+                            {
+                                term.line(&format!("[gpu {card}] {label}: {proved}; {kept}"));
+                            }
+                        };
                         if st.aborted {
                             let _ = std::fs::remove_file(&item.part_path);
                             None
@@ -2024,6 +2072,12 @@ impl StreamingLeafProver {
                                     &st.bundle,
                                     expected_rec,
                                 )
+                                .map(|kept| {
+                                    if kept {
+                                        say("kept");
+                                    }
+                                })
+                                .with_context(|| label.clone())
                                 .err(),
                                 None => {
                                     let _ = std::fs::remove_file(&item.part_path);
@@ -2031,6 +2085,7 @@ impl StreamingLeafProver {
                                 }
                             }
                         } else {
+                            say("to be kept once the plan is stored");
                             st.ready_parts
                                 .push((item.leaf_name, item.part_path, item.final_path));
                             shared.1.notify_all();
@@ -2184,6 +2239,7 @@ impl StreamingLeafProver {
             let mut st = lock.lock().unwrap();
             st.bundle = bundle.clone();
             st.committed_records = committed_records;
+            st.plan = leaf_names(checked.leaves.iter().map(|done| &done.units));
             st.plan_committed = true;
             st.closed = true;
             cvar.notify_all();
@@ -2191,24 +2247,35 @@ impl StreamingLeafProver {
         };
 
         let mut promotion_error: Option<anyhow::Error> = None;
+        let mut kept_with_the_plan = 0usize;
         for (leaf_name, part_path, final_path) in staged_before_plan {
-            let expected = {
+            let (expected, label) = {
                 let st = self.shared.0.lock().unwrap();
-                st.committed_records.get(&leaf_name).cloned()
+                let expected = st.committed_records.get(&leaf_name).cloned();
+                (expected, st.label(&leaf_name))
             };
             match expected {
                 Some(expected_rec) => {
-                    if let Err(e) =
-                        promote_verified_part(&part_path, &final_path, &bundle, &expected_rec)
-                    {
-                        if promotion_error.is_none() {
-                            promotion_error = Some(e);
+                    match promote_verified_part(&part_path, &final_path, &bundle, &expected_rec) {
+                        Ok(kept) => kept_with_the_plan += usize::from(kept),
+                        Err(e) if promotion_error.is_none() => {
+                            promotion_error = Some(e.context(label));
                         }
+                        Err(_) => {}
                     }
                 }
                 None => {
                     let _ = std::fs::remove_file(&part_path);
                 }
+            }
+        }
+
+        if kept_with_the_plan > 0 {
+            if let Ok(term) = Terminal::stderr() {
+                term.line(&format!(
+                    "the plan is stored: {kept_with_the_plan} leaf proof(s) made before it are \
+                     kept"
+                ));
             }
         }
 
@@ -2587,7 +2654,9 @@ pub fn prove_leaves(
         let record = done.checked.record.encode();
         // One run at a time on a leaf: another `prove-leaf` on this directory may be proving
         // it now, and would be proved over.
-        let Some(_proving) = crate::exclusive::leaf_lock(&leaf_dir)? else {
+        let Some(_proving) = crate::exclusive::leaf_lock(&leaf_dir)
+            .with_context(|| format!("leaf {n} of {parts}"))?
+        else {
             term.line(&format!(
                 "leaf {n} of {parts}: another pico-lean is proving it (it holds {}); skipped",
                 leaf_dir.join(crate::exclusive::LEAF_LOCK).display()
@@ -2669,7 +2738,7 @@ pub fn prove_leaves(
                 });
             }
         }
-        prove_locked_leaf_to_path(
+        let proved = prove_locked_leaf_to_path(
             &mut prover,
             settings,
             term,
@@ -2682,6 +2751,7 @@ pub fn prove_leaves(
             format!("leaf {n}"),
             ". The leaves proved so far are kept",
         )?;
+        term.line(&format!("leaf {n} of {parts}: {proved}; kept"));
     }
     Ok(())
 }
@@ -2775,7 +2845,10 @@ pub fn leaf_proofs(
                 i + 1,
                 crate::prove::gpu_flag()
             ),
-            Err(e) => return Err(e).with_context(|| format!("`{}`", path.display())),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("leaf {} of {parts}: `{}`", i + 1, path.display()))
+            }
         }
     }
     faults.apply(&mut roots)?;
@@ -3874,6 +3947,39 @@ mod tests {
             .collect();
         stream_envs.sort();
         assert_eq!(stream_envs, child(one.clone()));
+    }
+
+    #[test]
+    fn a_leaf_is_named_by_its_number_in_the_plan_as_it_stands() {
+        let mut st = StreamState {
+            plan: leaf_names([0..4, 4..9, 9..12].iter()),
+            ..StreamState::default()
+        };
+        assert_eq!(st.plan[1], "leaf-000004-000009");
+        assert_eq!(st.label("leaf-000009-000012"), "leaf 3 of 3");
+        // The second leaf is cut in two: the one after it moves.
+        st.plan = leaf_names([0..4, 4..6, 6..9, 9..12].iter());
+        assert_eq!(st.label("leaf-000009-000012"), "leaf 4 of 4");
+        assert_eq!(st.label("leaf-000000-000004"), "leaf 1 of 4");
+        // A leaf that is not in the plan has no number, and its units are not shown.
+        assert_eq!(st.label("leaf-000004-000009"), "a leaf");
+    }
+
+    #[test]
+    fn a_worker_that_is_done_says_of_which_leaf_and_what_it_proved() {
+        let name = "leaf-000004-000009";
+        let said = |rest: &str| format!("{STREAM_DONE_MARK}{name}{rest}");
+        assert_eq!(
+            done_with(&said("\tproved in 9 s\n"), name),
+            Some("proved in 9 s")
+        );
+        assert_eq!(done_with(&said("\n"), name), Some(""));
+        assert_eq!(done_with(&said("0"), name), None);
+        assert_eq!(done_with(&said(""), "leaf-000000-000004"), None);
+        assert_eq!(
+            done_with(&format!("{STREAM_STARTED_MARK}{name}"), name),
+            None
+        );
     }
 
     #[test]

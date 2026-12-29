@@ -1083,9 +1083,18 @@ impl Toolchain {
                 )));
             }
             // What stands in front of the toolchain's library is the reason, where Lean's own
-            // words are only that a module of the toolchain is not there.
+            // words are only that a module of the toolchain is not there. So is a manifest that
+            // pins another source of a dependency than the lakefile names.
             if let Err(e) = self.refuse_toolchain_entries(project, &roots) {
-                if crate::advice::kind_of(&e) == Kind::ToolchainName {
+                if matches!(
+                    crate::advice::kind_of(&e),
+                    Kind::ToolchainName | Kind::ManifestOutOfDate
+                ) {
+                    return Err(e);
+                }
+            }
+            if let Err(e) = pinned_packages(project).and_then(|p| p.refuse_another_commit()) {
+                if crate::advice::kind_of(&e) == Kind::ManifestOutOfDate {
                     return Err(e);
                 }
             }
@@ -1283,6 +1292,10 @@ impl Toolchain {
     /// them to the `lean` that compiles a module (`lake env`, of whose `LEAN_PATH` they are
     /// all but the toolchain's own library): where `lean` looks for a module that Lake names
     /// no file for.
+    ///
+    /// Lake says here as well where the manifest no longer has what the lakefile names
+    /// ([`refuse_an_outdated_manifest`]): it does so whenever it loads the workspace, and this
+    /// command runs nothing else whose output could be taken for it.
     fn library_dirs(&self, project: &Path) -> Result<Vec<PathBuf>> {
         let res = self
             .lake(project)?
@@ -1295,6 +1308,7 @@ impl Toolchain {
             "`lake env` failed: {}",
             String::from_utf8_lossy(&res.stderr).trim()
         );
+        refuse_an_outdated_manifest(&String::from_utf8_lossy(&res.stderr))?;
         let vars = String::from_utf8_lossy(&res.stdout);
         let path = vars
             .lines()
@@ -1801,6 +1815,9 @@ struct ManifestPackage {
     kind: String,
     #[serde(default)]
     rev: Option<String>,
+    /// Of a `git` entry: the revision as the lakefile that requires the package writes it.
+    #[serde(rename = "inputRev", default)]
+    input_rev: Option<String>,
     /// Of a `path` entry: the package's directory.
     #[serde(default)]
     dir: Option<String>,
@@ -1819,6 +1836,8 @@ struct GitDependency {
     checkout: PathBuf,
     /// The commit the manifest pins.
     rev: Option<String>,
+    /// The revision that was asked for, as the manifest repeats it: a tag, a branch or a commit.
+    input_rev: Option<String>,
 }
 
 /// What `lake-manifest.json` says of the packages the project depends on.
@@ -1875,10 +1894,99 @@ impl Pinned {
         Ok(())
     }
 
+    /// Refuse an entry that pins another commit than the one it says was asked for by its full
+    /// id. Lake compares the lakefile with what was asked for (`inputRev`) and builds the
+    /// commit that is pinned (`rev`), so nothing else would tell the two apart. Lake itself
+    /// pins the commit that is checked out for the id: the same, or, where the id is that of a
+    /// tag, the commit the tag is of, which the checkout is asked for. What a tag or a branch
+    /// stood for when the manifest was written cannot be told from it.
+    fn refuse_another_commit(&self) -> Result<()> {
+        for dep in &self.git {
+            let (Some(rev), Some(asked)) = (&dep.rev, &dep.input_rev) else {
+                continue;
+            };
+            let full_id = asked.len() == 40 && asked.bytes().all(|b| b.is_ascii_hexdigit());
+            if !full_id || asked.eq_ignore_ascii_case(rev) {
+                continue;
+            }
+            let commit = format!("{asked}^{{commit}}");
+            let stands_for = git(
+                &dep.checkout,
+                &["rev-parse", "--verify", "--end-of-options", &commit],
+            );
+            if stands_for.is_ok_and(|id| {
+                String::from_utf8_lossy(&id)
+                    .trim()
+                    .eq_ignore_ascii_case(rev)
+            }) {
+                continue;
+            }
+            return Err(Kind::ManifestOutOfDate.of(anyhow!(
+                "`lake-manifest.json` pins the dependency `{}` to the commit `{rev}`, and has \
+                 `{asked}` as the revision that was asked for: Lake builds the first. Find out \
+                 which of the two was agreed on; `lake update {}` has Lake write the entry from \
+                 the lakefile, and what it then pins has to be read",
+                dep.name,
+                dep.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether the manifest has an entry for a package of the name.
     fn lists(&self, name: &str) -> bool {
         self.git.iter().any(|dep| dep.name == name) || self.path_names.iter().any(|n| n == name)
     }
+}
+
+/// Refuse a workspace whose manifest pins another source of a dependency than the lakefile
+/// names, by what Lake says as it loads it, `said`: `manifest out of date: git revision of
+/// dependency 'dev' changed; ...`. Lake warns of it and then builds what the manifest pins, so
+/// whoever reads the lakefile takes the statement to be about other sources than it is.
+///
+/// Lake compares, for what the lakefile itself requires with `git` or with `path`, which of the
+/// two it is, and for `git` the URL and the revision as the lakefile writes it, which the
+/// manifest repeats as `inputRev`. It does not compare the commit it builds, `rev`
+/// ([`Pinned::refuse_another_commit`] does where a commit was asked for), nor `subDir`, nor
+/// anything of a package that is required by its name in the package index or by a dependency.
+fn refuse_an_outdated_manifest(said: &str) -> Result<()> {
+    let outdated: Vec<(&str, &str)> = said
+        .lines()
+        .filter_map(|line| {
+            let (_, what) = line.split_once("manifest out of date: ")?;
+            let (what, dependency) = what.split_once(" of dependency '")?;
+            Some((dependency.rsplit_once("' changed")?.0, what))
+        })
+        .collect();
+    let Some(&(first, _)) = outdated.first() else {
+        return Ok(());
+    };
+    let differs = |name: &str| {
+        let what: Vec<&str> = outdated
+            .iter()
+            .filter(|(dependency, _)| *dependency == name)
+            .map(|(_, what)| *what)
+            .collect();
+        what.join(" and ")
+    };
+    let mut others: Vec<&str> = Vec::new();
+    for &(name, _) in &outdated {
+        if name != first && !others.contains(&name) {
+            others.push(name);
+        }
+    }
+    Err(Kind::ManifestOutOfDate.of(anyhow!(
+        "the lakefile and `lake-manifest.json` name different sources for the dependency `{}` \
+         (another {}){}: Lake builds what the manifest pins, whatever the lakefile says. Find \
+         out which of the two was agreed on; `lake update {first}` has the manifest follow the \
+         lakefile, and what it then pins has to be read",
+        unquoted(first),
+        differs(first),
+        others
+            .iter()
+            .map(|name| format!(", and for `{}` (another {})", unquoted(name), differs(name)))
+            .collect::<String>(),
+    )))
 }
 
 /// The name of a package as Lake names its directory. The manifest has the name as Lean
@@ -1923,6 +2031,7 @@ fn parse_manifest(project: &Path, text: &str) -> Result<Pinned> {
                 checkout: dir,
                 name,
                 rev: p.rev,
+                input_rev: p.input_rev,
             });
         }
     }
@@ -1999,7 +2108,8 @@ impl Checked {
 /// Lake's replaces an entry of the manifest ([`refuse_package_overrides`]); the project's
 /// own repository carries no compiled files ([`refuse_compiled_files_of_the_project`]);
 /// nothing that Lake joins into its list of library directories has a `:` in it
-/// ([`Pinned::refuse_colons`]); every package Lake loads has its entry in the manifest, and
+/// ([`Pinned::refuse_colons`]); an entry that says a commit was asked for pins that commit
+/// ([`Pinned::refuse_another_commit`]); every package Lake loads has its entry in the manifest, and
 /// Lake's list has one library directory for each of them and for the project; each git
 /// dependency that Lake loads is its repository at the pinned commit: one whose repository
 /// carries compiled files is refused, and one whose checkout is not what the repository has
@@ -2024,6 +2134,7 @@ fn check_dependencies(
     refuse_compiled_files_of_the_project(project)?;
     let pinned = pinned_packages(project)?;
     pinned.refuse_colons()?;
+    pinned.refuse_another_commit()?;
     for name in loaded {
         refuse_a_colon("the name of the package", name)?;
         if !pinned.lists(name) {
@@ -2119,7 +2230,8 @@ fn refuse_package_overrides(project: &Path) -> Result<()> {
 }
 
 /// `git <args>` in `dir`, for the repository that `dir` is in and as git itself would answer:
-/// no variable of the environment names another repository or changes what a path means,
+/// no variable of the environment names another repository or changes what a path means, no
+/// replacement ref of the repository puts another object in the place of the one asked about,
 /// and git's words are in English.
 fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
@@ -2139,7 +2251,7 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
     ] {
         git.env_remove(variable);
     }
-    git.env("LC_ALL", "C");
+    git.env("LC_ALL", "C").env("GIT_NO_REPLACE_OBJECTS", "1");
     git
 }
 
@@ -3774,7 +3886,7 @@ mod tests {
     #[test]
     fn manifest_packages() {
         let text = r#"{"version":"1.2.0","packagesDir":".lake/packages","packages":[
-            {"type":"git","name":"mathlib","rev":"0f1e2d","subDir":null},
+            {"type":"git","name":"mathlib","rev":"0f1e2d","inputRev":"v1","subDir":null},
             {"type":"git","name":"sub","subDir":"lib"},
             {"type":"git","name":"«doc-gen4»","rev":"abc"},
             {"type":"path","name":"local","dir":"../local"},
@@ -3790,6 +3902,7 @@ mod tests {
                     name: "mathlib".to_string(),
                     checkout: PathBuf::from("/proj/.lake/packages/mathlib"),
                     rev: Some("0f1e2d".to_string()),
+                    input_rev: Some("v1".to_string()),
                 },
                 // A package in a subdirectory of its repository: the checkout is the
                 // repository's.
@@ -3797,6 +3910,7 @@ mod tests {
                     name: "sub".to_string(),
                     checkout: PathBuf::from("/proj/.lake/packages/sub"),
                     rev: None,
+                    input_rev: None,
                 },
                 // A name that is no identifier is quoted in the manifest, and not in the
                 // name of the directory.
@@ -3804,6 +3918,7 @@ mod tests {
                     name: "doc-gen4".to_string(),
                     checkout: PathBuf::from("/proj/.lake/packages/doc-gen4"),
                     rev: Some("abc".to_string()),
+                    input_rev: None,
                 },
             ]
         );
@@ -4088,6 +4203,39 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_ref_does_not_hide_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, checkout) = project_with_a_git_dependency(dir.path());
+        let id = || {
+            let said = git(&checkout, &["rev-parse", "HEAD"]).unwrap();
+            String::from_utf8_lossy(&said).trim().to_string()
+        };
+        let head = id();
+        // Another commit, with another value; then the pinned one is checked out again, has the
+        // other put in its place, and the files are the other's.
+        git_do(&checkout, &["checkout", "-q", "--orphan", "another"]);
+        let defs = checkout.join("Lib/Defs.lean");
+        std::fs::write(&defs, "def secret : Nat := 2\n").unwrap();
+        git_do(&checkout, &["add", "-A"]);
+        git_do(&checkout, &["commit", "-q", "-m", "another"]);
+        let another = id();
+        git_do(&checkout, &["checkout", "-q", "--detach", &head]);
+        refuse_local_changes("library", &checkout, Some(&head)).unwrap();
+        git_do(&checkout, &["replace", &head, &another]);
+        std::fs::write(&defs, "def secret : Nat := 2\n").unwrap();
+        git_do(&checkout, &["add", "-A"]);
+        // Git that follows the ref finds the pinned commit checked out, and no change.
+        let status = git_command(&checkout, &["status", "--porcelain"])
+            .env_remove("GIT_NO_REPLACE_OBJECTS")
+            .output()
+            .unwrap();
+        assert!(status.status.success() && status.stdout.is_empty());
+        assert_eq!(id(), head);
+        let e = refuse_local_changes("library", &checkout, Some(&head)).unwrap_err();
+        assert!(e.to_string().contains("`Lib/Defs.lean`"), "{e}");
+    }
+
+    #[test]
     fn a_file_taken_out_of_the_index_under_lakes_directory_is_a_change() {
         use crate::advice::kind_of;
         let dir = tempfile::tempdir().unwrap();
@@ -4126,6 +4274,7 @@ mod tests {
             assert_eq!(env.get(removed), Some(&None), "{removed}");
         }
         assert_eq!(env["LC_ALL"].as_deref(), Some("C"));
+        assert_eq!(env["GIT_NO_REPLACE_OBJECTS"].as_deref(), Some("1"));
     }
 
     #[test]
@@ -4781,6 +4930,107 @@ mod tests {
         assert!(lies_in(&project.join(".lake/build"), &project));
         assert!(!lies_in(&project.join("../elsewhere"), &project));
         assert!(!lies_in(&project.join(".lake/../../elsewhere"), &project));
+    }
+
+    #[test]
+    fn a_manifest_that_lake_calls_out_of_date_is_refused() {
+        let warning = |what: &str, name: &str| {
+            format!(
+                "warning: manifest out of date: {what} of dependency '{name}' changed; use `lake \
+                 update {name}` to update it\n"
+            )
+        };
+        let refusal = |said: &str| {
+            let e = refuse_an_outdated_manifest(said).unwrap_err();
+            assert_eq!(crate::advice::kind_of(&e), Kind::ManifestOutOfDate);
+            e.to_string()
+        };
+        let one = refusal(&warning("git url", "dev"));
+        assert!(
+            one.contains("different sources for the dependency `dev` (another git url): "),
+            "{one}"
+        );
+        assert!(one.contains("`lake update dev`"), "{one}");
+        let several = refusal(&format!(
+            "info: dev: checking out revision\n{}{}{}",
+            warning("git url", "dev"),
+            warning("git revision", "dev"),
+            warning("source kind (git/path)", "«doc-gen4»")
+        ));
+        assert!(
+            several.contains(
+                "`dev` (another git url and git revision), and for `doc-gen4` (another source \
+                 kind (git/path)): "
+            ),
+            "{several}"
+        );
+        // The directory of the packages is no source, and Lake says other things as well.
+        for said in [
+            "",
+            "warning: manifest out of date: packages directory changed; use `lake update` to \
+             rebuild the manifest (warning: this will update ALL workspace dependencies)\n",
+            "warning: dev: repository has local changes\n",
+        ] {
+            refuse_an_outdated_manifest(said).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_entry_pins_the_commit_that_was_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, checkout) = project_with_a_git_dependency(dir.path());
+        let id = |what: &str| {
+            let said = git(&checkout, &["rev-parse", what]).unwrap();
+            String::from_utf8_lossy(&said).trim().to_string()
+        };
+        let head = id("HEAD");
+        git_do(&checkout, &["tag", "-a", "-m", "a release", "v1"]);
+        let tag = id("v1");
+        assert_ne!(tag, head);
+        let other = "0123456789abcdef0123456789abcdef01234567";
+        let held = |asked: &str, rev: &str| {
+            let text = format!(
+                r#"{{"packages":[{{"type":"git","name":"dep","rev":"{rev}","inputRev":"{asked}"}}]}}"#
+            );
+            let mut pinned = parse_manifest(&project, &text).unwrap();
+            pinned.git[0].checkout = checkout.clone();
+            pinned.refuse_another_commit()
+        };
+        // The same commit, in either case; a tag or a branch, which says nothing of a commit;
+        // and the id of a tag, for which Lake pins the commit it is of.
+        held(&head, &head).unwrap();
+        held(&head.to_uppercase(), &head).unwrap();
+        held("v1", &head).unwrap();
+        held("main", other).unwrap();
+        held(&tag, &head).unwrap();
+        // Another commit than was asked for, whichever of the two is checked out.
+        for (asked, rev) in [(other, &*head), (&head, other), (&tag, other)] {
+            let e = held(asked, rev).unwrap_err();
+            assert_eq!(crate::advice::kind_of(&e), Kind::ManifestOutOfDate);
+            let said = e.to_string();
+            assert!(said.contains("`dep`") && said.contains(asked), "{said}");
+            assert!(said.contains(rev), "{said}");
+        }
+        // A replacement ref in the checkout, which would have git answer for the commit that was
+        // asked for with the tag of another one, is not followed.
+        git_do(&checkout, &["checkout", "-q", "--orphan", "another"]);
+        git_do(&checkout, &["commit", "-q", "-m", "another"]);
+        git_do(&checkout, &["tag", "-a", "-m", "another release", "v2"]);
+        let another = id("HEAD");
+        let replaced = format!("refs/replace/{head}");
+        git_do(&checkout, &["update-ref", &replaced, &id("v2")]);
+        let commit = format!("{head}^{{commit}}");
+        let followed = git_command(&checkout, &["rev-parse", "--verify", &commit])
+            .env_remove("GIT_NO_REPLACE_OBJECTS")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&followed.stdout).trim(), another);
+        assert!(held(&head, &another).is_err());
+        held(&another, &another).unwrap();
+        // A manifest without the field is from before Lake wrote it.
+        let old = r#"{"packages":[{"type":"git","name":"dep","rev":"0f1e2d"}]}"#;
+        let old = parse_manifest(&project, old).unwrap();
+        old.refuse_another_commit().unwrap();
     }
 
     #[test]

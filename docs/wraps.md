@@ -212,8 +212,18 @@ pk   517113b2b1324909937764511f81dae02dbccd2f645ae55b8a4b625071e768f7
 ccs  0e70045852094f8418e347bae2fcbb84d879ef81fb46bf86d8fc1c98e650a67c
 ```
 
-A key directory taken from someone else is held to these, or made again. Keep `--vkey` (the
-guest program id) pinned independently as well.
+`verify --plonk` holds the `--plonk-vk` file to the first of them. A key made from the same SRS
+for another circuit passes for a PLONK key, and a proof under it says nothing about the guest;
+only the hash tells the two apart. A file with another hash is refused (exit 1), unless you give
+one of two options. `--plonk-unpublished-key` accepts such a key, for instance one for a
+whitelist of your own, and every run with a key that is not the published one then says so, and
+that the verdict rests on whoever vouches for it. `--plonk-test-keys` is for test keys (below); it
+switches the comparison off whatever the key is, and every run warns that anyone can forge proofs
+for a test key.
+
+`pk` and `ccs` of a key directory taken from someone else are compared with the values above by
+hand, or the directory is made again. Keep `--vkey` (the guest program id) pinned independently
+as well.
 
 **Test keys.** `pico-lean plonk-srs DIR --unsafe-test` makes an SRS whose secret is public,
 without network. Keys set up from it are marked `test_only` in their manifest, anyone can forge
