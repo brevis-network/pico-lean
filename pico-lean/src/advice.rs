@@ -40,7 +40,6 @@ macro_rules! kinds {
             $($(#[$doc])* $name,)*
         }
 
-        #[cfg(test)]
         impl Kind {
             /// Every kind, in the order of the guide's table.
             const ALL: &'static [Kind] = &[$(Kind::$name,)*];
@@ -110,6 +109,12 @@ kinds! {
     GuestOrProver,
     /// A card ran out of memory while Pico set up or proved on it.
     CardMemory,
+    /// Pico's proving on the cards failed for another reason.
+    CardsFailed,
+    /// Pico does not start proving with these cards, this host's memory or these settings.
+    CardsRefused,
+    /// The guest committed its digests in a way Pico cannot prove.
+    GuestCommits,
     /// The proof was made, and what came after it failed: the proof is kept.
     ProofKept,
     /// The command line, the environment or the build of this binary rules the run out.
@@ -232,8 +237,21 @@ impl Kind {
             Kind::GuestOrProver if !named => return None,
             Kind::GuestOrProver => "read the log named above for the reason",
             Kind::CardMemory => {
-                "prove on a card with more free memory, or with `--concurrency 1` where a higher \
-                 one was set"
+                "leave out of `CUDA_VISIBLE_DEVICES` the cards another process holds, in part or \
+                 whole (`nvidia-smi` shows them), or prove on a card with more memory, and run \
+                 the command again; after a `prove` that kept leaf proofs, `pico-lean \
+                 prove-leaf` and then `pico-lean aggregate` go on from them"
+            }
+            Kind::CardsFailed => {
+                "run the command again, with the cards another process holds left out of \
+                 `CUDA_VISIBLE_DEVICES` (`nvidia-smi` shows them); if it fails again on cards \
+                 that nothing else uses, the run's private log has what Pico said; after a \
+                 `prove` that kept leaf proofs, `pico-lean prove-leaf` and then `pico-lean \
+                 aggregate` go on from them"
+            }
+            Kind::GuestCommits => {
+                "end the guest given with --elf through `pico-sdk`'s halt, which commits each \
+                 digest once and whole, as the guests built into pico-lean do"
             }
             Kind::Toolchain
             | Kind::UnfoldsPrivateTheorem
@@ -241,6 +259,7 @@ impl Kind {
             | Kind::Timeout
             | Kind::LeafProofsKept
             | Kind::Locked
+            | Kind::CardsRefused
             | Kind::ProofKept
             | Kind::Usage
             | Kind::Other => return None,
@@ -297,6 +316,11 @@ impl Kind {
             Kind::Locked => "| `another pico-lean is working on this output directory` |",
             Kind::GuestOrProver => "| `the guest rejected the input or proving failed: …",
             Kind::CardMemory => "| an error with `a card ran out of memory: …` in it |",
+            Kind::CardsFailed => "| an error with `GPU proving failed: GPU proving failed: …`",
+            Kind::CardsRefused => "| an error with `GPU proving failed: …` in it once",
+            Kind::GuestCommits => {
+                "| an error with `the guest's commits cannot be proved: …` in it |"
+            }
             Kind::ProofKept => "then `The proof itself was made, and is kept in",
             Kind::Other => "**Any other refusal**",
             Kind::Usage => return None,
@@ -412,33 +436,109 @@ pub fn kind_of(e: &anyhow::Error) -> Kind {
     e.downcast_ref::<Refusal>().map_or(Kind::Other, |r| r.kind)
 }
 
+// The texts below are Pico's, at the revision `pico-lean/Cargo.toml` pins, and an error is told by
+// them: when the pin moves, hold them again to the messages of `ProveError` and `EmbedError` there.
+// `tests::a_card_out_of_memory_is_told_from_other_failures` has one of each kind.
+
 /// How an error says that a card ran out of memory: Pico's own words for it.
 const CARD_MEMORY: &str = "a card ran out of memory";
+/// How one says that its GPU pipeline has ended with an error or did not start.
+const NO_GPU_PROOF: &str = "GPU proving failed: ";
+/// How one says that the cards failed for another reason than their memory: while they were set up
+/// or proved (the pipeline's own message begins as [`NO_GPU_PROOF`] does), after they had proved,
+/// on a card that another process holds for itself, or in this process before, after which Pico
+/// proves nothing more on them there. What has [`NO_GPU_PROOF`] and none of these is a pipeline
+/// that did not start, and its text is the reason: no usable card, one that is too small, more
+/// history slots than the host's memory takes, or a setting.
+const CARDS_FAILED: [&str; 7] = [
+    "GPU proving failed: GPU proving failed: ",
+    "GPU proving failed: the pipeline produced no root proof",
+    "GPU proving failed: cannot decode the root ",
+    "exported without its vk",
+    "cannot bind card 0",
+    "DevicesUnavailable",
+    "a previous GPU prove failed",
+];
+/// How one says that the guest's commits are of a kind no proof takes.
+const GUEST_COMMITS: &str = "the guest's commits cannot be proved: ";
 
-/// `e`, an error of Pico's prover or of a child that ran it, as a [`Kind::CardMemory`] that says so
-/// if a card ran out of memory; any other error comes back as it is.
-pub fn card_memory(e: anyhow::Error) -> anyhow::Error {
+/// `e`, an error of Pico's prover or of a child that ran it, as a refusal of the kind its words
+/// give: a card that ran out of memory, which the error then says, cards that failed otherwise, a
+/// pipeline that did not start, or commits that cannot be proved. Any other error comes back as it
+/// is, and so does a pipeline that ran and could not have memory of the host, which is no failure
+/// of a card.
+pub fn of_the_prover(e: anyhow::Error) -> anyhow::Error {
     let said = format!("{e:#}");
+    let memory = allocation_failed(&said);
     if said.contains(CARD_MEMORY) {
         Kind::CardMemory.of(e)
-    } else if allocation_failed(&said) {
+    } else if memory == Some(Memory::Card) {
         Kind::CardMemory.of(anyhow::anyhow!("{CARD_MEMORY}: {said}"))
+    } else if said.contains(GUEST_COMMITS) {
+        Kind::GuestCommits.of(e)
+    } else if CARDS_FAILED.iter().any(|words| said.contains(words)) {
+        match memory {
+            Some(Memory::Host) => e,
+            _ => Kind::CardsFailed.of(e),
+        }
+    } else if said.contains(NO_GPU_PROOF) {
+        Kind::CardsRefused.of(e)
     } else {
         e
     }
 }
 
-/// Whether `said` is an allocation on a card that failed, as CUDA and Pico's card library word it:
-/// the status's name, its text, or its number, 2, which the library gives negated. Memory of the
-/// host that CUDA pins fails with the same status, and its messages name the host.
-fn allocation_failed(said: &str) -> bool {
+/// Whose memory an allocation that failed was of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Memory {
+    Card,
+    Host,
+}
+
+/// Whether `said` is an allocation that failed, as CUDA and Pico's card library word it: the
+/// status's name, its text, or its number, 2, which the library gives negated. Memory of the host
+/// that CUDA pins fails with the same status, and its messages name the host, or the history slot
+/// it was for.
+fn allocation_failed(said: &str) -> Option<Memory> {
     const NUMBER: &str = "gpu_api::Error #-2";
     let by_number = said
         .match_indices(NUMBER)
         .any(|(at, _)| !said[at + NUMBER.len()..].starts_with(|c: char| c.is_ascii_digit()));
-    let of_the_host = ["host", "Host", "pinned"].iter().any(|w| said.contains(w));
-    !of_the_host
-        && (by_number || said.contains("ErrorMemoryAllocation") || said.contains("out of memory"))
+    let failed =
+        by_number || said.contains("ErrorMemoryAllocation") || said.contains("out of memory");
+    let of_the_host = ["host", "Host", "pinned", "for a history slot"]
+        .iter()
+        .any(|words| said.contains(words));
+    failed.then_some(if of_the_host {
+        Memory::Host
+    } else {
+        Memory::Card
+    })
+}
+
+/// `e` as a child of this program hands it to the parent that waits for it, in a private file: its
+/// text, its kind, and the private file it names. [`error_of_the_child`] reads it back.
+pub fn error_for_the_parent(e: &anyhow::Error) -> Vec<u8> {
+    let named = e.downcast_ref::<Refusal>().and_then(|r| r.named.as_ref());
+    serde_json::json!({
+        "kind": format!("{:?}", kind_of(e)),
+        "text": format!("{e:#}"),
+        "named": named.map(|file| file.to_string_lossy()),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The error a child handed over ([`error_for_the_parent`]); `None` for bytes that are none.
+pub fn error_of_the_child(said: &[u8]) -> Option<anyhow::Error> {
+    let said: serde_json::Value = serde_json::from_slice(said).ok()?;
+    let text = anyhow::anyhow!("{}", said["text"].as_str()?);
+    let kind = said["kind"].as_str()?;
+    let kind = *Kind::ALL.iter().find(|k| format!("{k:?}") == kind)?;
+    Some(match said["named"].as_str() {
+        Some(file) => kind.naming(text, Path::new(file)),
+        None => kind.of(text),
+    })
 }
 
 /// The lines a refused `prove`, `prove-leaf` or `aggregate` prints after `error: ...`.
@@ -874,6 +974,7 @@ mod tests {
                 Kind::Timeout,
                 Kind::LeafProofsKept,
                 Kind::Locked,
+                Kind::CardsRefused,
                 Kind::ProofKept
             ]
         );
@@ -1116,7 +1217,7 @@ mod tests {
 
     #[test]
     fn a_card_out_of_memory_is_told_from_other_failures() {
-        let of = |said: &str| card_memory(anyhow::anyhow!("{said}"));
+        let of = |said: &str| of_the_prover(anyhow::anyhow!("{said}"));
         // Pico's words for it, and a child's error that has them.
         for said in [
             "a card ran out of memory: riscv-0: device allocation failed",
@@ -1137,16 +1238,141 @@ mod tests {
             assert_eq!(kind_of(&e), Kind::CardMemory, "{said}");
             let text = format!("leaf 1 of 2: a card ran out of memory: {said}");
             assert_eq!(format!("{e:#}"), text);
-            assert!(lines(&e)[0].contains("--concurrency 1"));
+            assert!(lines(&e)[0].contains("leave out of `CUDA_VISIBLE_DEVICES` the cards"));
+        }
+        // An allocation that failed while Pico set the cards up, in the words of its SDK.
+        let said = "GPU proving failed: GPU proving failed: failed to initialize small-NTT twiddles for current CUDA \
+                    device: CudaError { code: 2, name: \"cudaErrorMemoryAllocation\", message: \
+                    \"out of memory\" }";
+        assert_eq!(kind_of(&of(said)), Kind::CardMemory);
+        // One while it proved, after which the run could not be cleared away.
+        let said =
+            "GPU proving failed: GPU proving failed: primary-mle-prover-0: device allocation \
+                    failed: cudaErrorMemoryAllocation (the process is poisoned: 3 history slot(s) \
+                    are still held after the drain)";
+        assert_eq!(kind_of(&of(said)), Kind::CardMemory);
+        // Every other way Pico's GPU pipeline ends or does not start, as its SDK words it at the
+        // pinned revision, and the guest's commits.
+        let (failed, refused) = (Kind::CardsFailed, Kind::CardsRefused);
+        for (said, kind) in [
+            // A stage of the pipeline panicked: the pipeline's own message begins as the SDK's
+            // does.
+            (
+                "GPU proving failed: GPU proving failed: chunk 6: the constraints do not hold",
+                failed,
+            ),
+            (
+                "GPU proving failed: the pipeline produced no root proof",
+                failed,
+            ),
+            // After the cards have proved.
+            (
+                "GPU proving failed: whitelist root exported without its vk",
+                failed,
+            ),
+            (
+                "GPU proving failed: cannot decode the root proof: unexpected end",
+                failed,
+            ),
+            (
+                "GPU proving failed: cannot decode the root vk: unexpected end",
+                failed,
+            ),
+            (
+                "GPU proving failed: cannot bind card 0: CudaError { code: 999 }",
+                failed,
+            ),
+            // A card that another process holds for itself.
+            (
+                "GPU proving failed: no usable CUDA device: CudaError { code: 46, name: \
+                 \"cudaErrorDevicesUnavailable\", message: \"busy or unavailable\" }",
+                failed,
+            ),
+            (
+                "a previous GPU prove failed in this process; restart the process to prove again",
+                failed,
+            ),
+            // The pipeline does not start: the text is the reason, and no card is held.
+            (
+                "GPU proving failed: no usable CUDA device: device count is 0",
+                refused,
+            ),
+            (
+                "GPU proving failed: card 0 has 16.0 GiB; GPU proving needs at least 22 GiB",
+                refused,
+            ),
+            (
+                "GPU proving failed: the whitelist does not carry the trusted root",
+                refused,
+            ),
+            (
+                "GPU proving failed: the prover hardware config is already latched to Tier24GB, \
+                 not Tier32GB: an earlier emulation in this process read it first (set \
+                 PICO_GPU_MEM to pin it)",
+                refused,
+            ),
+            (
+                "GPU proving failed: the AOT snapshot thread cuts a chunk into 4 segments, each \
+                 holding a history slot until the chunk is whole, and the process holds at most 2 \
+                 (EVENT_POOL_SIZE); raise the event pool size",
+                refused,
+            ),
+            (
+                "GPU proving failed: 32 history slots would pin 21 GiB of this host's 24 GiB; \
+                 lower the pool size",
+                refused,
+            ),
+            // The host's memory, though CUDA names a failed allocation.
+            (
+                "GPU proving failed: pinning 32 history slots: cannot pin 700000000 bytes for a \
+                 history slot: \"cudaErrorMemoryAllocation\"",
+                refused,
+            ),
+            (
+                "GPU proving failed: a run with sub-proofs proves on one machine, and \
+                 MLE_TWO_MACHINE asks for two",
+                refused,
+            ),
+            (
+                "the guest's commits cannot be proved: chunk 2 commits a digest in part",
+                Kind::GuestCommits,
+            ),
+        ] {
+            assert_eq!(kind_of(&of(said)), kind, "{said}");
+            assert_eq!(of(said).to_string(), said);
         }
         // The host's memory, and a failure of another kind.
         for said in [
             "pinned host allocation failed: ErrorMemoryAllocation",
+            "GPU proving failed: GPU proving failed: mle-riscv-preparer-0: pinned host allocation \
+             failed: ErrorMemoryAllocation",
             "chunk 6: the constraints do not hold",
             "Addw: the history entry failed: gpu_api::Error #-201",
         ] {
             assert_eq!(kind_of(&of(said)), Kind::Other, "{said}");
             assert_eq!(of(said).to_string(), said);
+        }
+    }
+
+    /// The error of a child is its parent's: the same text and the same lines after it.
+    #[test]
+    fn an_error_handed_over_is_taken_over_whole() {
+        let log = Path::new("out/private/split/agg-prove.log");
+        let failed = || anyhow::anyhow!("proving failed").context("the aggregator's proof");
+        for e in [
+            Kind::GuestOrProver.naming(failed(), log),
+            Kind::CardMemory
+                .of(failed())
+                .context("the leaf proofs are kept"),
+            failed(),
+        ] {
+            let back = error_of_the_child(&error_for_the_parent(&e)).unwrap();
+            assert_eq!(kind_of(&back), kind_of(&e));
+            assert_eq!(format!("{back:#}"), format!("{e:#}"));
+            assert_eq!(lines(&back), lines(&e));
+        }
+        for none in ["", "{}", r#"{"kind": "NoSuchKind", "text": "t"}"#] {
+            assert!(error_of_the_child(none.as_bytes()).is_none(), "{none}");
         }
     }
 

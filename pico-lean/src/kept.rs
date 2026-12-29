@@ -148,18 +148,25 @@ fn put(
     }
 }
 
+/// Put a fresh proof on disk, under `private/release/` of `out`, for another process to release: a
+/// proof that cannot be written is an error, whatever it is a proof of.
+pub fn keep(out: &Layout, fresh: Fresh, vk_bundle: &[u8], committed: &[u8]) -> Result<()> {
+    match fresh {
+        Fresh::Compress(envelope) => put(out, vk_bundle, committed, None, |dir| {
+            write_whole(&dir.join(PROOF), &envelope)
+        })
+        .map(drop),
+        wrapped => save(out, wrapped, vk_bundle, committed).map(drop),
+    }
+}
+
 /// Put a fresh proof on disk, under `private/release/` of `out`, and give it back as it is
-/// released, with the wrap it carried.
+/// released.
 ///
 /// A COMPRESS proof that cannot be saved is still released from memory, with a warning: the
 /// run is then no worse off than a run that kept nothing. The input of a wrap has to be on
 /// disk for gnark to read it, so a failure to write it is the run's failure.
-pub fn save(
-    out: &Layout,
-    fresh: Fresh,
-    vk_bundle: &[u8],
-    committed: &[u8],
-) -> Result<(Finished, Option<wrap::Plan>)> {
+pub fn save(out: &Layout, fresh: Fresh, vk_bundle: &[u8], committed: &[u8]) -> Result<Finished> {
     match fresh {
         Fresh::Compress(envelope) => {
             let saved = put(out, vk_bundle, committed, None, |dir| {
@@ -175,31 +182,29 @@ pub fn save(
                     None
                 }
             };
-            let finished = Finished {
+            Ok(Finished {
                 proof: Proof::Compress(envelope),
                 vk_bundle: vk_bundle.to_vec(),
                 committed: committed.to_vec(),
                 kept,
                 wrap_asked: None,
-            };
-            Ok((finished, None))
+            })
         }
-        Fresh::Wrapped(bundle, plan) => {
-            let asked = plan.system().flag();
+        Fresh::Wrapped(bundle, system) => {
+            let asked = system.flag();
             // The bundle is dropped with the closure, before gnark runs.
             let kept = put(out, vk_bundle, committed, Some(asked), move |dir| {
                 bundle
                     .write_to(dir.join(WRAP_INPUT))
                     .context("the input of the wrap could not be written")
             })?;
-            let finished = Finished {
+            Ok(Finished {
                 proof: Proof::WrapInput(kept.join(WRAP_INPUT)),
                 vk_bundle: vk_bundle.to_vec(),
                 committed: committed.to_vec(),
                 kept: Some(kept),
                 wrap_asked: Some(asked.to_string()),
-            };
-            Ok((finished, Some(plan)))
+            })
         }
     }
 }
@@ -297,8 +302,7 @@ mod tests {
         let out = layout(tmp.path());
         assert!(load(&out).unwrap().is_none());
         let fresh = Fresh::Compress(b"the envelope".to_vec());
-        let (finished, wrap) = save(&out, fresh, b"the bundle", b"the committed bytes").unwrap();
-        assert!(wrap.is_none());
+        let finished = save(&out, fresh, b"the bundle", b"the committed bytes").unwrap();
         let kept = out.private(DIR);
         assert_eq!(finished.kept.as_deref(), Some(kept.as_path()));
         // In `private/`, in a directory that is its owner's alone, and nothing beside it.
@@ -331,6 +335,11 @@ mod tests {
         assert!(matches!(&back.proof, Proof::Compress(p) if p == b"another"));
         remove(&out);
         assert!(load(&out).unwrap().is_none() && !kept.exists());
+        // Kept for another process to release, it is the same save.
+        keep(&out, Fresh::Compress(b"kept".to_vec()), b"b", b"c").unwrap();
+        let back = load(&out).unwrap().unwrap();
+        assert!(matches!(&back.proof, Proof::Compress(p) if p == b"kept"));
+        remove(&out);
         // Nothing to remove is no error.
         remove(&out);
     }
@@ -388,8 +397,11 @@ mod tests {
         let out = Layout::new(tmp.path());
         std::fs::write(&out.private, b"").unwrap();
         let fresh = Fresh::Compress(b"the envelope".to_vec());
-        let (finished, _) = save(&out, fresh, b"b", b"c").unwrap();
+        let finished = save(&out, fresh, b"b", b"c").unwrap();
         assert!(finished.kept.is_none());
+        // Kept for another process, it is an error.
+        let fresh = Fresh::Compress(b"the envelope".to_vec());
+        assert!(keep(&out, fresh, b"b", b"c").is_err());
         assert!(matches!(&finished.proof, Proof::Compress(p) if p == b"the envelope"));
     }
 }

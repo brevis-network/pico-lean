@@ -3,7 +3,7 @@
 ## GPU proving
 
 Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`; see
-Pico's [requirements](https://github.com/brevis-network/pico/blob/4354494d08828fe2103bfbc769b1c9424496d213/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
+Pico's [requirements](https://github.com/brevis-network/pico/blob/c474143606632010862870375b699f4cd9fb3bb6/docs/requirements.md)) and pass `--gpu`; a CUDA build proves only on the
 GPU. It takes `--gpu` on the dry run as well: `prove --execute-only` without it stops and asks for
 the flag. The CUDA kernels come from [pico-gpu](https://github.com/brevis-network/pico-gpu), which
 Pico pins; Pico's `gpu-api` crate compiles them with `nvcc`.
@@ -44,7 +44,7 @@ CUDA libraries are. Point the loader at both before running any command of this 
 the toolkit above, or `/usr/local/cuda`):
 
 ```sh
-export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/4354494/libgpu_api.so)):${C:-/usr/local/cuda}/lib64:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$(dirname $(ls ${CARGO_HOME:-$HOME/.cargo}/git/checkouts/pico-*/c474143/libgpu_api.so)):${C:-/usr/local/cuda}/lib64:$LD_LIBRARY_PATH
 CUDA_VISIBLE_DEVICES=0 pico-lean prove … --gpu
 ```
 
@@ -53,13 +53,25 @@ four cards, or unset to use all visible cards). For a proof made in several part
 visible cards prove each leaf together in a single process; with more than four visible cards
 (such as an 8-GPU host), `prove` and `prove-leaf` split them into balanced groups of up to four
 cards (two 4-GPU workers on 8 GPUs) and prove multiple leaves in parallel while writing each
-leaf's `root.v3` to disk as it finishes.
+leaf's `root.v3` to disk as it finishes. The aggregator is proved on one card, the first visible
+one, and a wrap of its proof with it: a further card makes the program's keys once more, which
+takes longer than it saves. `prove` does this in a process of its own, which gives the card back
+before gnark runs. The leaf proofs stay in `out/private/split`. If the finished aggregator's proof
+cannot be written to the disk, `prove` fails; once there is room, `pico-lean aggregate out --gpu`
+makes it again.
 
-A 32 GB card fits every [example in the README](../README.md#examples) (29 GB used); the
-aggregator of `elliptic-logarithm-search` fits it at one chunk proof in flight, which is the
-default of a GPU build ([Memory](#memory)). Other
-cards are untested. The leaves of a
-proof made in several parts are counted for the memory tier of the cards that prove them (see
+A run takes most of the memory of every card it proves on, so none of them can be held by another
+process, not even in part. Name the free ones in `CUDA_VISIBLE_DEVICES`:
+
+| What is proved | Cards it takes |
+|---|---|
+| a proof in one run, with a wrap or without | every visible one |
+| the leaves of a proof in several parts | every visible one |
+| the aggregator, with a wrap or without | the first visible one |
+
+A 32 GB card fits every [example in the README](../README.md#examples) (29 GB used). Other
+cards are untested. The leaves of a proof made in several parts are counted for the memory tier of
+the cards that prove them (see
 [Proofs too large for one run](large-proofs.md#proofs-too-large-for-one-run)).
 
 With `--checker both` the card's use is the same, 29 GB, on `quick`, `sum-list-reverse` and
@@ -67,8 +79,8 @@ With `--checker both` the card's use is the same, 29 GB, on `quick`, `sum-list-r
 
 ## Memory
 
-Peak memory comes from the RISC-V phase: each chunk proved at once holds a full proving working
-set, whose shape the whitelist fixes, so a CPU proof with many chunks peaks at about:
+On a CPU, peak memory comes from the RISC-V phase: each chunk proved at once holds a full proving
+working set, whose shape the whitelist fixes, so a proof with many chunks peaks at about:
 
 | Chunk size | `--concurrency 1` | 2 | 3 |
 |---|---|---|---|
@@ -79,14 +91,11 @@ set, whose shape the whitelist fixes, so a CPU proof with many chunks peaks at a
 count; a guest with fewer chunks than the concurrency peaks lower, e.g. `quick` is one chunk.) The table is for the default guest; the second guest peaks about 3 GiB
 higher on the one-chunk `quick`. The knobs:
 
-- `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. With `--gpu`
-  the default is Pico's own for a card, which is 1, whatever the host's RAM: a GPU proof
-  needs no `--concurrency`, the aggregator's included. On a CPU build it is the
-  largest N up to 4 whose modelled peak (85 GiB, plus 63 GiB per further chunk, at 2^23; 62 plus
-  55 at 2^22), plus 10 GiB, fits in detected RAM: at 2^23, 1 below 158 GiB, 2 below 221 GiB,
-  3 below 284 GiB, else 4. Lower means less memory, slower proving, on the GPU as well: the
-  aggregator of `examples/elliptic-logarithm-search` ran out of memory on a 32 GB card at a
-  higher setting and proved at 1.
+- `--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight on a CPU. The default
+  is the largest N up to 4 whose modelled peak (85 GiB, plus 63 GiB per further chunk, at 2^23; 62
+  plus 55 at 2^22), plus 10 GiB, fits in detected RAM: at 2^23, 1 below 158 GiB, 2 below 221 GiB,
+  3 below 284 GiB, else 4. Lower means less memory, slower proving. It does nothing with `--gpu`:
+  Pico's GPU pipeline schedules the proofs on the cards itself.
 - `--chunk-size-log2 22|23`: instructions per chunk. 2^22 peaks about 24 GiB lower at
   `--concurrency 1`, more at higher concurrency, but makes about 1.7x as many chunks. The
   program id is the same for both. The
@@ -103,6 +112,12 @@ When RAM is below the peak for the chosen settings, `prove` warns that the run w
 
 `prove` prints the settings it chose before proving. `MEMORY_POOL_SIZE` and the GPU event pool
 affect CUDA builds only.
+
+With `--gpu` the host's memory follows Pico's host-memory tier. `PICO_HOST_MEM=low` or `high` sets
+the tier. Without it, a host, or a container, with 500 GB of memory or more is in the high tier.
+While `prove` counts leaves beside the workers that prove them, it sets aside for each worker 80 GiB
+in the high tier and 48 GiB in the low one: the peak of a worker on four cards, 72.4 GiB over 15
+leaves and 41.5 GiB over 30, plus a tenth, rounded up to a multiple of 8.
 
 These are the peaks of the Pico proof. `--plonk` adds one after it: gnark's PLONK prover needs
 55 to 69 GiB of host memory, in GPU builds too, and `prove` warns when the host has less than

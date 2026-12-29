@@ -6,8 +6,8 @@ You need Pico's CLI and guest toolchain only to rebuild the guest ELFs from sour
 confirm that the committed ELFs and their program ids match the source. There are four, in
 `guest/elf/`: `pico-lean-guest.elf`, which checks a proof in one run, `pico-lean-guest-both.elf`,
 the guest of `--checker both`, and the two programs of a proof made in several parts,
-`pico-lean-leaf.elf` and `pico-lean-agg.elf`. They need the CLI from the pinned Pico revision and
-its guest toolchain `pico-4e34c34`.
+`pico-lean-leaf.elf` and `pico-lean-agg.elf`. They need the CLI from the Pico revision
+`guest/Cargo.toml` names and its guest toolchain `pico-4e34c34`.
 
 `cargo pico install` deletes every other Pico guest toolchain under `~/.pico/toolchains`,
 whatever `RUSTUP_HOME` is. If you use other Pico versions, back that directory up first.

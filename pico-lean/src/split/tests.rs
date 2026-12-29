@@ -1965,7 +1965,8 @@ fn a_leaf_is_not_proved_without_its_own_count_within_the_limit() {
             unchecked: Default::default(),
         };
         let term = Terminal::stderr().unwrap();
-        let e = splitprove::prove_leaves(&split, &dir, &settings, Some(&[1]), &term).unwrap_err();
+        let e = splitprove::prove_leaves(&split, &dir, &settings, Some(&[1]), false, &term)
+            .unwrap_err();
         let text = format!("{e:#}");
         assert!(text.contains("leaf 1 of 2 is not proved"), "{text}");
         text
@@ -1991,7 +1992,8 @@ fn a_leaf_is_not_proved_without_its_own_count_within_the_limit() {
         unchecked: Default::default(),
     };
     let term = Terminal::stderr().unwrap();
-    let e = splitprove::prove_leaves(&split, &dir, &settings, Some(&[3]), &term).unwrap_err();
+    let e =
+        splitprove::prove_leaves(&split, &dir, &settings, Some(&[3]), false, &term).unwrap_err();
     assert!(e.to_string().contains("there is no leaf 3"), "{e}");
 }
 

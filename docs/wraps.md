@@ -2,7 +2,7 @@
 
 ## Optional Groth16 wrap
 
-Only `--groth16`, `--plonk` and `plonk-srs` run [gnark](https://github.com/brevis-network/pico/tree/4354494d08828fe2103bfbc769b1c9424496d213/gnark), from the pinned Pico revision.
+Only `--groth16`, `--plonk` and `plonk-srs` run [gnark](https://github.com/brevis-network/pico/tree/c474143606632010862870375b699f4cd9fb3bb6/gnark), from the pinned Pico revision.
 The default commands require no Go installation, Docker daemon, image or Groth16 keys. A CPU build can run the whole flow.
 The CLI selects one Pico v3.3 entry point before proving. The default calls
 `Prover::prove_to` with `Phase::Compress`. With `--groth16`, `Prover::prove_evm` takes the
@@ -25,7 +25,7 @@ To choose the backend yourself, set exactly one of these. Docker is never chosen
 
   ```sh
   git clone https://github.com/brevis-network/pico pico-gnark-src && cd pico-gnark-src
-  git checkout 4354494d08828fe2103bfbc769b1c9424496d213
+  git checkout c474143606632010862870375b699f4cd9fb3bb6
   cargo build --release --locked -p field-ffi
   (cd gnark && CGO_LDFLAGS="-L$(pwd)/../target/release" go build -o ../target/release/pico-gnark ./sdk/main)
   export PICO_GNARK_BIN="$(pwd)/target/release/pico-gnark"
@@ -33,7 +33,7 @@ To choose the backend yourself, set exactly one of these. Docker is never chosen
 
   pico-lean finds a `libfield_ffi` placed next to the binary. Otherwise keep it on the loader path.
 - `PICO_GNARK_IMAGE`: a trusted image built from that checkout's
-  [`gnark/Dockerfile`](https://github.com/brevis-network/pico/blob/4354494d08828fe2103bfbc769b1c9424496d213/gnark/Dockerfile),
+  [`gnark/Dockerfile`](https://github.com/brevis-network/pico/blob/c474143606632010862870375b699f4cd9fb3bb6/gnark/Dockerfile),
   for example with `docker build -f gnark/Dockerfile -t pico-gnark .` from the root of the Pico
   checkout cloned above (`pico-gnark-src`, at the pinned revision) and then
   `PICO_GNARK_IMAGE=pico-gnark`. pico-lean never pulls: build or `docker pull` the image yourself
@@ -157,7 +157,7 @@ pico-lean plonk-srs "$HOME/pico-plonk-srs"
 It downloads the first seven files of the ceremony's sealed transcript (2.3 GB), refuses anything
 but the pinned files, and writes an SRS of 2.1 GB; the downloads under `transcripts/` can be
 deleted afterwards. What that establishes, and what it does not, is in
-[Pico's gnark README](https://github.com/brevis-network/pico/tree/4354494d08828fe2103bfbc769b1c9424496d213/gnark#the-ignition-srs). Keep the directory writable by you alone:
+[Pico's gnark README](https://github.com/brevis-network/pico/tree/c474143606632010862870375b699f4cd9fb3bb6/gnark#the-ignition-srs). Keep the directory writable by you alone:
 pico-lean refuses one owned by another user or writable by everyone.
 
 **Prove and verify**, in `examples/quick`:

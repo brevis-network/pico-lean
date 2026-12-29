@@ -29,6 +29,11 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=${W:-$PWD/split-prove-work}
 mkdir -p "$W"
 read -r -a PROVE <<<"${PROVE:-}"
+# A build without cards starts the workers of a card, and the aggregator's child, as if it saw one.
+PRETEND=()
+[[ " ${PROVE[*]} " == *" --gpu "* ]] || PRETEND=(PICO_LEAN_PRETEND_CARDS=1)
+ONE_CARD=${CUDA_VISIBLE_DEVICES:-0}
+ONE_CARD=${ONE_CARD%%,*}
 FAILS=0
 
 record() { # id ok note
@@ -219,12 +224,13 @@ record SV5 $ok "prove-leaf rc=$r1 (leaf 1 found, leaf 2 proved), aggregate rc=$r
 # (`.part`) and then fails on its second leaf, `split::run` still finishes `plan.json`, the first
 # leaf's `.part` is verified and atomically promoted to `root.v3`, any `.part` remnant is cleaned,
 # a fresh `prove` refuses over the kept leaf proof naming `prove-leaf`, and `prove-leaf` +
-# `aggregate` resume without re-proving the kept leaf.
+# `aggregate` resume without re-proving the kept leaf. The run sees one card: the example has two
+# leaves, and a worker proves a second one only where it is the only worker.
 say "SV6: streaming partial failure keeps proved leaf and resumes via prove-leaf"
 S6=$W/s6/out
 rm -rf "$W/s6"; mkdir -p "$W/s6"
-(cd "$Q" && PICO_LEAN_TEST_STREAM=fail-second-leaf \
-  "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
+(cd "$Q" && env "${PRETEND[@]}" CUDA_VISIBLE_DEVICES="$ONE_CARD" \
+  PICO_LEAN_TEST_STREAM=fail-second-leaf "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
   --out "$S6" "${SPLIT[@]}" "${PROVE[@]}") >"$S6.stdout" 2>"$S6.stderr"; r_fail=$?
 s6_roots=$(find "$S6/private/split" -name 'root.v3' 2>/dev/null | wc -l | tr -d ' ')
 s6_parts=$(find "$S6/private/split" -name 'root.v3.part' 2>/dev/null | wc -l | tr -d ' ')
@@ -246,7 +252,7 @@ record SV6 $ok "partial fail rc=$r_fail (kept=$s6_roots, parts=$s6_parts), refus
 say "SV7: post-EOF worker crash recovery and --no-overlap"
 S7=$W/s7/out
 rm -rf "$W/s7"; mkdir -p "$W/s7"
-(cd "$Q" && PICO_LEAN_TEST_STREAM=crash-on-eof \
+(cd "$Q" && env "${PRETEND[@]}" PICO_LEAN_TEST_STREAM=crash-on-eof \
   "$PL" prove MyProof.lean --theorem $QT --challenge Challenge.lean \
   --out "$S7" "${SPLIT[@]}" "${PROVE[@]}") >"$S7.stdout" 2>"$S7.stderr"; r_eof=$?
 verify_quick "$S7/public" --vkey "$AGG"; v_eof=$RC
@@ -257,6 +263,64 @@ ok=0
 [[ $r_eof == 0 && $v_eof == 0 && $r_noov == 0 && $v_noov == 0 ]] &&
   ! grep -q 'warming .* GPU leaf worker' "$S8.stderr" && ok=1
 record SV7 $ok "crash-on-eof rc=$r_eof (verify=$v_eof), --no-overlap rc=$r_noov (verify=$v_noov)"
+
+# SV8: a `prove` that is killed while its child proves the aggregator takes the child with it, and
+# leaves the leaf proofs, no proof in `public/` and a directory that `aggregate` finishes. The child
+# is given the first visible card alone.
+say "SV8: prove killed during the aggregator's proof"
+S9=$W/s9/out
+rm -rf "$W/s9"; mkdir -p "$W/s9"
+(cd "$Q" && exec env "${PRETEND[@]}" "$PL" prove MyProof.lean --theorem $QT \
+  --challenge Challenge.lean --out "$S9" "${SPLIT[@]}" "${PROVE[@]}") \
+  >"$S9.stdout" 2>"$S9.stderr" & killed=$!
+while kill -0 $killed 2>/dev/null && ! grep -q '^aggregator: prove' "$S9.stderr"; do sleep 0.2; done
+child=$(pgrep -P $killed -f __aggregate)
+given=$(tr '\0' '\n' <"/proc/${child:-self}/environ" | sed -n 's/^CUDA_VISIBLE_DEVICES=//p')
+kill -KILL $killed 2>/dev/null; wait $killed 2>/dev/null; r_kill=$?
+for _ in $(seq 50); do [[ -n $child && -e /proc/$child ]] || break; sleep 0.2; done
+ended=0; [[ -n $child && ! -e /proc/$child ]] && ended=1
+s9_roots=$(find "$S9/private/split" -name 'root.v3' | wc -l | tr -d ' ')
+s9_public=$(find "$S9/public" -name 'proof*' 2>/dev/null | wc -l | tr -d ' ')
+"$PL" aggregate "$S9" "${PROVE[@]}" >"$W/sv8.agg.out" 2>"$W/sv8.agg.err"; r_agg=$?
+verify_quick "$S9/public" --vkey "$AGG"
+ok=0
+[[ $ended == 1 && $given == "$ONE_CARD" && $r_kill == 137 && $s9_roots == 2 && $s9_public == 0 && $r_agg == 0 && $RC == 0 ]] && ok=1
+record SV8 $ok "killed rc=$r_kill, child ended=$ended (given card $given of ${CUDA_VISIBLE_DEVICES:-all}), leaf proofs=$s9_roots, public proofs=$s9_public, aggregate rc=$r_agg, verify rc=$RC"
+
+# SV9: where no streaming worker proves the leaves (with this fault none is started), `prove` leaves
+# them to a worker all the same: proved in its own process, they would keep the card from the child
+# that proves the aggregator.
+say "SV9: no streaming worker, one card, the aggregator's child on it"
+S10=$W/s10/out
+mkdir -p "$W/s10"
+(cd "$Q" && env "${PRETEND[@]}" CUDA_VISIBLE_DEVICES="$ONE_CARD" "$PL" prove MyProof.lean \
+  --theorem $QT --challenge Challenge.lean --out "$S10" "${SPLIT[@]}" "${UNCHECKED[@]}" \
+  "${PROVE[@]}") >"$S10.stdout" 2>"$S10.stderr"; r_prove=$?
+verify_quick "$S10/public" --vkey "$AGG"
+ok=0; [[ $r_prove == 0 && $RC == 0 ]] && grep -q '^\[gpu ' "$S10.stderr" && ok=1
+record SV9 $ok "prove rc=$r_prove, verify rc=$RC $(grep -E '^error' "$S10.stderr" | cut -c1-90)"
+
+# SV10: `aggregate --gpu` proves on the first visible card and touches no other. Needs two cards.
+if [[ " ${PROVE[*]} " == *" --gpu "* && ${CUDA_VISIBLE_DEVICES:-} == *,* ]]; then
+  say "SV10: aggregate --gpu with more than one card visible"
+  first=$(nvidia-smi -i "$ONE_CARD" --query-gpu=uuid --format=csv,noheader)
+  "$PL" aggregate "$S10" "${PROVE[@]}" >"$W/sv10.out" 2>"$W/sv10.err" & agg=$!
+  : >"$W/sv10.cards"
+  while kill -0 $agg 2>/dev/null; do
+    nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader |
+      sed -n "s/^$agg, //p" >>"$W/sv10.cards"; sleep 0.5
+  done
+  wait $agg; r_agg=$?
+  used=$(sort -u "$W/sv10.cards" | paste -sd' ')
+  if [[ $r_agg == 0 && -z $used ]]; then
+    skip SV10 "nvidia-smi shows the process on no card, as in a container"
+  else
+    ok=0; [[ $r_agg == 0 && $used == "$first" ]] && ok=1
+    record SV10 $ok "aggregate rc=$r_agg, on $(wc -w <<<"$used") card(s), the first visible: $([[ $used == "$first" ]] && echo yes || echo no)"
+  fi
+else
+  skip SV10 "needs --gpu in PROVE and two or more cards in CUDA_VISIBLE_DEVICES"
+fi
 
 # SU: the unit tests that need real leaf proofs, on run A's: every refusal of the comparison of
 # the aggregator's claims with the leaf proofs, one at a time. Nothing is proved. This builds

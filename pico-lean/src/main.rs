@@ -132,9 +132,9 @@ enum Cmd {
         /// Testing (`test-faults` builds only): corrupt the guest input, `<kind>:<arg>`.
         #[arg(long = "fault", value_name = "KIND:ARG", hide = !cfg!(feature = "test-faults"))]
         faults: Vec<String>,
-        /// Chunk proofs in flight at once; lower means less peak memory
-        /// [default: PROVE_CONCURRENCY, else Pico's own with --gpu, else the most, up to 4, that
-        /// fit in RAM; see the README].
+        /// Chunk proofs in flight at once on a CPU; lower means less peak memory. It does nothing
+        /// with --gpu [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM; see
+        /// the README].
         #[arg(long, value_name = "N")]
         concurrency: Option<std::num::NonZeroUsize>,
         /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
@@ -328,6 +328,20 @@ enum Cmd {
         #[command(flatten)]
         how: HowToProve,
     },
+    /// The aggregator's proof during `prove`, on the one card of its `CUDA_VISIBLE_DEVICES`: kept
+    /// under `private/release`, for the `prove` that waits for it.
+    #[command(name = "__aggregate", hide = true)]
+    AggregateChild {
+        out: PathBuf,
+        #[command(flatten)]
+        how: HowToProve,
+        /// Make the input of a Groth16 wrap.
+        #[arg(long, conflicts_with = "plonk")]
+        groth16: bool,
+        /// Make the input of a PLONK wrap.
+        #[arg(long)]
+        plonk: bool,
+    },
     /// The memory tier of the cards, learned as a process that proves leaves learns it, for a
     /// process that keeps off the cards itself. Prints the tier in GB.
     #[command(name = "__card-tier", hide = true)]
@@ -368,9 +382,8 @@ struct HowToProve {
     /// Prove on the GPU (needs a build with `--features cuda`).
     #[arg(long)]
     gpu: bool,
-    /// Chunk proofs in flight at once; lower means less peak memory
-    /// [default: PROVE_CONCURRENCY, else Pico's own with --gpu, else the most, up to 4, that
-    /// fit in RAM].
+    /// Chunk proofs in flight at once on a CPU; lower means less peak memory. It does nothing
+    /// with --gpu [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM].
     #[arg(long, value_name = "N")]
     concurrency: Option<std::num::NonZeroUsize>,
     /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
@@ -452,12 +465,12 @@ impl WrapFlags {
 /// `--emulation-workers`, because its guest runs for a moment on one thread.
 #[derive(clap::Args, Debug)]
 struct HowToAggregate {
-    /// Prove on the GPU (needs a build with `--features cuda`).
+    /// Prove on the GPU, on the first card of CUDA_VISIBLE_DEVICES (needs a build with
+    /// `--features cuda`).
     #[arg(long)]
     gpu: bool,
-    /// Recursion proofs in flight at once; lower means less peak memory
-    /// [default: PROVE_CONCURRENCY, else Pico's own with --gpu, else the most, up to 4, that
-    /// fit in RAM].
+    /// Recursion proofs in flight at once on a CPU; lower means less peak memory. It does nothing
+    /// with --gpu [default: PROVE_CONCURRENCY, else the most, up to 4, that fit in RAM].
     #[arg(long, value_name = "N")]
     concurrency: Option<std::num::NonZeroUsize>,
     /// Prover worker threads [default: RAYON_NUM_THREADS, else all cores].
@@ -500,12 +513,17 @@ fn main() -> ExitCode {
 /// Runs a command and maps the outcome to the process exit code: `verify` has its own codes
 /// (see [`verify::Failure`]), every other failure is 1.
 fn run(cmd: Cmd) -> ExitCode {
-    // A `prove-leaf` (or `__prove-leaf-stream`) that another `pico-lean` started as the worker of
-    // one card group is its child: like every child it ends with its parent, first thing, before
-    // it takes a lock or starts a thread. Whether that parent is there to take at its word, and
-    // what it said.
-    let worker = matches!(cmd, Cmd::ProveLeaf { .. } | Cmd::ProveLeafStream { .. })
-        && splitprove::is_card_worker();
+    if matches!(&cmd, Cmd::Aggregate { how, .. } if how.gpu) {
+        splitprove::see_one_card();
+    }
+    // A `prove-leaf`, `__prove-leaf-stream` or `__aggregate` that another `pico-lean` started as
+    // the worker of its cards is its child: like every child it ends with its parent, first thing,
+    // before it takes a lock or starts a thread. Whether that parent is there to take at its word,
+    // and what it said.
+    let worker = matches!(
+        cmd,
+        Cmd::ProveLeaf { .. } | Cmd::ProveLeafStream { .. } | Cmd::AggregateChild { .. }
+    ) && splitprove::is_card_worker();
     let under_its_holder = worker && {
         let parent_is_there = precheck::end_with_parent();
         exclusive::told_that_the_parent_holds_out() && parent_is_there
@@ -515,11 +533,18 @@ fn run(cmd: Cmd) -> ExitCode {
         Cmd::Prove { out, .. } => exclusive::for_command(out, false, true),
         Cmd::Aggregate { out, .. } => exclusive::for_command(out, false, false),
         // The worker of a card works under the lock of the `prove` that started it.
-        Cmd::ProveLeaf { out, .. } | Cmd::ProveLeafStream { out, .. } if worker => {
+        Cmd::ProveLeaf { out, .. }
+        | Cmd::ProveLeafStream { out, .. }
+        | Cmd::AggregateChild { out, .. }
+            if worker =>
+        {
             exclusive::for_worker(out, under_its_holder)
         }
         Cmd::ProveLeafStream { .. } => Err(anyhow::anyhow!(
             "`__prove-leaf-stream` is an internal card worker command"
+        )),
+        Cmd::AggregateChild { .. } => Err(anyhow::anyhow!(
+            "`__aggregate` is an internal card worker command"
         )),
         Cmd::ProveLeaf { out, .. } => exclusive::for_command(out, true, false),
         _ => Ok(None),
@@ -635,6 +660,28 @@ fn run(cmd: Cmd) -> ExitCode {
             worker_index,
             how,
         } => prove::prove_leaf_stream_cmd(how.stored(out), worker_index),
+        Cmd::AggregateChild {
+            out,
+            how,
+            groth16,
+            plonk,
+        } => {
+            let wrap = match (groth16, plonk) {
+                (true, _) => Some(wrap::System::Groth16),
+                (_, true) => Some(wrap::System::Plonk),
+                _ => None,
+            };
+            let dir = layout::Layout::new(&out).private("split");
+            let done = prove::aggregate_child_cmd(how.stored(out), wrap);
+            // The `prove` that waits says why, with what to do about it.
+            if done
+                .as_ref()
+                .is_err_and(|e| splitprove::leave_failure(&dir, e).is_ok())
+            {
+                return ExitCode::FAILURE;
+            }
+            done
+        }
         Cmd::Aggregate { out, how, wrap } => wrap
             .options(false)
             .and_then(|wrap| prove::aggregate_cmd(how.stored(out), wrap)),
@@ -795,7 +842,9 @@ fn workers_of(cmd: &Cmd) -> Option<Option<std::num::NonZeroUsize>> {
     match cmd {
         // The prover, with as many workers as `--threads` says.
         Cmd::Prove { threads, .. } => Some(*threads),
-        Cmd::ProveLeaf { how, .. } | Cmd::ProveLeafStream { how, .. } => Some(how.threads),
+        Cmd::ProveLeaf { how, .. }
+        | Cmd::ProveLeafStream { how, .. }
+        | Cmd::AggregateChild { how, .. } => Some(how.threads),
         Cmd::Aggregate { how, .. } => Some(how.threads),
         // Pico's verifier, and key generation for a program id.
         Cmd::Verify { .. } | Cmd::Vkey { .. } => Some(None),
@@ -1453,6 +1502,8 @@ mod tests {
         assert_eq!(workers(&["prove-leaf", "out", "--threads", "3"]), count(3));
         assert_eq!(workers(&["aggregate", "out", "--threads", "2"]), count(2));
         assert_eq!(workers(&["aggregate", "out"]), Some(None));
+        assert_eq!(workers(&["__aggregate", "out", "--threads", "5"]), count(5));
+        assert_eq!(workers(&["__aggregate", "out", "--plonk"]), Some(None));
         let verify = [
             "verify",
             "public",

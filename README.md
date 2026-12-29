@@ -126,8 +126,9 @@ rustup toolchain install nightly-2026-09-27
 
 ## Install
 
-`pico-lean` depends on the Pico prover and verifier by git revision (`pico-lean/Cargo.toml`), the
-same revision the guest is built with (`guest/Cargo.toml`). From the root of this repository:
+`pico-lean` depends on the Pico prover and verifier by git revision (`pico-lean/Cargo.toml`).
+The guests are built from the revision `guest/Cargo.toml` names; the guest SDK is identical in the
+two. From the root of this repository:
 
 ```sh
 cargo install --locked --path pico-lean
@@ -267,7 +268,7 @@ Reference values measured on a shared machine; expect them to vary. `-` means no
 | `sum-list-reverse` | 81.6M (10) | ~20 min, ~272 GB | 52 s, 28 GB / 29 GB | ~1 s, 0.9 GB |
 | `ethlib-nonce-reuse` | 279M (34) | - | ~5 min, 37 GB / 29 GB | ~6 s, 2.6 GB |
 | `elliptic-logarithm-search` | 208.5G (24,938), in 20 leaves (its README) | - | 8 GPUs: ~3 h 44 min end to end, 75 GiB host (its README) | 16 s, 2.9 GB |
-| `ecdlp-sqrt12-search` | 904.9G (108,031), in 99 leaves (its README) | - | 4 GPUs: leaves 5 h 26 min in 13 batches and 61.4 GiB host, aggregator 12 min 27 s and 107.5 GiB host; counts 8 h 28 min on a busy CPU host (its README) | 6 min 35 s with the first export of the public environment, 15.0 GiB |
+| `ecdlp-sqrt12-search` | 904.9G (108,031), in 99 leaves (its README) | - | 4 GPUs: leaves 5 h 26 min in 13 batches and 61.4 GiB host; counts 8 h 28 min on a busy CPU host (its README) | 6 min 35 s with the first export of the public environment, 15.0 GiB |
 
 Machines: CPU on a 124-core x86 server, except where a 192-core one is named, at concurrency 4
 (the default only from 284 GiB of RAM; see [Memory](docs/gpu-and-memory.md#memory)); GPU on an RTX
@@ -280,7 +281,8 @@ in several parts on one host with 8 GPUs of the same tier, and its time is end t
 export to the aggregator's proof, the leaves' counts in the emulator included (its README has
 the stages). `ecdlp-sqrt12-search` was counted on a CPU host and proved on another with 4 GPUs
 of the same tier, in batches between other users' turns, so its figures are by stage, not end
-to end (its README has them); the other examples ran on one card.
+to end (its README has them); the other examples ran on one card. The aggregator over 30 leaf proofs
+of another development took 44 s on one card and 27 GiB of host memory.
 
 With `--checker both` the guest runs longer, because con-ron checks every private declaration
 before nanoda does:
@@ -351,7 +353,7 @@ See [Proofs too large for one run](docs/large-proofs.md).
 ### Optional Groth16 wrap
 
 Only `--groth16`, `--plonk` and `plonk-srs` run
-[gnark](https://github.com/brevis-network/pico/tree/4354494d08828fe2103bfbc769b1c9424496d213/gnark),
+[gnark](https://github.com/brevis-network/pico/tree/c474143606632010862870375b699f4cd9fb3bb6/gnark),
 from the pinned Pico revision. By default `--groth16` needs only Go 1.24 or later, a C compiler and
 the Rust toolchain (rustup). **Local setup is for tests only.** A party that controls setup can
 forge proofs.
@@ -372,20 +374,21 @@ See [Optional PLONK wrap](docs/wraps.md#optional-plonk-wrap).
 
 Build with the `cuda` feature (x86-64 Linux, NVIDIA GPU, CUDA Toolkit with `nvcc` on `PATH`,
 `protoc` 3.15 or later, `libclang`; see Pico's
-[requirements](https://github.com/brevis-network/pico/blob/4354494d08828fe2103bfbc769b1c9424496d213/docs/requirements.md))
+[requirements](https://github.com/brevis-network/pico/blob/c474143606632010862870375b699f4cd9fb3bb6/docs/requirements.md))
 and pass `--gpu`; a CUDA build proves only on the GPU. It takes `--gpu` on the dry run as well:
 `prove --execute-only` without it stops and asks for the flag. A 32 GB card fits every example above
-(29 GB used). Other cards are untested.
+(29 GB used). Other cards are untested. A run needs the memory of every card it proves on: where
+other processes use some, name the free ones in `CUDA_VISIBLE_DEVICES`.
 
 See [GPU proving](docs/gpu-and-memory.md#gpu-proving).
 
 ### Memory
 
-`--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight. Lower means less memory,
-slower proving. When RAM is below the peak for the chosen settings, `prove` warns that the run will
-swap. Linux: very large dependencies like Mathlib may need a higher `vm.max_map_count` than the
-default 65530 (importing Mathlib alone takes about 58k memory maps), e.g.
-`sudo sysctl -w vm.max_map_count=1048576`.
+`--concurrency N` (or Pico's `PROVE_CONCURRENCY`): chunk proofs in flight on a CPU. Lower means less
+memory, slower proving; with `--gpu` it does nothing. When RAM is below the peak for the chosen
+settings, `prove` warns that the run will swap. Linux: very large dependencies like Mathlib may need
+a higher `vm.max_map_count` than the default 65530 (importing Mathlib alone takes about 58k memory
+maps), e.g. `sudo sysctl -w vm.max_map_count=1048576`.
 
 See [Memory](docs/gpu-and-memory.md#memory).
 

@@ -93,6 +93,7 @@ This repository is one Cargo workspace (`pico-lean`, `guest/statement`, `guest/c
 | `__leaf-precheck` | internal | Hidden. The child that checks one leaf under the heap model (`leaf::check_in_process`). |
 | `__leaf-emulate` | internal | Hidden. The child that runs one leaf's guest in the emulator and counts its global rows (`leaf::emulate_in_process`). |
 | `__card-tier` | internal | Hidden. The child that learns the memory tier of the cards for a process that keeps off them itself (`splitprove::card_tier_child`). |
+| `__aggregate` | internal | Hidden. The child of `prove` that proves the aggregator on one card and keeps its proof for that `prove` (`prove::aggregate_child_cmd`). |
 | `__run-emulate` | internal | Hidden. The child that runs the single-run guest in the emulator for its exact count of global rows (`onerun::emulate_in_process`). |
 
 `prove`, `verify`, `statement` and `vkey` take `--checker nanoda|both` (`checker::Checker`, default
@@ -343,7 +344,8 @@ and per leaf a directory `leaf-<first>-<end>/` with its four input vectors (`sal
 `progress` (the declaration its check has reached), `emulated.txt` (the count and what it
 holds for) and `emulate.log`. Proving adds to a leaf's directory `root.v3` (its proof),
 `prove.log` and, while the leaf is being proved, the lock `root.lock`; and to
-`private/split/` the files `stages.tsv` and `agg-prove.log`, and `agg-refused.log` if the
+`private/split/` the files `stages.tsv` and `agg-prove.log`, `agg-failure.json` while a `prove`
+takes over the error of the process that proved the aggregator, and `agg-refused.log` if the
 aggregator's function refuses its input; `table.log`, only when the cutter's table cannot be
 built. Outside `private/split/`: `emulated.txt` and `emulate.log` of a counted single run, and
 `unsealed.log`, the check without sealing that follows a refused profile run of a split.
@@ -357,10 +359,11 @@ One `pico-lean` at a time works on an output directory (`exclusive.rs`). `prove`
 and holds the `root.lock` of the leaf it is proving alone, so a leaf another run is proving is
 skipped. Up to four visible GPUs prove each leaf together in one process; with more than four
 cards and two or more pending leaves, a `cuda` build partitions the cards into balanced groups
-of up to four cards and starts one `prove-leaf` worker per group. That worker is the one
-process that works on a directory another holds alone: started by a `prove`, it takes no lock
-on the directory and works under the one of that `prove`, which waits for it, and it ends
-when that `prove` does. It still holds the lock of each leaf it proves.
+of up to four cards and starts one `prove-leaf` worker per group. Such a worker, and the process
+that proves the aggregator for a `prove` on cards, are the ones that work on a directory another
+holds alone: started by a `prove`, they take no lock on the directory and work under the one of
+that `prove`, which waits for them, and they end when that `prove` does. A worker still holds the
+lock of each leaf it proves.
 The locks are the operating system's: they go with the process, and the files stay.
 On a file system without locks a run warns and goes on. A leaf's proof is written whole or
 not at all, under a temporary name first. Every `prove` removes the split an earlier run
@@ -404,10 +407,14 @@ the theorem and the statement digest of the split they work on.
   bundle gnark wraps: the wrap circuit is the one of a single run (it is the same for every
   program and pins the whitelist root), its two public inputs are the aggregator's program id
   and the digest of its committed bytes, and so the keys of one setup serve both kinds of
-  proof. Every build proves the aggregator, a `cuda` build on its cards (`--gpu`). The
-  committed bytes must be the native statement; the bundle must name the embedded aggregator;
-  and the same last step as a single run's (`prove::release`) checks the proof as a verifier
-  will before its files are written to `public/`.
+  proof. Every build proves the aggregator, a `cuda` build (`--gpu`) on one card, the first visible
+  one: `aggregate` hides the others from itself before it uses CUDA (`splitprove::see_one_card`),
+  and `prove`, which has counted its cards by then, starts a child that sees the one
+  (`splitprove::aggregate_on_a_card`). The child keeps the proof under `private/release/`, where
+  `prove` takes it as it takes any kept proof, or its error in `private/split/agg-failure.json`,
+  which `prove` ends on. The committed bytes must be the native statement; the bundle must name the
+  embedded aggregator; and the same last step as a single run's (`prove::release`) checks the proof
+  as a verifier will before its files are written to `public/`.
 
 `private/split/stages.tsv` records the seconds of every stage, and the peak resident memory of
 every stage this process runs itself: a leaf's run in the emulator is a child process and has

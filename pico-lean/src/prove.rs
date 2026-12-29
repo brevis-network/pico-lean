@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use pico_prover::{Phase, Prover, Stdin};
-use pico_vm::emulator::riscv::record::{
-    get_prover_hardware_config, gpu_memory_tier_from_env, GpuMemoryTier,
+use pico_vm::{
+    emulator::riscv::record::{
+        get_prover_hardware_config, gpu_memory_tier_from_env, GpuMemoryTier,
+    },
+    machine::host_memory::low_memory_host,
 };
 
 use crate::{
@@ -136,7 +139,7 @@ fn setup(gpu: bool) -> Result<()> {
 struct How {
     mem_gib: u64,
     chunk_log2: u8,
-    /// `None`: Pico's own default ([`concurrency_of`]).
+    /// `None` with `--gpu` and no figure given ([`concurrency_of`]).
     concurrency: Option<std::num::NonZeroUsize>,
     workers: Option<std::num::NonZeroUsize>,
     /// The `settings:` line.
@@ -144,8 +147,9 @@ struct How {
 }
 
 /// The chunk proofs in flight, and how the `settings:` line says it: the flag, else the variable,
-/// else on a CPU the most that fit in the host's RAM. On a card with neither it is `None`, and
-/// Pico's own default for a card applies: there the card's memory is the bound, not the host's.
+/// else on a CPU the most that fit in the host's RAM. With `gpu` it sets nothing, since Pico's GPU
+/// pipeline schedules the proofs itself, and the line does not name it; a value that is no number
+/// is refused all the same.
 fn concurrency_of(
     flag: Option<std::num::NonZeroUsize>,
     variable: Option<&str>,
@@ -166,7 +170,7 @@ fn concurrency_of(
         return Ok((Some(n), format!("{n} (PROVE_CONCURRENCY)")));
     }
     if gpu {
-        return Ok((None, "Pico default".to_string()));
+        return Ok((None, String::new()));
     }
     let n = default_concurrency(mem_gib, chunk_log2);
     Ok((
@@ -197,8 +201,12 @@ impl How {
             None if mem_gib < 32 => std::num::NonZeroUsize::new(2),
             None => None,
         };
+        let concurrency_said = match gpu {
+            true => String::new(),
+            false => format!("concurrency {said}, "),
+        };
         let line = format!(
-            "settings: concurrency {said}, chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
+            "settings: {concurrency_said}chunk size 2^{chunk_log2}{}, threads {}, emulation workers {}",
             match (chunk_size_log2, planned) {
                 (Some(_), _) => String::new(),
                 (None, Some(_)) => " (the plan's)".to_string(),
@@ -1113,6 +1121,7 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
         let overlap = plan_overlap_resources(
             total_threads,
             how.mem_gib,
+            low_memory_host(),
             raw_gpu_groups,
             active_gpu_cards,
             a.no_overlap,
@@ -1277,12 +1286,20 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
             }
             let term = safety::Terminal::stderr()?;
             let settings = how.split(unchecked);
-            splitprove::prove_leaves(&checked, &dir, &settings, None, &term)?;
+            let on_a_card = splitprove::card_of_the_aggregator();
+            splitprove::prove_leaves(&checked, &dir, &settings, None, on_a_card.is_some(), &term)?;
             // The wrap, where one was asked for, is of the aggregator's proof: the leaves are
             // proved as they are without one.
+            if let Some(card) = on_a_card {
+                splitprove::aggregate_on_a_card(&a.out, &dir, &card, &settings, system, &a.faults)?;
+                let finished = kept::load(&out)?
+                    .filter(|finished| finished.proof.serves(system))
+                    .context("the process that proved the aggregator kept no proof")?;
+                return release_split(&mut out, finished, wrap, expected, parts, &again);
+            }
             let given = splitprove::leaf_proofs(&checked, &dir, &settings, &root_faults, &term)?;
-            let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, wrap)?;
-            return finish_split(&mut out, proof, expected, parts, &again);
+            let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, system)?;
+            return finish_split(&mut out, proof, wrap, expected, parts, &again);
         }
         // `--execute-only`: every leaf's guest has run in the emulator where the leaf guest is
         // built in. The aggregator's guest is run where the proofs are made.
@@ -1478,7 +1495,7 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
     };
 
     // Pico v3.3 takes stdin in both entry points. Select one before running the guest.
-    let (fresh, committed) = if let Some(wrap) = wrap {
+    let (fresh, committed) = if let Some(wrap) = &wrap {
         let bundle = {
             let _quiet = safety::Redirect::to_file(&log)?;
             caught(|| prover.prove_evm(stdin))
@@ -1488,7 +1505,7 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
         safety::trim_host_heap();
         chunks(bundle.proof());
         let committed = bundle.proof().committed();
-        (Fresh::Wrapped(Box::new(bundle), wrap), committed)
+        (Fresh::Wrapped(Box::new(bundle), wrap.system()), committed)
     } else {
         let proof = {
             let _quiet = safety::Redirect::to_file(&log)?;
@@ -1502,8 +1519,7 @@ fn prove(mut a: ProveArgs, public: &mut Public) -> Result<()> {
         (Fresh::Compress(proof.export_compress_v5()?.0), committed)
     };
     // On disk before anything else is done with it.
-    let (finished, wrap) =
-        kept::save(&out, fresh, &vk_bundle, committed.as_bytes()).map_err(not_kept)?;
+    let finished = kept::save(&out, fresh, &vk_bundle, committed.as_bytes()).map_err(not_kept)?;
     let vkey = release(
         &mut out,
         finished,
@@ -1558,7 +1574,7 @@ pub(crate) enum Fresh {
     /// A COMPRESS envelope.
     Compress(Vec<u8>),
     /// What a gnark wrap is made from, with the wrap that was asked for.
-    Wrapped(Box<pico_prover::EvmBundle>, wrap::Plan),
+    Wrapped(Box<pico_prover::EvmBundle>, wrap::System),
 }
 
 /// Whose proof `release` is given, and with it the program the proof has to be of.
@@ -1901,19 +1917,31 @@ fn not_what_is_asked(
     Ok(None)
 }
 
-/// A fresh proof made in several parts: put on disk, released as one run's is, then the last
-/// lines of `prove`.
+/// A fresh proof made in several parts, by this process: put on disk and released.
 fn finish_split(
     out: &mut Layout,
     proof: AggregatorProof,
+    wrap: Option<wrap::Plan>,
+    expected: &PublicStatement,
+    parts: usize,
+    again: &Again,
+) -> Result<()> {
+    let finished =
+        kept::save(out, proof.fresh, &proof.vk_bundle, &proof.committed).map_err(not_kept)?;
+    release_split(out, finished, wrap, expected, parts, again)
+}
+
+/// Release the aggregator's proof, as one run's is, then print the last lines of `prove`.
+fn release_split(
+    out: &mut Layout,
+    finished: kept::Finished,
+    wrap: Option<wrap::Plan>,
     expected: &PublicStatement,
     parts: usize,
     again: &Again,
 ) -> Result<()> {
     // The aggregator commits the single run's statement under the split checker's identity.
     let expected = &expected.clone().with_split_checker();
-    let (finished, wrap) =
-        kept::save(out, proof.fresh, &proof.vk_bundle, &proof.committed).map_err(not_kept)?;
     let asked = Proved::InSeveralParts;
     let vkey = release(out, finished, wrap, expected, asked, again)?;
     split_lines(out, expected, parts, &vkey);
@@ -2003,15 +2031,25 @@ fn stored_for(statement: &PublicStatement) -> String {
     )
 }
 
-/// Host RAM reserved per active `<= 4`-GPU streaming leaf-prover worker process, in GiB
-/// (calibrated to the measured `47.7 GiB` kernel `VmHWM` of `__prove-leaf-stream` proving Mathlib
-/// leaves with Pico's resident proving keys and pinned CUDA event pools).
-const GPU_WORKER_GROUP_GIB: u64 = 48;
-/// Minimum host RAM headroom beyond `gpu_groups * GPU_WORKER_GROUP_GIB` required before
+/// Host RAM reserved per active `<= 4`-GPU streaming leaf-prover worker process, in GiB, by Pico's
+/// host-memory tier ([`low_memory_host`]), which sets how much memory such a process pins and keeps
+/// for its emulators. The value is a worker's peak plus a tenth, rounded up to a multiple of 8. On
+/// four cards, over leaves of about 1,060 chunks, the kernel's `VmHWM` of a worker is 72.4 GiB on a
+/// host of 500 GB or more (15 leaves), and 41.5 GiB below (30 leaves).
+fn gpu_worker_group_gib(low_memory: bool) -> u64 {
+    if low_memory {
+        48
+    } else {
+        80
+    }
+}
+/// Minimum host RAM headroom beyond the workers' ([`gpu_worker_group_gib`]) required before
 /// overlapping GPU leaf proving with CPU row counting: room for at least two 4-worker emulations
 /// (`2 * 11 GiB = 22 GiB`) plus OS / parent buffers (`10 GiB` = `32 GiB`). Below this threshold
-/// (`< 80 GiB` for 1 GPU group, `< 128 GiB` for 2 GPU groups), `prove` falls back to sequential
-/// `count -> prove_leaves` so low-RAM hosts never stack prover and emulator memory peaks.
+/// (in the low tier `< 80 GiB` for 1 GPU group and `< 128 GiB` for 2; in the high one, which
+/// `PICO_HOST_MEM=high` can set on any host, `< 112 GiB` and `< 192 GiB`), `prove` falls back to
+/// sequential `count -> prove_leaves` so low-RAM hosts never stack prover and emulator memory
+/// peaks.
 const MIN_OVERLAP_COUNTING_HEADROOM_GIB: u64 = 2 * rows::emulation_gib(4) + 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2025,6 +2063,7 @@ struct OverlapBudget {
 fn plan_overlap_resources(
     total_threads: usize,
     mem_gib: u64,
+    low_memory: bool,
     raw_gpu_groups: usize,
     active_cards: usize,
     no_overlap: bool,
@@ -2041,7 +2080,7 @@ fn plan_overlap_resources(
     }
     let active_cards = active_cards.max(raw_gpu_groups);
     let min_threads = 10 + 6 * raw_gpu_groups;
-    let reserved_gib = (raw_gpu_groups as u64) * GPU_WORKER_GROUP_GIB;
+    let reserved_gib = (raw_gpu_groups as u64) * gpu_worker_group_gib(low_memory);
     let min_mem_gib = reserved_gib + MIN_OVERLAP_COUNTING_HEADROOM_GIB;
     if !pretend_cards && (total_threads < min_threads || (mem_gib > 0 && mem_gib < min_mem_gib)) {
         return OverlapBudget {
@@ -2106,6 +2145,38 @@ pub fn prove_leaf_stream_cmd(a: StoredArgs, worker_index: usize) -> Result<()> {
     splitprove::prove_leaf_stream_child(&dir, &settings, worker_index)
 }
 
+/// `pico-lean __aggregate`, the child of `prove` on one card (`splitprove::aggregate_on_a_card`):
+/// prove the aggregator of the split stored under `<out>` over its leaf proofs, and keep the proof
+/// under `private/release/`, where the `prove` that waits finds it, checks it and releases it.
+/// `wrap`: the wrap the kept proof is to be the input of.
+pub fn aggregate_child_cmd(a: StoredArgs, wrap: Option<wrap::System>) -> Result<()> {
+    setup(a.gpu)?;
+    let (root_faults, unchecked) = split_faults(&a.faults)?;
+    let out = Layout::new(&a.out);
+    let dir = out.private("split");
+    let how = How::resolve(
+        a.gpu,
+        a.concurrency,
+        a.emulation_workers,
+        a.chunk_size_log2,
+        planned_chunk_log2(&dir),
+    )?;
+    let checked = split::load(&dir, how.chunk_log2)?;
+    let settings = how.split(unchecked);
+    let term = safety::Terminal::stderr()?;
+    let given = splitprove::leaf_proofs(&checked, &dir, &settings, &root_faults, &term)?;
+    let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, wrap)?;
+    // The `prove` that waits has the proof from the disk alone.
+    kept::keep(&out, proof.fresh, &proof.vk_bundle, &proof.committed).map_err(|e| {
+        anyhow::anyhow!(
+            "the aggregator's proof was made and could not be kept on disk ({e:#}): it is lost with \
+             this run. The leaf proofs are kept: once that is remedied, such as by making room, {} \
+             makes the proof again from them",
+            aggregate_again(&a.out, wrap, a.gpu)
+        )
+    })
+}
+
 /// `pico-lean prove-leaf`: prove leaves of a checked split from their stored inputs, each to
 /// its root, kept in the leaf's directory. `leaves` counts from 1; empty is every leaf. A leaf
 /// that already has its proof is skipped, so the command can be run again after it was stopped.
@@ -2138,6 +2209,7 @@ pub fn prove_leaves_cmd(
         &dir,
         &settings,
         (!only.is_empty()).then_some(&only[..]),
+        false,
         &term,
     )?;
     if splitprove::is_card_worker() {
@@ -2230,8 +2302,8 @@ fn aggregate_stored(a: StoredArgs, wrap: Option<wrap::Options>, public: &mut Pub
         return Ok(());
     }
     let given = given.context("the leaf proofs were not read")?;
-    let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, wrap)?;
-    finish_split(&mut out, proof, &checked.statement, parts, &again)
+    let proof = splitprove::aggregate(&checked, &dir, &settings, given, &term, system)?;
+    finish_split(&mut out, proof, wrap, &checked.statement, parts, &again)
 }
 
 /// Print what the precheck predicts the guest will cost, before the long run.
@@ -2679,7 +2751,7 @@ pub(crate) fn caught<T, E: Into<anyhow::Error>>(
         Ok(Err(e)) => e.into(),
         Err(panic) => anyhow::anyhow!("Pico's prover panicked: {}", panic_message(&*panic)),
     };
-    Err(advice::card_memory(e))
+    Err(advice::of_the_prover(e))
 }
 
 /// The message of a panic for the terminal: its first line, cut to 300 characters. The values
@@ -3550,7 +3622,8 @@ mod tests {
             committed: statement("Foo.other").encode(),
         };
         let again = super::Again::SameCommand;
-        let e = super::finish_split(&mut out, proof, &statement("Foo.t"), 2, &again).unwrap_err();
+        let e =
+            super::finish_split(&mut out, proof, None, &statement("Foo.t"), 2, &again).unwrap_err();
         assert!(
             e.to_string()
                 .contains("a statement other than the challenge's"),
@@ -4006,10 +4079,10 @@ mod tests {
         assert_eq!(got, [1, 2, 2, 3, 4]);
     }
 
-    /// On a card nothing is taken from the host's RAM: without the flag and the variable, Pico
-    /// is told no figure. Either one is passed on as it is given.
+    /// With `--gpu` no figure is taken from the host's RAM, and the `settings:` line names none.
+    /// The flag and the variable are read the same in every build.
     #[test]
-    fn concurrency_is_the_users_or_on_a_card_picos() {
+    fn concurrency_is_the_users_or_on_a_cpu_what_fits() {
         use super::*;
         let n = std::num::NonZeroUsize::new;
         let of = |flag: usize, variable: Option<&str>, gpu| {
@@ -4025,9 +4098,13 @@ mod tests {
                 assert_eq!(advice::kind_of(&e), Kind::Usage, "{bad}");
             }
         }
-        assert_eq!(of(0, None, true), (None, "Pico default".to_string()));
+        assert_eq!(of(0, None, true), (None, String::new()));
         let said = "4 (for 920 GiB RAM)".to_string();
         assert_eq!(of(0, None, false), (n(4), said));
+        for (flag, gpu) in [(3, true), (0, true), (3, false), (0, false)] {
+            let line = How::resolve(gpu, n(flag), None, None, None).unwrap().line;
+            assert_eq!(line.contains("concurrency"), !gpu, "{line}");
+        }
     }
 
     /// `prove-leaf` and `aggregate` write into `private/` of a directory that may have been
@@ -4416,18 +4493,18 @@ mod tests {
     fn overlap_resource_planner_falls_back_on_small_hosts_and_honors_no_overlap() {
         // 16-thread / 64 GiB researcher machine falls back to sequential count -> prove_leaves
         // so counting runs at full concurrency without stacking GPU prover + emulator RAM.
-        let small = super::plan_overlap_resources(16, 64, 1, 1, false, false);
+        let small = super::plan_overlap_resources(16, 64, true, 1, 1, false, false);
         assert_eq!(small.gpu_groups, 0);
         assert_eq!(small.counting_threads, 16);
         assert_eq!(small.counting_mem_gib, 64);
 
         // 8-thread / 128 GiB machine also falls back when CPU threads are below threshold.
-        let few_threads = super::plan_overlap_resources(8, 128, 1, 1, false, false);
+        let few_threads = super::plan_overlap_resources(8, 128, true, 1, 1, false, false);
         assert_eq!(few_threads.gpu_groups, 0);
 
         // 32-thread / 128 GiB single-GPU host overlaps cleanly (10 GPU threads, 22 counting
         // threads, 80 GiB counting RAM -> 4 concurrent 4-worker emulations).
-        let mid = super::plan_overlap_resources(32, 128, 1, 1, false, false);
+        let mid = super::plan_overlap_resources(32, 128, true, 1, 1, false, false);
         assert_eq!(mid.gpu_groups, 1);
         assert_eq!(mid.gpu_threads_total, 10);
         assert_eq!(mid.counting_threads, 22);
@@ -4435,21 +4512,22 @@ mod tests {
 
         // 124-thread / 920 GiB 4-GPU host (1x4 card group) scales the 4-GPU worker to 44 threads
         // (~11 threads/GPU) instead of capping at 1-GPU's 24 threads.
-        let four_gpu = super::plan_overlap_resources(124, 920, 1, 4, false, false);
+        let four_gpu = super::plan_overlap_resources(124, 920, false, 1, 4, false, false);
         assert_eq!(four_gpu.gpu_groups, 1);
         assert_eq!(four_gpu.gpu_threads_total, 44);
         assert_eq!(four_gpu.counting_threads, 80);
+        assert_eq!(four_gpu.counting_mem_gib, 840);
 
         // 124-thread / 920 GiB 8-GPU host (2x4 card groups) reserves 41 threads per 4-GPU group
         // (82 total) and leaves 42 threads (10 concurrent 4-worker emulations) for Stage B.
-        let large = super::plan_overlap_resources(124, 920, 2, 8, false, false);
+        let large = super::plan_overlap_resources(124, 920, false, 2, 8, false, false);
         assert_eq!(large.gpu_groups, 2);
         assert_eq!(large.gpu_threads_total, 82);
         assert_eq!(large.counting_threads, 42);
-        assert_eq!(large.counting_mem_gib, 824);
+        assert_eq!(large.counting_mem_gib, 760);
 
         // `--no-overlap` explicitly disables overlap even on a large server or under pretend cards.
-        let disabled = super::plan_overlap_resources(124, 920, 2, 8, true, true);
+        let disabled = super::plan_overlap_resources(124, 920, false, 2, 8, true, true);
         assert_eq!(disabled.gpu_groups, 0);
         assert_eq!(disabled.counting_threads, 124);
     }

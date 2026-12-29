@@ -85,8 +85,10 @@ the GPU (`--gpu` on each command); what one build stored, the other proves from 
 - `--elf` names the single-run guest and is refused for a proof in several parts before any
   work: with `--split always` from the flags, otherwise as soon as the tool decides for several
   parts.
-- `aggregate` takes `--gpu`, `--concurrency`, `--threads` and `--chunk-size-log2`, and the wrap
-  options of `prove`. It has no `--emulation-workers`.
+- `aggregate` takes `--gpu`, `--concurrency` (for a CPU build), `--threads` and
+  `--chunk-size-log2`, and the wrap options of `prove`. It has no `--emulation-workers`. With
+  `--gpu` it proves on the first visible card, and so does the aggregator's step of `prove`: the
+  other cards may be in use ([GPU proving](gpu-and-memory.md#gpu-proving)).
 
 The options of `prove` for a proof in several parts:
 
@@ -243,14 +245,12 @@ estimate were fitted to this checker: 13 leaves, 75.0 G cycles in all
 (47.3 G of it the leaves loading public declarations); each leaf counted in the emulator 2 to
 3.3 times the cycles planned for it (12.0 to 25.6 G), and the 7 over the rows limit were cut in
 two by step 5: 20 leaves, 208.5 G cycles in 24,938 chunks, the largest 14.6 G cycles in 1,749
-chunks (94% of the limit). The leaf proofs took 70 min on the 8 cards, each leaf on all of them,
-and the aggregator's 3 min 55 s at `--concurrency 1`: at the default of that build, which was
-higher, it ran out of memory on a 32 GB card, and `aggregate out --gpu --concurrency 1` made
-it from the stored leaf proofs. A GPU build's default is now 1
-([Memory](gpu-and-memory.md#memory)). The same proof on the build before
-this checker typed `let` as Lean's kernel does took 222.7 G cycles in 31 leaves (the largest 9.7 G
-cycles, 1,184 chunks), and on the earlier, recursive checker 176.1 G in 32 leaves of at most
-5.97 G (about 712 chunks).
+chunks (94% of the limit). The leaf proofs took 70 min on the 8 cards, each leaf on all of them. An
+aggregator's proof is short beside its leaves': over the 30 leaf proofs of another development,
+44 s on one card and 27 GiB of host memory. The same proof
+of `elliptic-logarithm-search` on the build before this checker typed `let` as Lean's kernel does
+took 222.7 G cycles in 31 leaves (the largest 9.7 G cycles, 1,184 chunks), and on the earlier,
+recursive checker 176.1 G in 32 leaves of at most 5.97 G (about 712 chunks).
 
 The constants of the estimate of step 2 are fitted to this checker, and a leaf is filled by the
 high end of its estimated rows, so the counts come out lower. Two proofs planned without

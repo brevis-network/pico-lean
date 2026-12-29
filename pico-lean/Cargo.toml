@@ -15,21 +15,22 @@ path = "src/main.rs"
 # run with sub-proofs, which the Pico revision below has to have. No `cargo test` proves one:
 # run tests/run_split_prove.sh, which does, whenever the revision is raised.
 # Include embed/wrap for --groth16 and --plonk. Only those modes invoke the external gnark CLI.
-# Pico by git revision: the same commit the guest builds against (guest/Cargo.toml), so the
-# whitelist root this binary proves and verifies under is that commit's.
-pico-prover = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false, features = ["multi-field-transcript"] }
-pico-verifier = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213" }
+# Pico by git revision: the whitelist root this binary proves and verifies under is that commit's.
+# The guests name the revision their committed ELFs are built from (guest/Cargo.toml); its guest
+# SDK is the same as this one's.
+pico-prover = { git = "https://github.com/brevis-network/pico", rev = "c474143606632010862870375b699f4cd9fb3bb6", default-features = false, features = ["multi-field-transcript"] }
+pico-verifier = { git = "https://github.com/brevis-network/pico", rev = "c474143606632010862870375b699f4cd9fb3bb6" }
 pico-lean-statement = { path = "../guest/statement" }
 # The second checker of `--checker both`, as its guest runs it.
 pico-lean-conron = { path = "../guest/conron" }
 # Same build as pico-prover's, for `riscv_vm_vk_for_elf` (the guest id without proving keygen)
 # and `emulate_with_pipeline_streaming` on the interpreted AOT snapshot runtime (`rows.rs`).
-pico-vm = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false, features = ["rayon", "strict", "aot-emulator"] }
-pico-aot-runtime = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false }
+pico-vm = { git = "https://github.com/brevis-network/pico", rev = "c474143606632010862870375b699f4cd9fb3bb6", default-features = false, features = ["rayon", "strict", "aot-emulator"] }
+pico-aot-runtime = { git = "https://github.com/brevis-network/pico", rev = "c474143606632010862870375b699f4cd9fb3bb6", default-features = false }
 # Same build as pico-vm's (no feature of its own): the RISC-V machine's parameters, which
 # Pico's count of a chunk's cross-chunk rows takes (`rows.rs`), and the field and engine traits
 # of the checks on a leaf's root (`splitprove.rs`).
-pico-mle-core = { git = "https://github.com/brevis-network/pico", rev = "4354494d08828fe2103bfbc769b1c9424496d213", default-features = false }
+pico-mle-core = { git = "https://github.com/brevis-network/pico", rev = "c474143606632010862870375b699f4cd9fb3bb6", default-features = false }
 
 anyhow = "1.0.100"
 clap = { version = "4.5.13", features = ["derive"] }
