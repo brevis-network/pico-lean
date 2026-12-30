@@ -113,6 +113,11 @@ lake update
 On Linux, an export that fails with "failed to read file" needs a higher `vm.max_map_count`
 ([Memory](docs/gpu-and-memory.md#memory)).
 
+Build Mathlib as the verifier does. Compiled from its sources (`--from-source mathlib`), it can
+give another public-environment root than the downloaded files, and a proof made against the
+other is rejected: run `env-root` the way the verifier does and compare the two outputs before
+you prove ([VERIFYING.md](VERIFYING.md#what-the-statement-is-computed-from)).
+
 **With a development of your own.** When the proof is a repository of its own, leave it there
 and `require` it, pinned to a commit (the development itself must be on v4.36.0):
 
@@ -247,9 +252,9 @@ Send `out/public`: it is all the verifier needs from the proving. Everything els
 is what the two of you agreed on before, and none of it is taken from the proof directory:
 `Challenge.lean` and every project-local module it imports, the theorem's full name,
 `lean-toolchain`, a lakefile and `lake-manifest.json` for the Challenge alone, the
-`--public-module` list, the `pico-lean` commit, and where you used them, `--checker both` and
-the kind of wrap. A dependency the Challenge imports has to be one the verifier can fetch at the
-pinned revision.
+`--public-module` list, the `pico-lean` commit, how the libraries are compiled (downloaded, or
+with `--from-source`), and where you used them, `--checker both` and the kind of wrap. A
+dependency the Challenge imports has to be one the verifier can fetch at the pinned revision.
 
 **Do not send your own lakefile and manifest.** Yours name your private modules, and with
 [a development of your own](#1-set-up-the-project) that repository and its commit too. The
