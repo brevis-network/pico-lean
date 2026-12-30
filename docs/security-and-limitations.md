@@ -126,7 +126,9 @@ COMPRESS, Groth16 or PLONK proof. Pico's raw RISC-V proofs do not check the exit
   for part of it), or if a type of the block occurs in a constructor's type without the block's
   parameters.
 - Prover and verifier must use the same toolchain, dependency revisions and `--public-module` list;
-  otherwise the public-environment roots differ and verification fails with exit 5.
+  otherwise the public-environment roots differ and verification fails with exit 5. The same can
+  happen where one side downloads a library's build and the other compiles the library from its
+  sources ([The public-environment root](../VERIFYING.md#the-public-environment-root)).
 - Prover and verifier must build `pico-lean` from the same commit: a proof made with another guest
   or another Pico revision is rejected with exit 3 or 4; for a verifier who pinned the program
   id of the prover's version it can fail with exit 5 on `checker_id`.

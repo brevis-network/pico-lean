@@ -186,6 +186,7 @@ difference can make verification fail.
 | `Challenge.lean` and every project-local module it imports (such as `Defs.lean` in `sum-list-reverse`) | They are the statement, and every theorem in the local modules is taken as true without checking |
 | The theorem's full name (`--theorem`) | You name the theorem, never the prover. Both sides must spell it the same way |
 | The dependency revisions: `lean-toolchain`, the lakefile and `lake-manifest.json` | With the Challenge's imports they define the public environment, and everything in it is taken as true. Choose them yourself, or check every URL and revision in them: a manifest can point a library at a fork that holds a false theorem. A dependency is its sources at the pinned commit: one whose repository carries compiled files, or whose checkout has been changed, is refused ([What the statement is computed from](#what-the-statement-is-computed-from)) |
+| How the libraries are compiled: downloaded (`lake exe cache get` for Mathlib), or from their sources | The two can give different roots for the same sources, and a proof made against the one is then rejected against the other, with exit 5 on `public_env_root` ([The public-environment root](#the-public-environment-root)) |
 | The `--public-module` list (usually empty) | Each module on it joins the public environment wholesale. You decide the list; add only modules you have locally and trust |
 | The guest program id (`--vkey`) | It names the program that checked the proof. Take it from a source you trust, never from the prover or from an ELF the prover sent |
 | The `pico-lean` commit | Both sides build from the same commit. A prover on another one may run another guest or another Pico revision; the proof is then rejected after all the proving is done, with exit 3 or 4; if you pinned the program id of the prover's version, it can fail with exit 5 on `checker_id` |
@@ -232,9 +233,10 @@ at a commit, read what your Challenge imports of it, and compile it yourself wit
 If the project depends on Mathlib, run `lake exe cache get` in it first (on Linux after
 `ulimit -n 65536`, as in [The EthLib example](#the-ethlib-example)): `verify` builds the
 Challenge's module and what it imports with its output in a log, so without the cache it builds
-Mathlib from source, silently and for a long time. When the proof comes back, set `VKEY` and
-`VKEY_AGG` again as in [Install](#install) if this is a new shell, and verify, with the path of
-the directory you received and the full name of your theorem in place of the two below:
+Mathlib from source, silently and for a long time, and can then arrive at another root than a
+prover who downloaded it. When the proof comes back, set `VKEY` and `VKEY_AGG` again as in
+[Install](#install) if this is a new shell, and verify, with the path of the directory you
+received and the full name of your theorem in place of the two below:
 
 ```sh
 cd YourProject
@@ -452,6 +454,15 @@ unless you name `mathlib` as well, which compiles the part of Mathlib the Challe
 Your own project's name is accepted too and compiles the project's modules again; it does not
 make a project directory that someone else built safe to use, for which `.lake` has to go.
 
+Naming a library that has a downloaded build can change the root: with `--from-source mathlib`,
+a Challenge that imports all of Mathlib has another root than with the files
+`lake exe cache get` unpacks ([The public-environment root](#the-public-environment-root)), and
+a proof made against those is rejected with exit 5 on `public_env_root`. What the option
+compiled stays, and later runs without it use those files; to have the downloaded ones again,
+remove the project's `.lake` and run `lake exe cache get`. Agree with the prover on how the
+libraries are compiled, and compare `env-root` outputs before the proving, each side giving
+`env-root` the option if it is to be used.
+
 ## Where each trusted value comes from
 
 | Value | Where it comes from |
@@ -495,10 +506,13 @@ sum-list-reverse` for the entries on Lean core, `ethlib-nonce-reuse` for the one
 Mathlib, `elliptic-logarithm-search ecdlp-sqrt12-search` for the two with all of it, the slow
 ones. A recorded root is something to compare your own result with, never a substitute for
 computing it from your own Challenge.
-With one `pico-lean` build, the same compiled files always give the same root; libraries built
-from source on another platform can give another one. When you set a challenge, publish your
-`env-root` and `statement` output next to it, so that both sides see they agree before anyone
-proves.
+With one `pico-lean` build, the same compiled files always give the same root. The same sources
+do not always give the same compiled files: at Mathlib v4.36.0 on Linux x86_64, Mathlib compiled
+from its sources holds more of the helper declarations that Lean generates for proofs than the
+files `lake exe cache get` unpacks, and a Challenge that imports all of Mathlib has another root
+with the one than with the other ([Determinism](ARCHITECTURE.md#determinism)). When you set a
+challenge, publish your `env-root` and `statement` output next to it, and say how you built the
+libraries, so that both sides see they agree before anyone proves.
 [ARCHITECTURE.md](ARCHITECTURE.md#the-public-environment-root) says what a root depends on and
 what recomputing it establishes.
 
@@ -527,7 +541,8 @@ Fields named at exit 5:
   not count.
 - `public_env_root`: the public environments differ. Compare with the prover: toolchain,
   `lake-manifest.json`, the Challenge's imports and the local modules among them, the
-  `--public-module` list, the `pico-lean` commit, and the platform the libraries were built on.
+  `--public-module` list, the `pico-lean` commit, and how the libraries were compiled: downloaded
+  or from their sources (`--from-source`), and on which platform.
 - `axiom_whitelist_digest`: the prover gave the guest another list of admitted axioms than the
   three above. Reject it.
 - `checker_id`, `lean_export_format`, or `committed bytes` with `undecodable`: the guest behind

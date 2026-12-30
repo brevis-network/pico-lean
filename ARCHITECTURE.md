@@ -967,8 +967,9 @@ the `Lean` namespace (mostly Lean's own elaborator and compiler) and 1,362 in `E
 The root does not depend on the rest of `Challenge.lean` (the theorem and its local definitions
 are in the statement digest instead), on `MyProof.lean` or on the guest program. Nor does it
 depend on where the project and its packages sit on disk or on how many cores build them.
-Mathlib's cache and a source build give the same root as long as the cache serves what the
-sources build ([Determinism](#determinism)).
+Mathlib's cache and a source build give the same root where the cache serves the files that the
+sources build, which holds for part of Mathlib and not for all of it
+([Determinism](#determinism)).
 
 The root changes without any change to the mathematics when:
 
@@ -979,6 +980,8 @@ The root changes without any change to the mathematics when:
 - a package revision moves and any declaration in the closure differs: an added lemma, a tactic's
   implementation, a `def` turned into an `abbrev`, a renamed universe parameter, a private
   declaration moved to another file (its name contains the module's).
+- a library is compiled from its sources where it was downloaded before, or the reverse, and the
+  two builds do not hold the same declarations ([Determinism](#determinism)).
 - the leaf encoding or the host's tree builder changes. Only the first comes with a new guest
   program id.
 
@@ -1026,6 +1029,7 @@ artifact cache. `--from-source <package>` builds one package from source whateve
 ([What an export reads](#what-an-export-reads)). To build every dependency of your own project
 from source, start without `.lake`, do not run `lake exe cache get`, and set `LAKE_NO_CACHE=1`
 and `LAKE_ARTIFACT_CACHE=false`, plus `MATHLIB_NO_CACHE_ON_UPDATE=1` if you run `lake update`.
+The root can then differ from the one the downloaded files give ([Determinism](#determinism)).
 
 `pico-lean` never runs `leanchecker`. To run it yourself, in the Challenge's project:
 
@@ -1055,17 +1059,22 @@ with `LAKE_NO_CACHE`, so that Lake fetches no prebuilt archive of a package by i
 its artifact cache off (a package whose lakefile asks for its release by name would still get
 it: `--from-source` is what refuses that), and
 `--inputs-only` compares the recorded inputs with the checkout without building anything.
+For Mathlib and its dependencies the record is of the files `lake exe cache get` unpacks.
+`--libs source` gave the recorded root for the other entries; for the two on all of Mathlib it
+can report a difference that comes from the build and not from a changed library
+([Determinism](#determinism)).
 
 A recorded root is for comparison only. If `pico-lean env-root --refresh-env` prints the recorded
 value for the same inputs, your build produced the recorded environment. That rules out any
 difference in a name, type, definition value or `axioms_ok` flag, wherever it came from: another
-revision, a cache that served something else, compiled files that are not what the sources
-compile to. It does not cover what the tree leaves out. A match is never a reason to skip
+revision, a cache that served something else, compiled files other than those the record was
+made from. It does not cover what the tree leaves out. A match is never a reason to skip
 computing the root from your own Challenge, and it holds for exactly those imports, flags and
 revisions: a Challenge with one more `import` from outside the closure has another root.
 
-When two roots differ, compare the inputs in the table above first. Then compare leaves: the
-cache file `env-<key>.bin` lists each one as name, key, unit digest and `axioms_ok`.
+When two roots differ, compare the inputs in the table above first, and how the libraries were
+compiled. Then compare leaves: the cache file `env-<key>.bin` lists each one as name, key, unit
+digest and `axioms_ok`.
 
 The record does not depend on the guest program and holds no program id: a new guest leaves the
 roots as they are unless it changes the leaf encoding. It names the domain tags of the digests
@@ -1084,11 +1093,22 @@ recorded one.
 
 - A given `pico-lean` computes the root from the `.olean` files of the closure alone. It does not
   change with the path of the checkout, the number of cores, the build order or the time.
-- On Linux x86_64, a source build of the 6,270 files the recorded examples reach in Mathlib (1,801
-  modules) and its dependencies gives, byte for byte, what `lake exe cache get` unpacks, so both
-  give the same root. EthLib's files are the same on 1, 32 and 192 cores. Lean does not guarantee
-  this for other modules or revisions, or for packages built from source on another platform:
-  there, a different root can come from the build and not from a changed library.
+- On Linux x86_64, a source build of 1,801 modules of Mathlib and of what they import from its
+  dependencies (6,270 files; all that `ethlib-nonce-reuse` reaches of these packages is among
+  them) gives, byte for byte, what `lake exe cache get` unpacks, so both give the same root
+  there. EthLib's files are the same on 1, 32 and 192 cores. Lean does not guarantee this for
+  other modules or revisions, or for packages built from source on another platform: there, a
+  different root can come from the build and not from a changed library.
+- It does not hold for all of Mathlib. At v4.36.0 on Linux x86_64, a source build gives another
+  `.olean.private` than the cache for nine modules, and other declarations in three of them:
+  `Mathlib.Algebra.Homology.BifunctorHomotopy`, `Mathlib.Computability.PartrecCode` and
+  `Mathlib.RingTheory.MvPolynomial.MonomialOrder`. In each, one proof comes with more of the
+  private helper theorems that Lean generates for it (`<theorem>._simp_1_N`), five more in all,
+  and in the second a definition generated for the proof has another value. No declaration
+  written in the sources is added, is missing or has another type, and two source builds on one
+  machine give the same files. An environment that holds one of the three modules, as that of a
+  Challenge that imports all of Mathlib does, therefore has one root from the cache and another
+  from a source build (`--from-source mathlib`).
 - The toolchain's own 7,767 `.olean` files are byte-identical in its release archives for Linux
   x86_64, Linux aarch64 and macOS arm64: the Lean core part of every environment is the same on
   the three.

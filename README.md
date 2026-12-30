@@ -79,11 +79,13 @@ have locally and trust, pinned to a commit (for example EthLib at a fixed revisi
 declarations are trusted because the verifier's own Lean build kernel-checked them; if you fetch
 prebuilt Mathlib `.olean` files with `lake exe cache get`, you trust that cache instead. For the
 strictest check, build the dependencies locally from source: `--from-source <package>` does
-that for one package. `pico-lean` does not let Lake fetch prebuilt builds of packages by
-itself: a package that is not built yet is compiled from its sources, and what you fetched or
-built beforehand is used as it is (`LAKE_NO_CACHE=false` turns this off). Both sides read only the compiled files Lake itself uses for the pinned
-sources, and refuse a dependency whose repository carries compiled files or whose checkout has
-been changed ([What the statement is computed from](VERIFYING.md#what-the-statement-is-computed-from)).
+that for one package. Agree on it with the prover: Mathlib compiled from its sources can give
+another root than its downloaded files. `pico-lean` does not let Lake fetch prebuilt builds of
+packages by itself: a package that is not built yet is compiled from its sources, and what you
+fetched or built beforehand is used as it is (`LAKE_NO_CACHE=false` turns this off). Both sides
+read only the compiled files Lake itself uses for the pinned sources, and refuse a dependency
+whose repository carries compiled files or whose checkout has been changed
+([What the statement is computed from](VERIFYING.md#what-the-statement-is-computed-from)).
 
 Example: the `ethlib-nonce-reuse` Challenge imports `EthLib.Cryptography.Proofs.Secp256k1.Inverse`,
 and the proof rewrites with `Fn.toZMod_inv` from that same module, so the lemma is public and no
